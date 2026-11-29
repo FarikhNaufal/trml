@@ -1052,8 +1052,8 @@ func TestServer_SummaryTelemetryAndImmutableVendorAssets(t *testing.T) {
 	recCSS := httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(recCSS, httptest.NewRequest("GET", "/style.css", nil))
 	cssStr := recCSS.Body.String()
-	if !strings.Contains(cssStr, "grid-template-columns: minmax(0, 1fr)") || !strings.Contains(cssStr, "@media (max-width: 640px)") {
-		t.Fatalf("expected responsive mobile grid constraints in /style.css")
+	if !strings.Contains(cssStr, "grid-template-columns: minmax(0, 1fr)") || !strings.Contains(cssStr, "@media (max-width: 640px)") || !strings.Contains(cssStr, ".gauge-card + .gauge-card") {
+		t.Fatalf("expected responsive mobile grid and unified gauge constraints in /style.css")
 	}
 
 	recJS := httptest.NewRecorder()
@@ -1068,8 +1068,8 @@ func TestServer_SummaryTelemetryAndImmutableVendorAssets(t *testing.T) {
 	if !strings.Contains(jsStr, "tag-pod-cta") || !strings.Contains(jsStr, "CTA_4H_SHORT") || !strings.Contains(jsStr, "TRAIL") || !strings.Contains(jsStr, "-POD)") || !strings.Contains(jsStr, "[TRAIL+]") || !strings.Contains(jsStr, "sl-trl-hint") {
 		t.Fatalf("expected CTAPod watchlist badge, CTA_4H_SHORT label, TRAIL/[TRAIL+]/sl-trl-hint SL indicators, and dynamic POD pill formatting in /app.js")
 	}
-	if !strings.Contains(jsStr, "STRATEGY_META") || !strings.Contains(jsStr, "macro-pods-list") || !strings.Contains(jsStr, "tag-strat-bo") || !strings.Contains(jsStr, "renderStrategyTag") || !strings.Contains(jsStr, "E36") || !strings.Contains(jsStr, "RS 24H VS BTC") {
-		t.Fatalf("expected normalized STRATEGY_META, macro-pods-list, strategy tags, and normalized RS/E36 formatting in /app.js")
+	if !strings.Contains(jsStr, "STRATEGY_META") || !strings.Contains(jsStr, "macro-pods-list") || !strings.Contains(jsStr, "tag-strat-bo") || !strings.Contains(jsStr, "renderStrategyTag") || !strings.Contains(jsStr, "E36") || !strings.Contains(jsStr, "RS 24H VS BTC") || !strings.Contains(jsStr, "isDailyProfit") {
+		t.Fatalf("expected normalized STRATEGY_META, macro-pods-list, strategy tags, normalized RS/E36 formatting, and positive daily PnL bar in /app.js")
 	}
 	if !strings.Contains(recHTML.Body.String(), "data-scan-pod") {
 		t.Fatalf("expected pod filter controls (data-scan-pod) in /")

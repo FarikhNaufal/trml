@@ -627,14 +627,24 @@ function renderSummary(data) {
   }
   setText('val-slots-pods', podGroups.map((g) => `${g.short}:${g.used}/${g.max}`).join(' · '));
 
-  const ddUsedPct = maxDdPct < 0 && ddPct < 0 ? Math.min(100, Math.round((Math.abs(ddPct) / Math.abs(maxDdPct)) * 100)) : 0;
-  setBar('bar-dd', ddUsedPct, ddUsedPct >= 75 ? 'fill-red' : ddUsedPct >= 40 ? 'fill-amber' : 'fill-green');
+  const absMaxDd = Math.abs(maxDdPct);
+  const ddAbs = Math.abs(ddPct);
+  const isDailyProfit = ddPct > 0.005;
+  const ddBarPct = absMaxDd > 0 && ddAbs >= 0.005
+    ? Math.min(100, Math.max(1, Number(((ddAbs / absMaxDd) * 100).toFixed(1))))
+    : 0;
+  const ddBarCls = isDailyProfit
+    ? 'fill-green'
+    : ddBarPct >= 75
+      ? 'fill-red'
+      : 'fill-amber';
+  setBar('bar-dd', ddBarPct, ddBarCls);
   const valDdEl = document.getElementById('val-dd');
   if (valDdEl) {
-    valDdEl.textContent = Math.abs(ddPct) >= 0.005 ? fmtPct(ddPct, 2, true) : '0.00%';
-    valDdEl.className = `gauge-v ${ddPct <= maxDdPct * 0.7 ? 'c-red' : ddPct < 0 ? 'c-amber' : 'c-green'}`;
+    valDdEl.textContent = ddAbs >= 0.005 ? fmtPct(ddPct, 2, true) : '0.00%';
+    valDdEl.className = `gauge-v ${ddPct <= maxDdPct * 0.7 ? 'c-red' : ddPct < -0.005 ? 'c-amber' : 'c-green'}`;
   }
-  setText('val-dd-limit', `LIM ${fmtPct(maxDdPct, 1)}`);
+  setText('val-dd-limit', `LIM ${isDailyProfit ? fmtPct(absMaxDd, 1, true) : fmtPct(maxDdPct, 1)}`);
 
   setBar('bar-margin', marginUsedPct, marginUsedPct >= 75 ? 'fill-red' : marginUsedPct >= 40 ? 'fill-amber' : 'fill-cyan');
   const valMarginPctEl = document.getElementById('val-margin-pct');
