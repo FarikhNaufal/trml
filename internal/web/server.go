@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/shopspring/decimal"
 	"trml/internal/ai"
 	"trml/internal/broker"
 	"trml/internal/storage"
@@ -231,6 +232,18 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 	var strategyStats []StrategyStatsItem
 	var equityCurve []EquityCurvePoint
 	var auditSummary SignalAuditSummary
+	realizedEqF := equityF
+	if s.cfg.Broker != nil {
+		if pureReader, ok := s.cfg.Broker.(interface{ GetPureRealizedEquityClosedTradesUSDT() decimal.Decimal }); ok {
+			realizedEqF, _ = pureReader.GetPureRealizedEquityClosedTradesUSDT().Float64()
+		} else if len(positions) > 0 {
+			unrealizedSum := 0.0
+			for _, p := range positions {
+				unrealizedSum += p.UnrealizedPnL
+			}
+			realizedEqF = equityF - unrealizedSum
+		}
+	}
 	if s.cfg.Reader != nil {
 		var err error
 		if stats, err = s.cfg.Reader.GetOverallStats(ctx); err != nil {
@@ -239,7 +252,7 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		if strategyStats, err = s.cfg.Reader.GetStrategyStats(ctx); err != nil {
 			slog.Warn("web server: failed to load strategy stats", "err", err)
 		}
-		if equityCurve, err = s.cfg.Reader.GetEquityCurve(ctx, equityF, 120); err != nil {
+		if equityCurve, err = s.cfg.Reader.GetEquityCurve(ctx, realizedEqF, 120); err != nil {
 			slog.Warn("web server: failed to load equity curve", "err", err)
 		}
 		if auditSummary, err = s.cfg.Reader.GetSignalAuditSummary(ctx); err != nil {
@@ -259,6 +272,7 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 
 	resp := map[string]any{
 		"equity":                 equityF,
+		"realized_equity":        realizedEqF,
 		"balance":                balanceF,
 		"daily_drawdown_pct":     ddPct,
 		"drawdown_from_peak_pct": ddPeakPct,

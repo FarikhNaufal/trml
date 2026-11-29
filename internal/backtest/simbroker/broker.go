@@ -37,6 +37,16 @@ func isMoreProtectiveSL(side model.Side, currentSL, candidateSL decimal.Decimal)
 	return candidateSL.LessThan(currentSL)
 }
 
+func isSimSLAtOrBeyondBreakEven(side model.Side, entryPrice, slPrice decimal.Decimal) bool {
+	if entryPrice.LessThanOrEqual(decimal.Zero) || slPrice.LessThanOrEqual(decimal.Zero) {
+		return false
+	}
+	if side == model.SideLong {
+		return slPrice.GreaterThanOrEqual(entryPrice)
+	}
+	return slPrice.LessThanOrEqual(entryPrice)
+}
+
 type SimBroker struct {
 	Mu                    sync.Mutex
 	Cfg                   SimBrokerConfig
@@ -492,7 +502,9 @@ func (s *SimBroker) ProcessCandle(c data.HistoricalCandle, barIndex int64) {
 		exitReason := "STOP_LOSS"
 		switch pos.ProtectionTier {
 		case 3:
-			exitReason = "TRAILING_STOP"
+			if isSimSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, pos.CurrentSLPrice) {
+				exitReason = "TRAILING_STOP"
+			}
 		case 2:
 			exitReason = "PROFIT_LOCK"
 		case 1:

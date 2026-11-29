@@ -1597,6 +1597,104 @@ func TestSimBroker_StrategyExitProfilesAndFilteredSlots(t *testing.T) {
 	}
 }
 
+func TestSimBroker_ChandelierLossSideStopOutUsesStopLossReason(t *testing.T) {
+	b := NewSimBroker(SimBrokerConfig{
+		InitialEquityUSDT:   decimal.NewFromFloat(1000.0),
+		MaxSlots:            3,
+		AccountLeverage:     5.0,
+		EntryOrderType:      "MARKET",
+		MakerFeeRate:        decimal.NewFromFloat(0.0002),
+		TakerFeeRate:        decimal.NewFromFloat(0.0005),
+		MaxDailyDrawdownPct: -0.50,
+		StrategyExitProfiles: map[string]protection.StrategyExitProfile{
+			"CTA_4H_SHORT": {
+				HasOverride:         true,
+				TrailingEnabled:     true,
+				ChandelierTrailing:  true,
+				TrailingActivateATR: 0,
+				TrailingDistanceATR: 3.0,
+			},
+		},
+	})
+	b.SetExchangeFilter("XRPUSDT", model.ExchangeFilter{
+		TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.1), MinNotional: decimal.NewFromFloat(5.0),
+	})
+	b.SetExchangeFilter("SOLUSDT", model.ExchangeFilter{
+		TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.1), MinNotional: decimal.NewFromFloat(5.0),
+	})
+
+	t0 := time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)
+	// 1. Loss-side Chandelier SL stop-out -> STOP_LOSS
+	ok, err := b.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID: "SIM_CTA_LOSS",
+		Symbol:        "XRPUSDT",
+		StrategyID:    "CTA_4H_SHORT",
+		Side:          model.SideShort,
+		Qty:           decimal.NewFromFloat(5.0),
+		LimitPrice:    decimal.NewFromFloat(100.0),
+		SLPrice:       decimal.NewFromFloat(106.0),
+		ATRAtEntry:    decimal.NewFromFloat(2.0),
+		CreatedAt:     t0,
+	})
+	if !ok || err != nil {
+		t.Fatalf("submit SIM_CTA_LOSS: %v", err)
+	}
+	b.ProcessCandle(data.HistoricalCandle{
+		Symbol: "XRPUSDT", OpenTime: t0, CloseTime: t0.Add(15 * time.Minute),
+		Open: 100.0, High: 100.2, Low: 99.8, Close: 100.0,
+	}, 1)
+	b.ProcessCandle(data.HistoricalCandle{
+		Symbol: "XRPUSDT", OpenTime: t0.Add(15 * time.Minute), CloseTime: t0.Add(30 * time.Minute),
+		Open: 100.0, High: 100.2, Low: 99.5, Close: 99.5,
+	}, 2)
+	posLoss := b.OpenPositions["XRPUSDT"]
+	if posLoss == nil || posLoss.ProtectionTier != 3 || !posLoss.CurrentSLPrice.GreaterThan(posLoss.EntryPrice) {
+		t.Fatalf("expected loss-side Chandelier SL > entry, got %+v", posLoss)
+	}
+	b.ProcessCandle(data.HistoricalCandle{
+		Symbol: "XRPUSDT", OpenTime: t0.Add(30 * time.Minute), CloseTime: t0.Add(45 * time.Minute),
+		Open: 99.5, High: 105.8, Low: 99.5, Close: 105.6,
+	}, 3)
+	if len(b.ClosedTrades) != 1 || b.ClosedTrades[0].ExitReason != "STOP_LOSS" {
+		t.Fatalf("expected STOP_LOSS on losing Chandelier stop-out, got %+v", b.ClosedTrades)
+	}
+
+	// 2. Profit-side Chandelier SL stop-out -> TRAILING_STOP
+	ok, err = b.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID: "SIM_CTA_WIN",
+		Symbol:        "SOLUSDT",
+		StrategyID:    "CTA_4H_SHORT",
+		Side:          model.SideShort,
+		Qty:           decimal.NewFromFloat(5.0),
+		LimitPrice:    decimal.NewFromFloat(100.0),
+		SLPrice:       decimal.NewFromFloat(106.0),
+		ATRAtEntry:    decimal.NewFromFloat(2.0),
+		CreatedAt:     t0.Add(time.Hour),
+	})
+	if !ok || err != nil {
+		t.Fatalf("submit SIM_CTA_WIN: %v", err)
+	}
+	b.ProcessCandle(data.HistoricalCandle{
+		Symbol: "SOLUSDT", OpenTime: t0.Add(time.Hour), CloseTime: t0.Add(75 * time.Minute),
+		Open: 100.0, High: 100.2, Low: 99.8, Close: 100.0,
+	}, 4)
+	b.ProcessCandle(data.HistoricalCandle{
+		Symbol: "SOLUSDT", OpenTime: t0.Add(75 * time.Minute), CloseTime: t0.Add(90 * time.Minute),
+		Open: 99.8, High: 99.9, Low: 92.0, Close: 92.0,
+	}, 5)
+	posWin := b.OpenPositions["SOLUSDT"]
+	if posWin == nil || posWin.ProtectionTier != 3 || posWin.CurrentSLPrice.GreaterThan(posWin.EntryPrice) {
+		t.Fatalf("expected profit-side Chandelier SL <= entry, got %+v", posWin)
+	}
+	b.ProcessCandle(data.HistoricalCandle{
+		Symbol: "SOLUSDT", OpenTime: t0.Add(90 * time.Minute), CloseTime: t0.Add(105 * time.Minute),
+		Open: 92.0, High: 98.5, Low: 92.0, Close: 98.2,
+	}, 6)
+	if len(b.ClosedTrades) != 2 || b.ClosedTrades[1].ExitReason != "TRAILING_STOP" {
+		t.Fatalf("expected TRAILING_STOP on profitable Chandelier stop-out, got %+v", b.ClosedTrades)
+	}
+}
+
 
 
 

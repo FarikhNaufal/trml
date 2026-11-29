@@ -1822,6 +1822,7 @@ func cloneBoolSet(src map[string]bool) map[string]bool {
 func (e *BotEngine) getScannerCoins() []web.ScannerCoinDTO {
 	e.statesMu.RLock()
 	coins := slices.Clone(e.watchedCoins)
+	hasScan := e.hasCompletedScan
 	primarySet := cloneBoolSet(e.primaryWatchedSet)
 	breakoutSet := cloneBoolSet(e.breakoutWatchedSet)
 	sweepSet := cloneBoolSet(e.sweepExtraWatchedSet)
@@ -1852,8 +1853,18 @@ func (e *BotEngine) getScannerCoins() []web.ScannerCoinDTO {
 		}
 	}
 
-	watchedSet := make(map[string]bool, len(coins))
-	for _, s := range coins {
+	coreCoins := coins
+	if hasScan || len(primarySet) > 0 || len(breakoutSet) > 0 || len(sweepSet) > 0 {
+		coreCoins = make([]string, 0, len(coins))
+		for _, s := range coins {
+			if primarySet[s] || breakoutSet[s] || sweepSet[s] {
+				coreCoins = append(coreCoins, s)
+			}
+		}
+	}
+
+	watchedSet := make(map[string]bool, len(coreCoins))
+	for _, s := range coreCoins {
 		watchedSet[s] = true
 	}
 	majorCoins := e.activeMajorPodSymbolList()
@@ -1862,10 +1873,10 @@ func (e *BotEngine) getScannerCoins() []web.ScannerCoinDTO {
 		majorSet[s] = true
 	}
 
-	result := make([]web.ScannerCoinDTO, 0, len(coins)+len(majorCoins)+len(ctaSyms))
-	seen := make(map[string]struct{}, len(coins)+len(majorCoins)+len(ctaSyms))
+	result := make([]web.ScannerCoinDTO, 0, len(coreCoins)+len(majorCoins)+len(ctaSyms))
+	seen := make(map[string]struct{}, len(coreCoins)+len(majorCoins)+len(ctaSyms))
 
-	for _, sym := range coins {
+	for _, sym := range coreCoins {
 		if dto, ok := e.buildScannerCoinDTOWithContext(sym, "SCAN", btcHourly, primarySet, breakoutSet, sweepSet, watchedSet, majorSet, ctaSet); ok {
 			result = append(result, dto)
 			seen[sym] = struct{}{}
@@ -1932,7 +1943,7 @@ func (e *BotEngine) getTelemetry() *web.TelemetryDTO {
 	breadthPct := e.marketBreadthPct
 	breadthValid := e.marketBreadthValid
 	watchedCnt := len(e.watchedCoins)
-	if e.hasCompletedScan && (len(e.primaryWatchedSet) > 0 || len(e.breakoutWatchedSet) > 0 || len(e.sweepExtraWatchedSet) > 0) {
+	if e.hasCompletedScan || len(e.primaryWatchedSet) > 0 || len(e.breakoutWatchedSet) > 0 || len(e.sweepExtraWatchedSet) > 0 {
 		coreSet := make(map[string]struct{}, len(e.primaryWatchedSet)+len(e.breakoutWatchedSet)+len(e.sweepExtraWatchedSet))
 		for s, ok := range e.primaryWatchedSet {
 			if ok {

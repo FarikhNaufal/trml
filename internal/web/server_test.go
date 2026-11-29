@@ -1138,6 +1138,9 @@ func TestWebReader_GetEquityCurveAndServerDiagnostics(t *testing.T) {
 	if _, hasCurve := sumPayload["equity_curve"]; !hasCurve {
 		t.Fatalf("expected equity_curve in /api/summary")
 	}
+	if _, hasRealized := sumPayload["realized_equity"]; !hasRealized {
+		t.Fatalf("expected realized_equity in /api/summary")
+	}
 	if _, hasAudit := sumPayload["audit_summary"]; !hasAudit {
 		t.Fatalf("expected audit_summary in /api/summary")
 	}
@@ -1154,5 +1157,88 @@ func TestWebReader_GetEquityCurveAndServerDiagnostics(t *testing.T) {
 	diag, ok := scanPayload["diagnostics"].(map[string]any)
 	if !ok || int(diag["pre_filter_passed"].(float64)) != 68 || int(diag["natr_rejected"].(float64)) != 54 {
 		t.Fatalf("unexpected diagnostics in /api/scanner: %#v", scanPayload["diagnostics"])
+	}
+}
+
+func TestWebSummaryRealizedEquityAndLedgerWinFilter(t *testing.T) {
+	db, err := storage.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	repo := storage.NewRepository(db)
+
+	ctx := context.Background()
+	t0 := time.Date(2026, 11, 29, 1, 0, 0, 0, time.UTC)
+	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "WIN_1", "SOLUSDT", "SHORT", decimal.NewFromInt(1), decimal.NewFromInt(100), decimal.NewFromInt(95), decimal.NewFromInt(102), decimal.NewFromInt(94), decimal.NewFromFloat(5.0), "TRAILING_STOP", t0, t0.Add(15*time.Minute), 0.2, 5.0, 1, "VWAP_PULLBACK")
+	// Legacy/losing TRAILING_STOP row must NOT appear under WIN filter, but SHOULD appear under SL filter
+	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "LOSS_TRAIL_1", "XRPUSDT", "SHORT", decimal.NewFromInt(10), decimal.NewFromInt(1), decimal.NewFromFloat(1.15), decimal.NewFromFloat(1.2), decimal.Zero, decimal.NewFromFloat(-1.5), "TRAILING_STOP", t0.Add(20*time.Minute), t0.Add(40*time.Minute), 1.5, 0.1, 2, "CTA_4H_SHORT")
+
+	reader := &WebReader{db: db.RawConn(), leverage: 8.0, mode: "DRY_RUN"}
+	winTrades, winTotal, err := reader.GetTradesPaginated(ctx, 1, 10, "WIN")
+	if err != nil || winTotal != 1 || len(winTrades) != 1 || winTrades[0].ClientOrderID != "WIN_1" {
+		t.Fatalf("expected WIN filter to exclude losing TRAILING_STOP, got total=%d rows=%+v err=%v", winTotal, winTrades, err)
+	}
+	slTrades, slTotal, err := reader.GetTradesPaginated(ctx, 1, 10, "SL")
+	if err != nil || slTotal != 1 || len(slTrades) != 1 || slTrades[0].ClientOrderID != "LOSS_TRAIL_1" {
+		t.Fatalf("expected SL filter to include losing TRAILING_STOP, got total=%d rows=%+v err=%v", slTotal, slTrades, err)
+	}
+
+	// Open position unrealized PnL must NOT distort equity_curve baseline
+	dry := broker.NewDryRunBroker(decimal.NewFromFloat(103.5), broker.DryRunConfig{
+		MaxSlots:        3,
+		AccountLeverage: 8.0,
+		EntryOrderType:  "MARKET",
+		TakerFeeRate:    0.0,
+		SlippageRate:    0.0,
+	})
+	defer dry.Close()
+	okOpen, errOpen := dry.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID: "OPEN_1",
+		Symbol:        "BLESSUSDT",
+		StrategyID:    "VWAP_PULLBACK",
+		Side:          model.SideShort,
+		Qty:           decimal.NewFromInt(1),
+		LimitPrice:    decimal.NewFromInt(100),
+		SLPrice:       decimal.NewFromInt(105),
+		ATRAtEntry:    decimal.NewFromInt(2),
+		CreatedAt:     t0.Add(time.Hour),
+	})
+	if !okOpen || errOpen != nil {
+		t.Fatalf("SubmitLimitEntry: %v", errOpen)
+	}
+	dry.OnRealtimeTick("BLESSUSDT", 90.0, 90.1, 90.0, 90.0, 1.0, false, t0.Add(65*time.Minute))
+
+	srv, err := NewServer(ServerConfig{
+		Port:   "0",
+		Env:    "DRY-RUN",
+		Broker: dry,
+		Reader: reader,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	srv.httpServer.Handler.ServeHTTP(rec, httptest.NewRequest("GET", "/api/summary", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 /api/summary, got %d", rec.Code)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode /api/summary: %v", err)
+	}
+	if math.Abs(payload["realized_equity"].(float64)-103.5) > 1e-6 {
+		t.Fatalf("expected realized_equity=103.5 unaffected by +10 unrealized PnL, got %v", payload["realized_equity"])
+	}
+	if math.Abs(payload["equity"].(float64)-113.5) > 1e-6 {
+		t.Fatalf("expected effective equity=113.5, got %v", payload["equity"])
+	}
+	curveList, okC := payload["equity_curve"].([]any)
+	if !okC || len(curveList) != 3 {
+		t.Fatalf("expected 3 equity_curve points, got %+v", payload["equity_curve"])
+	}
+	pt0 := curveList[0].(map[string]any)
+	if math.Abs(pt0["equity"].(float64)-100.0) > 1e-6 {
+		t.Fatalf("expected closed-trade baseline equity=100.0 (unaffected by open unrealized PnL), got %v", pt0["equity"])
 	}
 }

@@ -2100,6 +2100,8 @@ func (b *BinanceLiveBroker) HandleUserDataOrderUpdateDetailed(evt model.OrderTra
 			}
 		}
 
+		closedSide := b.PositionSides[symbol]
+		closedEntry := b.PositionEntryPrices[symbol]
 		delete(b.ActivePositions, symbol)
 		delete(b.PositionSides, symbol)
 		openTime := b.PositionOpenTimes[symbol]
@@ -2116,7 +2118,11 @@ func (b *BinanceLiveBroker) HandleUserDataOrderUpdateDetailed(evt model.OrderTra
 				algoOrdersToCancel = append(algoOrdersToCancel, prot.TPOrderID)
 				switch currentTier {
 				case 3:
-					exitReason = "TRAILING_STOP"
+					if prot.SLPrice.IsZero() || isSLAtOrBeyondBreakEven(closedSide, closedEntry, prot.SLPrice) {
+						exitReason = "TRAILING_STOP"
+					} else {
+						exitReason = "STOP_LOSS"
+					}
 				case 2:
 					exitReason = "PROFIT_LOCK"
 				case 1:
@@ -2130,7 +2136,11 @@ func (b *BinanceLiveBroker) HandleUserDataOrderUpdateDetailed(evt model.OrderTra
 			} else if isTrackedSL {
 				switch currentTier {
 				case 3:
-					exitReason = "TRAILING_STOP"
+					if prot.SLPrice.IsZero() || isSLAtOrBeyondBreakEven(closedSide, closedEntry, prot.SLPrice) {
+						exitReason = "TRAILING_STOP"
+					} else {
+						exitReason = "STOP_LOSS"
+					}
 				case 2:
 					exitReason = "PROFIT_LOCK"
 				case 1:
@@ -4739,7 +4749,8 @@ func (b *BinanceLiveBroker) GetActivePositions() []ActivePositionDTO {
 		}
 
 		var slF, tpF float64
-		isBE := b.ProtectionTiers[sym] >= 1
+		tier := b.ProtectionTiers[sym]
+		isBE := tier == 1 || tier == 2
 		if prot, ok := b.Protections[sym]; ok {
 			slF, _ = prot.SLPrice.Float64()
 			tpF, _ = prot.TPPrice.Float64()

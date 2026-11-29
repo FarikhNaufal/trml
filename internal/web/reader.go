@@ -284,11 +284,11 @@ func (r *WebReader) GetTradesPaginated(ctx context.Context, page, limit int, sta
 		sf := strings.ToUpper(strings.TrimSpace(statusFilter))
 		switch sf {
 		case "TAKE_PROFIT", "TP", "WIN":
-			whereClauses = append(whereClauses, "exit_reason IN ('TAKE_PROFIT', 'TP', 'TRAILING_STOP', 'PROFIT_LOCK', 'PARTIAL_TAKE_PROFIT')")
+			whereClauses = append(whereClauses, "(exit_reason IN ('TAKE_PROFIT', 'TP', 'PROFIT_LOCK', 'PARTIAL_TAKE_PROFIT') OR (exit_reason = 'TRAILING_STOP' AND CAST(net_pnl_usdt AS REAL) > 0))")
 		case "BREAK_EVEN", "BE":
 			whereClauses = append(whereClauses, "exit_reason IN ('BREAK_EVEN', 'BE')")
 		case "STOP_LOSS", "SL":
-			whereClauses = append(whereClauses, "exit_reason IN ('STOP_LOSS', 'SL')")
+			whereClauses = append(whereClauses, "(exit_reason IN ('STOP_LOSS', 'SL') OR (exit_reason = 'TRAILING_STOP' AND CAST(net_pnl_usdt AS REAL) <= 0))")
 		default:
 			whereClauses = append(whereClauses, "exit_reason = ?")
 			args = append(args, statusFilter)

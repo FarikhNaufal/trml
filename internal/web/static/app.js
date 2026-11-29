@@ -549,7 +549,8 @@ function renderSummary(data) {
   const marginUsedPct = equity > 0 ? Math.min(100, Math.max(0, Math.round(((equity - avail) / equity) * 100))) : 0;
   setText('perf-avail-sub', `FREE ${fmtMoney(avail)} · ${marginUsedPct}% USED`);
 
-  const baselineEq = equity - netPnL;
+  const realizedEq = Number(data.realized_equity != null ? data.realized_equity : equity);
+  const baselineEq = realizedEq - netPnL;
   const roiPct = baselineEq > 0 ? (netPnL / baselineEq) * 100 : 0;
   const perfNetEl = document.getElementById('perf-net-pnl');
   if (perfNetEl) {
@@ -622,7 +623,7 @@ function renderSummary(data) {
   setBar('bar-dd', ddUsedPct, ddUsedPct >= 75 ? 'fill-red' : ddUsedPct >= 40 ? 'fill-amber' : 'fill-green');
   const valDdEl = document.getElementById('val-dd');
   if (valDdEl) {
-    valDdEl.textContent = ddPct < 0 ? fmtPct(ddPct, 2, true) : fmtPct(ddPct, 2);
+    valDdEl.textContent = Math.abs(ddPct) >= 0.005 ? fmtPct(ddPct, 2, true) : '0.00%';
     valDdEl.className = `gauge-v ${ddPct <= maxDdPct * 0.7 ? 'c-red' : ddPct < 0 ? 'c-amber' : 'c-green'}`;
   }
   setText('val-dd-limit', `LIM ${fmtPct(maxDdPct, 1)}`);
@@ -636,7 +637,7 @@ function renderSummary(data) {
   setText('val-margin', `${fmtMoney(avail)} FREE`);
 
   // DESK Panel 2: Equity Curve
-  renderEquityCurve(Array.isArray(data.equity_curve) ? data.equity_curve : [], equity);
+  renderEquityCurve(Array.isArray(data.equity_curve) ? data.equity_curve : [], realizedEq);
 
   // DESK Panel 3: Macro & Scanner Pulse
   const regBadge = document.getElementById('macro-regime-badge');
@@ -782,7 +783,10 @@ function renderEquityCurve(points, fallbackEq) {
   if (!wrap) return;
 
   if (!points || points.length < 2) {
-    if (metaEl) metaEl.textContent = 'NO CLOSED TRADES';
+    if (metaEl) {
+      metaEl.textContent = 'NO CLOSED TRADES';
+      metaEl.className = 'tui-panel-meta';
+    }
     wrap.innerHTML = `<div class="tui-empty-center">Baseline ${escapeHtml(fmtMoney(fallbackEq))} · Equity curve activates after first closed trade.</div>`;
     return;
   }
@@ -801,10 +805,13 @@ function renderEquityCurve(points, fallbackEq) {
 
   const firstEq = equities[0];
   const lastEq = equities[equities.length - 1];
+  const isGain = lastEq >= firstEq;
+  const curveStroke = isGain ? 'var(--accent)' : 'var(--red)';
   const roiPct = firstEq > 0 ? ((lastEq - firstEq) / firstEq) * 100 : 0;
   if (metaEl) {
     const lastTrades = points[points.length - 1].trade_count || (points.length - 1);
     metaEl.textContent = `${lastTrades} TRADES · ${fmtPct(roiPct, 1, true)}`;
+    metaEl.className = `tui-panel-meta ${isGain ? 'c-green' : 'c-red'}`;
   }
 
   const W = 420;
@@ -830,19 +837,23 @@ function renderEquityCurve(points, fallbackEq) {
       <text x="${W - 4}" y="${(y + 3).toFixed(1)}" text-anchor="end" fill="var(--foreground2)" font-size="9">${escapeHtml(fmtMoney(val))}</text>`;
   }).join('');
 
+  const baseY = mapY(firstEq);
+  const baselineLine = `<line x1="${padL}" y1="${baseY.toFixed(1)}" x2="${(padL + plotW).toFixed(1)}" y2="${baseY.toFixed(1)}" stroke="var(--border-bright)" stroke-width="1" stroke-dasharray="3 3" />`;
+
   const [lx, ly] = coords[coords.length - 1];
   wrap.innerHTML = `
     <svg class="curve-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Equity Curve">
       <defs>
         <linearGradient id="eqGrad" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.28" />
-          <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02" />
+          <stop offset="0%" stop-color="${curveStroke}" stop-opacity="0.28" />
+          <stop offset="100%" stop-color="${curveStroke}" stop-opacity="0.02" />
         </linearGradient>
       </defs>
       ${gridLines}
+      ${baselineLine}
       <path d="${areaPath}" fill="url(#eqGrad)" />
-      <path d="${linePath}" fill="none" stroke="var(--accent)" stroke-width="1.8" />
-      <circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="2.8" fill="var(--accent)" />
+      <path d="${linePath}" fill="none" stroke="${curveStroke}" stroke-width="1.8" />
+      <circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="2.8" fill="${curveStroke}" />
     </svg>
   `;
 }
@@ -1076,8 +1087,11 @@ function renderDeskSignalStream(signals) {
     const tag = isAppr ? '[APPR]' : '[REJ ]';
     const cls = isAppr ? 'c-green' : 'c-red';
     const reason = s.reject_reason_code || (isAppr ? 'SIGNAL_APPROVED' : '--');
+    const evIso = s.created_at_utc || s.candle_open_time_utc;
+    const openIso = s.candle_open_time_utc || s.created_at_utc;
+    const timeTip = escapeHtml(`Evaluated: ${fmtUTC(evIso)} | Bar open: ${fmtUTC(openIso)}`);
     return `<div class="log-line" data-signal-id="${escapeHtml(s.id)}">
-      <span class="tui-muted">${fmtShortTimeUTC(s.candle_open_time_utc || s.created_at_utc)}</span>
+      <span class="tui-muted" title="${timeTip}">${fmtShortTimeUTC(evIso)}</span>
       <span class="${cls}">${tag}</span>
       <strong>${escapeHtml(s.symbol)}</strong>
       <span class="log-strat">${renderStrategyTag(s.strategy_id, false)}</span>

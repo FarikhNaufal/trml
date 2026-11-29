@@ -702,7 +702,9 @@ func (d *DryRunBroker) OnRealtimeTick(
 			}
 			exitReason := "STOP_LOSS"
 			if pos.ProtectionTier == 3 {
-				exitReason = "TRAILING_STOP"
+				if isSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, baseSL) {
+					exitReason = "TRAILING_STOP"
+				}
 			} else if pos.ProtectionTier == 2 {
 				exitReason = "PROFIT_LOCK"
 			} else if pos.IsBreakEvenMoved {
@@ -736,7 +738,9 @@ func (d *DryRunBroker) OnRealtimeTick(
 		protDec := protection.EvaluatePositionProtection(pos.toSnapshot(tickSize), triggerRefPrice, protCfg)
 		if protDec.ShouldUpdate {
 			pos.CurrentSLPrice = protDec.NewSLPrice
-			pos.IsBreakEvenMoved = true
+			if protDec.NewTier < protection.Tier3TrailingRatchet || isSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, protDec.NewSLPrice) {
+				pos.IsBreakEvenMoved = true
+			}
 			pos.ProtectionTier = int(protDec.NewTier)
 			d.enqueuePositionEvent(PositionEvent{
 				Type: PositionEventSave,
@@ -1080,6 +1084,17 @@ func (d *DryRunBroker) GetEffectiveTotalEquityUSDT() decimal.Decimal {
 	return d.calculateEffectiveEquityLocked()
 }
 
+// isSLAtOrBeyondBreakEven reports whether slPrice has reached or crossed entryPrice in favor of the position.
+func isSLAtOrBeyondBreakEven(side model.Side, entryPrice, slPrice decimal.Decimal) bool {
+	if entryPrice.LessThanOrEqual(decimal.Zero) || slPrice.LessThanOrEqual(decimal.Zero) {
+		return false
+	}
+	if side == model.SideLong {
+		return slPrice.GreaterThanOrEqual(entryPrice)
+	}
+	return slPrice.LessThanOrEqual(entryPrice)
+}
+
 // GetRealizedEquityUSDT mengembalikan realized equity saat ini di memory
 func (d *DryRunBroker) GetRealizedEquityUSDT() decimal.Decimal {
 	d.Mu.Lock()
@@ -1328,7 +1343,7 @@ func (d *DryRunBroker) GetActivePositions() []ActivePositionDTO {
 			UnrealizedROEPct: roeF,
 			OpenTimeUTC:      pos.OpenTime.Format(time.RFC3339),
 			DurationSec:      int64(now.Sub(pos.OpenTime).Seconds()),
-			IsBreakEven:      pos.IsBreakEvenMoved,
+			IsBreakEven:      pos.IsBreakEvenMoved && (pos.ProtectionTier == 1 || pos.ProtectionTier == 2 || isSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, pos.CurrentSLPrice)),
 			ProtectionTier:   pos.ProtectionTier,
 		})
 	}

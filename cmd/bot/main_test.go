@@ -1879,6 +1879,7 @@ func TestBotEngine_MajorPodHourCloseBatchRankingAndPod1Isolation(t *testing.T) {
 	// Verify web dashboard feeds expose MajorPod symbols and 3-Pod telemetry without duplicating scanned coins
 	eng.statesMu.Lock()
 	eng.watchedCoins = []string{"SOLUSDT"}
+	eng.primaryWatchedSet = map[string]bool{"SOLUSDT": true}
 	eng.statesMu.Unlock()
 	coins := eng.getScannerCoins()
 	if len(coins) != 2 {
@@ -2107,6 +2108,27 @@ func TestBotEngine_CTAPod4hCycleRankingAndIsolation(t *testing.T) {
 	}
 	if len(telem.ActivePods) != 2 || telem.ActivePods[1].ID != "CTA" || telem.ActivePods[1].Timeframe != "4h" || telem.ActivePods[1].UsedSlots != 1 || telem.ActivePods[1].Universe != 2 {
 		t.Fatalf("unexpected normalized ActivePods on 4-pod telemetry: %+v", telem.ActivePods)
+	}
+
+	// Ensure monitored CTA/MAJOR open symbols appended to watchedCoins do NOT leak into SCAN/CORE watchlist after scan completes
+	eng.statesMu.Lock()
+	eng.hasCompletedScan = true
+	eng.watchedCoins = []string{"LINKUSDT"}
+	eng.primaryWatchedSet = map[string]bool{}
+	eng.breakoutWatchedSet = map[string]bool{}
+	eng.sweepExtraWatchedSet = map[string]bool{}
+	eng.statesMu.Unlock()
+
+	coinsPostScan := eng.getScannerCoins()
+	if len(coinsPostScan) != 2 || coinsPostScan[0].Symbol != "LINKUSDT" || coinsPostScan[0].Pod != "CTA" {
+		t.Fatalf("expected LINKUSDT kept strictly in CTA pod (no SCAN leak), got %+v", coinsPostScan)
+	}
+	if slices.Contains(coinsPostScan[0].Pods, "SCAN") || slices.Contains(coinsPostScan[0].Strategies, strategy.StrategyIDVWAPPullback) {
+		t.Fatalf("expected no SCAN/VWAP fallback attribution on monitored CTA symbol, got %+v", coinsPostScan[0])
+	}
+	telemPostScan := eng.getTelemetry()
+	if telemPostScan == nil || len(telemPostScan.ActivePods) == 0 || telemPostScan.ActivePods[0].Universe != 0 {
+		t.Fatalf("expected Core Universe=0 when only CTA open symbol is in watchedCoins, got %+v", telemPostScan)
 	}
 }
 

@@ -368,7 +368,7 @@ body {
 
 .desk-band-bot {
   display: grid;
-  grid-template-columns: 1.38fr 1fr;
+  grid-template-columns: 1.52fr 1fr;
   gap: 8px;
   min-height: 0;
   min-width: 0;
@@ -945,6 +945,12 @@ body {
   color: var(--foreground0);
   white-space: nowrap;
   vertical-align: middle;
+}
+
+.watch-table thead th,
+.watch-table tbody td {
+  padding: 5px 6px;
+  font-size: 11px;
 }
 
 .tui-table th.num,

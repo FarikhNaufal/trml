@@ -11,7 +11,7 @@
   <link rel="stylesheet" href="/vendor/webtui-theme-catppuccin.css" />
   <link rel="stylesheet" href="/vendor/webtui-theme-nord.css" />
   <link rel="stylesheet" href="/vendor/webtui-theme-gruvbox.css" />
-  <link rel="stylesheet" href="/style.css?v=20" />
+  <link rel="stylesheet" href="/style.css?v=21" />
 </head>
 <body>
   <div id="tui-toasts" class="tui-toasts" aria-live="polite" aria-atomic="true"></div>
@@ -131,7 +131,7 @@
                 <div class="gauge-split">
                   <div class="gauge-card">
                     <div class="gauge-top">
-                      <span class="gauge-k">DAILY DD</span>
+                      <span class="gauge-k">DAILY PNL / DD</span>
                       <span id="val-dd" class="gauge-v">0.00%</span>
                     </div>
                     <div class="bar-track"><div id="bar-dd" class="bar-fill fill-green" style="width:0%"></div></div>
@@ -281,7 +281,7 @@
               </div>
             </div>
             <div class="tui-table-scroll">
-              <table class="tui-table" divide-="none" aria-label="Live watchlist scanner">
+              <table class="tui-table watch-table" divide-="none" aria-label="Live watchlist scanner">
                 <thead>
                   <tr>
                     <th>SYMBOL</th>
@@ -289,8 +289,8 @@
                     <th class="num">MARK</th>
                     <th class="num">SIGNAL</th>
                     <th class="num">VOL / ACT</th>
-                    <th class="num">SPREAD</th>
-                    <th class="num">FUNDING</th>
+                    <th class="num">SPR%</th>
+                    <th class="num">FUND%</th>
                   </tr>
                 </thead>
                 <tbody id="scanner-tbody">
@@ -543,6 +543,6 @@
     </div>
   </dialog>
 
-  <script src="/app.js?v=20" defer></script>
+  <script src="/app.js?v=21" defer></script>
 </body>
 </html>

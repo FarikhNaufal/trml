@@ -1613,6 +1613,115 @@ func TestDryRunBrokerRunnerTrailingStop(t *testing.T) {
 	broker.Mu.Unlock()
 }
 
+func TestDryRunBrokerChandelierBreakEvenAndExitReason(t *testing.T) {
+	cfg := DryRunConfig{
+		MaxSlots:            3,
+		MaxDailyDrawdownPct: -0.25,
+		AccountLeverage:     5.0,
+		EntryOrderType:      "MARKET",
+		MakerFeeRate:        0.0002,
+		TakerFeeRate:        0.0005,
+		SlippageRate:        0.0,
+		StrategyExitProfiles: map[string]protection.StrategyExitProfile{
+			"CTA_4H_SHORT": {
+				HasOverride:         true,
+				TrailingEnabled:     true,
+				ChandelierTrailing:  true,
+				TrailingActivateATR: 0,
+				TrailingDistanceATR: 3.0,
+			},
+		},
+	}
+	b := NewDryRunBroker(decimal.NewFromFloat(1000.0), cfg)
+	defer b.Close()
+
+	closedTrades := make(chan TradeClosedRecord, 10)
+	b.OnTradeClosedFn = func(rec TradeClosedRecord) {
+		closedTrades <- rec
+	}
+
+	now := time.Now().UTC()
+	// 1. Short entry at 100.0, ATR=2.0, SL=106.0 (loss side). Tick slightly down to 99.5 -> Chandelier SL ratchets to 105.5 (still > entry 100.0).
+	ok, err := b.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID: "CTA_LOSS_TRAIL",
+		Symbol:        "XRPUSDT",
+		StrategyID:    "CTA_4H_SHORT",
+		Side:          model.SideShort,
+		Qty:           decimal.NewFromFloat(10.0),
+		LimitPrice:    decimal.NewFromFloat(100.0),
+		SLPrice:       decimal.NewFromFloat(106.0),
+		ATRAtEntry:    decimal.NewFromFloat(2.0),
+		CreatedAt:     now,
+	})
+	if !ok || err != nil {
+		t.Fatalf("submit CTA_LOSS_TRAIL: %v", err)
+	}
+
+	b.OnRealtimeTick("XRPUSDT", 99.5, 99.6, 99.5, 99.5, 10.0, false, now.Add(time.Minute))
+	b.Mu.Lock()
+	pos := b.OpenPositions["XRPUSDT"]
+	if pos == nil || pos.ProtectionTier != 3 || !pos.CurrentSLPrice.Equal(decimal.NewFromFloat(105.5)) {
+		b.Mu.Unlock()
+		t.Fatalf("expected tier=3 Chandelier SL 105.5, got %+v", pos)
+	}
+	if pos.IsBreakEvenMoved {
+		b.Mu.Unlock()
+		t.Fatalf("expected IsBreakEvenMoved=false while SL 105.5 is still on loss side of entry 100.0")
+	}
+	b.Mu.Unlock()
+
+	for _, dto := range b.GetActivePositions() {
+		if dto.Symbol == "XRPUSDT" && dto.IsBreakEven {
+			t.Fatalf("expected ActivePositionDTO.IsBreakEven=false while SL 105.5 > entry 100.0")
+		}
+	}
+
+	// Hit loss-side Chandelier SL 105.5 -> must record STOP_LOSS, not TRAILING_STOP
+	b.OnRealtimeTick("XRPUSDT", 105.6, 105.7, 105.6, 105.6, 10.0, false, now.Add(2*time.Minute))
+	select {
+	case rec := <-closedTrades:
+		if rec.ExitReason != "STOP_LOSS" {
+			t.Fatalf("expected STOP_LOSS when losing Chandelier SL hit, got %s", rec.ExitReason)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timeout waiting for loss-side CTA close")
+	}
+
+	// 2. Profit-side Chandelier SL: Short entry 100.0, tick down to 92.0 -> SL ratchets to 98.0 (<= 100.0)
+	ok, err = b.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID: "CTA_WIN_TRAIL",
+		Symbol:        "SOLUSDT",
+		StrategyID:    "CTA_4H_SHORT",
+		Side:          model.SideShort,
+		Qty:           decimal.NewFromFloat(5.0),
+		LimitPrice:    decimal.NewFromFloat(100.0),
+		SLPrice:       decimal.NewFromFloat(106.0),
+		ATRAtEntry:    decimal.NewFromFloat(2.0),
+		CreatedAt:     now.Add(3 * time.Minute),
+	})
+	if !ok || err != nil {
+		t.Fatalf("submit CTA_WIN_TRAIL: %v", err)
+	}
+	b.OnRealtimeTick("SOLUSDT", 92.0, 92.1, 92.0, 92.0, 5.0, false, now.Add(4*time.Minute))
+	b.Mu.Lock()
+	posWin := b.OpenPositions["SOLUSDT"]
+	if posWin == nil || !posWin.IsBreakEvenMoved || !posWin.CurrentSLPrice.Equal(decimal.NewFromFloat(98.0)) {
+		b.Mu.Unlock()
+		t.Fatalf("expected IsBreakEvenMoved=true and SL=98.0 once in profit, got %+v", posWin)
+	}
+	b.Mu.Unlock()
+
+	b.OnRealtimeTick("SOLUSDT", 98.1, 98.2, 98.1, 98.1, 5.0, false, now.Add(5*time.Minute))
+	select {
+	case rec := <-closedTrades:
+		if rec.ExitReason != "TRAILING_STOP" {
+			t.Fatalf("expected TRAILING_STOP when profitable Chandelier SL hit, got %s", rec.ExitReason)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timeout waiting for profit-side CTA close")
+	}
+}
+
 func TestDryRunBrokerRunnerTrailingStop_Short(t *testing.T) {
 	cfg := DryRunConfig{
 		MaxSlots:                 3,
