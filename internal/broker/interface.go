@@ -21,8 +21,10 @@ type ActivePositionDTO struct {
 	UnrealizedROEPct float64 `json:"unrealized_roe_pct"`
 	OpenTimeUTC      string  `json:"open_time_utc"`
 	DurationSec      int64   `json:"duration_sec"`
-	IsBreakEven      bool    `json:"is_break_even"`
-	ProtectionTier   int     `json:"protection_tier"`
+	IsBreakEven        bool    `json:"is_break_even"`
+	ProtectionTier     int     `json:"protection_tier"`
+	TrailActivatePrice float64 `json:"trail_activate_price,omitempty"`
+	PeakPrice          float64 `json:"peak_price,omitempty"`
 }
 
 type ExecutionBroker interface {

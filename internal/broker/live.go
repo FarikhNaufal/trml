@@ -4761,21 +4761,28 @@ func (b *BinanceLiveBroker) GetActivePositions() []ActivePositionDTO {
 			}
 		}
 
+		stratID := normalizeBrokerStrategyID(b.PositionStrategyIDs[sym])
+		protCfg := b.toProtectionConfigFor(stratID)
+		trailActF := computeTrailActivatePrice(side, entryPrice, b.ATRAtEntry[sym], protCfg)
+		peakF, _ := b.PeakPrices[sym].Float64()
+
 		result = append(result, ActivePositionDTO{
-			Symbol:           sym,
-			Side:             string(side),
-			StrategyID:       normalizeBrokerStrategyID(b.PositionStrategyIDs[sym]),
-			Qty:              qty.String(),
-			EntryPrice:       entryF,
-			MarkPrice:        markF,
-			SLPrice:          slF,
-			TPPrice:          tpF,
-			UnrealizedPnL:    pnlF,
-			UnrealizedROEPct: roeF,
-			OpenTimeUTC:      openTime.Format(time.RFC3339),
-			DurationSec:      int64(now.Sub(openTime).Seconds()),
-			IsBreakEven:      isBE,
-			ProtectionTier:   b.ProtectionTiers[sym],
+			Symbol:             sym,
+			Side:               string(side),
+			StrategyID:         stratID,
+			Qty:                qty.String(),
+			EntryPrice:         entryF,
+			MarkPrice:          markF,
+			SLPrice:            slF,
+			TPPrice:            tpF,
+			UnrealizedPnL:      pnlF,
+			UnrealizedROEPct:   roeF,
+			OpenTimeUTC:        openTime.Format(time.RFC3339),
+			DurationSec:        int64(now.Sub(openTime).Seconds()),
+			IsBreakEven:        isBE,
+			ProtectionTier:     b.ProtectionTiers[sym],
+			TrailActivatePrice: trailActF,
+			PeakPrice:          peakF,
 		})
 	}
 	sort.SliceStable(result, func(i, j int) bool {

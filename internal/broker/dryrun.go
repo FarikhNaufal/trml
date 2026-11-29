@@ -1095,6 +1095,25 @@ func isSLAtOrBeyondBreakEven(side model.Side, entryPrice, slPrice decimal.Decima
 	return slPrice.LessThanOrEqual(entryPrice)
 }
 
+func computeTrailActivatePrice(side model.Side, entryPrice, atrAtEntry decimal.Decimal, protCfg protection.ProtectionConfig) float64 {
+	if !protCfg.TrailingEnabled || protCfg.ChandelierTrailing || protCfg.TrailingActivateATR <= 0 ||
+		entryPrice.LessThanOrEqual(decimal.Zero) || atrAtEntry.LessThanOrEqual(decimal.Zero) {
+		return 0
+	}
+	dist := atrAtEntry.Mul(decimal.NewFromFloat(protCfg.TrailingActivateATR))
+	var target decimal.Decimal
+	if side == model.SideLong {
+		target = entryPrice.Add(dist)
+	} else {
+		target = entryPrice.Sub(dist)
+	}
+	if target.LessThanOrEqual(decimal.Zero) {
+		return 0
+	}
+	v, _ := target.Float64()
+	return v
+}
+
 // GetRealizedEquityUSDT mengembalikan realized equity saat ini di memory
 func (d *DryRunBroker) GetRealizedEquityUSDT() decimal.Decimal {
 	d.Mu.Lock()
@@ -1330,21 +1349,27 @@ func (d *DryRunBroker) GetActivePositions() []ActivePositionDTO {
 			}
 		}
 
+		peakF, _ := pos.PeakPrice.Float64()
+		protCfg := d.toProtectionConfigFor(pos.StrategyID)
+		trailActF := computeTrailActivatePrice(pos.Side, pos.EntryPrice, pos.ATRAtEntry, protCfg)
+
 		result = append(result, ActivePositionDTO{
-			Symbol:           pos.Symbol,
-			Side:             string(pos.Side),
-			StrategyID:       normalizeBrokerStrategyID(pos.StrategyID),
-			Qty:              pos.Qty.String(),
-			EntryPrice:       entryF,
-			MarkPrice:        markF,
-			SLPrice:          slF,
-			TPPrice:          tpF,
-			UnrealizedPnL:    pnlF,
-			UnrealizedROEPct: roeF,
-			OpenTimeUTC:      pos.OpenTime.Format(time.RFC3339),
-			DurationSec:      int64(now.Sub(pos.OpenTime).Seconds()),
-			IsBreakEven:      pos.IsBreakEvenMoved && (pos.ProtectionTier == 1 || pos.ProtectionTier == 2 || isSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, pos.CurrentSLPrice)),
-			ProtectionTier:   pos.ProtectionTier,
+			Symbol:             pos.Symbol,
+			Side:               string(pos.Side),
+			StrategyID:         normalizeBrokerStrategyID(pos.StrategyID),
+			Qty:                pos.Qty.String(),
+			EntryPrice:         entryF,
+			MarkPrice:          markF,
+			SLPrice:            slF,
+			TPPrice:            tpF,
+			UnrealizedPnL:      pnlF,
+			UnrealizedROEPct:   roeF,
+			OpenTimeUTC:        pos.OpenTime.Format(time.RFC3339),
+			DurationSec:        int64(now.Sub(pos.OpenTime).Seconds()),
+			IsBreakEven:        pos.IsBreakEvenMoved && (pos.ProtectionTier == 1 || pos.ProtectionTier == 2 || isSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, pos.CurrentSLPrice)),
+			ProtectionTier:     pos.ProtectionTier,
+			TrailActivatePrice: trailActF,
+			PeakPrice:          peakF,
 		})
 	}
 	sort.SliceStable(result, func(i, j int) bool {

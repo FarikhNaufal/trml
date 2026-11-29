@@ -982,6 +982,22 @@ body {
   font-weight: 600;
 }
 
+.sl-trl-hint {
+  display: inline-block;
+  margin-left: 3px;
+  padding: 0 3px;
+  font-size: 9.5px;
+  color: var(--foreground1);
+  background: var(--background2);
+  border: 1px solid var(--border-color);
+  vertical-align: middle;
+}
+
+.tui-table tbody tr.is-selected .sl-trl-hint {
+  background: transparent;
+  border-color: var(--accent-ink);
+}
+
 .tui-table tbody tr.is-selected .tui-tag {
   border-color: var(--accent-ink);
   background: transparent;

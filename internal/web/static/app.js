@@ -189,10 +189,18 @@ function renderPodTags(pods, primaryPod, showScanBadge) {
 
 function fmtTierLabel(pos) {
   const tier = Number(pos.protection_tier || 0);
-  if (tier >= 3) return '[TRAIL]';
+  if (tier >= 3) return pos.is_break_even ? '[TRAIL+]' : '[TRAIL]';
   if (tier === 2) return '[LOCK]';
   if (tier === 1 || pos.is_break_even) return '[BE]';
   return '';
+}
+
+function fmtTierClass(pos) {
+  const tier = Number(pos.protection_tier || 0);
+  if (tier >= 3) return pos.is_break_even ? 'c-green' : 'c-amber';
+  if (tier === 2) return 'c-green';
+  if (tier === 1 || pos.is_break_even) return 'c-cyan';
+  return 'c-amber';
 }
 
 function fmtQty(val) {
@@ -887,6 +895,18 @@ function renderActivePositions(positions, scanInterval) {
     const pnl = Number(pos.unrealized_pnl || 0);
     const roe = Number(pos.unrealized_roe_pct || 0);
     const tier = fmtTierLabel(pos);
+    const trailTrig = Number(pos.trail_activate_price || 0);
+    const peakPx = Number(pos.peak_price || 0);
+    let slMetaHtml = '';
+    if (tier) {
+      slMetaHtml = ` <span class="${fmtTierClass(pos)}">${escapeHtml(tier)}</span>`;
+    } else if (trailTrig > 0) {
+      slMetaHtml = ` <span class="sl-trl-hint">TRL@${fmtPrice(trailTrig)}</span>`;
+    }
+    const slTipParts = [];
+    if (trailTrig > 0) slTipParts.push(`Trail trigger: ${fmtPrice(trailTrig)}`);
+    if (peakPx > 0) slTipParts.push(`Peak: ${fmtPrice(peakPx)}`);
+    const slTip = slTipParts.length ? ` title="${escapeHtml(slTipParts.join(' · '))}"` : '';
     const pnlCls = pnl > 0 ? 'c-green' : pnl < 0 ? 'c-red' : 'tui-muted';
     const sideTagCls = side === 'LONG' ? 'tag-long' : side === 'SHORT' ? 'tag-short' : 'tag-muted';
 
@@ -897,7 +917,7 @@ function renderActivePositions(positions, scanInterval) {
       <td class="num">${fmtQty(pos.qty)}</td>
       <td class="num">${fmtPrice(pos.entry_price)}</td>
       <td class="num">${fmtPrice(pos.mark_price)}</td>
-      <td>${fmtPrice(pos.sl_price)}${tier ? ` <span class="c-amber">${escapeHtml(tier)}</span>` : ''}</td>
+      <td${slTip}>${fmtPrice(pos.sl_price)}${slMetaHtml}</td>
       <td class="num">${Number(pos.tp_price || 0) <= 0 ? '<span class="tui-muted">TRAIL</span>' : fmtPrice(pos.tp_price)}</td>
       <td class="num ${pnlCls}">${fmtMoney(pnl, true)}</td>
       <td class="num ${pnlCls}">${fmtPct(roe, 1, true)}</td>

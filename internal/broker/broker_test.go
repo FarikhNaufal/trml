@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
 	"sync"
@@ -1671,8 +1672,41 @@ func TestDryRunBrokerChandelierBreakEvenAndExitReason(t *testing.T) {
 	b.Mu.Unlock()
 
 	for _, dto := range b.GetActivePositions() {
-		if dto.Symbol == "XRPUSDT" && dto.IsBreakEven {
-			t.Fatalf("expected ActivePositionDTO.IsBreakEven=false while SL 105.5 > entry 100.0")
+		if dto.Symbol == "XRPUSDT" {
+			if dto.IsBreakEven {
+				t.Fatalf("expected ActivePositionDTO.IsBreakEven=false while SL 105.5 > entry 100.0")
+			}
+			if dto.TrailActivatePrice != 0 || math.Abs(dto.PeakPrice-99.5) > 1e-6 {
+				t.Fatalf("expected immediate Chandelier TrailActivatePrice=0 and PeakPrice=99.5, got trig=%f peak=%f", dto.TrailActivatePrice, dto.PeakPrice)
+			}
+		}
+	}
+
+	// Verify standard VWAP_PULLBACK position exposes non-zero TrailActivatePrice (entry - 2.5*ATR) and PeakPrice
+	b.Cfg.TrailingEnabled = true
+	b.Cfg.TrailingActivateATR = 2.5
+	b.Cfg.TrailingDistanceATR = 1.0
+	okVWAP, errVWAP := b.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID: "VWAP_TRIG_DTO",
+		Symbol:        "BLESSUSDT",
+		StrategyID:    "VWAP_PULLBACK",
+		Side:          model.SideShort,
+		Qty:           decimal.NewFromFloat(2.0),
+		LimitPrice:    decimal.NewFromFloat(100.0),
+		SLPrice:       decimal.NewFromFloat(104.0),
+		TPPrice:       decimal.NewFromFloat(90.0),
+		ATRAtEntry:    decimal.NewFromFloat(2.0),
+		CreatedAt:     now.Add(10 * time.Second),
+	})
+	if !okVWAP || errVWAP != nil {
+		t.Fatalf("submit VWAP_TRIG_DTO: %v", errVWAP)
+	}
+	b.OnRealtimeTick("BLESSUSDT", 99.0, 99.1, 99.0, 99.0, 2.0, false, now.Add(20*time.Second))
+	for _, dto := range b.GetActivePositions() {
+		if dto.Symbol == "BLESSUSDT" {
+			if math.Abs(dto.TrailActivatePrice-95.0) > 1e-6 || math.Abs(dto.PeakPrice-99.0) > 1e-6 {
+				t.Fatalf("expected BLESSUSDT TrailActivatePrice=95.0 and PeakPrice=99.0, got trig=%f peak=%f", dto.TrailActivatePrice, dto.PeakPrice)
+			}
 		}
 	}
 
