@@ -29,6 +29,11 @@ type SimBrokerConfig struct {
 	MaxEntryRepegAttempts    int             // batas GTX Repeg pada pembukaan bar (default 0 untuk backtest murni atau 3 dari env)
 	MaxEntryRepegDriftPct    float64         // batas drift max repeg (default 0.0005)
 	PenetrationTicks         int             // syarat tembus tick agar limit order terisi (default 1)
+	ForceMarketEntry         bool            // paksa semua entry menjadi MARKET order (zero-limit-illusion stress)
+	LimitMinPenetrationBps   float64         // penetrasi minimum berbasis bps di atas/bawah limit price (0 = nonaktif)
+	LimitMinVolumeThroughMult float64        // proxy likuiditas antrean limit: est. quote volume tembus >= N * orderNotional
+	DynamicSlippageRangeMult float64         // komponen slippage dinamis proporsional range candle: (H-L)/O * mult
+	LatencyAdverseBps        float64         // drift latensi pengajuan/eksekusi order (bps) pada market entry & exit
 	IntrabarConflictSLFirst  bool            // pesimistis default: jika SL dan TP tersentuh di bar yg sama, SL kena duluan
 	PartialTPEnabled         bool            // default true
 	PartialTP1Ratio          float64         // default 0.50
@@ -56,6 +61,7 @@ type SimExecutionStats struct {
 	Filled              int `json:"filled"`
 	MarketFilled        int `json:"market_filled"`
 	TimedOut            int `json:"timed_out"`
+	LimitVolRejected    int `json:"limit_vol_rejected"`
 	Repegged            int `json:"repegged"`
 	RepegAborted        int `json:"repeg_aborted"`
 	UnsplittableTP1     int `json:"unsplittable_tp1"`

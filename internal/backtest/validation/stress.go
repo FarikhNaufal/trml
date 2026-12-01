@@ -15,14 +15,15 @@ import (
 
 // StressConfig specifies input configurations and friction multipliers for stress testing.
 type StressConfig struct {
-	BaseReplayCfg replay.ReplayConfig
-	EvalCfg       strategy.EvaluatorConfig
-	BaseBrokerCfg simbroker.SimBrokerConfig
-	CandleMap     map[string][]data.HistoricalCandle
-	Filters       map[string]model.ExchangeFilter
-	BenchmarkSym  string
-	Multipliers   []float64
-	TestPen2      bool // Also append a harsh 2x slippage + 2 penetration tick scenario
+	BaseReplayCfg  replay.ReplayConfig
+	EvalCfg        strategy.EvaluatorConfig
+	BaseBrokerCfg  simbroker.SimBrokerConfig
+	CandleMap      map[string][]data.HistoricalCandle
+	Filters        map[string]model.ExchangeFilter
+	BenchmarkSym   string
+	Multipliers    []float64
+	TestPen2       bool // Also append a harsh 2x slippage + 2 penetration tick scenario
+	TestMarketOnly bool // Also append a 100% MARKET entry + 2.0x slippage scenario (zero-limit illusion test)
 }
 
 // StressScenario holds the summary metrics for one friction multiplier test case.
@@ -46,11 +47,12 @@ func RunFrictionStressMatrix(ctx context.Context, cfg StressConfig) ([]StressSce
 	}
 
 	type scenarioSpec struct {
-		label string
-		mult  float64
-		pen   int
+		label       string
+		mult        float64
+		pen         int
+		forceMarket bool
 	}
-	specs := make([]scenarioSpec, 0, len(mults)+1)
+	specs := make([]scenarioSpec, 0, len(mults)+2)
 	for _, m := range mults {
 		specs = append(specs, scenarioSpec{
 			label: fmt.Sprintf("%.1fx Slippage (Pen=%d)", m, cfg.BaseBrokerCfg.PenetrationTicks),
@@ -63,6 +65,14 @@ func RunFrictionStressMatrix(ctx context.Context, cfg StressConfig) ([]StressSce
 			label: "2.0x Slippage + Pen=2 Ticks",
 			mult:  2.0,
 			pen:   2,
+		})
+	}
+	if cfg.TestMarketOnly {
+		specs = append(specs, scenarioSpec{
+			label:       "100% MARKET + 2.0x Slippage",
+			mult:        2.0,
+			pen:         cfg.BaseBrokerCfg.PenetrationTicks,
+			forceMarket: true,
 		})
 	}
 
@@ -81,6 +91,9 @@ func RunFrictionStressMatrix(ctx context.Context, cfg StressConfig) ([]StressSce
 		bCfg.SlippageSet = true
 		bCfg.PenetrationTicks = sc.pen
 		bCfg.PenetrationTicksSet = true
+		if sc.forceMarket {
+			bCfg.ForceMarketEntry = true
+		}
 
 		evalCfg := cfg.EvalCfg
 		evalCfg.Sizing.SlippageRate = bCfg.SlippageRate

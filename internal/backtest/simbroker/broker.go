@@ -47,6 +47,26 @@ func isSimSLAtOrBeyondBreakEven(side model.Side, entryPrice, slPrice decimal.Dec
 	return slPrice.LessThanOrEqual(entryPrice)
 }
 
+func (s *SimBroker) effectiveSlippageRate(c data.HistoricalCandle, includeLatency bool) decimal.Decimal {
+	rate := s.Cfg.SlippageRate
+	if rate.IsNegative() {
+		rate = decimal.Zero
+	}
+	if s.Cfg.DynamicSlippageRangeMult > 0 && c.Open > 0 && c.High > c.Low {
+		dyn := ((c.High - c.Low) / c.Open) * s.Cfg.DynamicSlippageRangeMult
+		if dyn > 0.02 {
+			dyn = 0.02
+		}
+		if dyn > 0 {
+			rate = rate.Add(decimal.NewFromFloat(dyn))
+		}
+	}
+	if includeLatency && s.Cfg.LatencyAdverseBps > 0 {
+		rate = rate.Add(decimal.NewFromFloat(s.Cfg.LatencyAdverseBps / 10000.0))
+	}
+	return rate
+}
+
 type SimBroker struct {
 	Mu                    sync.Mutex
 	Cfg                   SimBrokerConfig
@@ -263,13 +283,17 @@ func (s *SimBroker) ProcessCandle(c data.HistoricalCandle, barIndex int64) {
 			if orderType == "" {
 				orderType = s.Cfg.EntryOrderType
 			}
+			if s.Cfg.ForceMarketEntry {
+				orderType = "MARKET"
+			}
 			if strings.EqualFold(orderType, "MARKET") {
 				fillPrice := openDec
-				if s.Cfg.SlippageRate.GreaterThan(decimal.Zero) {
+				slipRate := s.effectiveSlippageRate(c, true)
+				if slipRate.GreaterThan(decimal.Zero) {
 					if pending.Intent.Side == model.SideLong {
-						fillPrice = openDec.Mul(decimal.NewFromFloat(1.0).Add(s.Cfg.SlippageRate))
+						fillPrice = openDec.Mul(decimal.NewFromFloat(1.0).Add(slipRate))
 					} else {
-						fillPrice = openDec.Mul(decimal.NewFromFloat(1.0).Sub(s.Cfg.SlippageRate))
+						fillPrice = openDec.Mul(decimal.NewFromFloat(1.0).Sub(slipRate))
 					}
 				}
 				if filter.TickSize.GreaterThan(decimal.Zero) {
@@ -336,13 +360,45 @@ func (s *SimBroker) ProcessCandle(c data.HistoricalCandle, barIndex int64) {
 
 					filled := false
 					limitP := pending.Intent.LimitPrice
+					reqPen := penTick
+					if s.Cfg.LimitMinPenetrationBps > 0 && limitP.GreaterThan(decimal.Zero) {
+						bpsPen := limitP.Mul(decimal.NewFromFloat(s.Cfg.LimitMinPenetrationBps / 10000.0))
+						if bpsPen.GreaterThan(reqPen) {
+							reqPen = bpsPen
+						}
+					}
 					if pending.Intent.Side == model.SideLong {
-						if lowDec.LessThanOrEqual(limitP.Sub(penTick)) {
+						if lowDec.LessThanOrEqual(limitP.Sub(reqPen)) {
 							filled = true
 						}
 					} else {
-						if highDec.GreaterThanOrEqual(limitP.Add(penTick)) {
+						if highDec.GreaterThanOrEqual(limitP.Add(reqPen)) {
 							filled = true
+						}
+					}
+
+					if filled && s.Cfg.LimitMinVolumeThroughMult > 0 {
+						limitPF, _ := limitP.Float64()
+						orderNotional := pending.Intent.Qty.Mul(limitP).InexactFloat64()
+						barRange := c.High - c.Low
+						penDepth := 0.0
+						if pending.Intent.Side == model.SideLong {
+							penDepth = limitPF - c.Low
+						} else {
+							penDepth = c.High - limitPF
+						}
+						barQuoteVol := c.QuoteVolume
+						if barQuoteVol <= 0 && c.Volume > 0 {
+							barQuoteVol = c.Volume * c.Close
+						}
+						estVolThrough := 0.0
+						if barRange > 0 && penDepth > 0 && barQuoteVol > 0 {
+							frac := math.Min(1.0, penDepth/barRange)
+							estVolThrough = barQuoteVol * frac
+						}
+						if estVolThrough < orderNotional*s.Cfg.LimitMinVolumeThroughMult {
+							filled = false
+							s.Stats.LimitVolRejected++
 						}
 					}
 
@@ -471,30 +527,31 @@ func (s *SimBroker) ProcessCandle(c data.HistoricalCandle, barIndex int64) {
 	// A. Eksekusi Stop Loss
 	if slTouched {
 		exitPrice := pos.CurrentSLPrice
+		exitSlip := s.effectiveSlippageRate(c, true)
 		if s.Cfg.SLGapFillEnabled {
 			openDec := decimal.NewFromFloat(c.Open)
 			if pos.Side == model.SideLong {
 				if openDec.LessThan(exitPrice) {
 					exitPrice = openDec // Gap down: terisi di harga pembukaan bar
 				}
-				if s.Cfg.SlippageRate.GreaterThan(decimal.Zero) {
-					exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Sub(s.Cfg.SlippageRate))
+				if exitSlip.GreaterThan(decimal.Zero) {
+					exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Sub(exitSlip))
 				}
 			} else {
 				if openDec.GreaterThan(exitPrice) {
 					exitPrice = openDec // Gap up: terisi di harga pembukaan bar
 				}
-				if s.Cfg.SlippageRate.GreaterThan(decimal.Zero) {
-					exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Add(s.Cfg.SlippageRate))
+				if exitSlip.GreaterThan(decimal.Zero) {
+					exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Add(exitSlip))
 				}
 			}
 		} else {
 			// Perilaku commit 9815362: terisi tepat di nominal SL price (+ slippage)
-			if s.Cfg.SlippageRate.GreaterThan(decimal.Zero) {
+			if exitSlip.GreaterThan(decimal.Zero) {
 				if pos.Side == model.SideLong {
-					exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Sub(s.Cfg.SlippageRate))
+					exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Sub(exitSlip))
 				} else {
-					exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Add(s.Cfg.SlippageRate))
+					exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Add(exitSlip))
 				}
 			}
 		}
@@ -569,11 +626,12 @@ func (s *SimBroker) ProcessCandle(c data.HistoricalCandle, barIndex int64) {
 	staleDur := protection.ResolveStaleLossExitDuration(s.Cfg.StaleLossExitDuration, s.Cfg.StrategyExitProfiles, pos.StrategyID)
 	if protection.ShouldTriggerStaleLossExit(pos.Side, pos.EntryPrice, closeDec, pos.OpenTime, evalCloseTime, staleDur) {
 		exitPrice := closeDec
-		if s.Cfg.SlippageRate.GreaterThan(decimal.Zero) {
+		exitSlip := s.effectiveSlippageRate(c, true)
+		if exitSlip.GreaterThan(decimal.Zero) {
 			if pos.Side == model.SideLong {
-				exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Sub(s.Cfg.SlippageRate))
+				exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Sub(exitSlip))
 			} else {
-				exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Add(s.Cfg.SlippageRate))
+				exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Add(exitSlip))
 			}
 		}
 		s.recordClosedTradeLocked(pos, pos.Qty, exitPrice, "TIME_STOP_STALE_LOSS", c.CloseTime, int(barIndex-pos.OpenBarIndex))
@@ -585,11 +643,12 @@ func (s *SimBroker) ProcessCandle(c data.HistoricalCandle, barIndex int64) {
 	maxHoldDur := protection.ResolveMaxHoldingDuration(s.Cfg.MaxHoldingDuration, s.Cfg.StrategyExitProfiles, pos.StrategyID)
 	if maxHoldDur > 0 && evalCloseTime.Sub(pos.OpenTime) > maxHoldDur {
 		exitPrice := decimal.NewFromFloat(c.Close)
-		if s.Cfg.SlippageRate.GreaterThan(decimal.Zero) {
+		exitSlip := s.effectiveSlippageRate(c, true)
+		if exitSlip.GreaterThan(decimal.Zero) {
 			if pos.Side == model.SideLong {
-				exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Sub(s.Cfg.SlippageRate))
+				exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Sub(exitSlip))
 			} else {
-				exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Add(s.Cfg.SlippageRate))
+				exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Add(exitSlip))
 			}
 		}
 		s.recordClosedTradeLocked(pos, pos.Qty, exitPrice, "TIME_STOP_MAX_HOLDING", c.CloseTime, int(barIndex-pos.OpenBarIndex))

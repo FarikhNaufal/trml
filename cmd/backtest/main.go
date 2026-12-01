@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +26,9 @@ import (
 )
 
 func main() {
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(3 << 30)
+	}
 	if len(os.Args) < 2 {
 		printHelp()
 		os.Exit(1)
@@ -90,6 +94,9 @@ type commonFlagRefs struct {
 	maxWatched    *int
 	compounding   *bool
 	unconstrained *bool
+	honest        *bool
+	forceMarket   *bool
+	dsrTrials     *int
 	outMD         *string
 	csvOut        *string
 	eqCSVOut      *string
@@ -118,6 +125,9 @@ func registerCommonFlags(fs *flag.FlagSet, defaultUnconstrained bool) *commonFla
 		maxWatched:    fs.Int("max-watched", 0, "Override MAX_WATCHED_COINS"),
 		compounding:   fs.Bool("compounding", false, "Enable compounding position sizing"),
 		unconstrained: fs.Bool("unconstrained", defaultUnconstrained, "Unconstrained 1R signal evaluation (ignore slots/cooldown)"),
+		honest:        fs.Bool("honest", false, "Enable Backtest v2.1 Honest Execution preset (Pen>=4bps, Vol>=10x, DynSlip, Latency, GapFill)"),
+		forceMarket:   fs.Bool("force-market", false, "Force all entries as MARKET orders (zero limit-fill illusion test)"),
+		dsrTrials:     fs.Int("dsr-trials", 50, "Number of historical search trials N for Deflated Sharpe Ratio"),
 		outMD:         fs.String("out", "", "Output Markdown report path"),
 		csvOut:        fs.String("csv-out", "", "Output trades CSV path"),
 		eqCSVOut:      fs.String("equity-csv-out", "", "Output MTM equity curve CSV path"),
@@ -169,6 +179,9 @@ func (f *commonFlagRefs) toRunnerOptions(visited map[string]bool) runner.CommonO
 		CommitHash:          getGitCommitHash(),
 		BenchmarkSym:        "BTCUSDT",
 		SaveToDB:            true,
+		HonestMode:          *f.honest,
+		ForceMarket:         *f.forceMarket,
+		DSRTrials:           *f.dsrTrials,
 		OutMarkdown:         *f.outMD,
 		OutTradesCSV:        *f.csvOut,
 		OutEquityCSV:        *f.eqCSVOut,
@@ -325,6 +338,17 @@ func handleDataCommand(args []string) {
 			}()
 		}
 		wg.Wait()
+		if !*offlineFlag {
+			fmt.Printf("Mengunduh historical funding rate untuk %d simbol [%s s/d %s]...\n",
+				len(symbols), from.Format("2006-01-02"), to.Format("2006-01-02"))
+			fundingMgr := data.NewFundingManager(*cacheDirFlag)
+			fundingMgr.SetHTTPClient(httpClient)
+			if fErr := fundingMgr.LoadFundingRates(ctx, symbols, from, to); fErr != nil {
+				slog.Warn("Pengunduhan funding rate parsial", "err", fErr)
+			} else {
+				fmt.Printf("Funding rate selesai dimuat ke store untuk %d simbol.\n", len(symbols))
+			}
+		}
 	case "verify":
 		fmt.Printf("Memverifikasi cache (%s) untuk %d simbol [%s s/d %s]...\n",
 			interval, len(symbols), from.Format("2006-01-02"), to.Format("2006-01-02"))
@@ -479,6 +503,7 @@ func handleStressCommand(args []string) {
 	cf := registerCommonFlags(fs, false)
 	multStr := fs.String("multipliers", "1.0,1.5,2.0,3.0", "Comma-separated slippage multipliers")
 	testPen2 := fs.Bool("test-pen2", true, "Also test 2x slippage combined with 2 penetration ticks")
+	testMarketOnly := fs.Bool("test-market-only", true, "Also test 100% MARKET entry + 2x slippage (zero limit-fill illusion)")
 	_ = fs.Parse(args)
 	visited := visitedFlags(fs)
 
@@ -499,9 +524,10 @@ func handleStressCommand(args []string) {
 	defer ds.Close()
 
 	scenarios, md, err := runner.ExecuteStress(ctx, ds, runner.StressOptions{
-		CommonOptions: common,
-		Multipliers:   mults,
-		TestPen2:      *testPen2,
+		CommonOptions:  common,
+		Multipliers:    mults,
+		TestPen2:       *testPen2,
+		TestMarketOnly: *testMarketOnly,
 	})
 	if err != nil {
 		slog.Error("Stress test gagal", "err", err)

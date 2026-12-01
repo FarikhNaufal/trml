@@ -1695,6 +1695,120 @@ func TestSimBroker_ChandelierLossSideStopOutUsesStopLossReason(t *testing.T) {
 	}
 }
 
+func TestSimBroker_HonestLimitPenetrationAndVolumeThrough(t *testing.T) {
+	b := NewSimBroker(SimBrokerConfig{
+		InitialEquityUSDT:         decimal.NewFromFloat(1000.0),
+		MaxSlots:                  3,
+		AccountLeverage:           5.0,
+		EntryOrderType:            "LIMIT",
+		PenetrationTicks:          1,
+		LimitMinPenetrationBps:    10.0, // 0.10% -> LONG 100.0 needs low <= 99.90
+		LimitMinVolumeThroughMult: 10.0, // Order notional $1000 needs >= $10,000 est volume through limit
+		MakerFeeRate:              decimal.NewFromFloat(0.0002),
+		TakerFeeRate:              decimal.NewFromFloat(0.0005),
+		SlippageRate:              decimal.NewFromFloat(0.0002),
+		LimitOrderTimeout:         2 * time.Hour,
+	})
+	b.SetExchangeFilter("SOLUSDT", model.ExchangeFilter{
+		TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.1), MinNotional: decimal.NewFromFloat(5.0),
+	})
+
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	ok, err := b.SubmitLimitEntry(model.OrderIntent{
+		Symbol: "SOLUSDT", Side: model.SideLong, StrategyID: "VWAP_PULLBACK",
+		Qty: decimal.NewFromFloat(10.0), LimitPrice: decimal.NewFromFloat(100.0),
+		SLPrice: decimal.NewFromFloat(95.0), TPPrice: decimal.NewFromFloat(110.0),
+		ATRAtEntry: decimal.NewFromFloat(1.0), CreatedAt: t0,
+	})
+	if !ok || err != nil {
+		t.Fatalf("submit failed: %v", err)
+	}
+
+	// Bar 1: touches 99.95 (only 5 bps penetration < 10 bps required) -> must NOT fill
+	b.ProcessCandle(data.HistoricalCandle{
+		Symbol: "SOLUSDT", OpenTime: t0, CloseTime: t0.Add(15 * time.Minute),
+		Open: 100.2, High: 100.5, Low: 99.95, Close: 100.1, QuoteVolume: 500000,
+	}, 1)
+	if len(b.OpenPositions) != 0 || b.Stats.LimitVolRejected != 0 {
+		t.Fatalf("expected no fill on insufficient bps penetration, open=%d volReject=%d", len(b.OpenPositions), b.Stats.LimitVolRejected)
+	}
+
+	// Bar 2: penetrates down to 99.80 (20 bps >= 10 bps), range=1.0, penDepth=0.20, frac=0.20 -> estVol = 20000*0.20 = 4000 < 10*1000
+	b.ProcessCandle(data.HistoricalCandle{
+		Symbol: "SOLUSDT", OpenTime: t0.Add(15 * time.Minute), CloseTime: t0.Add(30 * time.Minute),
+		Open: 100.1, High: 100.8, Low: 99.80, Close: 100.3, QuoteVolume: 20000,
+	}, 2)
+	if len(b.OpenPositions) != 0 || b.Stats.LimitVolRejected != 1 {
+		t.Fatalf("expected LimitVolRejected=1 and no fill, got open=%d volReject=%d", len(b.OpenPositions), b.Stats.LimitVolRejected)
+	}
+
+	// Bar 3: penetrates to 99.50 (50 bps), range=1.0, penDepth=0.50, frac=0.50 -> estVol = 100000*0.50 = 50000 >= 10000 -> MUST fill
+	b.ProcessCandle(data.HistoricalCandle{
+		Symbol: "SOLUSDT", OpenTime: t0.Add(30 * time.Minute), CloseTime: t0.Add(45 * time.Minute),
+		Open: 100.2, High: 100.5, Low: 99.50, Close: 100.1, QuoteVolume: 100000,
+	}, 3)
+	if len(b.OpenPositions) != 1 || b.Stats.Filled != 1 {
+		t.Fatalf("expected limit fill on sufficient penetration and volume, got open=%d filled=%d", len(b.OpenPositions), b.Stats.Filled)
+	}
+}
+
+func TestSimBroker_ForceMarketAndDynamicSlippageLatency(t *testing.T) {
+	b := NewSimBroker(SimBrokerConfig{
+		InitialEquityUSDT:        decimal.NewFromFloat(1000.0),
+		MaxSlots:                 3,
+		AccountLeverage:          5.0,
+		EntryOrderType:           "LIMIT",
+		ForceMarketEntry:         true,
+		SlippageRate:             decimal.NewFromFloat(0.0002), // 2 bps
+		DynamicSlippageRangeMult: 0.05,                         // 5% of bar range
+		LatencyAdverseBps:        1.5,                          // +1.5 bps
+		MakerFeeRate:             decimal.NewFromFloat(0.0002),
+		TakerFeeRate:             decimal.NewFromFloat(0.0005),
+	})
+	b.SetExchangeFilter("BTCUSDT", model.ExchangeFilter{
+		TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.001), MinNotional: decimal.NewFromFloat(5.0),
+	})
+
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	_, _ = b.SubmitLimitEntry(model.OrderIntent{
+		Symbol: "BTCUSDT", Side: model.SideLong, StrategyID: "VWAP_PULLBACK",
+		Qty: decimal.NewFromFloat(1.0), LimitPrice: decimal.NewFromFloat(90.0),
+		SLPrice: decimal.NewFromFloat(95.0), TPPrice: decimal.NewFromFloat(120.0),
+		ATRAtEntry: decimal.NewFromFloat(2.0), CreatedAt: t0,
+	})
+	// Open=100, High=102, Low=98 -> range/open = 4% -> dynamic = 0.04*0.05 = 0.0020 (20 bps)
+	// Total slippage = 2 + 20 + 1.5 = 23.5 bps -> LONG fill = 100 * 1.00235 = 100.235 -> rounded up tick = 100.24
+	b.ProcessCandle(data.HistoricalCandle{
+		Symbol: "BTCUSDT", OpenTime: t0, CloseTime: t0.Add(15 * time.Minute),
+		Open: 100.0, High: 102.0, Low: 98.0, Close: 101.0,
+	}, 1)
+	pos := b.OpenPositions["BTCUSDT"]
+	if pos == nil {
+		t.Fatalf("expected position filled via ForceMarketEntry")
+	}
+	if pos.EntryWasMaker || b.Stats.MarketFilled != 1 {
+		t.Fatalf("expected taker MARKET fill, got wasMaker=%v marketFilled=%d", pos.EntryWasMaker, b.Stats.MarketFilled)
+	}
+	ep, _ := pos.EntryPrice.Float64()
+	if ep < 100.23 || ep > 100.25 {
+		t.Fatalf("expected entry price ~100.24 with dynamic+latency slippage, got %.4f", ep)
+	}
+
+	// Bar 2: SL hit at 95.0; Open=96, High=96, Low=92 -> range/open = 4/96 = 4.1667% -> dyn = 20.83 bps
+	// Total exit slip ~ 24.33 bps -> exitPrice ~ 95 * (1 - 0.002433) = ~94.769
+	b.ProcessCandle(data.HistoricalCandle{
+		Symbol: "BTCUSDT", OpenTime: t0.Add(15 * time.Minute), CloseTime: t0.Add(30 * time.Minute),
+		Open: 96.0, High: 96.0, Low: 92.0, Close: 93.0,
+	}, 2)
+	if len(b.ClosedTrades) != 1 {
+		t.Fatalf("expected 1 closed trade on SL")
+	}
+	xp, _ := b.ClosedTrades[0].ExitPrice.Float64()
+	if xp >= 94.95 || xp < 94.60 {
+		t.Fatalf("expected SL exit price slipped by dynamic+latency (~94.77), got %.4f", xp)
+	}
+}
+
 
 
 

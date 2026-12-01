@@ -23,6 +23,7 @@ type ReportMeta struct {
 	FeaturesMode       string
 	Trades             []simbroker.SimTradeRecord
 	MonteCarlo         *validation.MonteCarloResult
+	DeflatedSharpe     *validation.DeflatedSharpeResult
 	StressScenarios    []validation.StressScenario
 	WalkForward        *validation.WalkForwardReport
 }
@@ -58,7 +59,7 @@ func GenerateMarkdownReport(summary metrics.BacktestSummary, meta ReportMeta, re
 	fmt.Fprintf(&sb, "Fitur & Fidelity : %s\n", meta.FeaturesMode)
 	sb.WriteString("----------------------------------------------------------------------------------------\n\n")
 
-	renderCoreSummarySection(&sb, summary, meta.MonteCarlo)
+	renderCoreSummarySection(&sb, summary, meta.MonteCarlo, meta.DeflatedSharpe)
 	renderExitAndHoldingSection(&sb, summary)
 	renderMicrostructureAndScannerSection(&sb, summary)
 	renderTradeLogSection(&sb, meta.Trades)
@@ -81,7 +82,7 @@ func truncateSymbolList(symbols []string, maxDisplay int) string {
 	return fmt.Sprintf("%s, ... (+%d lainnya)", strings.Join(symbols[:maxDisplay], ", "), len(symbols)-maxDisplay)
 }
 
-func renderCoreSummarySection(sb *strings.Builder, summary metrics.BacktestSummary, mc *validation.MonteCarloResult) {
+func renderCoreSummarySection(sb *strings.Builder, summary metrics.BacktestSummary, mc *validation.MonteCarloResult, dsr *validation.DeflatedSharpeResult) {
 	sb.WriteString("### 1. Ringkasan Kinerja & Risk-Adjusted Metrics\n\n")
 	sb.WriteString("| Metrik Performa | Nilai Hasil Uji | Keterangan Standar |\n")
 	sb.WriteString("| :--- | :--- | :--- |\n")
@@ -105,6 +106,10 @@ func renderCoreSummarySection(sb *strings.Builder, summary metrics.BacktestSumma
 	if mc != nil && mc.Iterations > 0 {
 		fmt.Fprintf(sb, "| **Monte Carlo p95 / p99 DD** | `-%.2f%% / -%.2f%%` | %d shuffles (Risk >=25%% DD: %.1f%%) |\n",
 			mc.P95MaxDDPct, mc.P99MaxDDPct, mc.Iterations, mc.RiskOfRuin25Pct)
+	}
+	if dsr != nil && dsr.Observations >= 2 {
+		fmt.Fprintf(sb, "| **Deflated Sharpe (DSR)** | `%.1f%%` (`PSR %.1f%%`) | Trials=%d, SR0=%.2f, Skew=%.2f, Kurt=%.1f |\n",
+			dsr.DSRPct, dsr.PSRPct, dsr.Trials, dsr.BenchmarkSharpeAnn, dsr.Skewness, dsr.Kurtosis)
 	}
 	sb.WriteString("\n")
 }
@@ -143,7 +148,7 @@ func renderMicrostructureAndScannerSection(sb *strings.Builder, summary metrics.
 	if ea := summary.ExecutionAudit; ea != nil {
 		sb.WriteString("| Telemetri Eksekusi | Nilai |\n| :--- | :--- |\n")
 		fmt.Fprintf(sb, "| Orders Submitted / Filled | %d / %d (Market=%d) |\n", ea.Submitted, ea.Filled, ea.MarketFilled)
-		fmt.Fprintf(sb, "| Timed Out / GTX Repeg / Repeg Aborted | %d / %d / %d |\n", ea.TimedOut, ea.Repegged, ea.RepegAborted)
+		fmt.Fprintf(sb, "| Timed Out / Limit Vol Reject / GTX Repeg / Aborted | %d / %d / %d / %d |\n", ea.TimedOut, ea.LimitVolRejected, ea.Repegged, ea.RepegAborted)
 		fmt.Fprintf(sb, "| Unsplittable TP1 / SL-First Conflict / Delist Settled | %d / %d / %d |\n", ea.UnsplittableTP1, ea.SLFirstConflicts, ea.DelistSettled)
 		fmt.Fprintf(sb, "| Sub-Bar 1m Steps | %d steps |\n", ea.SubBarExecCount)
 		fmt.Fprintf(sb, "| OI 5m Coverage | %.1f%% (covered=%d fallback=%d miss=%d) |\n\n",
@@ -293,8 +298,8 @@ func renderRejectsAndValidationSection(
 				formatSignedUSD(f.OOSSummary.ExpectancyUSDT),
 				f.DegradationPct, f.Verdict)
 		}
-		fmt.Fprintf(sb, "\n- **Stitched OOS Overall Verdict:** `%s` (Mean Degradation: `%.1f%%`, OOS Net PnL: `%s`)\n\n",
-			wfa.OverallVerdict, wfa.MeanDegradationPct, formatSignedUSD(wfa.StitchedOOSSummary.TotalNetPnL))
+		fmt.Fprintf(sb, "\n- **Stitched OOS Overall Verdict:** `%s` (Median Degradation: `%.1f%%`, Mean: `%.1f%%`, Positive OOS Folds: `%d/%d` (%.1f%%), OOS Net PnL: `%s`)\n\n",
+			wfa.OverallVerdict, wfa.MedianDegradationPct, wfa.MeanDegradationPct, wfa.PositiveOOSFolds, len(wfa.Folds), wfa.PositiveOOSFoldPct, formatSignedUSD(wfa.StitchedOOSSummary.TotalNetPnL))
 	}
 
 	if len(stress) > 0 {

@@ -19,8 +19,9 @@ type JSONReportPayload struct {
 	DataRangeTo     string                        `json:"data_range_to,omitempty"`
 	Summary         metrics.BacktestSummary       `json:"summary"`
 	RejectReasons   map[string]int64              `json:"reject_reasons,omitempty"`
-	MonteCarlo      *validation.MonteCarloResult  `json:"monte_carlo,omitempty"`
-	WalkForward     *validation.WalkForwardReport `json:"walk_forward,omitempty"`
+	MonteCarlo      *validation.MonteCarloResult   `json:"monte_carlo,omitempty"`
+	DeflatedSharpe  *validation.DeflatedSharpeResult `json:"deflated_sharpe,omitempty"`
+	WalkForward     *validation.WalkForwardReport  `json:"walk_forward,omitempty"`
 	StressScenarios []validation.StressScenario   `json:"stress_scenarios,omitempty"`
 	Trades          []simbroker.SimTradeRecord    `json:"trades"`
 	EquityCurve     []simbroker.EquityPoint       `json:"equity_curve,omitempty"`

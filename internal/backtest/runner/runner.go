@@ -54,6 +54,9 @@ type CommonOptions struct {
 	CommitHash          string
 	BenchmarkSym        string
 	SaveToDB            bool
+	HonestMode          bool
+	ForceMarket         bool
+	DSRTrials           int
 
 	// Report export paths (optional)
 	OutMarkdown  string
@@ -93,8 +96,9 @@ type WalkForwardOptions struct {
 // StressOptions configures escalating friction stress scenarios.
 type StressOptions struct {
 	CommonOptions
-	Multipliers []float64
-	TestPen2    bool
+	Multipliers    []float64
+	TestPen2       bool
+	TestMarketOnly bool
 }
 
 // LoadedDataset bundles point-in-time universe, OHLCV, optional 1m sub-bars, funding, OI, and SQLite store.
@@ -129,14 +133,15 @@ func (d *LoadedDataset) Close() {
 
 // RunOutput holds results, metrics, Monte Carlo telemetry, and formatted markdown output.
 type RunOutput struct {
-	RunID         string
-	Summary       metrics.BacktestSummary
-	MonteCarlo    validation.MonteCarloResult
-	RejectReasons map[string]int64
-	Trades        []simbroker.SimTradeRecord
-	EquityCurve   []simbroker.EquityPoint
-	Markdown      string
-	Meta          report.ReportMeta
+	RunID          string
+	Summary        metrics.BacktestSummary
+	MonteCarlo     validation.MonteCarloResult
+	DeflatedSharpe *validation.DeflatedSharpeResult
+	RejectReasons  map[string]int64
+	Trades         []simbroker.SimTradeRecord
+	EquityCurve    []simbroker.EquityPoint
+	Markdown       string
+	Meta           report.ReportMeta
 }
 
 // PrepareDataset loads configuration, universe, klines, optional 1m execution bars, funding, and 5m OI.
@@ -319,20 +324,26 @@ func ExecuteRun(ctx context.Context, ds *LoadedDataset, opts RunOptions) (*RunOu
 	} else {
 		mc = validation.RunMonteCarlo(validation.ExtractAggregatedPnLs(summary), ds.InitialEquity, 1000, 42)
 	}
+	dsrTrials := opts.DSRTrials
+	if dsrTrials <= 0 {
+		dsrTrials = 50
+	}
+	dsr := validation.CalculateDeflatedSharpe(sim.EquityCurve, ds.InitialEquity, dsrTrials)
 	runID := generateRunID("run")
 
-	meta := buildReportMeta(runID, ds, opts.CommonOptions, brokerCfg, evalCfg, execAudit, sim.ClosedTrades, &mc, nil, nil)
+	meta := buildReportMeta(runID, ds, opts.CommonOptions, brokerCfg, evalCfg, execAudit, sim.ClosedTrades, &mc, &dsr, nil, nil)
 	md := report.GenerateMarkdownReport(summary, meta, eng.RejectReasons)
 
 	out := &RunOutput{
-		RunID:         runID,
-		Summary:       summary,
-		MonteCarlo:    mc,
-		RejectReasons: eng.RejectReasons,
-		Trades:        sim.ClosedTrades,
-		EquityCurve:   sim.EquityCurve,
-		Markdown:      md,
-		Meta:          meta,
+		RunID:          runID,
+		Summary:        summary,
+		MonteCarlo:     mc,
+		DeflatedSharpe: &dsr,
+		RejectReasons:  eng.RejectReasons,
+		Trades:         sim.ClosedTrades,
+		EquityCurve:    sim.EquityCurve,
+		Markdown:       md,
+		Meta:           meta,
 	}
 
 	if opts.SaveToDB && ds.Store != nil {
@@ -342,15 +353,16 @@ func ExecuteRun(ctx context.Context, ds *LoadedDataset, opts RunOptions) (*RunOu
 	}
 
 	if err := exportArtifacts(opts.CommonOptions, md, report.JSONReportPayload{
-		RunID:         runID,
-		CommitHash:    meta.CommitHash,
-		DataRangeFrom: meta.DataRangeFrom,
-		DataRangeTo:   meta.DataRangeTo,
-		Summary:       summary,
-		RejectReasons: eng.RejectReasons,
-		MonteCarlo:    &mc,
-		Trades:        sim.ClosedTrades,
-		EquityCurve:   sim.EquityCurve,
+		RunID:          runID,
+		CommitHash:     meta.CommitHash,
+		DataRangeFrom:  meta.DataRangeFrom,
+		DataRangeTo:    meta.DataRangeTo,
+		Summary:        summary,
+		RejectReasons:  eng.RejectReasons,
+		MonteCarlo:     &mc,
+		DeflatedSharpe: &dsr,
+		Trades:         sim.ClosedTrades,
+		EquityCurve:    sim.EquityCurve,
 	}, sim.ClosedTrades, sim.EquityCurve); err != nil {
 		return out, err
 	}
@@ -413,18 +425,25 @@ func ExecuteWalkForward(ctx context.Context, ds *LoadedDataset, opts WalkForward
 		}
 	}
 
-	meta := buildReportMeta(runID, ds, opts.CommonOptions, brokerCfg, evalCfg, wfaRes.StitchedOOSSummary.ExecutionAudit, nil, &mc, nil, &wfaRes)
+	dsrTrials := opts.DSRTrials
+	if dsrTrials <= 0 {
+		dsrTrials = 50
+	}
+	dsr := validation.CalculateDeflatedSharpe(wfaRes.StitchedOOSCurve, ds.InitialEquity, dsrTrials)
+
+	meta := buildReportMeta(runID, ds, opts.CommonOptions, brokerCfg, evalCfg, wfaRes.StitchedOOSSummary.ExecutionAudit, nil, &mc, &dsr, nil, &wfaRes)
 	md := report.GenerateMarkdownReport(wfaRes.StitchedOOSSummary, meta, nil)
 
 	if err := exportArtifacts(opts.CommonOptions, md, report.JSONReportPayload{
-		RunID:         runID,
-		CommitHash:    meta.CommitHash,
-		DataRangeFrom: meta.DataRangeFrom,
-		DataRangeTo:   meta.DataRangeTo,
-		Summary:       wfaRes.StitchedOOSSummary,
-		MonteCarlo:    &mc,
-		WalkForward:   &wfaRes,
-		EquityCurve:   wfaRes.StitchedOOSCurve,
+		RunID:          runID,
+		CommitHash:     meta.CommitHash,
+		DataRangeFrom:  meta.DataRangeFrom,
+		DataRangeTo:    meta.DataRangeTo,
+		Summary:        wfaRes.StitchedOOSSummary,
+		MonteCarlo:     &mc,
+		DeflatedSharpe: &dsr,
+		WalkForward:    &wfaRes,
+		EquityCurve:    wfaRes.StitchedOOSCurve,
 	}, nil, wfaRes.StitchedOOSCurve); err != nil {
 		return &wfaRes, md, err
 	}
@@ -442,14 +461,15 @@ func ExecuteStress(ctx context.Context, ds *LoadedDataset, opts StressOptions) (
 	bench := ds.getBenchmarkSym(opts.BenchmarkSym)
 
 	scenarios, err := validation.RunFrictionStressMatrix(ctx, validation.StressConfig{
-		BaseReplayCfg: replayCfg,
-		EvalCfg:       evalCfg,
-		BaseBrokerCfg: brokerCfg,
-		CandleMap:     ds.CandleMap,
-		Filters:       ds.Filters,
-		BenchmarkSym:  bench,
-		Multipliers:   opts.Multipliers,
-		TestPen2:      opts.TestPen2,
+		BaseReplayCfg:  replayCfg,
+		EvalCfg:        evalCfg,
+		BaseBrokerCfg:  brokerCfg,
+		CandleMap:      ds.CandleMap,
+		Filters:        ds.Filters,
+		BenchmarkSym:   bench,
+		Multipliers:    opts.Multipliers,
+		TestPen2:       opts.TestPen2,
+		TestMarketOnly: opts.TestMarketOnly,
 	})
 	if err != nil {
 		return nil, "", err
@@ -460,7 +480,7 @@ func ExecuteStress(ctx context.Context, ds *LoadedDataset, opts StressOptions) (
 		baseSummary = scenarios[0].Summary
 	}
 	runID := generateRunID("stress")
-	meta := buildReportMeta(runID, ds, opts.CommonOptions, brokerCfg, evalCfg, baseSummary.ExecutionAudit, nil, nil, scenarios, nil)
+	meta := buildReportMeta(runID, ds, opts.CommonOptions, brokerCfg, evalCfg, baseSummary.ExecutionAudit, nil, nil, nil, scenarios, nil)
 	md := report.GenerateMarkdownReport(baseSummary, meta, nil)
 
 	if err := exportArtifacts(opts.CommonOptions, md, report.JSONReportPayload{
@@ -550,6 +570,16 @@ func BuildEngineConfigs(ds *LoadedDataset, opts RunOptions) (strategy.EvaluatorC
 		brokerCfg.SLGapFillEnabled = *opts.OverrideSLGapFill
 	} else if opts.SLGapFill || (ds.AppCfg != nil && ds.AppCfg.SLGapFillEnabled) {
 		brokerCfg.SLGapFillEnabled = true
+	}
+	if opts.HonestMode {
+		brokerCfg.LimitMinPenetrationBps = 4.0
+		brokerCfg.LimitMinVolumeThroughMult = 10.0
+		brokerCfg.DynamicSlippageRangeMult = 0.05
+		brokerCfg.LatencyAdverseBps = 1.5
+		brokerCfg.SLGapFillEnabled = true
+	}
+	if opts.ForceMarket {
+		brokerCfg.ForceMarketEntry = true
 	}
 	if opts.Unconstrained {
 		brokerCfg.MaxSlots = 1000
@@ -688,6 +718,7 @@ func buildReportMeta(
 	execAudit *metrics.ExecutionAudit,
 	trades []simbroker.SimTradeRecord,
 	mc *validation.MonteCarloResult,
+	dsr *validation.DeflatedSharpeResult,
 	stress []validation.StressScenario,
 	wfa *validation.WalkForwardReport,
 ) report.ReportMeta {
@@ -695,9 +726,21 @@ func buildReportMeta(
 	takerBps := evalCfg.Sizing.TakerFeeRate.Mul(decimal.NewFromFloat(10000)).InexactFloat64()
 	slipBps := evalCfg.Sizing.SlippageRate.Mul(decimal.NewFromFloat(10000)).InexactFloat64()
 	feeModel := fmt.Sprintf("Maker %.1f bps, Taker %.1f bps, Slippage %.1f bps | Real Binance Funding & Dynamic Spread", makerBps, takerBps, slipBps)
+	if brokerCfg.DynamicSlippageRangeMult > 0 || brokerCfg.LatencyAdverseBps > 0 {
+		feeModel = fmt.Sprintf("%s | HONEST DynSlip=%.0f%%*Range, Lat=%.1f bps",
+			feeModel, brokerCfg.DynamicSlippageRangeMult*100.0, brokerCfg.LatencyAdverseBps)
+	}
 
+	entryTypeLabel := brokerCfg.EntryOrderType
+	if brokerCfg.ForceMarketEntry {
+		entryTypeLabel = "FORCE_MARKET"
+	}
 	execMode := fmt.Sprintf("%s (%s step), Penetration %d Tick, Intrabar SL-First, Repeg=%d, Timeout=%s",
-		brokerCfg.EntryOrderType, ds.ExecTF, brokerCfg.PenetrationTicks, brokerCfg.MaxEntryRepegAttempts, brokerCfg.LimitOrderTimeout)
+		entryTypeLabel, ds.ExecTF, brokerCfg.PenetrationTicks, brokerCfg.MaxEntryRepegAttempts, brokerCfg.LimitOrderTimeout)
+	if brokerCfg.LimitMinPenetrationBps > 0 || brokerCfg.LimitMinVolumeThroughMult > 0 {
+		execMode = fmt.Sprintf("%s | HONEST (Pen>=%.1fbps, Vol>=%.0fx, GapFill=%v)",
+			execMode, brokerCfg.LimitMinPenetrationBps, brokerCfg.LimitMinVolumeThroughMult, brokerCfg.SLGapFillEnabled)
+	}
 	if opts.Unconstrained {
 		execMode = "UNCONSTRAINED SIGNAL EVALUATION (1 R flat, unlimited concurrent slots, 0 cooldown)"
 	}
@@ -721,6 +764,7 @@ func buildReportMeta(
 		FeaturesMode:       fmt.Sprintf("Kline %s (Exec %s) + Exact Net Bar Delta + OI %s (%.1f%% cov) + Real Binance Filters & Funding", ds.Interval, ds.ExecTF, ds.OIMode, oiCov),
 		Trades:             trades,
 		MonteCarlo:         mc,
+		DeflatedSharpe:     dsr,
 		StressScenarios:    stress,
 		WalkForward:        wfa,
 	}

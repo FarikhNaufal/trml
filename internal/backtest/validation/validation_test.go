@@ -223,3 +223,76 @@ func TestMonteCarlo_AdditiveDrawdownClampedAt100PctAndOverlappingWFADedupe(t *te
 		seen[ms] = true
 	}
 }
+
+func TestDeflatedSharpe_MonotonicTrialsAndClampedWFA(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	curve := make([]simbroker.EquityPoint, 0, 120)
+	eq := 100.0
+	for i := 0; i < 120; i++ {
+		if i%3 == 0 {
+			eq *= 0.995
+		} else {
+			eq *= 1.008
+		}
+		curve = append(curve, simbroker.EquityPoint{
+			Time:            t0.Add(time.Duration(i) * 24 * time.Hour),
+			RealizedEquity:  eq,
+			EffectiveEquity: eq,
+		})
+	}
+	dsr1 := CalculateDeflatedSharpe(curve, 100.0, 1)
+	dsr50 := CalculateDeflatedSharpe(curve, 100.0, 50)
+	dsr500 := CalculateDeflatedSharpe(curve, 100.0, 500)
+	if dsr1.Observations != 120 {
+		t.Fatalf("expected 120 daily observations, got %d", dsr1.Observations)
+	}
+	if dsr50.DSR > dsr50.PSR || dsr500.DSR >= dsr50.DSR || dsr1.DSR < dsr50.DSR {
+		t.Fatalf("expected monotonic DSR penalty: dsr1=%.4f dsr50=%.4f dsr500=%.4f psr=%.4f",
+			dsr1.DSR, dsr50.DSR, dsr500.DSR, dsr50.PSR)
+	}
+
+	// Degenerate near-zero IS expectancy must clamp degradationPct within [-200, 200]
+	degHi, verdictHi := scoreFoldDegradation(0.0001, -5.0, 10)
+	degLo, _ := scoreFoldDegradation(0.0001, 5.0, 10)
+	if degHi != 200.0 || verdictHi != "OVERFIT" || degLo != -200.0 {
+		t.Fatalf("expected clamped degradation +-200%%, got hi=%.2f (%s) lo=%.2f", degHi, verdictHi, degLo)
+	}
+
+	// Summarize folds computes true median and positive OOS percentage
+	med, posCnt, posPct := summarizeWalkForwardFolds([]WalkForwardFold{
+		{DegradationPct: 200.0, OOSSummary: metrics.BacktestSummary{TotalTrades: 10, TotalNetPnL: -5}},
+		{DegradationPct: 10.0, OOSSummary: metrics.BacktestSummary{TotalTrades: 10, TotalNetPnL: 12}},
+		{DegradationPct: 20.0, OOSSummary: metrics.BacktestSummary{TotalTrades: 10, TotalNetPnL: 8}},
+	})
+	if med != 20.0 || posCnt != 2 || posPct < 66.6 || posPct > 66.7 {
+		t.Fatalf("unexpected fold summary: med=%.2f pos=%d pct=%.2f", med, posCnt, posPct)
+	}
+}
+
+func TestFrictionStressMatrix_WithMarketOnly(t *testing.T) {
+	t0 := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
+	candles := make([]data.HistoricalCandle, 60)
+	for i := range candles {
+		candles[i] = data.HistoricalCandle{
+			Symbol: "SOLUSDT", OpenTime: t0.Add(time.Duration(i) * time.Hour), CloseTime: t0.Add(time.Duration(i+1) * time.Hour),
+			Open: 100, High: 101, Low: 99, Close: 100.1, Volume: 1000, QuoteVolume: 100000,
+		}
+	}
+	stress, err := RunFrictionStressMatrix(context.Background(), StressConfig{
+		BaseReplayCfg:  replay.ReplayConfig{WarmupBars: 10, OIMode: replay.OIModeOff, BenchmarkSym: "SOLUSDT"},
+		EvalCfg:        strategy.EvaluatorConfig{CandleDuration: time.Hour, EMAPeriod: 20, ATRPeriod: 14, DisableOIFilter: true, MaxDailyDrawdownPct: -0.05},
+		BaseBrokerCfg:  simbroker.SimBrokerConfig{InitialEquityUSDT: decimal.NewFromFloat(1000), MaxSlots: 3, SlippageRate: decimal.NewFromFloat(0.0002), PenetrationTicks: 1},
+		CandleMap:      map[string][]data.HistoricalCandle{"SOLUSDT": candles},
+		Filters:        map[string]model.ExchangeFilter{"SOLUSDT": {TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.1), MinNotional: decimal.NewFromFloat(5)}},
+		BenchmarkSym:   "SOLUSDT",
+		Multipliers:    []float64{1.0, 2.0},
+		TestPen2:       true,
+		TestMarketOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("RunFrictionStressMatrix failed: %v", err)
+	}
+	if len(stress) != 4 || stress[3].Label != "100% MARKET + 2.0x Slippage" {
+		t.Fatalf("expected 4th scenario '100%% MARKET + 2.0x Slippage', got %+v", stress)
+	}
+}

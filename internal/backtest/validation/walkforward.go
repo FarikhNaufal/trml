@@ -49,11 +49,14 @@ type WalkForwardFold struct {
 
 // WalkForwardReport aggregates stitched Out-of-Sample performance across all rolling folds.
 type WalkForwardReport struct {
-	Folds              []WalkForwardFold       `json:"folds"`
-	StitchedOOSSummary metrics.BacktestSummary `json:"stitched_oos_summary"`
-	StitchedOOSCurve   []simbroker.EquityPoint `json:"stitched_oos_curve,omitempty"`
-	MeanDegradationPct float64                 `json:"mean_degradation_pct"`
-	OverallVerdict     string                  `json:"overall_verdict"`
+	Folds                []WalkForwardFold       `json:"folds"`
+	StitchedOOSSummary   metrics.BacktestSummary `json:"stitched_oos_summary"`
+	StitchedOOSCurve     []simbroker.EquityPoint `json:"stitched_oos_curve,omitempty"`
+	MeanDegradationPct   float64                 `json:"mean_degradation_pct"`
+	MedianDegradationPct float64                 `json:"median_degradation_pct"`
+	PositiveOOSFolds     int                     `json:"positive_oos_folds"`
+	PositiveOOSFoldPct   float64                 `json:"positive_oos_fold_pct"`
+	OverallVerdict       string                  `json:"overall_verdict"`
 }
 
 // RunWalkForward executes rolling IS/OOS validation folds over windowed chunks to prevent look-ahead
@@ -256,14 +259,18 @@ func RunWalkForward(ctx context.Context, cfg WalkForwardConfig) (WalkForwardRepo
 		stitchedTrades, stitchedCurve, initEq, cfg.CandleMap[cfg.BenchmarkSym], nil, finalAudit,
 	)
 	meanDegrad := sumDegrad / float64(len(folds))
-	overallVerdict := classifyOverallWFA(folds, stitchedSummary, meanDegrad)
+	medianDegrad, posFolds, posFoldPct := summarizeWalkForwardFolds(folds)
+	overallVerdict := classifyOverallWFA(folds, stitchedSummary, medianDegrad)
 
 	return WalkForwardReport{
-		Folds:              folds,
-		StitchedOOSSummary: stitchedSummary,
-		StitchedOOSCurve:   stitchedCurve,
-		MeanDegradationPct: meanDegrad,
-		OverallVerdict:     overallVerdict,
+		Folds:                folds,
+		StitchedOOSSummary:   stitchedSummary,
+		StitchedOOSCurve:     stitchedCurve,
+		MeanDegradationPct:   meanDegrad,
+		MedianDegradationPct: medianDegrad,
+		PositiveOOSFolds:     posFolds,
+		PositiveOOSFoldPct:   posFoldPct,
+		OverallVerdict:       overallVerdict,
 	}, nil
 }
 
@@ -375,6 +382,11 @@ func scoreFoldDegradation(isExp, oosExp float64, oosTrades int) (degradPct float
 	if math.IsNaN(degradPct) || math.IsInf(degradPct, 0) {
 		degradPct = 100.0
 	}
+	if degradPct > 200.0 {
+		degradPct = 200.0
+	} else if degradPct < -200.0 {
+		degradPct = -200.0
+	}
 	switch {
 	case oosExp <= 0 || degradPct > 40.0:
 		return degradPct, "OVERFIT"
@@ -383,6 +395,36 @@ func scoreFoldDegradation(isExp, oosExp float64, oosTrades int) (degradPct float
 	default:
 		return degradPct, "PASS"
 	}
+}
+
+func summarizeWalkForwardFolds(folds []WalkForwardFold) (medianDegrad float64, posFolds int, posFoldPct float64) {
+	if len(folds) == 0 {
+		return 0, 0, 0
+	}
+	activeDegrads := make([]float64, 0, len(folds))
+	allDegrads := make([]float64, 0, len(folds))
+	for _, f := range folds {
+		allDegrads = append(allDegrads, f.DegradationPct)
+		if f.OOSSummary.TotalTrades > 0 {
+			activeDegrads = append(activeDegrads, f.DegradationPct)
+		}
+		if f.OOSSummary.TotalNetPnL > 0 {
+			posFolds++
+		}
+	}
+	src := activeDegrads
+	if len(src) == 0 {
+		src = allDegrads
+	}
+	sort.Float64s(src)
+	mid := len(src) / 2
+	if len(src)%2 == 0 {
+		medianDegrad = (src[mid-1] + src[mid]) / 2.0
+	} else {
+		medianDegrad = src[mid]
+	}
+	posFoldPct = (float64(posFolds) / float64(len(folds))) * 100.0
+	return medianDegrad, posFolds, posFoldPct
 }
 
 func classifyOverallWFA(folds []WalkForwardFold, stitched metrics.BacktestSummary, meanDegrad float64) string {
