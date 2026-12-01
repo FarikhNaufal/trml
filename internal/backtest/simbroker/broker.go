@@ -216,7 +216,10 @@ func (s *SimBroker) SubmitLimitEntry(intent model.OrderIntent) (bool, error) {
 		return false, fmt.Errorf("max slots (%d) occupied", s.Cfg.MaxSlots)
 	}
 
-	timeoutDur := s.Cfg.LimitOrderTimeout
+	timeoutDur := intent.LimitTTL
+	if timeoutDur <= 0 {
+		timeoutDur = s.Cfg.LimitOrderTimeout
+	}
 	if timeoutDur <= 0 {
 		barDur := s.Cfg.CandleDuration
 		if barDur <= 0 {
@@ -927,6 +930,7 @@ func (s *SimBroker) toProtectionConfig() protection.ProtectionConfig {
 		Tier2ProfitLockATR:       s.Cfg.Tier2ProfitLockATR,
 		Tier2ProfitLockOffsetATR: s.Cfg.Tier2ProfitLockOffsetATR,
 		TrailingEnabled:          s.Cfg.TrailingEnabled,
+		ChandelierTrailing:       s.Cfg.ChandelierTrailing,
 		TrailingActivateATR:      s.Cfg.TrailingActivateATR,
 		TrailingDistanceATR:      s.Cfg.TrailingDistanceATR,
 		PartialTPEnabled:         s.Cfg.PartialTPEnabled,

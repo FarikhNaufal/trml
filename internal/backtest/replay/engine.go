@@ -388,6 +388,65 @@ type duoApprovedItem struct {
 	snap model.MarketSnapshot
 }
 
+// selectTopNExcludedSymbols ranks mature liquid symbols by 24h rolling quote volume descending
+// and returns the set of eligible symbols cut off beyond slv.TopN.
+func (r *ReplayEngine) selectTopNExcludedSymbols(
+	sortedSymbols []string,
+	closedAtSimTime map[string]bool,
+	tfCandles map[string][]model.Candle,
+	simClose time.Time,
+	volWindowBars int,
+	slv strategy.DuoSleeveConfig,
+) map[string]bool {
+	type rankedSym struct {
+		sym string
+		vol float64
+	}
+	barSpan := 4 * time.Hour
+	if volWindowBars == 12 {
+		barSpan = 2 * time.Hour
+	}
+	ranked := make([]rankedSym, 0, len(sortedSymbols))
+	for _, sym := range sortedSymbols {
+		if sym == r.cfg.BenchmarkSym || !closedAtSimTime[sym] {
+			continue
+		}
+		bars := tfCandles[sym]
+		if len(bars) == 0 {
+			continue
+		}
+		barClose := effectiveEvalTime(bars[len(bars)-1].CloseTime)
+		if barClose.IsZero() {
+			barClose = bars[len(bars)-1].OpenTime.Add(barSpan)
+		}
+		if barClose.Before(simClose) {
+			continue
+		}
+		if !strategy.IsSymbolMature(simClose, r.symbolListingTime(sym), r.evaluatorCfg.MinListingAgeDays) {
+			continue
+		}
+		vol24 := strategy.RollingQuoteVolumeUSDT(bars, volWindowBars)
+		if slv.MinVolume24hUSDT > 0 && vol24 < slv.MinVolume24hUSDT {
+			continue
+		}
+		ranked = append(ranked, rankedSym{sym: sym, vol: vol24})
+	}
+	if len(ranked) <= slv.TopN {
+		return nil
+	}
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].vol != ranked[j].vol {
+			return ranked[i].vol > ranked[j].vol
+		}
+		return ranked[i].sym < ranked[j].sym
+	})
+	excluded := make(map[string]bool, len(ranked)-slv.TopN)
+	for i := slv.TopN; i < len(ranked); i++ {
+		excluded[ranked[i].sym] = true
+	}
+	return excluded
+}
+
 func (r *ReplayEngine) evaluateDuoAtBarClose(
 	simTime time.Time,
 	is2hClose, is4hClose bool,
@@ -410,6 +469,14 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 	var btcRegimeValid bool
 	if is4hClose && r.evaluatorCfg.SLV2.Enabled {
 		btcRegime, btcRegimeValid = strategy.ClassifyBTC4hRegime(cta4hCandles[r.cfg.BenchmarkSym])
+	}
+
+	var slv2Excluded, slv3Excluded map[string]bool
+	if is4hClose && r.evaluatorCfg.SLV2.Enabled && r.evaluatorCfg.SLV2.TopN > 0 {
+		slv2Excluded = r.selectTopNExcludedSymbols(sortedSymbols, closedAtSimTime, cta4hCandles, simClose, 6, r.evaluatorCfg.SLV2)
+	}
+	if is2hClose && r.evaluatorCfg.SLV3.Enabled && r.evaluatorCfg.SLV3.TopN > 0 {
+		slv3Excluded = r.selectTopNExcludedSymbols(sortedSymbols, closedAtSimTime, trend2hCandles, simClose, 12, r.evaluatorCfg.SLV3)
 	}
 
 	var approved []duoApprovedItem
@@ -442,19 +509,23 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 					h2Close = sym2h[len(sym2h)-1].OpenTime.Add(2 * time.Hour)
 				}
 				if !h2Close.Before(simClose) {
-					exitInfo := r.lastSLV3Exits[sym]
-					if r.cfg.UnconstrainedMode {
-						exitInfo = lastExitInfo{}
-					}
-					if snap, okSnap := BuildSymbolSnapshot(sym, simTime, cList, r.filters[sym], exitInfo, r.cfg.SpreadPct, fundingRate, r.evaluatorCfg); okSnap {
-						snap.PortfolioDrawdownPct = portDD
-						r.TotalSignalsEvaluated++
-						cand := strategy.EvaluateSLV3ShortCandidate(snap, sym2h, listTime, hasActive, isDailyBreached, r.evaluatorCfg)
-						if cand.Approved {
-							approved = append(approved, duoApprovedItem{cand: cand, snap: snap})
-						} else {
-							r.SignalsRejected++
-							r.RejectReasons[cand.Reason]++
+					if slv3Excluded[sym] {
+						r.RejectReasons["UNIVERSE_TOPN_EXCLUDED"]++
+					} else {
+						exitInfo := r.lastSLV3Exits[sym]
+						if r.cfg.UnconstrainedMode {
+							exitInfo = lastExitInfo{}
+						}
+						if snap, okSnap := BuildSymbolSnapshot(sym, simTime, cList, r.filters[sym], exitInfo, r.cfg.SpreadPct, fundingRate, r.evaluatorCfg); okSnap {
+							snap.PortfolioDrawdownPct = portDD
+							r.TotalSignalsEvaluated++
+							cand := strategy.EvaluateSLV3ShortCandidate(snap, sym2h, listTime, hasActive, isDailyBreached, r.evaluatorCfg)
+							if cand.Approved {
+								approved = append(approved, duoApprovedItem{cand: cand, snap: snap})
+							} else {
+								r.SignalsRejected++
+								r.RejectReasons[cand.Reason]++
+							}
 						}
 					}
 				}
@@ -470,19 +541,23 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 					h4Close = sym4h[len(sym4h)-1].OpenTime.Add(4 * time.Hour)
 				}
 				if !h4Close.Before(simClose) {
-					exitInfo := r.lastSLV2Exits[sym]
-					if r.cfg.UnconstrainedMode {
-						exitInfo = lastExitInfo{}
-					}
-					if snap, okSnap := BuildSymbolSnapshot(sym, simTime, cList, r.filters[sym], exitInfo, r.cfg.SpreadPct, fundingRate, r.evaluatorCfg); okSnap {
-						snap.PortfolioDrawdownPct = portDD
-						r.TotalSignalsEvaluated++
-						cand := strategy.EvaluateSLV2LongCandidate(snap, sym4h, btcRegime, btcRegimeValid, listTime, hasActive, isDailyBreached, r.evaluatorCfg)
-						if cand.Approved {
-							approved = append(approved, duoApprovedItem{cand: cand, snap: snap})
-						} else {
-							r.SignalsRejected++
-							r.RejectReasons[cand.Reason]++
+					if slv2Excluded[sym] {
+						r.RejectReasons["UNIVERSE_TOPN_EXCLUDED"]++
+					} else {
+						exitInfo := r.lastSLV2Exits[sym]
+						if r.cfg.UnconstrainedMode {
+							exitInfo = lastExitInfo{}
+						}
+						if snap, okSnap := BuildSymbolSnapshot(sym, simTime, cList, r.filters[sym], exitInfo, r.cfg.SpreadPct, fundingRate, r.evaluatorCfg); okSnap {
+							snap.PortfolioDrawdownPct = portDD
+							r.TotalSignalsEvaluated++
+							cand := strategy.EvaluateSLV2LongCandidate(snap, sym4h, btcRegime, btcRegimeValid, listTime, hasActive, isDailyBreached, r.evaluatorCfg)
+							if cand.Approved {
+								approved = append(approved, duoApprovedItem{cand: cand, snap: snap})
+							} else {
+								r.SignalsRejected++
+								r.RejectReasons[cand.Reason]++
+							}
 						}
 					}
 				}

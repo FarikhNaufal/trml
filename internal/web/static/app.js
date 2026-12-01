@@ -47,8 +47,9 @@ const state = {
   scannerTimer: null,
   summaryInFlight: false,
   scannerInFlight: false,
-  signalsInFlight: false,
-  tradesInFlight: false,
+  signalsReqSeq: 0,
+  tradesReqSeq: 0,
+  autopsyRequestSeq: 0,
   consecutiveErrors: 0,
 
   aiRequestSeq: 0,
@@ -167,16 +168,6 @@ function fmtPriceOrDash(val) {
   return fmtPrice(n);
 }
 
-function renderPodTags(pods, primaryPod, showScanBadge) {
-  const list = Array.isArray(pods) && pods.length > 0 ? pods : [primaryPod || 'DUO'];
-  return list.map((rawPod) => {
-    const p = String(rawPod || 'DUO').toUpperCase();
-    if (p === 'SLV2') return '<span class="tui-tag tag-strat-core">SLV2</span>';
-    if (p === 'SLV3') return '<span class="tui-tag tag-pod-cta">SLV3</span>';
-    return showScanBadge ? '<span class="tui-tag tag-pod-scan">DUO</span>' : '';
-  }).join('');
-}
-
 function fmtTierLabel(pos) {
   const tier = Number(pos.protection_tier || 0);
   if (tier >= 3) return pos.is_break_even ? '[TRAIL+]' : '[TRAIL]';
@@ -201,16 +192,27 @@ function fmtQty(val) {
   return escapeHtml(s.includes('.') ? s.replace(/\.?0+$/, '') : s);
 }
 
-function fmtExitReasonTag(raw) {
+function fmtExitReasonTag(raw, netPnl = 0) {
   const key = String(raw || '--').trim().toUpperCase();
+  const pnl = Number(netPnl || 0);
+  if (key === 'TRAILING_STOP' || key === 'TIME_STOP_MAX_HOLDING' || key === 'TIME_STOP_STALE_LOSS' || key === 'OFFLINE_CLOSED' || key === 'STALE_LOSS_EXIT') {
+    const labelMap = {
+      TRAILING_STOP: 'TRAIL',
+      TIME_STOP_MAX_HOLDING: 'TIME_STOP',
+      TIME_STOP_STALE_LOSS: 'STALE_EXIT',
+      STALE_LOSS_EXIT: 'STALE_EXIT',
+      OFFLINE_CLOSED: 'OFFLINE'
+    };
+    const cls = pnl > 0 ? 'tag-win' : pnl < 0 ? 'tag-loss' : 'tag-muted';
+    return { label: labelMap[key] || key.slice(0, 14), cls };
+  }
   const map = {
     TAKE_PROFIT: { label: 'TP', cls: 'tag-win' },
+    PARTIAL_TAKE_PROFIT: { label: 'TP1', cls: 'tag-win' },
     PARTIAL_TP1: { label: 'TP1', cls: 'tag-win' },
-    TRAILING_STOP: { label: 'TRAIL', cls: 'tag-win' },
+    PROFIT_LOCK: { label: 'LOCK', cls: 'tag-win' },
     STOP_LOSS: { label: 'SL', cls: 'tag-loss' },
-    BREAK_EVEN: { label: 'BE', cls: 'tag-be' },
-    TIME_STOP_MAX_HOLDING: { label: 'TIME_STOP', cls: 'tag-muted' },
-    STALE_LOSS_EXIT: { label: 'STALE_EXIT', cls: 'tag-muted' }
+    BREAK_EVEN: { label: 'BE', cls: 'tag-be' }
   };
   return map[key] || { label: key.slice(0, 14), cls: 'tag-muted' };
 }
@@ -227,7 +229,13 @@ function sanitizeMarkdown(md) {
 
   const lines = withPlaceholders.split('\n');
   const out = [];
-  let inList = false;
+  let listTag = '';
+  const closeList = () => {
+    if (listTag) {
+      out.push(`</${listTag}>`);
+      listTag = '';
+    }
+  };
 
   const formatInline = (text) =>
     text
@@ -239,44 +247,44 @@ function sanitizeMarkdown(md) {
     const line = rawLine.trim();
     const cbMatch = line.match(/^@@CODEBLOCK_(\d+)@@$/);
     if (cbMatch) {
-      if (inList) {
-        out.push('</ul>');
-        inList = false;
-      }
+      closeList();
       out.push(blocks[Number(cbMatch[1])]);
       continue;
     }
     if (!line) {
-      if (inList) {
-        out.push('</ul>');
-        inList = false;
-      }
+      closeList();
       continue;
     }
+    const olMatch = line.match(/^\d+\.\s+(.*)$/);
     if (line.startsWith('### ')) {
-      if (inList) { out.push('</ul>'); inList = false; }
+      closeList();
       out.push(`<h3>${formatInline(line.slice(4))}</h3>`);
     } else if (line.startsWith('## ')) {
-      if (inList) { out.push('</ul>'); inList = false; }
+      closeList();
       out.push(`<h2>${formatInline(line.slice(3))}</h2>`);
     } else if (line.startsWith('# ')) {
-      if (inList) { out.push('</ul>'); inList = false; }
+      closeList();
       out.push(`<h1>${formatInline(line.slice(2))}</h1>`);
     } else if (line.startsWith('- ') || line.startsWith('* ')) {
-      if (!inList) {
+      if (listTag !== 'ul') {
+        closeList();
         out.push('<ul>');
-        inList = true;
+        listTag = 'ul';
       }
       out.push(`<li>${formatInline(line.slice(2))}</li>`);
-    } else {
-      if (inList) {
-        out.push('</ul>');
-        inList = false;
+    } else if (olMatch) {
+      if (listTag !== 'ol') {
+        closeList();
+        out.push('<ol>');
+        listTag = 'ol';
       }
+      out.push(`<li>${formatInline(olMatch[1])}</li>`);
+    } else {
+      closeList();
       out.push(`<p>${formatInline(line)}</p>`);
     }
   }
-  if (inList) out.push('</ul>');
+  closeList();
   return out.join('');
 }
 
@@ -578,34 +586,32 @@ function renderSummary(data) {
     avgWlEl.innerHTML = `<span class="c-green">${avgW}</span><span class="tui-muted">/</span><span class="c-red">${avgL}</span>`;
   }
 
-  const podGroups = activePods.length > 0
-    ? activePods.map((p) => {
-        const id = String(p.id || 'DUO').toUpperCase();
-        return {
-          id,
-          short: id === 'SLV2' ? 'S2' : id === 'SLV3' ? 'S3' : 'DUO',
-          used: Math.max(0, Number(p.used_slots || 0)),
-          max: Math.max(0, Number(p.max_slots || state.maxSlots)),
-          cls: id === 'SLV3' ? 'seg-cta' : 'seg-core',
-        };
-      })
-    : [{ id: 'DUO', short: 'DUO', used: state.activeSlotsCount, max: state.maxSlots, cls: 'seg-core' }];
+  let slv2Used = 0;
+  let slv3Used = 0;
+  activePods.forEach((p) => {
+    const id = String(p.id || '').toUpperCase();
+    const u = Math.max(0, Number(p.used_slots || 0));
+    if (id === 'SLV2') slv2Used += u;
+    else if (id === 'SLV3') slv3Used += u;
+  });
 
   setText('val-slots', `${state.activeSlotsCount} / ${state.maxSlots}`);
   const slotMeterEl = document.getElementById('slot-seg-meter');
   if (slotMeterEl) {
-    let segHtml = '';
-    podGroups.forEach((g) => {
-      if (g.max <= 0) return;
-      segHtml += `<div class="slot-seg-group" style="flex:${g.max}" title="${escapeHtml(`${g.id}: ${g.used}/${g.max}`)}">`;
-      for (let i = 0; i < g.max; i++) {
-        segHtml += `<span class="slot-seg ${i < g.used ? `is-used ${g.cls}` : ''}"></span>`;
-      }
-      segHtml += '</div>';
-    });
+    const totalPool = Math.max(1, state.maxSlots);
+    const usedClasses = [];
+    for (let i = 0; i < slv2Used; i++) usedClasses.push('is-used seg-core');
+    for (let i = 0; i < slv3Used; i++) usedClasses.push('is-used seg-cta');
+    while (usedClasses.length < state.activeSlotsCount) usedClasses.push('is-used seg-core');
+
+    let segHtml = `<div class="slot-seg-group" style="flex:${totalPool}" title="${escapeHtml(`SHARED POOL: ${state.activeSlotsCount}/${totalPool} (S2:${slv2Used} · S3:${slv3Used})`)}">`;
+    for (let i = 0; i < totalPool; i++) {
+      segHtml += `<span class="slot-seg ${usedClasses[i] || ''}"></span>`;
+    }
+    segHtml += '</div>';
     slotMeterEl.innerHTML = segHtml;
   }
-  setText('val-slots-pods', podGroups.map((g) => `${g.short}:${g.used}/${g.max}`).join(' · '));
+  setText('val-slots-pods', `S2:${slv2Used} · S3:${slv3Used} / ${state.maxSlots} MAX`);
 
   const absMaxDd = Math.abs(maxDdPct);
   const ddAbs = Math.abs(ddPct);
@@ -1104,9 +1110,10 @@ function renderSignalsTable(data) {
     const scoreVal = Number(s.impulse_atr_mult || 0);
 
     const refCell = refVal > 0 ? `<span class="metric-k-inline">E36</span> ${fmtPrice(refVal)}` : '<span class="tui-muted">--</span>';
-    const sigCell = erVal > 0
-      ? `<span class="metric-k-inline">ER</span> ${erVal.toFixed(2)}`
-      : (scoreVal !== 0 ? `<span class="metric-k-inline">SC</span> ${scoreVal.toFixed(2)}` : '<span class="tui-muted">--</span>');
+    const sigParts = [];
+    if (erVal > 0) sigParts.push(`<span class="metric-k-inline">ER</span> ${erVal.toFixed(2)}`);
+    if (scoreVal !== 0) sigParts.push(`<span class="metric-k-inline">SC</span> ${scoreVal.toFixed(2)}`);
+    const sigCell = sigParts.length > 0 ? sigParts.join(' <span class="tui-muted">·</span> ') : '<span class="tui-muted">--</span>';
     const actCell = volVal > 0 ? `<span class="metric-k-inline">$${volVal.toFixed(0)}M</span>` : '<span class="tui-muted">--</span>';
 
     return `<tr data-signal-id="${escapeHtml(s.id)}">
@@ -1178,7 +1185,7 @@ function renderLedgerTable(data) {
     const pnlCls = pnl > 0 ? 'c-green' : pnl < 0 ? 'c-red' : 'tui-muted';
     const side = String(t.side || '').toUpperCase();
     const sideTagCls = side === 'LONG' ? 'tag-long' : side === 'SHORT' ? 'tag-short' : 'tag-muted';
-    const exitTag = fmtExitReasonTag(t.exit_reason);
+    const exitTag = fmtExitReasonTag(t.exit_reason, pnl);
     const cidEsc = escapeHtml(t.client_order_id);
 
     return `<tr data-trade-cid="${cidEsc}">
@@ -1274,9 +1281,11 @@ async function openTradeAutopsyDialog(cid, forceRefresh = false) {
   bodyEl.innerHTML = `${summaryHtml}<div class="tui-copilot-scroll" id="autopsy-markdown"><p class="c-cyan">$ analyzing trade ${escapeHtml(cid)}...</p></div>`;
   if (!dlg.open) dlg.showModal();
 
+  const autopsySeq = ++state.autopsyRequestSeq;
   try {
     const url = `/api/ai/trade-autopsy?client_order_id=${encodeURIComponent(cid)}${forceRefresh ? '&refresh=true' : ''}`;
     const res = await apiFetch(url);
+    if (autopsySeq !== state.autopsyRequestSeq) return;
     const mdEl = document.getElementById('autopsy-markdown');
     if (mdEl) {
       if (res && res.text) {
@@ -1286,10 +1295,13 @@ async function openTradeAutopsyDialog(cid, forceRefresh = false) {
       }
     }
   } catch (err) {
+    if (autopsySeq !== state.autopsyRequestSeq) return;
     const mdEl = document.getElementById('autopsy-markdown');
     if (mdEl) mdEl.innerHTML = `<p class="c-red">AUTOPSY ERROR: ${escapeHtml(err.message)}</p>`;
   } finally {
-    if (refreshBtn) refreshBtn.disabled = false;
+    if (autopsySeq === state.autopsyRequestSeq && refreshBtn) {
+      refreshBtn.disabled = false;
+    }
   }
 }
 
@@ -1373,8 +1385,8 @@ async function fetchScanner() {
 }
 
 async function fetchSignals(forDeskStream = false) {
-  if (!state.pinVerified || state.signalsInFlight) return;
-  state.signalsInFlight = true;
+  if (!state.pinVerified) return;
+  const reqSeq = ++state.signalsReqSeq;
   try {
     const params = new URLSearchParams();
     if (forDeskStream) {
@@ -1394,6 +1406,7 @@ async function fetchSignals(forDeskStream = false) {
       }
     }
     const data = await apiFetch(`/api/signals?${params.toString()}`);
+    if (reqSeq !== state.signalsReqSeq) return;
     if (forDeskStream) {
       renderDeskSignalStream((data && data.signals) || []);
     } else {
@@ -1403,17 +1416,15 @@ async function fetchSignals(forDeskStream = false) {
       }
     }
   } catch (err) {
-    if (!forDeskStream && err.status !== 401) {
+    if (reqSeq === state.signalsReqSeq && !forDeskStream && err.status !== 401) {
       showToast('error', 'SIGNALS LOAD FAILED', err.message);
     }
-  } finally {
-    state.signalsInFlight = false;
   }
 }
 
 async function fetchTrades() {
-  if (!state.pinVerified || state.tradesInFlight) return;
-  state.tradesInFlight = true;
+  if (!state.pinVerified) return;
+  const reqSeq = ++state.tradesReqSeq;
   try {
     const params = new URLSearchParams({
       page: String(state.tradesPage),
@@ -1426,11 +1437,10 @@ async function fetchTrades() {
       params.set('strategy', state.tradesStrategy);
     }
     const data = await apiFetch(`/api/trades?${params.toString()}`);
+    if (reqSeq !== state.tradesReqSeq) return;
     renderLedgerTable(data);
   } catch (err) {
-    if (err.status !== 401) showToast('error', 'LEDGER LOAD FAILED', err.message);
-  } finally {
-    state.tradesInFlight = false;
+    if (reqSeq === state.tradesReqSeq && err.status !== 401) showToast('error', 'LEDGER LOAD FAILED', err.message);
   }
 }
 

@@ -89,14 +89,23 @@ func RunFrictionStressMatrix(ctx context.Context, cfg StressConfig) ([]StressSce
 		bCfg := cfg.BaseBrokerCfg
 		bCfg.SlippageRate = bCfg.SlippageRate.Mul(decimal.NewFromFloat(sc.mult))
 		bCfg.SlippageSet = true
+		bCfg.DynamicSlippageRangeMult *= sc.mult
+		bCfg.LatencyAdverseBps *= sc.mult
 		bCfg.PenetrationTicks = sc.pen
 		bCfg.PenetrationTicksSet = true
+		if sc.pen >= 2 && bCfg.LimitMinPenetrationBps > 0 {
+			bCfg.LimitMinPenetrationBps *= 2.0
+		}
 		if sc.forceMarket {
 			bCfg.ForceMarketEntry = true
 		}
 
 		evalCfg := cfg.EvalCfg
 		evalCfg.Sizing.SlippageRate = bCfg.SlippageRate
+		if sc.forceMarket {
+			evalCfg.SLV2.EntryOrderType = "MARKET"
+			evalCfg.SLV3.EntryOrderType = "MARKET"
+		}
 
 		sim := simbroker.NewSimBroker(bCfg)
 		eng := replay.NewReplayEngine(cfg.BaseReplayCfg, evalCfg, sim, cfg.CandleMap, cfg.Filters)

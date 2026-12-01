@@ -29,12 +29,10 @@ import (
 )
 
 const (
-	BenchmarkSymbol            = scanner.BenchmarkSymbol
+	BenchmarkSymbol             = scanner.BenchmarkSymbol
 	maxBookTickerStreamsPerConn = 4
 	maxMarketStreamsPerConn     = 90
-	maxIdleStreamAltCoins      = 16
-	bookRefreshMinInterval     = 1 * time.Second
-	bookRefreshTimeout         = 2 * time.Second
+	maxIdleStreamAltCoins       = 16
 )
 
 type duoCachedQuote struct {
@@ -107,9 +105,6 @@ type BotEngine struct {
 	marketDynStream *ws.ShardedDynamicStream
 	streamMu        sync.Mutex
 	streamWg        sync.WaitGroup
-
-	bookRefreshMu     sync.Mutex
-	lastBookRefreshAt time.Time
 
 	barMu           sync.Mutex
 	candles2h       map[string][]model.Candle
@@ -279,6 +274,7 @@ func main() {
 			Tier1BEEnabled:         false,
 			Tier2ProfitLockEnabled: false,
 			TrailingEnabled:        cfg.TrailingEnabled,
+			ChandelierTrailing:     cfg.ChandelierTrailing,
 			TrailingActivateATR:    cfg.TrailingActivateATR,
 			TrailingDistanceATR:    cfg.TrailingDistanceATR,
 			MinBreakEvenOffsetPct:  0.0010,
@@ -416,6 +412,7 @@ func main() {
 			Tier1BEEnabled:         false,
 			Tier2ProfitLockEnabled: false,
 			TrailingEnabled:        cfg.TrailingEnabled,
+			ChandelierTrailing:     cfg.ChandelierTrailing,
 			TrailingActivateATR:    cfg.TrailingActivateATR,
 			TrailingDistanceATR:    cfg.TrailingDistanceATR,
 			MinBreakEvenOffsetPct:  0.0010,
@@ -429,11 +426,7 @@ func main() {
 		}
 		engine.liveBroker = broker.NewBinanceLiveBroker(liveCfg)
 		defer engine.liveBroker.Close()
-		if cfg.EntryOrderType == "MARKET" {
-			engine.liveBroker.PlaceEntryFn = client.PlaceMarketEntry
-		} else {
-			engine.liveBroker.PlaceEntryFn = client.PlaceLimitEntry
-		}
+		engine.liveBroker.PlaceEntryFn = client.PlaceLimitEntry
 		engine.liveBroker.PlaceMarketEntryFn = client.PlaceMarketEntry
 		engine.liveBroker.PlaceMarketEntryWithResultFn = client.PlaceMarketEntryWithResult
 		engine.liveBroker.PlaceAlgoOrderFn = client.PlaceAlgoOrder
@@ -617,6 +610,7 @@ func main() {
 
 	slog.Info("running initial D1_DUO_PURE universe scan & WS stream setup...")
 	engine.refreshMarketUniverse(ctx)
+	engine.reconcileMarketStreams(ctx)
 
 	var wg sync.WaitGroup
 
@@ -755,11 +749,15 @@ func main() {
 	}()
 
 	// Worker 6: Web Dashboard Server
+	webEnv := "LIVE"
+	if cfg.DryRun {
+		webEnv = "DRY-RUN"
+	}
 	var webServer *web.Server
 	if cfg.HTTPPort != "" {
 		webServer, err = web.NewServer(web.ServerConfig{
 			Port:                 cfg.HTTPPort,
-			Env:                  stateMode,
+			Env:                  webEnv,
 			MaxSlots:             cfg.MaxSlots,
 			MaxDailyDrawdown:     cfg.MaxDailyDrawdown,
 			Reader:               webReader,
@@ -1059,6 +1057,10 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 		if _, exists := storedMap[sym]; exists {
 			continue
 		}
+		if strings.EqualFold(strings.TrimSpace(e.cfg.OrphanPositionPolicy), "IGNORE") {
+			slog.Warn("reconcile: ignoring unmanaged exchange position per ORPHAN_POSITION_POLICY=IGNORE", "symbol", sym, "positionAmt", ep.PositionAmt)
+			continue
+		}
 		side := model.SideLong
 		if ep.PositionAmt.IsNegative() {
 			side = model.SideShort
@@ -1200,7 +1202,8 @@ func (e *BotEngine) refreshMarketUniverse(ctx context.Context) {
 
 	now := e.exchangeNow()
 	scanRes := e.applyUniverseScan(filters, volMap, bookMap, premMap, now)
-	e.syncMarketStreamTargets(ctx, scanRes.SLV2Symbols)
+	e.refreshBTC4hRegime(scanCtx)
+	e.reconcileMarketStreams(ctx)
 	slog.Info("universe refreshed",
 		"totalPerp", scanRes.Diagnostics.TotalPerpUSDT,
 		"slv2", len(scanRes.SLV2Symbols),
@@ -1208,6 +1211,51 @@ func (e *BotEngine) refreshMarketUniverse(ctx context.Context) {
 		"ageRejected", scanRes.Diagnostics.AgeRejected,
 		"volRejected", scanRes.Diagnostics.VolRejected,
 	)
+}
+
+func (e *BotEngine) refreshBTC4hRegime(ctx context.Context) {
+	if e == nil || e.client == nil || !e.evaluatorCfg.SLV2.Enabled {
+		return
+	}
+	btc4h, err := e.client.FetchKlines(ctx, BenchmarkSymbol, "4h", strategy.SLV2HistoryCap)
+	if err != nil || len(btc4h) == 0 {
+		if err != nil {
+			slog.Warn("universe refresh: BTC 4h kline fetch failed; preserving prior regime", "err", err)
+		}
+		return
+	}
+	barEndUTC := e.exchangeNow().UTC().Truncate(4 * time.Hour)
+	btc4h = mergeSortedCandles(nil, filterClosedCandlesBefore(btc4h, barEndUTC), strategy.SLV2HistoryCap)
+	e.updateBTC4hRegimeState(btc4h)
+}
+
+func (e *BotEngine) updateBTC4hRegimeState(btc4h []model.Candle) (strategy.BTC4hRegime, bool) {
+	btcRegime, btcRegimeValid := strategy.ClassifyBTC4hRegime(btc4h)
+	if !btcRegimeValid {
+		return btcRegime, false
+	}
+	btcER, _ := indicator.CalculateEfficiencyRatio(btc4h, 20)
+	var btcRet24 float64
+	if len(btc4h) >= 7 && btc4h[len(btc4h)-7].Close > 0 {
+		btcRet24 = ((btc4h[len(btc4h)-1].Close - btc4h[len(btc4h)-7].Close) / btc4h[len(btc4h)-7].Close) * 100.0
+	}
+	e.statesMu.Lock()
+	e.lastBTCRegime = btcRegime
+	e.lastBTCRegimeValid = true
+	e.lastBTCER20 = btcER
+	e.lastBTCRet24hPct = btcRet24
+	e.statesMu.Unlock()
+	return btcRegime, true
+}
+
+func filterClosedCandlesBefore(candles []model.Candle, barEndUTC time.Time) []model.Candle {
+	out := make([]model.Candle, 0, len(candles))
+	for _, c := range candles {
+		if c.OpenTime.Before(barEndUTC) && !c.CloseTime.After(barEndUTC) {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func (e *BotEngine) applyUniverseScan(
@@ -1266,10 +1314,13 @@ func (e *BotEngine) applyUniverseScan(
 	return res
 }
 
-func (e *BotEngine) syncMarketStreamTargets(ctx context.Context, slv2Syms []string) {
-	if e == nil || ctx == nil || ctx.Err() != nil || e.cfg == nil || e.cfg.WSPublicURL == "" {
+func (e *BotEngine) reconcileMarketStreams(ctx context.Context, extraSymbols ...string) {
+	if e == nil {
 		return
 	}
+	e.streamMu.Lock()
+	defer e.streamMu.Unlock()
+
 	monitoredSet := make(map[string]bool)
 	if e.broker != nil {
 		for _, sym := range e.broker.GetMonitoredSymbols() {
@@ -1279,21 +1330,30 @@ func (e *BotEngine) syncMarketStreamTargets(ctx context.Context, slv2Syms []stri
 		}
 	}
 
-	desiredSet := make(map[string]bool, len(monitoredSet)+maxIdleStreamAltCoins+1)
-	desired := make([]string, 0, len(monitoredSet)+maxIdleStreamAltCoins+1)
+	e.statesMu.RLock()
+	slv2Copy := slices.Clone(e.slv2Symbols)
+	prevStream := slices.Clone(e.lastStreamSymbols)
+	e.statesMu.RUnlock()
+
+	desiredSet := make(map[string]bool, len(monitoredSet)+len(extraSymbols)+maxIdleStreamAltCoins+1)
+	desired := make([]string, 0, len(monitoredSet)+len(extraSymbols)+maxIdleStreamAltCoins+1)
 	addSym := func(sym string) {
-		if sym == "" || desiredSet[sym] {
+		up := strings.ToUpper(strings.TrimSpace(sym))
+		if up == "" || desiredSet[up] {
 			return
 		}
-		desiredSet[sym] = true
-		desired = append(desired, sym)
+		desiredSet[up] = true
+		desired = append(desired, up)
 	}
 	addSym(BenchmarkSymbol)
 	for sym := range monitoredSet {
 		addSym(sym)
 	}
+	for _, sym := range extraSymbols {
+		addSym(sym)
+	}
 	addedIdle := 0
-	for _, sym := range slv2Syms {
+	for _, sym := range slv2Copy {
 		if addedIdle >= maxIdleStreamAltCoins {
 			break
 		}
@@ -1305,7 +1365,7 @@ func (e *BotEngine) syncMarketStreamTargets(ctx context.Context, slv2Syms []stri
 	slices.Sort(desired)
 
 	e.statesMu.Lock()
-	unchanged := slices.Equal(e.lastStreamSymbols, desired)
+	unchanged := slices.Equal(prevStream, desired) && e.publicDynStream != nil && e.marketDynStream != nil
 	for sym := range e.activeStates {
 		if !desiredSet[sym] {
 			delete(e.activeStates, sym)
@@ -1322,9 +1382,25 @@ func (e *BotEngine) syncMarketStreamTargets(ctx context.Context, slv2Syms []stri
 	e.lastStreamSymbols = desired
 	e.statesMu.Unlock()
 
-	if !unchanged {
-		e.restartMarketStream(ctx, desired)
+	if unchanged || ctx == nil || ctx.Err() != nil || e.cfg == nil || e.cfg.WSPublicURL == "" {
+		return
 	}
+	e.applyMarketStreamUpdateLocked(ctx, desired)
+}
+
+func retryOnceWithBackoff[T any](ctx context.Context, delay time.Duration, fn func() (T, error)) (T, error) {
+	val, err := fn()
+	if err == nil || ctx == nil || ctx.Err() != nil {
+		return val, err
+	}
+	t := time.NewTimer(delay)
+	select {
+	case <-ctx.Done():
+		t.Stop()
+		return val, ctx.Err()
+	case <-t.C:
+	}
+	return fn()
 }
 
 func (e *BotEngine) evaluateDuoCycle(ctx context.Context) {
@@ -1348,7 +1424,9 @@ func (e *BotEngine) evaluateDuoCycle(ctx context.Context) {
 	cycleCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 
-	filters, err := e.client.FetchExchangeInfo(cycleCtx)
+	filters, err := retryOnceWithBackoff(cycleCtx, 2*time.Second, func() (map[string]model.ExchangeFilter, error) {
+		return e.client.FetchExchangeInfo(cycleCtx)
+	})
 	if err != nil {
 		slog.Warn("duo cycle: FetchExchangeInfo failed", "err", err)
 		e.lastEvalBarUnix.CompareAndSwap(barKey, lastKey)
@@ -1358,21 +1436,19 @@ func (e *BotEngine) evaluateDuoCycle(ctx context.Context) {
 	e.exchangeFilters = filters
 	e.filtersMu.Unlock()
 
-	volMap, err := e.client.Fetch24hTickers(cycleCtx)
+	volMap, err := retryOnceWithBackoff(cycleCtx, 2*time.Second, func() (map[string]float64, error) {
+		return e.client.Fetch24hTickers(cycleCtx)
+	})
 	if err != nil {
 		slog.Warn("duo cycle: Fetch24hTickers failed", "err", err)
 		e.lastEvalBarUnix.CompareAndSwap(barKey, lastKey)
 		return
 	}
-	bookMap, err := e.client.FetchBookTickers(cycleCtx)
+	initialBookMap, err := retryOnceWithBackoff(cycleCtx, 2*time.Second, func() (map[string]model.BookQuote, error) {
+		return e.client.FetchBookTickers(cycleCtx)
+	})
 	if err != nil {
-		slog.Warn("duo cycle: FetchBookTickers failed", "err", err)
-		e.lastEvalBarUnix.CompareAndSwap(barKey, lastKey)
-		return
-	}
-	premMap, err := e.client.FetchPremiumIndexMap(cycleCtx)
-	if err != nil {
-		slog.Warn("duo cycle: FetchPremiumIndexMap failed", "err", err)
+		slog.Warn("duo cycle: initial FetchBookTickers failed", "err", err)
 		e.lastEvalBarUnix.CompareAndSwap(barKey, lastKey)
 		return
 	}
@@ -1384,14 +1460,35 @@ func (e *BotEngine) evaluateDuoCycle(ctx context.Context) {
 	}
 
 	fetchKlinesFn := func(sym, interval string, limit int) []model.Candle {
-		k, kErr := e.client.FetchKlines(cycleCtx, sym, interval, limit)
+		k, kErr := retryOnceWithBackoff(cycleCtx, 2*time.Second, func() ([]model.Candle, error) {
+			return e.client.FetchKlines(cycleCtx, sym, interval, limit)
+		})
 		if kErr != nil {
 			slog.Warn("duo cycle: kline fetch failed", "symbol", sym, "interval", interval, "err", kErr)
 			return nil
 		}
 		return k
 	}
-	e.evaluateDuoBarWithData(ctx, barEndUTC, filters, volMap, bookMap, premMap, fetchKlinesFn)
+	refreshQuotesFn := func(qCtx context.Context) (map[string]model.BookQuote, map[string]exchange.PremiumIndexQuote, time.Time, time.Time) {
+		freshBooks, bErr := retryOnceWithBackoff(qCtx, time.Second, func() (map[string]model.BookQuote, error) {
+			return e.client.FetchBookTickers(qCtx)
+		})
+		bookAt := e.exchangeNow()
+		if bErr != nil {
+			slog.Warn("duo cycle: post-kline FetchBookTickers failed; using scan-time BBO", "err", bErr)
+			freshBooks = initialBookMap
+		}
+		freshPrems, pErr := retryOnceWithBackoff(qCtx, time.Second, func() (map[string]exchange.PremiumIndexQuote, error) {
+			return e.client.FetchPremiumIndexMap(qCtx)
+		})
+		premAt := e.exchangeNow()
+		if pErr != nil {
+			slog.Warn("duo cycle: post-kline FetchPremiumIndexMap failed", "err", pErr)
+			freshPrems = nil
+		}
+		return freshBooks, freshPrems, bookAt, premAt
+	}
+	e.evaluateDuoBarWithData(cycleCtx, barEndUTC, filters, volMap, initialBookMap, nil, fetchKlinesFn, refreshQuotesFn)
 }
 
 func (e *BotEngine) fetchAndMergeBarHistory(
@@ -1471,6 +1568,8 @@ func (e *BotEngine) fetchAndMergeBarHistory(
 	return out
 }
 
+type quoteRefreshFunc func(context.Context) (map[string]model.BookQuote, map[string]exchange.PremiumIndexQuote, time.Time, time.Time)
+
 func (e *BotEngine) evaluateDuoBarWithData(
 	ctx context.Context,
 	barEndUTC time.Time,
@@ -1479,6 +1578,7 @@ func (e *BotEngine) evaluateDuoBarWithData(
 	bookMap map[string]model.BookQuote,
 	premMap map[string]exchange.PremiumIndexQuote,
 	fetchKlinesFn func(symbol, interval string, limit int) []model.Candle,
+	refreshQuotesOpt ...quoteRefreshFunc,
 ) {
 	if e == nil || !e.evaluatorCfg.SLV2.Enabled && !e.evaluatorCfg.SLV3.Enabled || e.shuttingDown.Load() || e.broker == nil {
 		return
@@ -1498,27 +1598,38 @@ func (e *BotEngine) evaluateDuoBarWithData(
 	if e.evaluatorCfg.SLV3.Enabled && len(scanRes.SLV3Symbols) > 0 {
 		data2h = e.fetchAndMergeBarHistory(ctx, scanRes.SLV3Symbols, "2h", 2*time.Hour, barEndUTC, strategy.SLV3HistoryCap, e.candles2h, fetchKlinesFn)
 	}
-	if is4hClose && e.evaluatorCfg.SLV2.Enabled && len(scanRes.SLV2Symbols) > 0 {
+	if is4hClose && e.evaluatorCfg.SLV2.Enabled {
 		targets4h := append([]string{BenchmarkSymbol}, scanRes.SLV2Symbols...)
 		data4h = e.fetchAndMergeBarHistory(ctx, targets4h, "4h", 4*time.Hour, barEndUTC, strategy.SLV2HistoryCap, e.candles4h, fetchKlinesFn)
 	}
+	e.pruneBarHistoryMaps(scanRes.SLV3Symbols, scanRes.SLV2Symbols)
 
 	var btcRegime strategy.BTC4hRegime
 	var btcRegimeValid bool
 	if is4hClose && e.evaluatorCfg.SLV2.Enabled {
-		btc4h := data4h[BenchmarkSymbol]
-		btcRegime, btcRegimeValid = strategy.ClassifyBTC4hRegime(btc4h)
-		btcER, _ := indicator.CalculateEfficiencyRatio(btc4h, 20)
-		var btcRet24 float64
-		if len(btc4h) >= 7 && btc4h[len(btc4h)-7].Close > 0 {
-			btcRet24 = ((btc4h[len(btc4h)-1].Close - btc4h[len(btc4h)-7].Close) / btc4h[len(btc4h)-7].Close) * 100.0
+		btcRegime, btcRegimeValid = e.updateBTC4hRegimeState(data4h[BenchmarkSymbol])
+		if !btcRegimeValid {
+			slog.Warn("duo cycle: BTC 4h regime classification invalid/incomplete; preserving prior telemetry regime")
 		}
-		e.statesMu.Lock()
-		e.lastBTCRegime = btcRegime
-		e.lastBTCRegimeValid = btcRegimeValid
-		e.lastBTCER20 = btcER
-		e.lastBTCRet24hPct = btcRet24
-		e.statesMu.Unlock()
+	}
+
+	bookFetchedAt := now
+	fundingFetchedAt := now
+	if len(refreshQuotesOpt) > 0 && refreshQuotesOpt[0] != nil {
+		freshBooks, freshPrems, bfAt, ffAt := refreshQuotesOpt[0](ctx)
+		if len(freshBooks) > 0 {
+			bookMap = freshBooks
+			if !bfAt.IsZero() {
+				bookFetchedAt = bfAt
+			}
+		}
+		if len(freshPrems) > 0 {
+			premMap = freshPrems
+			if !ffAt.IsZero() {
+				fundingFetchedAt = ffAt
+			}
+		}
+		e.applyUniverseScan(filters, volMap, bookMap, premMap, bookFetchedAt)
 	}
 
 	buildSnap := func(sym string, evalNow time.Time, portDD float64, cooldownMap map[string]storage.RecentExitRecord) model.MarketSnapshot {
@@ -1535,14 +1646,14 @@ func (e *BotEngine) evaluateDuoBarWithData(
 			PortfolioDrawdownPct: portDD,
 		}
 		if hasBook && bq.BestBid > 0 && bq.BestAsk > bq.BestBid {
-			snap.BookUpdatedAt = evalNow
+			snap.BookUpdatedAt = bookFetchedAt
 		}
 		if hasPrem && pq.MarkPrice > 0 {
-			snap.MarkPriceUpdatedAt = evalNow
-			snap.FundingUpdatedAt = evalNow
+			snap.MarkPriceUpdatedAt = fundingFetchedAt
+			snap.FundingUpdatedAt = fundingFetchedAt
 		} else if snap.BestBid > 0 && snap.BestAsk > snap.BestBid {
 			snap.MarkPrice = (snap.BestBid + snap.BestAsk) / 2.0
-			snap.MarkPriceUpdatedAt = evalNow
+			snap.MarkPriceUpdatedAt = bookFetchedAt
 		}
 		e.cooldownMu.RLock()
 		if exitRec, okC := cooldownMap[sym]; okC {
@@ -1640,18 +1751,22 @@ func (e *BotEngine) evaluateDuoBarWithData(
 
 	var verifiedApprovedSet map[string]bool
 	if e.cfg != nil && !e.cfg.DryRun {
+		verifiedApprovedSet = make(map[string]bool)
 		preApproved, _, _, _ := buildRecs()
+		e.seedApprovedQuotes(preApproved)
 		if len(preApproved) > 0 {
 			approvedSyms := make([]string, 0, len(preApproved))
 			for _, rec := range preApproved {
 				approvedSyms = append(approvedSyms, rec.sym)
 			}
 			verified := e.verifyLiveSymbolList(ctx, approvedSyms)
-			verifiedApprovedSet = make(map[string]bool, len(verified))
 			for _, s := range verified {
 				verifiedApprovedSet[s] = true
 			}
 		}
+	} else {
+		preApproved, _, _, _ := buildRecs()
+		e.seedApprovedQuotes(preApproved)
 	}
 
 	e.evalSubmitMu.Lock()
@@ -1749,7 +1864,9 @@ func (e *BotEngine) evaluateDuoBarWithData(
 	}
 	e.evalSubmitMu.Unlock()
 
+	// Phase A: Dispatch all live network orders and update market WS streams before slow SQLite writes.
 	var acceptedRecs []duoAuditRecord
+	var acceptedSyms []string
 	for i := range finalResults {
 		rec := &finalResults[i]
 		if rec.needLiveNet && e.liveBroker != nil {
@@ -1765,8 +1882,17 @@ func (e *BotEngine) evaluateDuoBarWithData(
 		}
 		if rec.approved {
 			acceptedRecs = append(acceptedRecs, *rec)
+			acceptedSyms = append(acceptedSyms, rec.sym)
 		}
+	}
 
+	if len(acceptedSyms) > 0 {
+		e.reconcileMarketStreams(ctx, acceptedSyms...)
+	}
+
+	// Phase B: Persist SQLite signal audit records and attach IDs asynchronously relative to order entry.
+	for i := range finalResults {
+		rec := &finalResults[i]
 		evalSide := string(rec.cand.Side)
 		if evalSide == "" {
 			evalSide = "NONE"
@@ -1817,9 +1943,6 @@ func (e *BotEngine) evaluateDuoBarWithData(
 		}
 	}
 
-	if len(acceptedRecs) > 0 {
-		e.ensureActiveStreamSymbols(ctx, acceptedRecs)
-	}
 	slog.Info("D1_DUO_PURE cycle completed",
 		"barEndUTC", barEndUTC.UTC().Format(time.RFC3339),
 		"is4h", is4hClose,
@@ -1827,6 +1950,79 @@ func (e *BotEngine) evaluateDuoBarWithData(
 		"slv2Eval", len(scanRes.SLV2Symbols),
 		"approved", len(acceptedRecs),
 	)
+}
+
+func (e *BotEngine) seedApprovedQuotes(recs []duoAuditRecord) {
+	if e == nil || len(recs) == 0 {
+		return
+	}
+	e.statesMu.Lock()
+	if e.activeStates == nil {
+		e.activeStates = make(map[string]*model.SymbolState)
+	}
+	for _, rec := range recs {
+		st, exists := e.activeStates[rec.sym]
+		if !exists || st == nil {
+			st = model.NewSymbolState(rec.sym, rec.snap.Filter, 16, 16)
+			e.activeStates[rec.sym] = st
+		}
+		if rec.snap.BestBid > 0 && rec.snap.BestAsk > rec.snap.BestBid {
+			st.Mu.Lock()
+			st.BestBid = rec.snap.BestBid
+			st.BestAsk = rec.snap.BestAsk
+			st.BookUpdatedAt = rec.snap.BookUpdatedAt
+			if rec.snap.MarkPrice > 0 {
+				st.MarkPrice = rec.snap.MarkPrice
+				st.MarkPriceUpdatedAt = rec.snap.MarkPriceUpdatedAt
+			}
+			st.FundingRate = rec.snap.FundingRate
+			st.FundingUpdatedAt = rec.snap.FundingUpdatedAt
+			st.Mu.Unlock()
+		}
+	}
+	e.statesMu.Unlock()
+
+	if e.broker != nil {
+		for _, rec := range recs {
+			if rec.snap.BestBid > 0 && rec.snap.BestAsk > rec.snap.BestBid {
+				ts := rec.snap.BookUpdatedAt
+				if ts.IsZero() {
+					ts = rec.snap.Now
+				}
+				e.broker.OnRealtimeTick(rec.sym, rec.snap.BestBid, rec.snap.BestAsk, rec.snap.MarkPrice, 0, 0, false, ts)
+			}
+		}
+	}
+}
+
+func (e *BotEngine) pruneBarHistoryMaps(slv3Syms, slv2Syms []string) {
+	keep2h := make(map[string]bool, len(slv3Syms)+8)
+	for _, s := range slv3Syms {
+		keep2h[s] = true
+	}
+	keep4h := make(map[string]bool, len(slv2Syms)+9)
+	keep4h[BenchmarkSymbol] = true
+	for _, s := range slv2Syms {
+		keep4h[s] = true
+	}
+	if e.broker != nil {
+		for _, s := range e.broker.GetMonitoredSymbols() {
+			keep2h[s] = true
+			keep4h[s] = true
+		}
+	}
+	e.barMu.Lock()
+	for sym := range e.candles2h {
+		if !keep2h[sym] {
+			delete(e.candles2h, sym)
+		}
+	}
+	for sym := range e.candles4h {
+		if !keep4h[sym] {
+			delete(e.candles4h, sym)
+		}
+	}
+	e.barMu.Unlock()
 }
 
 func mergeSortedCandles(existing, incoming []model.Candle, capBars int) []model.Candle {
@@ -1848,41 +2044,6 @@ func mergeSortedCandles(existing, incoming []model.Candle, capBars int) []model.
 		out = append([]model.Candle(nil), out[len(out)-capBars:]...)
 	}
 	return out
-}
-
-func (e *BotEngine) ensureActiveStreamSymbols(ctx context.Context, recs []duoAuditRecord) {
-	if e == nil || len(recs) == 0 {
-		return
-	}
-	var addedToStream bool
-	e.statesMu.Lock()
-	for _, rec := range recs {
-		st, exists := e.activeStates[rec.sym]
-		if !exists || st == nil {
-			st = model.NewSymbolState(rec.sym, rec.snap.Filter, 16, 16)
-			e.activeStates[rec.sym] = st
-		}
-		st.Mu.Lock()
-		st.BestBid = rec.snap.BestBid
-		st.BestAsk = rec.snap.BestAsk
-		st.BookUpdatedAt = rec.snap.BookUpdatedAt
-		st.MarkPrice = rec.snap.MarkPrice
-		st.MarkPriceUpdatedAt = rec.snap.MarkPriceUpdatedAt
-		st.FundingRate = rec.snap.FundingRate
-		st.FundingUpdatedAt = rec.snap.FundingUpdatedAt
-		st.Mu.Unlock()
-		if !slices.Contains(e.lastStreamSymbols, rec.sym) {
-			e.lastStreamSymbols = append(e.lastStreamSymbols, rec.sym)
-			addedToStream = true
-		}
-	}
-	slices.Sort(e.lastStreamSymbols)
-	streamCopy := slices.Clone(e.lastStreamSymbols)
-	e.statesMu.Unlock()
-
-	if addedToStream && ctx != nil && ctx.Err() == nil && e.cfg != nil && e.cfg.WSPublicURL != "" {
-		e.restartMarketStream(ctx, streamCopy)
-	}
 }
 
 // --- Web UI Telemetry & Diagnostics ---
@@ -2074,7 +2235,7 @@ func (e *BotEngine) getTelemetry() *web.TelemetryDTO {
 		StoplossGuardPaused:   slGuardPaused,
 		StoplossGuardUntilUTC: slGuardUntil,
 		Timeframe:             e.cfg.Timeframe,
-		ScannerInterval:       e.cfg.ScannerInterval.String(),
+		ScannerInterval:       formatCompactDuration(e.cfg.ScannerInterval),
 		AllowedSide:           side,
 		SLV2Enabled:           e.cfg.Duo.SLV2.Enabled,
 		SLV2Count:             slv2Count,
@@ -2082,6 +2243,18 @@ func (e *BotEngine) getTelemetry() *web.TelemetryDTO {
 		SLV3Count:             slv3Count,
 		ActivePods:            activePods,
 	}
+}
+
+func formatCompactDuration(d time.Duration) string {
+	if d <= 0 {
+		return ""
+	}
+	s := d.String()
+	s = strings.TrimSuffix(s, "0s")
+	if strings.HasSuffix(s, "h0m") {
+		s = strings.TrimSuffix(s, "0m")
+	}
+	return s
 }
 
 func (e *BotEngine) getScanDiagnostics() *web.ScanDiagnosticsDTO {
@@ -2104,7 +2277,7 @@ func (e *BotEngine) getScanDiagnostics() *web.ScanDiagnosticsDTO {
 		AgeRejected:    d.AgeRejected,
 		SLV2Eligible:   d.SLV2Eligible,
 		SLV3Eligible:   d.SLV3Eligible,
-		SelectedCount:  d.SLV3Eligible,
+		SelectedCount:  d.SelectedCount,
 		ScannedAtUTC:   scannedAt.UTC().Format(time.RFC3339),
 	}
 }
@@ -2137,9 +2310,8 @@ func buildMarketStreamSubscriptions(symbols []string, includeAggTrade bool) (pub
 	return publicStreams, marketStreams
 }
 
-func (e *BotEngine) restartMarketStream(parentCtx context.Context, symbols []string) {
-	e.streamMu.Lock()
-	defer e.streamMu.Unlock()
+// applyMarketStreamUpdateLocked must be called with e.streamMu held.
+func (e *BotEngine) applyMarketStreamUpdateLocked(parentCtx context.Context, symbols []string) {
 
 	if parentCtx == nil || parentCtx.Err() != nil {
 		return
@@ -2335,7 +2507,8 @@ func shouldEmergencyCloseOrphanPosition(storedDBLoadErr error, hasActiveSL bool,
 	if storedDBLoadErr != nil {
 		return false
 	}
-	return !hasActiveSL && algoErr == nil && ordErr == nil && orphanPolicy == "CLOSE"
+	norm := strings.ToUpper(strings.TrimSpace(orphanPolicy))
+	return !hasActiveSL && algoErr == nil && ordErr == nil && (norm == "CLOSE_IMMEDIATELY" || norm == "CLOSE")
 }
 
 func resolveBrokerRepegAttempts(attempts int) int {
@@ -2376,83 +2549,6 @@ func (e *BotEngine) getBestQuote(symbol string) (float64, float64, bool) {
 	return bid, ask, true
 }
 
-func (e *BotEngine) isSymbolBookStale(sym string, now time.Time) bool {
-	if e == nil || sym == "" {
-		return false
-	}
-	e.statesMu.RLock()
-	st := e.activeStates[sym]
-	e.statesMu.RUnlock()
-	if st == nil {
-		return false
-	}
-	maxStale := e.maxBookStalenessDuration()
-	st.Mu.Lock()
-	stale := st.BestBid <= 0 || st.BestAsk <= st.BestBid || st.BookUpdatedAt.IsZero() || now.Sub(st.BookUpdatedAt) > maxStale
-	st.Mu.Unlock()
-	return stale
-}
-
-func (e *BotEngine) refreshStaleBookQuotes(symbols []string) {
-	if e == nil || e.client == nil || len(symbols) == 0 {
-		return
-	}
-	nowCheck := e.exchangeNow()
-	hasStale := false
-	for _, sym := range symbols {
-		if e.isSymbolBookStale(sym, nowCheck) {
-			hasStale = true
-			break
-		}
-	}
-	if !hasStale {
-		return
-	}
-
-	e.bookRefreshMu.Lock()
-	defer e.bookRefreshMu.Unlock()
-
-	if !e.lastBookRefreshAt.IsZero() && time.Since(e.lastBookRefreshAt) < bookRefreshMinInterval {
-		return
-	}
-	e.lastBookRefreshAt = time.Now()
-
-	rCtx, rCancel := context.WithTimeout(context.Background(), bookRefreshTimeout)
-	bookMap, err := e.client.FetchBookTickers(rCtx)
-	rCancel()
-	e.lastBookRefreshAt = time.Now()
-	if err != nil {
-		slog.Warn("stale BBO REST fallback failed (fail-closed)", "err", err)
-		return
-	}
-
-	e.statesMu.RLock()
-	statesSnapshot := make([]*model.SymbolState, 0, len(e.activeStates))
-	for _, st := range e.activeStates {
-		if st != nil {
-			statesSnapshot = append(statesSnapshot, st)
-		}
-	}
-	e.statesMu.RUnlock()
-
-	refreshNow := e.exchangeNow()
-	for _, st := range statesSnapshot {
-		q, ok := bookMap[st.Symbol]
-		if !ok || math.IsNaN(q.BestBid) || math.IsInf(q.BestBid, 0) ||
-			math.IsNaN(q.BestAsk) || math.IsInf(q.BestAsk, 0) ||
-			q.BestBid <= 0 || q.BestAsk <= q.BestBid {
-			continue
-		}
-		st.Mu.Lock()
-		if st.BookUpdatedAt.IsZero() || st.BookUpdatedAt.Before(refreshNow) {
-			st.BestBid = q.BestBid
-			st.BestAsk = q.BestAsk
-			st.BookUpdatedAt = refreshNow
-		}
-		st.Mu.Unlock()
-	}
-}
-
 func (e *BotEngine) attachSignalAuditID(symbol, clientOrderID string, signalAuditID int64) {
 	if signalAuditID <= 0 || e.broker == nil {
 		return
@@ -2464,6 +2560,21 @@ func (e *BotEngine) attachSignalAuditID(symbol, clientOrderID string, signalAudi
 	}
 }
 
+func upsertCooldownExitLocked(m *map[string]storage.RecentExitRecord, symbol, strategyID string, closedAt time.Time, exitReason string) {
+	if *m == nil {
+		*m = make(map[string]storage.RecentExitRecord)
+	}
+	prev, exists := (*m)[symbol]
+	if !exists || !closedAt.Before(prev.ClosedAt) {
+		(*m)[symbol] = storage.RecentExitRecord{
+			Symbol:     symbol,
+			StrategyID: strategyID,
+			ClosedAt:   closedAt,
+			ExitReason: exitReason,
+		}
+	}
+}
+
 func (e *BotEngine) recordSymbolExitForStrategy(symbol, strategyID string, closedAt time.Time, exitReason string) {
 	if symbol == "" || exitReason == "" || exitReason == "PARTIAL_TAKE_PROFIT" {
 		return
@@ -2471,31 +2582,12 @@ func (e *BotEngine) recordSymbolExitForStrategy(symbol, strategyID string, close
 	e.cooldownMu.Lock()
 	switch {
 	case strategy.IsSLV2Strategy(strategyID):
-		if e.slv2CooldownExits == nil {
-			e.slv2CooldownExits = make(map[string]storage.RecentExitRecord)
-		}
-		prev, exists := e.slv2CooldownExits[symbol]
-		if !exists || !closedAt.Before(prev.ClosedAt) {
-			e.slv2CooldownExits[symbol] = storage.RecentExitRecord{
-				Symbol:     symbol,
-				StrategyID: strategyID,
-				ClosedAt:   closedAt,
-				ExitReason: exitReason,
-			}
-		}
+		upsertCooldownExitLocked(&e.slv2CooldownExits, symbol, strategyID, closedAt, exitReason)
 	case strategy.IsSLV3Strategy(strategyID):
-		if e.slv3CooldownExits == nil {
-			e.slv3CooldownExits = make(map[string]storage.RecentExitRecord)
-		}
-		prev, exists := e.slv3CooldownExits[symbol]
-		if !exists || !closedAt.Before(prev.ClosedAt) {
-			e.slv3CooldownExits[symbol] = storage.RecentExitRecord{
-				Symbol:     symbol,
-				StrategyID: strategyID,
-				ClosedAt:   closedAt,
-				ExitReason: exitReason,
-			}
-		}
+		upsertCooldownExitLocked(&e.slv3CooldownExits, symbol, strategyID, closedAt, exitReason)
+	default:
+		upsertCooldownExitLocked(&e.slv2CooldownExits, symbol, strategyID, closedAt, exitReason)
+		upsertCooldownExitLocked(&e.slv3CooldownExits, symbol, strategyID, closedAt, exitReason)
 	}
 	e.cooldownMu.Unlock()
 

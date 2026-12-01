@@ -57,6 +57,13 @@ func (c *GeminiClient) Model() string {
 	return c.model
 }
 
+// SetHTTPClient overrides the underlying HTTP client (intended for deterministic tests).
+func (c *GeminiClient) SetHTTPClient(hc *http.Client) {
+	if c != nil && hc != nil {
+		c.httpClient = hc
+	}
+}
+
 func (c *GeminiClient) IsConfigured() bool {
 	return c != nil && c.apiKey != ""
 }

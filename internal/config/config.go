@@ -263,7 +263,7 @@ func LoadConfigFile(envPath string) (*Config, error) {
 		maxDD = -0.10
 	}
 
-	maxSlots, err := parseIntEnvStrict("MAX_SLOTS", 6)
+	maxSlots, err := parseIntEnvStrictWithAlias("MAX_SLOTS", "MAX_CONCURRENT_SLOTS", 6)
 	if err != nil || maxSlots < 1 || maxSlots > 20 {
 		return nil, fmt.Errorf("config: MAX_SLOTS must be between 1 and 20")
 	}
@@ -271,7 +271,7 @@ func LoadConfigFile(envPath string) (*Config, error) {
 	if err != nil || maxSlotMargin.LessThanOrEqual(decimal.Zero) || maxSlotMargin.GreaterThan(decimal.NewFromFloat(1.0)) {
 		return nil, fmt.Errorf("config: MAX_SLOT_MARGIN_FRACTION must be in (0, 1.0]")
 	}
-	maxAvailMargin, err := parseDecimalEnv("MAX_MARGIN_AVAILABLE_FRACTION", "0.90")
+	maxAvailMargin, err := parseDecimalEnvWithAlias("MAX_MARGIN_AVAILABLE_FRACTION", "MAX_MARGIN_AVAIL_FRAC", "0.90")
 	if err != nil || maxAvailMargin.LessThanOrEqual(decimal.Zero) || maxAvailMargin.GreaterThan(decimal.NewFromFloat(1.0)) {
 		return nil, fmt.Errorf("config: MAX_MARGIN_AVAILABLE_FRACTION must be in (0, 1.0]")
 	}
@@ -284,11 +284,11 @@ func LoadConfigFile(envPath string) (*Config, error) {
 		return nil, err
 	}
 
-	slGapFill, err := parseBoolEnvStrict("SL_GAP_FILL_ENABLED", getEnv("SL_GAP_FILL_ENABLED", "true"))
+	slGapFill, err := parseBoolEnvStrict("SL_GAP_FILL_ENABLED", getEnvWithAlias("SL_GAP_FILL_ENABLED", "FLAG_SL_GAP_FILL", "true"))
 	if err != nil {
 		return nil, err
 	}
-	deductPending, err := parseBoolEnvStrict("DEDUCT_PENDING_MARGIN", getEnv("DEDUCT_PENDING_MARGIN", "true"))
+	deductPending, err := parseBoolEnvStrict("DEDUCT_PENDING_MARGIN", getEnvWithAlias("DEDUCT_PENDING_MARGIN", "FLAG_DEDUCT_PENDING_MARGIN", "true"))
 	if err != nil {
 		return nil, err
 	}
@@ -298,16 +298,16 @@ func LoadConfigFile(envPath string) (*Config, error) {
 	}
 
 	ddThresh, err := parseFloatEnvStrict("DD_THROTTLE_THRESHOLD_PCT", 0.0)
-	if err != nil || ddThresh < 0 || ddThresh >= 100 {
-		return nil, fmt.Errorf("config: DD_THROTTLE_THRESHOLD_PCT must be in [0, 100)")
+	if err != nil || ddThresh < 0 || ddThresh >= 0.90 {
+		return nil, fmt.Errorf("config: DD_THROTTLE_THRESHOLD_PCT must be a fraction in [0, 0.90) (e.g. 0.05 for 5%%)")
 	}
 	ddMult, err := parseFloatEnvStrict("DD_THROTTLE_RISK_MULT", 1.0)
 	if err != nil || ddMult <= 0 || ddMult > 1.0 {
 		return nil, fmt.Errorf("config: DD_THROTTLE_RISK_MULT must be in (0, 1.0]")
 	}
 	ddTier2Thresh, err := parseFloatEnvStrict("DD_THROTTLE_TIER2_THRESHOLD_PCT", 0.0)
-	if err != nil || ddTier2Thresh < 0 || ddTier2Thresh >= 100 {
-		return nil, fmt.Errorf("config: DD_THROTTLE_TIER2_THRESHOLD_PCT must be in [0, 100)")
+	if err != nil || ddTier2Thresh < 0 || ddTier2Thresh >= 0.90 {
+		return nil, fmt.Errorf("config: DD_THROTTLE_TIER2_THRESHOLD_PCT must be a fraction in [0, 0.90) (e.g. 0.10 for 10%%)")
 	}
 	ddTier2Mult, err := parseFloatEnvStrict("DD_THROTTLE_TIER2_RISK_MULT", 1.0)
 	if err != nil || ddTier2Mult <= 0 || ddTier2Mult > 1.0 {
@@ -365,7 +365,7 @@ func LoadConfigFile(envPath string) (*Config, error) {
 		return nil, fmt.Errorf("config: STALE_LOSS_EXIT_DURATION must be >= 0")
 	}
 
-	repegAttempts, err := parseIntEnvStrict("ENTRY_REPEG_MAX_ATTEMPTS", 0)
+	repegAttempts, err := parseIntEnvStrict("ENTRY_REPEG_MAX_ATTEMPTS", 2)
 	if err != nil || repegAttempts < 0 || repegAttempts > 10 {
 		return nil, fmt.Errorf("config: ENTRY_REPEG_MAX_ATTEMPTS must be in [0, 10]")
 	}
@@ -377,6 +377,12 @@ func LoadConfigFile(envPath string) (*Config, error) {
 	orphanPolicy := strings.ToUpper(getEnv("ORPHAN_POSITION_POLICY", "PROTECT_ONLY"))
 	switch orphanPolicy {
 	case "PROTECT_ONLY", "CLOSE_IMMEDIATELY", "IGNORE":
+	case "ADOPT":
+		slog.Warn("config: ORPHAN_POSITION_POLICY=ADOPT is deprecated; normalizing to PROTECT_ONLY")
+		orphanPolicy = "PROTECT_ONLY"
+	case "CLOSE":
+		slog.Warn("config: ORPHAN_POSITION_POLICY=CLOSE is deprecated; normalizing to CLOSE_IMMEDIATELY")
+		orphanPolicy = "CLOSE_IMMEDIATELY"
 	default:
 		return nil, fmt.Errorf("config: invalid ORPHAN_POSITION_POLICY '%s'", orphanPolicy)
 	}
@@ -433,7 +439,7 @@ func LoadConfigFile(envPath string) (*Config, error) {
 		return nil, fmt.Errorf("config: invalid AI_RATE_LIMIT_RPM")
 	}
 
-	duo, err := loadDuoConfig()
+	duo, err := loadDuoConfig(trailEnabled, chandelier, trailAct)
 	if err != nil {
 		return nil, err
 	}
@@ -504,7 +510,7 @@ func LoadConfigFile(envPath string) (*Config, error) {
 	}, nil
 }
 
-func loadDuoConfig() (DuoStrategyConfig, error) {
+func loadDuoConfig(defaultTrailingEnabled, defaultChandelier bool, defaultTrailActivateATR float64) (DuoStrategyConfig, error) {
 	minAge, err := parseIntEnvStrict("MIN_LISTING_AGE_DAYS", 180)
 	if err != nil || minAge < 0 {
 		return DuoStrategyConfig{}, fmt.Errorf("config: MIN_LISTING_AGE_DAYS must be >= 0")
@@ -534,9 +540,9 @@ func loadDuoConfig() (DuoStrategyConfig, error) {
 		SLATRMultiplier:     2.8,
 		MinSLDistancePct:    decimal.NewFromFloat(0.020),
 		MaxSLDistancePct:    0.08,
-		TrailingEnabled:     true,
-		ChandelierTrailing:  true,
-		TrailingActivateATR: 0.0,
+		TrailingEnabled:     defaultTrailingEnabled,
+		ChandelierTrailing:  defaultChandelier,
+		TrailingActivateATR: defaultTrailActivateATR,
 		TrailingDistanceATR: 2.8,
 		MaxHoldingDuration:  168 * time.Hour,
 		LimitTTL:            0,
@@ -561,9 +567,9 @@ func loadDuoConfig() (DuoStrategyConfig, error) {
 		SLATRMultiplier:     2.8,
 		MinSLDistancePct:    decimal.NewFromFloat(0.018),
 		MaxSLDistancePct:    0.08,
-		TrailingEnabled:     true,
-		ChandelierTrailing:  true,
-		TrailingActivateATR: 0.0,
+		TrailingEnabled:     defaultTrailingEnabled,
+		ChandelierTrailing:  defaultChandelier,
+		TrailingActivateATR: defaultTrailActivateATR,
 		TrailingDistanceATR: 2.8,
 		MaxHoldingDuration:  144 * time.Hour,
 		LimitTTL:            4 * time.Hour,
@@ -624,16 +630,23 @@ func parseSleeveEnv(prefix string, def DuoSleeveConfig) (DuoSleeveConfig, error)
 	if out.MaxSLDistancePct, err = parseFloatEnvStrict(prefix+"_MAX_SL_DISTANCE_PCT", def.MaxSLDistancePct); err != nil || out.MaxSLDistancePct <= 0 || out.MaxSLDistancePct > 0.25 {
 		return out, fmt.Errorf("config: %s_MAX_SL_DISTANCE_PCT must be in (0, 0.25]", prefix)
 	}
+	if out.TrailingEnabled, err = parseBoolEnvStrict(prefix+"_TRAILING_ENABLED", getEnv(prefix+"_TRAILING_ENABLED", strconv.FormatBool(def.TrailingEnabled))); err != nil {
+		return out, err
+	}
+	if out.ChandelierTrailing, err = parseBoolEnvStrict(prefix+"_CHANDELIER_TRAILING", getEnv(prefix+"_CHANDELIER_TRAILING", strconv.FormatBool(def.ChandelierTrailing))); err != nil {
+		return out, err
+	}
+	if out.TrailingActivateATR, err = parseFloatEnvStrict(prefix+"_TRAILING_ACTIVATE_ATR", def.TrailingActivateATR); err != nil || out.TrailingActivateATR < 0 {
+		return out, fmt.Errorf("config: %s_TRAILING_ACTIVATE_ATR must be >= 0", prefix)
+	}
 	if out.TrailingDistanceATR, err = parseFloatEnvStrict(prefix+"_TRAILING_DISTANCE_ATR", def.TrailingDistanceATR); err != nil || out.TrailingDistanceATR <= 0 {
 		return out, fmt.Errorf("config: %s_TRAILING_DISTANCE_ATR must be > 0", prefix)
 	}
 	if out.MaxHoldingDuration, err = parseDurationEnvStrict(prefix+"_MAX_HOLDING_DURATION", def.MaxHoldingDuration); err != nil || out.MaxHoldingDuration <= 0 {
 		return out, fmt.Errorf("config: %s_MAX_HOLDING_DURATION must be > 0", prefix)
 	}
-	if def.LimitTTL > 0 {
-		if out.LimitTTL, err = parseDurationEnvStrict(prefix+"_LIMIT_TTL", def.LimitTTL); err != nil || out.LimitTTL <= 0 {
-			return out, fmt.Errorf("config: %s_LIMIT_TTL must be > 0", prefix)
-		}
+	if out.LimitTTL, err = parseDurationEnvStrict(prefix+"_LIMIT_TTL", def.LimitTTL); err != nil || out.LimitTTL < 0 {
+		return out, fmt.Errorf("config: %s_LIMIT_TTL must be >= 0", prefix)
 	}
 	if out.CooldownMinutes, err = parseIntEnvStrict(prefix+"_COOLDOWN_MINUTES", def.CooldownMinutes); err != nil || out.CooldownMinutes < 0 {
 		return out, fmt.Errorf("config: %s_COOLDOWN_MINUTES must be >= 0", prefix)
@@ -685,6 +698,49 @@ func getEnv(key, defaultVal string) string {
 		return val
 	}
 	return defaultVal
+}
+
+func getEnvWithAlias(primary, alias, defaultVal string) string {
+	if val, ok := lookupCleanEnv(primary); ok {
+		return val
+	}
+	if alias != "" {
+		if val, ok := lookupCleanEnv(alias); ok {
+			slog.Warn("config: legacy env var is deprecated; please rename to canonical key", "legacy", alias, "canonical", primary)
+			return val
+		}
+	}
+	return defaultVal
+}
+
+func parseIntEnvStrictWithAlias(primary, alias string, def int) (int, error) {
+	raw, ok := lookupCleanEnv(primary)
+	keyUsed := primary
+	if !ok && alias != "" {
+		if aliasVal, okAlias := lookupCleanEnv(alias); okAlias {
+			slog.Warn("config: legacy env var is deprecated; please rename to canonical key", "legacy", alias, "canonical", primary)
+			raw = aliasVal
+			ok = true
+			keyUsed = alias
+		}
+	}
+	if !ok {
+		return def, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("config: invalid int for %s '%s'", keyUsed, raw)
+	}
+	return v, nil
+}
+
+func parseDecimalEnvWithAlias(primary, alias, def string) (decimal.Decimal, error) {
+	raw := getEnvWithAlias(primary, alias, def)
+	d, err := decimal.NewFromString(strings.TrimSpace(raw))
+	if err != nil {
+		return decimal.Zero, fmt.Errorf("config: invalid decimal for %s '%s'", primary, raw)
+	}
+	return d, nil
 }
 
 func parseBoolEnvStrict(key, val string) (bool, error) {

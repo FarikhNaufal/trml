@@ -59,9 +59,10 @@ type OrderIntent struct {
 	SLPrice       decimal.Decimal
 	TPPrice       decimal.Decimal
 	TP1Price      decimal.Decimal
-	ATRAtEntry    decimal.Decimal
-	CreatedAt     time.Time
-	SignalAuditID int64
+	ATRAtEntry     decimal.Decimal
+	LimitTTL       time.Duration
+	CreatedAt      time.Time
+	SignalAuditID  int64
 }
 
 type LiveOrderRecord struct {
@@ -71,6 +72,7 @@ type LiveOrderRecord struct {
 	Side                Side
 	StrategyID          string
 	EntryOrderType      string
+	LimitTTL            time.Duration
 	IsEntry             bool
 	IsAlgo              bool
 	Status              OrderLifecycleStatus

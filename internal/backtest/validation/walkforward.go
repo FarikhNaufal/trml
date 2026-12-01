@@ -103,11 +103,13 @@ func RunWalkForward(ctx context.Context, cfg WalkForwardConfig) (WalkForwardRepo
 		stitchedCurve     []simbroker.EquityPoint
 		seenCurveMs       = make(map[int64]bool)
 		seenTradeKeys     = make(map[string]bool)
+		stitchedCursor    time.Time
 		runningOOSCapital = initEq
 		cumulativeOOSPnL  float64
 		aggAudit          metrics.ExecutionAudit
 		hasAggAudit       bool
 		sumDegrad         float64
+		scoredFolds       int
 		foldIdx           int
 	)
 	compounding := cfg.BrokerCfg.EquityModeCompounding
@@ -153,7 +155,10 @@ func RunWalkForward(ctx context.Context, cfg WalkForwardConfig) (WalkForwardRepo
 		}
 
 		degrad, verdict := scoreFoldDegradation(isSum.ExpectancyUSDT, oosSum.ExpectancyUSDT, oosSum.TotalTrades)
-		sumDegrad += degrad
+		if verdict != "NO_OOS_TRADES" {
+			sumDegrad += degrad
+			scoredFolds++
+		}
 		folds = append(folds, WalkForwardFold{
 			FoldIndex:      foldIdx,
 			ISFrom:         isFrom,
@@ -166,16 +171,42 @@ func RunWalkForward(ctx context.Context, cfg WalkForwardConfig) (WalkForwardRepo
 			Verdict:        verdict,
 		})
 
+		oosToExcl := oosTo.Add(time.Second)
+		prevCursor := stitchedCursor
 		for _, tr := range oosTrades {
-			tKey := fmt.Sprintf("%s|%d|%d|%s|%s", tr.Symbol, tr.EntryTime.UnixNano(), tr.ExitTime.UnixNano(), tr.ExitReason, tr.ID)
+			tKey := fmt.Sprintf("%s|%s|%d", tr.Symbol, tr.Side, tr.EntryTime.UnixMilli())
 			if seenTradeKeys[tKey] {
 				continue
 			}
 			seenTradeKeys[tKey] = true
 			stitchedTrades = append(stitchedTrades, tr)
+			if prevCursor.IsZero() || !tr.EntryTime.Before(prevCursor) {
+				netF, _ := tr.NetPnL.Float64()
+				cumulativeOOSPnL += netF
+			}
 		}
+
+		curveOffset := 0.0
+		if !compounding {
+			if len(stitchedCurve) > 0 {
+				curveOffset = stitchedCurve[len(stitchedCurve)-1].RealizedEquity - initEq
+				if !prevCursor.IsZero() && prevCursor.After(oosFrom) {
+					for _, pt := range oosCurve {
+						if !pt.Time.After(prevCursor) {
+							curveOffset = stitchedCurve[len(stitchedCurve)-1].RealizedEquity - pt.RealizedEquity
+						}
+					}
+				}
+			} else {
+				curveOffset = cumulativeOOSPnL
+			}
+		}
+
 		for _, pt := range oosCurve {
-			if !pt.Time.Before(oosFrom) && !pt.Time.After(oosTo) {
+			if !pt.Time.Before(oosFrom) && pt.Time.Before(oosToExcl) {
+				if !prevCursor.IsZero() && !pt.Time.After(prevCursor) {
+					continue
+				}
 				tsMs := pt.Time.UnixMilli()
 				if seenCurveMs[tsMs] {
 					continue
@@ -183,13 +214,15 @@ func RunWalkForward(ctx context.Context, cfg WalkForwardConfig) (WalkForwardRepo
 				seenCurveMs[tsMs] = true
 				shifted := pt
 				if !compounding {
-					shifted.RealizedEquity += cumulativeOOSPnL
-					shifted.EffectiveEquity += cumulativeOOSPnL
+					shifted.RealizedEquity += curveOffset
+					shifted.EffectiveEquity += curveOffset
 				}
 				stitchedCurve = append(stitchedCurve, shifted)
 			}
 		}
-		cumulativeOOSPnL += oosSum.TotalNetPnL
+		if oosToExcl.After(stitchedCursor) {
+			stitchedCursor = oosToExcl
+		}
 		if compounding {
 			if oosSum.FinalEquity > 0 {
 				runningOOSCapital = oosSum.FinalEquity
@@ -238,7 +271,10 @@ func RunWalkForward(ctx context.Context, cfg WalkForwardConfig) (WalkForwardRepo
 	stitchedSummary := metrics.CalculateMetricsV2(
 		stitchedTrades, stitchedCurve, initEq, cfg.CandleMap[cfg.BenchmarkSym], finalAudit,
 	)
-	meanDegrad := sumDegrad / float64(len(folds))
+	meanDegrad := 0.0
+	if scoredFolds > 0 {
+		meanDegrad = sumDegrad / float64(scoredFolds)
+	}
 	medianDegrad, posFolds, posFoldPct := summarizeWalkForwardFolds(folds)
 	overallVerdict := classifyOverallWFA(folds, stitchedSummary, medianDegrad)
 
@@ -263,12 +299,14 @@ func runWindowedSlice(
 	equity float64,
 ) (metrics.BacktestSummary, []simbroker.SimTradeRecord, []simbroker.EquityPoint, error) {
 	sliceStart := winFrom.Add(-warmupLead)
-	winCandles := sliceCandlesWindow(cfg.CandleMap, sliceStart, winTo)
+	winToExcl := winTo.Add(time.Second)
+	winSliceTo := winToExcl.Add(-time.Millisecond)
+	winCandles := sliceCandlesWindow(cfg.CandleMap, sliceStart, winSliceTo)
 	if len(winCandles) == 0 {
 		return metrics.BacktestSummary{InitialEquity: equity, FinalEquity: equity, SampleWarning: true}, nil, nil, nil
 	}
 
-	winExec := sliceCandlesWindow(cfg.ReplayCfg.ExecCandleMap, sliceStart, winTo)
+	winExec := sliceCandlesWindow(cfg.ReplayCfg.ExecCandleMap, sliceStart, winSliceTo)
 
 	rCfg := cfg.ReplayCfg
 	rCfg.WarmupBars = countWarmupBars(winCandles, winFrom, warmupBars)
@@ -284,16 +322,16 @@ func runWindowedSlice(
 		return metrics.BacktestSummary{}, nil, nil, err
 	}
 
-	// Only attribute trades and equity curve samples inside [winFrom..winTo] (exclude warm-up leakage).
+	// Only attribute trades and equity curve samples inside [winFrom..winToExcl) (exclude warm-up leakage).
 	var filteredTrades []simbroker.SimTradeRecord
 	for _, tr := range sim.ClosedTrades {
-		if !tr.EntryTime.Before(winFrom) && !tr.EntryTime.After(winTo) {
+		if !tr.EntryTime.Before(winFrom) && tr.EntryTime.Before(winToExcl) {
 			filteredTrades = append(filteredTrades, tr)
 		}
 	}
 	var filteredCurve []simbroker.EquityPoint
 	for _, pt := range sim.EquityCurve {
-		if !pt.Time.Before(winFrom) && !pt.Time.After(winTo) {
+		if !pt.Time.Before(winFrom) && pt.Time.Before(winToExcl) {
 			filteredCurve = append(filteredCurve, pt)
 		}
 	}

@@ -96,6 +96,9 @@ func resampleCompletedIntervalStrict(candles []model.Candle, targetDur, expected
 	if len(candles) == 0 || targetDur <= 0 {
 		return nil
 	}
+	if expectedSubStep > 0 && expectedSubStep > targetDur {
+		return nil
+	}
 	bucketSecs := int64(targetDur / time.Second)
 	if bucketSecs <= 0 {
 		return nil
@@ -317,7 +320,8 @@ func ClassifyBTC4hRegime(btc4h []model.Candle) (BTC4hRegime, bool) {
 	return BTCRegimeChop, true
 }
 
-func rollingQuoteVolumeUSDT(bars []model.Candle, windowBars int) float64 {
+// RollingQuoteVolumeUSDT sums USDT quote volume across the most recent windowBars closed candles.
+func RollingQuoteVolumeUSDT(bars []model.Candle, windowBars int) float64 {
 	if len(bars) >= windowBars && windowBars > 0 {
 		sum := 0.0
 		for i := len(bars) - windowBars; i < len(bars); i++ {
@@ -473,7 +477,7 @@ func EvaluateSLV2LongCandidate(
 		return cand
 	}
 
-	vol24 := rollingQuoteVolumeUSDT(sym4h, 6)
+	vol24 := RollingQuoteVolumeUSDT(sym4h, 6)
 	cand.Vol24hUSDT = vol24
 	if slv.MinVolume24hUSDT > 0 && vol24 < slv.MinVolume24hUSDT {
 		cand.Reason = "SLV2_LOW_24H_VOLUME"
@@ -518,7 +522,7 @@ func EvaluateSLV2LongCandidate(
 		cand.Reason = "INVALID_FUNDING_RATE"
 		return cand
 	}
-	if slv.MaxLongFundingRate < 0.99 && snap.FundingRate > slv.MaxLongFundingRate {
+	if slv.MaxLongFundingRate > 0 && slv.MaxLongFundingRate < 0.9 && snap.FundingRate > slv.MaxLongFundingRate {
 		cand.Reason = "SLV2_LONG_FUNDING_CAPPED"
 		return cand
 	}
@@ -568,7 +572,7 @@ func EvaluateSLV3ShortCandidate(
 		return cand
 	}
 
-	vol24 := rollingQuoteVolumeUSDT(sym2h, 12)
+	vol24 := RollingQuoteVolumeUSDT(sym2h, 12)
 	cand.Vol24hUSDT = vol24
 	if slv.MinVolume24hUSDT > 0 && vol24 < slv.MinVolume24hUSDT {
 		cand.Reason = "SLV3_LOW_24H_VOLUME"
@@ -613,7 +617,7 @@ func EvaluateSLV3ShortCandidate(
 		cand.Reason = "INVALID_FUNDING_RATE"
 		return cand
 	}
-	if slv.MinShortFundingRate > -0.99 && snap.FundingRate < slv.MinShortFundingRate {
+	if slv.MinShortFundingRate < 0 && slv.MinShortFundingRate > -0.9 && snap.FundingRate < slv.MinShortFundingRate {
 		cand.Reason = "SLV3_SHORT_FUNDING_TOO_NEGATIVE"
 		return cand
 	}
@@ -661,10 +665,13 @@ func BuildDuoOrderIntent(
 		}
 	} else {
 		rawEntry = cand.Close
-		if !isFinitePositive(rawEntry) {
-			if cand.Side == model.SideLong {
+		// Anchor LIMIT entries passively on the maker side of BBO when live/sim quotes exist so GTX never immediately crosses.
+		if cand.Side == model.SideLong {
+			if isFinitePositive(snap.BestBid) && (!isFinitePositive(rawEntry) || snap.BestBid < rawEntry) {
 				rawEntry = snap.BestBid
-			} else {
+			}
+		} else {
+			if isFinitePositive(snap.BestAsk) && (!isFinitePositive(rawEntry) || snap.BestAsk > rawEntry) {
 				rawEntry = snap.BestAsk
 			}
 		}
@@ -702,12 +709,16 @@ func BuildDuoOrderIntent(
 	}
 	intent.StrategyID = NormalizeStrategyID(cand.StrategyID)
 	intent.EntryOrderType = entryType
+	if entryType == "LIMIT" && slv.LimitTTL > 0 {
+		intent.LimitTTL = slv.LimitTTL
+	}
 	return intent, true, "SIGNAL_APPROVED"
 }
 
-// BuildDuoExitProfiles constructs per-sleeve Chandelier exit profiles for SLV2 (4h Long) & SLV3 (2h Short).
+// BuildDuoExitProfiles constructs per-sleeve Chandelier exit profiles for BOTH SLV2 & SLV3 regardless of Enabled,
+// so pausing new entries on a sleeve preserves Chandelier protection on existing open positions across restarts.
 func BuildDuoExitProfiles(cfg *config.Config) map[string]protection.StrategyExitProfile {
-	if cfg == nil || !cfg.Duo.IsEnabled() {
+	if cfg == nil {
 		return nil
 	}
 	makeProfile := func(s config.DuoSleeveConfig) protection.StrategyExitProfile {
@@ -724,12 +735,8 @@ func BuildDuoExitProfiles(cfg *config.Config) map[string]protection.StrategyExit
 			MaxHoldingDuration:     s.MaxHoldingDuration,
 		}
 	}
-	out := make(map[string]protection.StrategyExitProfile, 2)
-	if cfg.Duo.SLV2.Enabled {
-		out[StrategyIDSLV2CTA4hLong] = makeProfile(cfg.Duo.SLV2)
+	return map[string]protection.StrategyExitProfile{
+		StrategyIDSLV2CTA4hLong:  makeProfile(cfg.Duo.SLV2),
+		StrategyIDSLV3Trend2hShort: makeProfile(cfg.Duo.SLV3),
 	}
-	if cfg.Duo.SLV3.Enabled {
-		out[StrategyIDSLV3Trend2hShort] = makeProfile(cfg.Duo.SLV3)
-	}
-	return out
 }

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -39,16 +40,19 @@ func TestNextDuoEvalDelay_AlignsTo2HourBoundariesWithBuffer(t *testing.T) {
 
 func TestOrphanPolicyAndRepegHelpers(t *testing.T) {
 	if !shouldEmergencyCloseOrphanPosition(nil, false, nil, nil, "CLOSE") {
-		t.Fatalf("expected CLOSE without active SL and no query errors to trigger emergency close")
+		t.Fatalf("expected legacy CLOSE without active SL and no query errors to trigger emergency close")
 	}
-	if shouldEmergencyCloseOrphanPosition(errors.New("db err"), false, nil, nil, "CLOSE") {
+	if !shouldEmergencyCloseOrphanPosition(nil, false, nil, nil, "CLOSE_IMMEDIATELY") {
+		t.Fatalf("expected CLOSE_IMMEDIATELY without active SL and no query errors to trigger emergency close")
+	}
+	if shouldEmergencyCloseOrphanPosition(errors.New("db err"), false, nil, nil, "CLOSE_IMMEDIATELY") {
 		t.Fatalf("must never emergency close when stored DB load failed")
 	}
-	if shouldEmergencyCloseOrphanPosition(nil, true, nil, nil, "CLOSE") {
+	if shouldEmergencyCloseOrphanPosition(nil, true, nil, nil, "CLOSE_IMMEDIATELY") {
 		t.Fatalf("must not emergency close when active SL exists")
 	}
-	if shouldEmergencyCloseOrphanPosition(nil, false, nil, nil, "ADOPT") {
-		t.Fatalf("ADOPT policy must preserve orphan position")
+	if shouldEmergencyCloseOrphanPosition(nil, false, nil, nil, "PROTECT_ONLY") || shouldEmergencyCloseOrphanPosition(nil, false, nil, nil, "IGNORE") {
+		t.Fatalf("PROTECT_ONLY/IGNORE policies must never emergency close orphan positions")
 	}
 
 	if got := resolveBrokerRepegAttempts(0); got != -1 {
@@ -81,32 +85,6 @@ func TestBuildMarketStreamSubscriptions_NoKlineAndRespectsDryRunAggTrade(t *test
 	}
 }
 
-func TestRefreshStaleBookQuotes_UpdatesActiveStatesViaREST(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/fapi/v1/ticker/bookTicker" {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		_ = json.NewEncoder(w).Encode([]map[string]string{
-			{"symbol": "ETHUSDT", "bidPrice": "2500.1", "askPrice": "2500.3"},
-		})
-	}))
-	defer ts.Close()
-
-	st := model.NewSymbolState("ETHUSDT", model.ExchangeFilter{}, 16, 16)
-	engine := &BotEngine{
-		cfg:          &config.Config{MaxBookStaleness: 5 * time.Second},
-		client:       exchange.NewClient(ts.URL, "", ""),
-		activeStates: map[string]*model.SymbolState{"ETHUSDT": st},
-	}
-
-	engine.refreshStaleBookQuotes([]string{"ETHUSDT"})
-	bid, ask, ok := engine.getBestQuote("ETHUSDT")
-	if !ok || bid != 2500.1 || ask != 2500.3 {
-		t.Fatalf("expected fresh REST BBO 2500.1/2500.3, got bid=%f ask=%f ok=%v", bid, ask, ok)
-	}
-}
-
 func TestRecordSymbolExitForStrategy_IsolatedCooldownsAndStoplossGuard(t *testing.T) {
 	t0 := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 	eng := &BotEngine{
@@ -122,6 +100,7 @@ func TestRecordSymbolExitForStrategy_IsolatedCooldownsAndStoplossGuard(t *testin
 	eng.recordSymbolExitForStrategy("ETHUSDT", strategy.StrategyIDSLV2CTA4hLong, t0, "TRAILING_STOP")
 	eng.recordSymbolExitForStrategy("SOLUSDT", strategy.StrategyIDSLV3Trend2hShort, t0.Add(time.Minute), "STOP_LOSS")
 	eng.recordSymbolExitForStrategy("XRPUSDT", strategy.StrategyIDSLV3Trend2hShort, t0.Add(2*time.Minute), "STOP_LOSS")
+	eng.recordSymbolExitForStrategy("AVAXUSDT", "", t0.Add(3*time.Minute), "ORPHAN_EMERGENCY_CLOSE")
 
 	if _, ok := eng.slv2CooldownExits["ETHUSDT"]; !ok {
 		t.Fatalf("expected ETHUSDT in slv2CooldownExits")
@@ -129,7 +108,13 @@ func TestRecordSymbolExitForStrategy_IsolatedCooldownsAndStoplossGuard(t *testin
 	if _, leaked := eng.slv3CooldownExits["ETHUSDT"]; leaked {
 		t.Fatalf("ETHUSDT should not leak into slv3CooldownExits")
 	}
-	paused, until := eng.slGuard.IsPaused(t0.Add(3 * time.Minute))
+	if _, ok2 := eng.slv2CooldownExits["AVAXUSDT"]; !ok2 {
+		t.Fatalf("expected empty strategyID fallback to record AVAXUSDT in slv2CooldownExits")
+	}
+	if _, ok3 := eng.slv3CooldownExits["AVAXUSDT"]; !ok3 {
+		t.Fatalf("expected empty strategyID fallback to record AVAXUSDT in slv3CooldownExits")
+	}
+	paused, until := eng.slGuard.IsPaused(t0.Add(4 * time.Minute))
 	if !paused || !until.Equal(t0.Add(2*time.Minute+12*time.Hour)) {
 		t.Fatalf("expected StoplossGuard active for 12h after 2 stop losses, got paused=%v until=%v", paused, until)
 	}
@@ -149,29 +134,29 @@ func TestEvaluateDuoBarWithData_SubmitsBothSleevesAndUpdatesTelemetry(t *testing
 	bar2hOpen := barEndUTC.Add(-2 * time.Hour)
 
 	cfg := config.Config{
-		Env:                config.EnvTestnet,
-		DryRun:             true,
-		Timeframe:          "15m",
-		ScannerInterval:    15 * time.Minute,
-		MaxSlots:           6,
-		MaxDailyDrawdown:   -0.03,
-		MaxSpreadPct:       0.15,
-		Leverage:           8.0,
-		InitialEquity:      decimal.NewFromFloat(1000.0),
-		RiskPerTradePct:    decimal.NewFromFloat(0.015),
-		MaxSlotMarginFrac:  decimal.NewFromFloat(0.30),
-		MaxMarginAvailFrac: decimal.NewFromFloat(0.90),
-		MakerFeeRate:       decimal.NewFromFloat(0.0002),
-		TakerFeeRate:       decimal.NewFromFloat(0.0005),
-		SlippageRate:       decimal.NewFromFloat(0.0002),
-		EntryOrderType:     "LIMIT",
-		LimitOrderTimeout:  4 * time.Hour,
-		MaxHoldingDuration: 168 * time.Hour,
-		SLATRMultiplier:    2.8,
-		MinSLDistancePct:   decimal.NewFromFloat(0.018),
-		MaxSLDistancePct:   0.08,
-		TrailingEnabled:    true,
-		ChandelierTrailing: true,
+		Env:                 config.EnvTestnet,
+		DryRun:              true,
+		Timeframe:           "15m",
+		ScannerInterval:     15 * time.Minute,
+		MaxSlots:            6,
+		MaxDailyDrawdown:    -0.03,
+		MaxSpreadPct:        0.15,
+		Leverage:            8.0,
+		InitialEquity:       decimal.NewFromFloat(1000.0),
+		RiskPerTradePct:     decimal.NewFromFloat(0.015),
+		MaxSlotMarginFrac:   decimal.NewFromFloat(0.30),
+		MaxMarginAvailFrac:  decimal.NewFromFloat(0.90),
+		MakerFeeRate:        decimal.NewFromFloat(0.0002),
+		TakerFeeRate:        decimal.NewFromFloat(0.0005),
+		SlippageRate:        decimal.NewFromFloat(0.0002),
+		EntryOrderType:      "LIMIT",
+		LimitOrderTimeout:   4 * time.Hour,
+		MaxHoldingDuration:  168 * time.Hour,
+		SLATRMultiplier:     2.8,
+		MinSLDistancePct:    decimal.NewFromFloat(0.018),
+		MaxSLDistancePct:    0.08,
+		TrailingEnabled:     true,
+		ChandelierTrailing:  true,
 		TrailingDistanceATR: 2.8,
 		Duo: config.DuoStrategyConfig{
 			MinListingAgeDays: 180,
@@ -408,5 +393,163 @@ func TestEvaluateDuoBarWithData_SubmitsBothSleevesAndUpdatesTelemetry(t *testing
 	}
 	if !slices.Contains(coins[0].Strategies, strategy.StrategyIDSLV2CTA4hLong) {
 		t.Fatalf("expected top volume ETHUSDT to carry SLV2 strategy, got %+v", coins[0])
+	}
+	if telem.ScannerInterval != "15m" {
+		t.Fatalf("expected compact ScannerInterval '15m', got %q", telem.ScannerInterval)
+	}
+	if diag.SelectedCount != 2 {
+		t.Fatalf("expected SelectedCount=2, got %+v", diag)
+	}
+
+	// Subsequent 4h bar with transient BTCUSDT kline failure must preserve prior valid lastBTCRegime ("BULL")
+	eng.evaluateDuoBarWithData(context.Background(), barEndUTC.Add(4*time.Hour), filters, volMap, bookMap, premMap, func(sym, interval string, limit int) []model.Candle {
+		return nil
+	})
+	if telem2 := eng.getTelemetry(); telem2.MacroRegime != "BULL" {
+		t.Fatalf("expected prior valid MacroRegime BULL preserved on transient fetch failure, got %q", telem2.MacroRegime)
+	}
+
+	// Serialized reconcileMarketStreams populates activeStates & lastStreamSymbols without races
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			eng.reconcileMarketStreams(context.Background(), "SOLUSDT", "ETHUSDT")
+		}(i)
+	}
+	wg.Wait()
+	eng.statesMu.RLock()
+	streamSyms := slices.Clone(eng.lastStreamSymbols)
+	eng.statesMu.RUnlock()
+	if !slices.Contains(streamSyms, "BTCUSDT") || !slices.Contains(streamSyms, "ETHUSDT") || !slices.Contains(streamSyms, "SOLUSDT") {
+		t.Fatalf("expected reconcileMarketStreams to track BTCUSDT, ETHUSDT, SOLUSDT, got %v", streamSyms)
+	}
+}
+
+func TestBotEngine_IgnoreOrphanAndFailClosedLiveVerification(t *testing.T) {
+	// 1. Live mode verification failure must fail closed (LIVE_SYMBOL_SETUP_FAILED) even if One-Way check fails
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"code":-1001,"msg":"internal error"}`))
+	}))
+	defer ts.Close()
+
+	db, err := storage.OpenDB(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	repo := storage.NewRepository(db)
+
+	now := time.Now().UTC()
+	barEndUTC := now.Truncate(4 * time.Hour)
+	bar4hOpen := barEndUTC.Add(-4 * time.Hour)
+	cfg := config.Config{
+		Env: config.EnvMainnet, DryRun: false, Timeframe: "15m", ScannerInterval: 15 * time.Minute,
+		MaxSlots: 6, MaxDailyDrawdown: -0.03, MaxSpreadPct: 0.15, Leverage: 8.0,
+		RiskPerTradePct: decimal.NewFromFloat(0.015), MaxSlotMarginFrac: decimal.NewFromFloat(0.30),
+		MaxMarginAvailFrac: decimal.NewFromFloat(0.90), SLATRMultiplier: 2.8,
+		MinSLDistancePct: decimal.NewFromFloat(0.018), MaxSLDistancePct: 0.08,
+		TrailingEnabled: true, ChandelierTrailing: true, TrailingDistanceATR: 2.8,
+		OrphanPositionPolicy: "IGNORE",
+		Duo: config.DuoStrategyConfig{
+			MinListingAgeDays: 180,
+			SLV2: config.DuoSleeveConfig{
+				Enabled: true, TopN: 60, MinVolume24hUSDT: 100_000_000, MinER20: 0.20,
+				EMAFast: 12, EMASlow: 36, EMATrend: 200, BlockBTC4hBear: true,
+				SLATRMultiplier: 2.8, MinSLDistancePct: decimal.NewFromFloat(0.020), MaxSLDistancePct: 0.08,
+				TrailingEnabled: true, ChandelierTrailing: true, TrailingDistanceATR: 2.8,
+				MaxHoldingDuration: 168 * time.Hour, CooldownMinutes: 480, EntryOrderType: "MARKET", MaxLongFundingRate: 0.99,
+			},
+		},
+	}
+	live := broker.NewBinanceLiveBroker(broker.LiveBrokerConfig{
+		MaxSlots: 6, MaxDailyDrawdownPct: -0.03, AccountLeverage: 8.0, MaxAccountStaleness: time.Minute,
+	})
+	defer live.Close()
+	live.HandleAccountUpdate(decimal.NewFromFloat(1000), decimal.Zero, decimal.NewFromFloat(1000), nil, now)
+
+	eng := &BotEngine{
+		cfg: &cfg, client: exchange.NewClient(ts.URL, "k", "s"), broker: live, liveBroker: live, repo: repo,
+		evaluatorCfg: strategy.FromAppConfig(cfg), universeCfg: scanner.FromAppConfig(&cfg),
+		activeStates: make(map[string]*model.SymbolState), candles2h: make(map[string][]model.Candle), candles4h: make(map[string][]model.Candle),
+		slv2CooldownExits: make(map[string]storage.RecentExitRecord), slv3CooldownExits: make(map[string]storage.RecentExitRecord),
+	}
+	matureDate := barEndUTC.AddDate(-1, 0, 0)
+	f := model.ExchangeFilter{TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.01), MinNotional: decimal.NewFromFloat(5), OnboardDate: matureDate}
+	filters := map[string]model.ExchangeFilter{"BTCUSDT": f, "ETHUSDT": f}
+	volMap := map[string]float64{"BTCUSDT": 5_000_000_000, "ETHUSDT": 300_000_000}
+	bookMap := map[string]model.BookQuote{"BTCUSDT": {BestBid: 80000, BestAsk: 80001}, "ETHUSDT": {BestBid: 2300, BestAsk: 2300.2}}
+	premMap := map[string]exchange.PremiumIndexQuote{"BTCUSDT": {MarkPrice: 80000}, "ETHUSDT": {MarkPrice: 2300}}
+
+	mkSeries := func(n int, dur time.Duration, lastOpen time.Time, startPx, stepPx, quoteVol float64) []model.Candle {
+		s := make([]model.Candle, n)
+		for i := 0; i < n; i++ {
+			opT := lastOpen.Add(time.Duration(i-(n-1)) * dur)
+			px := startPx + float64(i)*stepPx
+			op := px - stepPx*0.2
+			hi := max(op, px) + 1.0
+			lo := min(op, px) - 1.0
+			s[i] = model.Candle{OpenTime: opT, CloseTime: opT.Add(dur).Add(-time.Millisecond), Open: op, High: hi, Low: lo, Close: px, VolumeBase: 10000, QuoteVolumeUSDT: quoteVol}
+		}
+		return s
+	}
+	btc4h := mkSeries(220, 4*time.Hour, bar4hOpen, 50000, 120, 350_000_000)
+	eth4h := mkSeries(220, 4*time.Hour, bar4hOpen, 2000, 0.2, 60_000_000)
+	for i := 180; i < 218; i++ {
+		eth4h[i].Close = 1990
+		eth4h[i].Open = 1991
+		eth4h[i].High = 1995
+		eth4h[i].Low = 1985
+	}
+	eth4h[218].Open = 1991
+	eth4h[218].High = 1996
+	eth4h[218].Low = 1989
+	eth4h[218].Close = 1995
+	eth4h[219].Open = 2000
+	eth4h[219].Low = 1998
+	eth4h[219].High = 2310
+	eth4h[219].Close = 2300
+
+	eng.evaluateDuoBarWithData(context.Background(), barEndUTC, filters, volMap, bookMap, premMap, func(sym, interval string, limit int) []model.Candle {
+		if sym == "BTCUSDT" {
+			return btc4h
+		}
+		if sym == "ETHUSDT" {
+			return eth4h
+		}
+		return nil
+	})
+	var reason string
+	_ = db.RawConn().QueryRow(`SELECT reject_reason_code FROM signal_audit_log WHERE symbol='ETHUSDT' LIMIT 1`).Scan(&reason)
+	if reason != "LIVE_SYMBOL_SETUP_FAILED" {
+		t.Fatalf("expected fail-closed LIVE_SYMBOL_SETUP_FAILED on verification failure, got %q", reason)
+	}
+
+	// 2. ORPHAN_POSITION_POLICY=IGNORE leaves unmanaged exchange position untouched (not restored, not closed)
+	posTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/fapi/v2/account":
+			_ = json.NewEncoder(w).Encode(map[string]any{"totalWalletBalance": "1000", "availableBalance": "1000", "totalUnrealizedProfit": "0", "positions": []any{}})
+		case "/fapi/v2/positionRisk":
+			_ = json.NewEncoder(w).Encode([]map[string]string{{"symbol": "DOGEUSDT", "positionAmt": "100", "entryPrice": "0.15"}})
+		case "/fapi/v1/openOrders":
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer posTS.Close()
+
+	live2 := broker.NewBinanceLiveBroker(broker.LiveBrokerConfig{MaxSlots: 6, MaxDailyDrawdownPct: -0.03, AccountLeverage: 8.0})
+	defer live2.Close()
+	eng2 := &BotEngine{
+		cfg: &cfg, client: exchange.NewClient(posTS.URL, "k", "s"), broker: live2, liveBroker: live2, repo: repo,
+		activeStates: make(map[string]*model.SymbolState),
+	}
+	eng2.reconcileLivePositionsAtBoot(context.Background(), repo)
+	if live2.HasActiveOrderOrPosition("DOGEUSDT") {
+		t.Fatalf("expected ORPHAN_POSITION_POLICY=IGNORE not to adopt DOGEUSDT into liveBroker")
 	}
 }

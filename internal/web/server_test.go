@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -12,12 +13,15 @@ import (
 	"time"
 
 	"github.com/shopspring/decimal"
+	"trml/internal/ai"
 	"trml/internal/broker"
 	"trml/internal/model"
 	"trml/internal/storage"
 )
 
-type mockBroker struct{}
+type mockBroker struct {
+	positions []broker.ActivePositionDTO
+}
 
 func (m *mockBroker) SubmitLimitEntry(intent model.OrderIntent) (bool, error) { return true, nil }
 func (m *mockBroker) OnRealtimeTick(symbol string, bestBid, bestAsk, markPrice, tradePrice, tradeQty float64, isBuyerMaker bool, now time.Time) {
@@ -34,6 +38,9 @@ func (m *mockBroker) HasActiveOrderOrPosition(symbol string) bool { return symbo
 func (m *mockBroker) GetMonitoredSymbols() []string                 { return []string{"BTCUSDT"} }
 func (m *mockBroker) CheckTimeouts(now time.Time)                 {}
 func (m *mockBroker) GetActivePositions() []broker.ActivePositionDTO {
+	if len(m.positions) > 0 {
+		return m.positions
+	}
 	return []broker.ActivePositionDTO{
 		{
 			Symbol:           "BTCUSDT",
@@ -163,7 +170,6 @@ func TestServerEndpoints(t *testing.T) {
 					MarkPrice:   150,
 					MetricLabel: "24H",
 					MetricValue: "$180M",
-					RVOL:        2.1,
 				},
 			}
 		},
@@ -1250,3 +1256,129 @@ func TestWebSummaryRealizedEquityAndLedgerWinFilter(t *testing.T) {
 		t.Fatalf("expected closed-trade baseline equity=100.0 (unaffected by open unrealized PnL), got %v", pt0["equity"])
 	}
 }
+
+func TestWeb_SignalAllowlist_OutcomeFilters_Tier3Trailing_AndDynamicRateLimit(t *testing.T) {
+	db, err := storage.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	repo := storage.NewRepository(db)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+
+	// 1. Signal allowlist & EXECUTED parity: active SLV2/SLV3 included, legacy excluded
+	_, _ = repo.LogSignalAudit(ctx, t0, "ETHUSDT", "LONG", 2500, 2400, 2450, 50, 0.30, 0, 0.0001, 0.02, 200, 8.2, 2500, 2350, 0, "EXECUTED", "SIGNAL_APPROVED", "", "SLV2_CTA4H_L_100M")
+	_, _ = repo.LogSignalAudit(ctx, t0, "SOLUSDT", "SHORT", 150, 160, 155, 3, 0.28, 0, -0.0001, 0.03, 80, 7.5, 150, 158, 0, "REJECT", "SLV3_LOW_ER20", "", "SLV3_TREND2H_S")
+	_, _ = repo.LogSignalAudit(ctx, t0, "DOGEUSDT", "LONG", 0.2, 0.19, 0.195, 0.01, 0.20, 0, 0.0, 0.05, 50, 1.0, 0.2, 0.19, 0.22, "REJECT", "LEGACY_FILTER", "", "OLD_LEGACY_V1")
+
+	reader := &WebReader{db: db.RawConn(), leverage: 8.0, mode: "DRY_RUN"}
+	sigs, totalSigs, err := reader.GetSignalsPaginated(ctx, 1, 20, "ALL", "ALL")
+	if err != nil || totalSigs != 2 || len(sigs) != 2 {
+		t.Fatalf("expected only 2 allowlisted signals (legacy excluded), got total=%d len=%d err=%v", totalSigs, len(sigs), err)
+	}
+	sigSum, err := reader.GetSignalAuditSummary(ctx)
+	if err != nil || sigSum.TotalEvaluated != 2 || sigSum.TotalApproved != 1 || sigSum.TotalRejected != 1 {
+		t.Fatalf("expected signal summary eval=2 appr=1 rej=1, got %+v err=%v", sigSum, err)
+	}
+
+	// 2. TIME_STOP_MAX_HOLDING & OFFLINE_CLOSED filtered by PnL sign
+	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "TS_WIN", "ETHUSDT", "LONG", decimal.NewFromInt(1), decimal.NewFromInt(2000), decimal.NewFromInt(2100), decimal.NewFromInt(1900), decimal.Zero, decimal.NewFromFloat(100), "TIME_STOP_MAX_HOLDING", t0, t0.Add(time.Hour), 0.5, 5.0, 1, "SLV2_CTA4H_L_100M")
+	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "OFF_LOSS", "SOLUSDT", "SHORT", decimal.NewFromInt(1), decimal.NewFromInt(150), decimal.NewFromInt(155), decimal.NewFromInt(160), decimal.Zero, decimal.NewFromFloat(-5), "OFFLINE_CLOSED", t0, t0.Add(time.Hour), 3.3, 0.1, 2, "SLV3_TREND2H_S")
+
+	wins, winTot, err := reader.GetTradesPaginated(ctx, 1, 10, "WIN")
+	if err != nil || winTot != 1 || wins[0].ClientOrderID != "TS_WIN" {
+		t.Fatalf("expected WIN filter to capture positive TIME_STOP_MAX_HOLDING, got tot=%d rows=%+v err=%v", winTot, wins, err)
+	}
+	losses, lossTot, err := reader.GetTradesPaginated(ctx, 1, 10, "LOSS")
+	if err != nil || lossTot != 1 || losses[0].ClientOrderID != "OFF_LOSS" {
+		t.Fatalf("expected LOSS filter to capture negative OFFLINE_CLOSED, got tot=%d rows=%+v err=%v", lossTot, losses, err)
+	}
+
+	// 3. handleAIPositionHealth uses ProtectionTier >= 3 + btc_4h_regime; handleAIExecutiveSummary includes strategy_stats;
+	// dynamic rate limiter reports configured RPM.
+	tier2Pos := broker.ActivePositionDTO{Symbol: "ETHUSDT", Side: "LONG", StrategyID: "SLV2_CTA4H_L_100M", ProtectionTier: 2, EntryPrice: 2000, MarkPrice: 2050, SLPrice: 1980}
+	tier3Pos := broker.ActivePositionDTO{Symbol: "SOLUSDT", Side: "SHORT", StrategyID: "SLV3_TREND2H_S", ProtectionTier: 3, EntryPrice: 150, MarkPrice: 140, SLPrice: 145}
+	mb := &mockBroker{positions: []broker.ActivePositionDTO{tier2Pos, tier3Pos}}
+
+	var capturedPrompts []string
+	aiMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		capturedPrompts = append(capturedPrompts, string(raw))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"OK"}]},"finishReason":"STOP"}]}`))
+	}))
+	defer aiMock.Close()
+
+	srv, err := NewServer(ServerConfig{
+		Port:           "0",
+		Env:            "DRY-RUN",
+		MaxSlots:       6,
+		Reader:         reader,
+		Broker:         mb,
+		GeminiAPIKey:   "test-key",
+		AIRateLimitRPM: 4,
+		GetTelemetryFn: func() *TelemetryDTO {
+			return &TelemetryDTO{MacroRegime: "BULL", SLV2Enabled: true, SLV3Enabled: true}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srv.gemini.SetHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			mockReq, _ := http.NewRequestWithContext(req.Context(), req.Method, aiMock.URL, req.Body)
+			mockReq.Header = req.Header
+			return http.DefaultClient.Do(mockReq)
+		}),
+	})
+
+	// Tier 2 position -> trailing_active must be false and btc_4h_regime BULL must be included
+	recTier2 := httptest.NewRecorder()
+	srv.httpServer.Handler.ServeHTTP(recTier2, httptest.NewRequest("GET", "/api/ai/position-health?symbol=ETHUSDT", nil))
+	if recTier2.Code != http.StatusOK || len(capturedPrompts) != 1 {
+		t.Fatalf("expected Tier 2 AI call 200, got code=%d prompts=%d", recTier2.Code, len(capturedPrompts))
+	}
+	if !strings.Contains(capturedPrompts[0], `\"trailing_active\": false`) || !strings.Contains(capturedPrompts[0], `\"btc_4h_regime\": \"BULL\"`) {
+		t.Fatalf("expected trailing_active:false and btc_4h_regime:BULL in Tier 2 payload, got %s", capturedPrompts[0])
+	}
+
+	// Tier 3 position -> trailing_active must be true
+	recTier3 := httptest.NewRecorder()
+	srv.httpServer.Handler.ServeHTTP(recTier3, httptest.NewRequest("GET", "/api/ai/position-health?symbol=SOLUSDT", nil))
+	if recTier3.Code != http.StatusOK || len(capturedPrompts) != 2 {
+		t.Fatalf("expected Tier 3 AI call 200, got code=%d prompts=%d", recTier3.Code, len(capturedPrompts))
+	}
+	if !strings.Contains(capturedPrompts[1], `\"trailing_active\": true`) {
+		t.Fatalf("expected trailing_active:true in Tier 3 payload, got %s", capturedPrompts[1])
+	}
+
+	// Executive summary includes strategy_stats and btc_4h_regime
+	recExec := httptest.NewRecorder()
+	srv.httpServer.Handler.ServeHTTP(recExec, httptest.NewRequest("GET", "/api/ai/executive-summary", nil))
+	if recExec.Code != http.StatusOK || len(capturedPrompts) != 3 {
+		t.Fatalf("expected executive-summary AI call 200, got code=%d prompts=%d", recExec.Code, len(capturedPrompts))
+	}
+	if !strings.Contains(capturedPrompts[2], `\"strategy_stats\"`) || !strings.Contains(capturedPrompts[2], `\"btc_4h_regime\": \"BULL\"`) {
+		t.Fatalf("expected strategy_stats and btc_4h_regime in executive-summary payload, got %s", capturedPrompts[2])
+	}
+
+	// Next call exceeds burst=3 -> HTTP 429 with dynamic "4 req/menit" message
+	rec429 := httptest.NewRecorder()
+	srv.httpServer.Handler.ServeHTTP(rec429, httptest.NewRequest("GET", "/api/ai/position-health?symbol=SOLUSDT", nil))
+	if rec429.Code != http.StatusTooManyRequests || !strings.Contains(rec429.Body.String(), "4 req/menit") {
+		t.Fatalf("expected 429 with dynamic '4 req/menit', got code=%d body=%s", rec429.Code, rec429.Body.String())
+	}
+
+	// Verify static UI contains updated cache version v25 without /index.html precache
+	swRec := httptest.NewRecorder()
+	srv.httpServer.Handler.ServeHTTP(swRec, httptest.NewRequest("GET", "/sw.js", nil))
+	if swRec.Code != http.StatusOK || !strings.Contains(swRec.Body.String(), "trml-webtui-v25") || strings.Contains(swRec.Body.String(), "'/index.html'") {
+		t.Fatalf("unexpected sw.js response: code=%d body=%s", swRec.Code, swRec.Body.String())
+	}
+	_ = ai.AIResponse{}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

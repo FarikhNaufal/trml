@@ -225,8 +225,19 @@ func TestSLV3ShortCandidate_CrossLimitTTLAndGuards(t *testing.T) {
 	if intent.EntryOrderType != "LIMIT" || !intent.TPPrice.IsZero() {
 		t.Fatalf("expected LIMIT entry at close and TPPrice=0, got type=%s tp=%s", intent.EntryOrderType, intent.TPPrice)
 	}
-	if math.Abs(intent.LimitPrice.InexactFloat64()-lastClose) > 0.02 {
-		t.Fatalf("expected LimitPrice ~ close %.2f, got %s", lastClose, intent.LimitPrice)
+	if intent.LimitTTL != 4*time.Hour {
+		t.Fatalf("expected intent LimitTTL=4h from SLV3, got %v", intent.LimitTTL)
+	}
+	// Passive GTX anchor: BestAsk above Close should raise SHORT LimitPrice to BestAsk so maker does not cross
+	wideSnap := snap
+	wideSnap.BestBid = lastClose + 0.05
+	wideSnap.BestAsk = lastClose + 0.15
+	passiveIntent, okP, _ := BuildDuoOrderIntent(cand, wideSnap, decimal.NewFromFloat(1000), decimal.NewFromFloat(1000), cfg)
+	if !okP || passiveIntent.LimitPrice.InexactFloat64() < wideSnap.BestAsk-0.01 {
+		t.Fatalf("expected passive SHORT limit anchored >= BestAsk %.2f, got %s", wideSnap.BestAsk, passiveIntent.LimitPrice)
+	}
+	if out := ResampleCompleted2HourlyStrict(bars, 4*time.Hour); len(out) != 0 {
+		t.Fatalf("expected ResampleCompleted2HourlyStrict to reject 4h step bars, got %d", len(out))
 	}
 }
 
@@ -260,6 +271,20 @@ func TestBuildDuoExitProfiles_AndStoplossGuard(t *testing.T) {
 	}
 	if paused, _ := guard.IsPaused(base.Add(17 * time.Hour)); paused {
 		t.Fatalf("expected StoplossGuard to unpause after stop duration")
+	}
+
+	// Out-of-order stop-loss recording must retain newer timestamps inside lookback
+	ooo := NewStoplossGuard(StoplossGuardConfig{TradeLimit: 2, Lookback: 24 * time.Hour, StopDuration: 12 * time.Hour})
+	ooo.RecordStopLoss(base.Add(14 * time.Minute))
+	ooo.RecordStopLoss(base.Add(2 * time.Minute))
+	if p, until := ooo.IsPaused(base.Add(20 * time.Minute)); !p || !until.Equal(base.Add(14*time.Minute+12*time.Hour)) {
+		t.Fatalf("expected out-of-order StoplossGuard trigger until +12h14m, got paused=%v until=%v", p, until)
+	}
+
+	// BuildDuoExitProfiles must still emit both sleeves even when SLV2_ENABLED=false (to protect existing positions)
+	appCfg.Duo.SLV2.Enabled = false
+	if prof := BuildDuoExitProfiles(appCfg); len(prof) != 2 {
+		t.Fatalf("expected both Duo exit profiles retained when SLV2 disabled, got %d", len(prof))
 	}
 }
 

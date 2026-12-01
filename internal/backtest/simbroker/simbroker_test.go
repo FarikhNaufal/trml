@@ -1809,6 +1809,74 @@ func TestSimBroker_ForceMarketAndDynamicSlippageLatency(t *testing.T) {
 	}
 }
 
+func TestSimBroker_IntentLimitTTL_ChandelierWiring_AndDelistSettledGuard(t *testing.T) {
+	b := NewSimBroker(SimBrokerConfig{
+		InitialEquityUSDT:  decimal.NewFromFloat(1000.0),
+		MaxSlots:           2,
+		AccountLeverage:    5.0,
+		EntryOrderType:     "LIMIT",
+		LimitOrderTimeout:  45 * time.Second,
+		TrailingEnabled:    true,
+		ChandelierTrailing: true,
+		TrailingDistanceATR: 3.0,
+		SlippageRate:       decimal.NewFromFloat(0.0002),
+		TakerFeeRate:       decimal.NewFromFloat(0.0005),
+		MakerFeeRate:       decimal.NewFromFloat(0.0002),
+	})
+	if !b.toProtectionConfig().ChandelierTrailing {
+		t.Fatalf("expected SimBroker toProtectionConfig().ChandelierTrailing == true")
+	}
+	b.SetExchangeFilter("SOLUSDT", model.ExchangeFilter{
+		TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.1), MinNotional: decimal.NewFromFloat(5.0),
+	})
+
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	ok, err := b.SubmitLimitEntry(model.OrderIntent{
+		Symbol: "SOLUSDT", Side: model.SideLong, StrategyID: "SLV2_CTA4H_L_100M",
+		Qty: decimal.NewFromFloat(1.0), LimitPrice: decimal.NewFromFloat(90.0),
+		LimitTTL:   2 * time.Hour,
+		SLPrice:    decimal.NewFromFloat(85.0), TPPrice: decimal.Zero,
+		ATRAtEntry: decimal.NewFromFloat(1.0), CreatedAt: t0,
+	})
+	if !ok || err != nil {
+		t.Fatalf("SubmitLimitEntry failed: ok=%v err=%v", ok, err)
+	}
+	// Bar at +30m (> 45s default LimitOrderTimeout, < 2h LimitTTL): must NOT expire
+	b.ProcessCandle(data.HistoricalCandle{
+		Symbol: "SOLUSDT", OpenTime: t0, CloseTime: t0.Add(30 * time.Minute),
+		Open: 100.0, High: 101.0, Low: 99.0, Close: 100.5, QuoteVolume: 500000,
+	}, 1)
+	if len(b.PendingOrders) != 1 || b.Stats.TimedOut != 0 {
+		t.Fatalf("expected pending order with LimitTTL=2h to remain pending at +30m, pending=%d timedOut=%d", len(b.PendingOrders), b.Stats.TimedOut)
+	}
+	// Bar ending after 2h: must fill/expire per LimitTTL (here miss price -> expire at >= 2h)
+	b.ProcessCandle(data.HistoricalCandle{
+		Symbol: "SOLUSDT", OpenTime: t0.Add(2 * time.Hour), CloseTime: t0.Add(2*time.Hour + 15*time.Minute),
+		Open: 100.0, High: 101.0, Low: 99.0, Close: 100.5, QuoteVolume: 500000,
+	}, 2)
+	if len(b.PendingOrders) != 0 || b.Stats.TimedOut != 1 {
+		t.Fatalf("expected LimitTTL=2h order to time out after 2h, pending=%d timedOut=%d", len(b.PendingOrders), b.Stats.TimedOut)
+	}
+
+	// Open position and ForceClosePosition with non-delist reason must NOT increment DelistSettled
+	b.SubmitLimitEntry(model.OrderIntent{
+		Symbol: "SOLUSDT", Side: model.SideLong, StrategyID: "SLV2_CTA4H_L_100M",
+		Qty: decimal.NewFromFloat(1.0), LimitPrice: decimal.NewFromFloat(100.0),
+		EntryOrderType: "MARKET", SLPrice: decimal.NewFromFloat(90.0), TPPrice: decimal.Zero,
+		ATRAtEntry: decimal.NewFromFloat(1.0), CreatedAt: t0.Add(3 * time.Hour),
+	})
+	b.ProcessCandle(data.HistoricalCandle{
+		Symbol: "SOLUSDT", OpenTime: t0.Add(3 * time.Hour), CloseTime: t0.Add(3*time.Hour + 15*time.Minute),
+		Open: 100.0, High: 101.0, Low: 99.5, Close: 100.5, QuoteVolume: 500000,
+	}, 3)
+	if !b.ForceClosePosition("SOLUSDT", decimal.NewFromFloat(100.5), "TEST_CLEANUP", t0.Add(4*time.Hour), 4) {
+		t.Fatalf("expected ForceClosePosition cleanup to succeed")
+	}
+	if b.Stats.DelistSettled != 0 {
+		t.Fatalf("expected DelistSettled=0 for non-delist reason, got %d", b.Stats.DelistSettled)
+	}
+}
+
 
 
 

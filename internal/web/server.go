@@ -30,8 +30,6 @@ type ScannerCoinDTO struct {
 	MarkPrice     float64  `json:"mark_price"`
 	SpreadPct     float64  `json:"spread_pct"`
 	FundingRate   float64  `json:"funding_rate"`
-	NATRPct       float64  `json:"natr_pct"`
-	RVOL          float64  `json:"rvol"`
 	LastUpdateUTC string   `json:"last_update_utc"`
 }
 
@@ -513,10 +511,23 @@ func (s *Server) handleAIExecutiveSummary(w http.ResponseWriter, r *http.Request
 
 	// Agregasi sinyal komprehensif dari signal audit log
 	var auditSummary SignalAuditSummary
+	var stratStats []StrategyStatsItem
 	if s.cfg.Reader != nil {
 		var err error
 		if auditSummary, err = s.cfg.Reader.GetSignalAuditSummary(ctx); err != nil {
 			slog.Warn("web server: executive summary audit summary error", "err", err)
+		}
+		if stratStats, err = s.cfg.Reader.GetStrategyStats(ctx); err != nil {
+			slog.Warn("web server: executive summary strategy stats error", "err", err)
+		}
+	}
+
+	var telem *TelemetryDTO
+	btcRegime := "UNKNOWN"
+	if s.cfg.GetTelemetryFn != nil {
+		telem = s.cfg.GetTelemetryFn()
+		if telem != nil && telem.MacroRegime != "" {
+			btcRegime = telem.MacroRegime
 		}
 	}
 
@@ -531,6 +542,8 @@ func (s *Server) handleAIExecutiveSummary(w http.ResponseWriter, r *http.Request
 
 	payload := map[string]any{
 		"timestamp_utc": time.Now().UTC().Format(time.RFC3339),
+		"btc_4h_regime": btcRegime,
+		"telemetry":     telem,
 		"metrics": map[string]any{
 			"equity_usdt":            equityF,
 			"total_closed_trades":    stats.TotalTrades,
@@ -553,6 +566,7 @@ func (s *Server) handleAIExecutiveSummary(w http.ResponseWriter, r *http.Request
 			"daily_drawdown_pct":     dailyDrawdownFrac * 100.0,
 			"max_daily_drawdown_pct": maxDailyDrawdownFrac * 100.0,
 		},
+		"strategy_stats":       stratStats,
 		"signal_audit_summary": auditSummary,
 		"recent_trades":        recentTrades,
 	}
@@ -626,9 +640,17 @@ func (s *Server) handleAIPositionHealth(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
+	btcRegime := "UNKNOWN"
+	if s.cfg.GetTelemetryFn != nil {
+		if telem := s.cfg.GetTelemetryFn(); telem != nil && telem.MacroRegime != "" {
+			btcRegime = telem.MacroRegime
+		}
+	}
+
 	payload := map[string]any{
 		"symbol":              ai.SanitizePromptInput(targetPos.Symbol),
 		"strategy_id":         targetPos.StrategyID,
+		"btc_4h_regime":       btcRegime,
 		"side":                targetPos.Side,
 		"entry_price":         targetPos.EntryPrice,
 		"mark_price":          targetPos.MarkPrice,
@@ -639,7 +661,8 @@ func (s *Server) handleAIPositionHealth(w http.ResponseWriter, r *http.Request) 
 		"dist_to_tp_pct":      distToTPPct,
 		"dist_to_sl_pct":      distToSLPct,
 		"tp_progress_pct":     tpProgressPct,
-		"trailing_active":     targetPos.ProtectionTier >= 2,
+		"protection_tier":     targetPos.ProtectionTier,
+		"trailing_active":     targetPos.ProtectionTier >= 3,
 		"peak_price":          targetPos.PeakPrice,
 		"is_break_even_moved": targetPos.IsBreakEven,
 		"duration_sec":        targetPos.DurationSec,
@@ -729,6 +752,7 @@ func (s *Server) handleAITradeAutopsy(w http.ResponseWriter, r *http.Request) {
 	payload := map[string]any{
 		"client_order_id":  ai.SanitizePromptInput(trade.ClientOrderID),
 		"symbol":           ai.SanitizePromptInput(trade.Symbol),
+		"strategy_id":      ai.SanitizePromptInput(trade.StrategyID),
 		"side":             trade.Side,
 		"qty":              trade.Qty,
 		"entry_price":      trade.EntryPrice,
@@ -771,11 +795,15 @@ func (s *Server) handleAIPatternMiner(w http.ResponseWriter, r *http.Request) {
 	var stats StatsItem
 	var auditSummary SignalAuditSummary
 	var trades []TradeItem
+	var stratStats []StrategyStatsItem
 
 	if s.cfg.Reader != nil {
 		var err error
 		if stats, err = s.cfg.Reader.GetOverallStats(ctx); err != nil {
 			slog.Warn("web server: pattern miner overall stats error", "err", err)
+		}
+		if stratStats, err = s.cfg.Reader.GetStrategyStats(ctx); err != nil {
+			slog.Warn("web server: pattern miner strategy stats error", "err", err)
 		}
 		if auditSummary, err = s.cfg.Reader.GetSignalAuditSummary(ctx); err != nil {
 			slog.Warn("web server: pattern miner audit summary error", "err", err)
@@ -785,8 +813,19 @@ func (s *Server) handleAIPatternMiner(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var telem *TelemetryDTO
+	btcRegime := "UNKNOWN"
+	if s.cfg.GetTelemetryFn != nil {
+		telem = s.cfg.GetTelemetryFn()
+		if telem != nil && telem.MacroRegime != "" {
+			btcRegime = telem.MacroRegime
+		}
+	}
+
 	payload := map[string]any{
 		"timestamp_utc": time.Now().UTC().Format(time.RFC3339),
+		"btc_4h_regime": btcRegime,
+		"telemetry":     telem,
 		"overall_performance": map[string]any{
 			"total_trades":          stats.TotalTrades,
 			"net_pnl_usdt":          stats.TotalNetPnLUSDT,
@@ -804,6 +843,7 @@ func (s *Server) handleAIPatternMiner(w http.ResponseWriter, r *http.Request) {
 			"avg_full_win_usdt":     stats.AvgFullWinUSDT,
 			"avg_loss_usdt":         stats.AvgLossUSDT,
 		},
+		"strategy_stats":       stratStats,
 		"signal_audit_summary": auditSummary,
 		"historical_trades":    trades,
 	}

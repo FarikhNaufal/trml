@@ -45,17 +45,23 @@ func (g *StoplossGuard) RecordStopLoss(at time.Time) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	cutoff := at.Add(-g.lookback)
+	refTime := at
+	for _, ts := range g.slTimes {
+		if ts.After(refTime) {
+			refTime = ts
+		}
+	}
+	cutoff := refTime.Add(-g.lookback)
 	kept := g.slTimes[:0]
 	for _, ts := range g.slTimes {
-		if ts.After(cutoff) && !ts.After(at) {
+		if ts.After(cutoff) {
 			kept = append(kept, ts)
 		}
 	}
 	g.slTimes = append(kept, at)
 
 	if len(g.slTimes) >= g.tradeLimit {
-		until := at.Add(g.stopDuration)
+		until := refTime.Add(g.stopDuration)
 		if until.After(g.pausedUntil) {
 			g.pausedUntil = until
 		}

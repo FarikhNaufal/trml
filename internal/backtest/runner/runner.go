@@ -94,6 +94,7 @@ type LoadedDataset struct {
 	Interval      string
 	CandleDur     time.Duration
 	ExecTF        string
+	RequestedFrom time.Time
 	TodayStartUTC time.Time
 	UniverseCfg   scanner.UniverseConfig
 	InitialEquity float64
@@ -157,6 +158,10 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 
 	interval, candleDur, univCfg := ResolveBacktestUniverseConfig(appCfg, opts.Interval)
 
+	requestedFrom := opts.From
+	loadFrom := opts.From
+	minLead := computePreFromWarmupLead(appCfg, candleDur)
+
 	todayStart := opts.TodayStartUTC
 	if opts.TodayMode {
 		if todayStart.IsZero() {
@@ -166,18 +171,12 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 			}
 			todayStart = time.Date(ref.Year(), ref.Month(), ref.Day(), 0, 0, 0, 0, time.UTC)
 		}
-		minLead := 24 * time.Hour
-		if barLead := time.Duration(200) * candleDur; barLead > minLead {
-			minLead = barLead
-		}
-		if appCfg != nil && appCfg.Duo.SLV2.Enabled && minLead < 100*24*time.Hour {
-			minLead = 100 * 24 * time.Hour
-		} else if appCfg != nil && appCfg.Duo.SLV3.Enabled && minLead < 50*24*time.Hour {
-			minLead = 50 * 24 * time.Hour
-		}
 		if requiredFrom := todayStart.Add(-minLead); opts.From.IsZero() || opts.From.After(requiredFrom) {
 			opts.From = requiredFrom
 		}
+		loadFrom = opts.From
+	} else if !opts.From.IsZero() {
+		loadFrom = opts.From.Add(-minLead)
 	}
 
 	dirs := data.ResolveBacktestDirs(opts.CacheDir)
@@ -200,7 +199,7 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 	}
 
 	allowDelisted := strings.EqualFold(strings.TrimSpace(opts.UniverseMode), "pit")
-	candleMap, filters := LoadCandlesParallelWithCatalog(ctx, dl, symbols, interval, opts.From, opts.To, cat, store, allowDelisted)
+	candleMap, filters := LoadCandlesParallelWithCatalog(ctx, dl, symbols, interval, loadFrom, opts.To, cat, store, allowDelisted)
 	if len(candleMap) == 0 {
 		if store != nil {
 			_ = store.Close()
@@ -220,7 +219,7 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 	}
 	var execCandles map[string][]data.HistoricalCandle
 	if execTF == "1m" && !strings.EqualFold(interval, "1m") {
-		execCandles, _ = LoadCandlesParallelWithCatalog(ctx, dl, symbols, "1m", opts.From, opts.To, cat, store, allowDelisted)
+		execCandles, _ = LoadCandlesParallelWithCatalog(ctx, dl, symbols, "1m", loadFrom, opts.To, cat, store, allowDelisted)
 		if len(execCandles) == 0 {
 			slog.Warn("Sub-bar 1m cache kosong; fallback ke eksekusi bar utama", "interval", interval)
 			execCandles = nil
@@ -233,13 +232,14 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 	if opts.Offline {
 		fundingMgr.SetOffline(true)
 	}
-	_ = fundingMgr.LoadFundingRates(ctx, symbols, opts.From, opts.To)
+	_ = fundingMgr.LoadFundingRates(ctx, symbols, loadFrom, opts.To)
 
 	return &LoadedDataset{
 		AppCfg:        appCfg,
 		Interval:      interval,
 		CandleDur:     candleDur,
 		ExecTF:        execTF,
+		RequestedFrom: requestedFrom,
 		TodayStartUTC: todayStart,
 		UniverseCfg:   univCfg,
 		InitialEquity: initEq,
@@ -270,9 +270,14 @@ func ExecuteRun(ctx context.Context, ds *LoadedDataset, opts RunOptions) (*RunOu
 		return nil, err
 	}
 
+	equityCurve := sim.EquityCurve
+	if !opts.TodayMode && !ds.RequestedFrom.IsZero() {
+		equityCurve = trimEquityCurveFrom(sim.EquityCurve, ds.RequestedFrom)
+	}
+
 	execAudit := BuildExecutionAudit(sim.Stats, eng.Stats)
 	summary := metrics.CalculateMetricsV2(
-		sim.ClosedTrades, sim.EquityCurve, ds.InitialEquity,
+		sim.ClosedTrades, equityCurve, ds.InitialEquity,
 		ds.CandleMap[ds.getBenchmarkSym(opts.BenchmarkSym)], execAudit,
 	)
 
@@ -286,7 +291,7 @@ func ExecuteRun(ctx context.Context, ds *LoadedDataset, opts RunOptions) (*RunOu
 	if dsrTrials <= 0 {
 		dsrTrials = 50
 	}
-	dsr := validation.CalculateDeflatedSharpe(sim.EquityCurve, ds.InitialEquity, dsrTrials)
+	dsr := validation.CalculateDeflatedSharpe(equityCurve, ds.InitialEquity, dsrTrials)
 	runID := generateRunID("run")
 
 	meta := buildReportMeta(runID, ds, opts.CommonOptions, brokerCfg, evalCfg, sim.ClosedTrades, &mc, &dsr, nil, nil)
@@ -299,13 +304,13 @@ func ExecuteRun(ctx context.Context, ds *LoadedDataset, opts RunOptions) (*RunOu
 		DeflatedSharpe: &dsr,
 		RejectReasons:  eng.RejectReasons,
 		Trades:         sim.ClosedTrades,
-		EquityCurve:    sim.EquityCurve,
+		EquityCurve:    equityCurve,
 		Markdown:       md,
 		Meta:           meta,
 	}
 
 	if opts.SaveToDB && ds.Store != nil {
-		if err := persistRunResult(ctx, ds.Store, runID, "run", ds, opts.CommonOptions, brokerCfg.EquityModeCompounding, brokerCfg.SLGapFillEnabled, replayCfg.DeductPendingMargin, opts.HonestMode, summary, sim.ClosedTrades, sim.EquityCurve, nil); err != nil {
+		if err := persistRunResult(ctx, ds.Store, runID, "run", ds, opts.CommonOptions, brokerCfg.EquityModeCompounding, brokerCfg.SLGapFillEnabled, replayCfg.DeductPendingMargin, opts.HonestMode, summary, sim.ClosedTrades, equityCurve, nil); err != nil {
 			slog.Warn("gagal menyimpan run ke backtest.db", "run_id", runID, "err", err)
 		}
 	}
@@ -320,8 +325,8 @@ func ExecuteRun(ctx context.Context, ds *LoadedDataset, opts RunOptions) (*RunOu
 		MonteCarlo:     &mc,
 		DeflatedSharpe: &dsr,
 		Trades:         sim.ClosedTrades,
-		EquityCurve:    sim.EquityCurve,
-	}, sim.ClosedTrades, sim.EquityCurve); err != nil {
+		EquityCurve:    equityCurve,
+	}, sim.ClosedTrades, equityCurve); err != nil {
 		return out, err
 	}
 	return out, nil
@@ -492,6 +497,8 @@ func BuildEngineConfigs(ds *LoadedDataset, opts RunOptions) (strategy.EvaluatorC
 	}
 	if opts.ForceMarket {
 		brokerCfg.ForceMarketEntry = true
+		evalCfg.SLV2.EntryOrderType = "MARKET"
+		evalCfg.SLV3.EntryOrderType = "MARKET"
 	}
 	if opts.Unconstrained {
 		brokerCfg.MaxSlots = 1000
@@ -518,16 +525,12 @@ func BuildEngineConfigs(ds *LoadedDataset, opts RunOptions) (strategy.EvaluatorC
 			}
 			todayCutoff = time.Date(ref.Year(), ref.Month(), ref.Day(), 0, 0, 0, 0, time.UTC)
 		}
-		preToday := make(map[int64]struct{})
-		for _, bars := range ds.CandleMap {
-			for _, c := range bars {
-				if c.CloseTime.Before(todayCutoff) {
-					preToday[c.CloseTime.UnixMilli()] = struct{}{}
-				}
-			}
+		if preCount := countUniquePreCutoffBars(ds.CandleMap, todayCutoff); preCount > 0 {
+			warmup = preCount
 		}
-		if len(preToday) > 0 {
-			warmup = len(preToday)
+	} else if !ds.RequestedFrom.IsZero() && len(ds.CandleMap) > 0 {
+		if preCount := countUniquePreCutoffBars(ds.CandleMap, ds.RequestedFrom); preCount > 0 {
+			warmup = preCount
 		}
 	}
 
@@ -753,7 +756,7 @@ func exportArtifacts(
 }
 
 // inferListingTimes resolves point-in-time onboard timestamps from exchange_info.json
-// or falls back to the earliest cached .bin month for delisted/archived symbols.
+// or falls back to the earliest cached .bin/.csv month for delisted/archived symbols.
 func inferListingTimes(
 	dirs data.BacktestDirs,
 	candleMap map[string][]data.HistoricalCandle,
@@ -761,7 +764,22 @@ func inferListingTimes(
 	interval string,
 ) map[string]time.Time {
 	out := make(map[string]time.Time, len(candleMap))
-	pre2024Mature := time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	globalEarliestMonth := ""
+	if dirs.StoreDir != "" {
+		globalEarliestMonth = findEarliestStoreMonth(dirs.StoreDir, "*", interval)
+		if interval != "15m" {
+			if m15 := findEarliestStoreMonth(dirs.StoreDir, "*", "15m"); m15 != "" && (globalEarliestMonth == "" || m15 < globalEarliestMonth) {
+				globalEarliestMonth = m15
+			}
+		}
+	}
+	var preArchiveMature time.Time
+	if globalEarliestMonth != "" {
+		if parsedGlobal, err := time.Parse("2006-01", globalEarliestMonth); err == nil {
+			preArchiveMature = parsedGlobal.AddDate(-1, 0, 0).UTC()
+		}
+	}
 
 	for sym := range candleMap {
 		if ts, ok := cat.OnboardDates[sym]; ok && !ts.IsZero() {
@@ -778,8 +796,8 @@ func inferListingTimes(
 		if earliestMonth == "" {
 			continue
 		}
-		if earliestMonth <= "2024-01" {
-			out[sym] = pre2024Mature
+		if !preArchiveMature.IsZero() && earliestMonth <= globalEarliestMonth {
+			out[sym] = preArchiveMature
 		} else if parsed, err := time.Parse("2006-01", earliestMonth); err == nil {
 			out[sym] = parsed.UTC()
 		}
@@ -788,15 +806,22 @@ func inferListingTimes(
 }
 
 func findEarliestStoreMonth(storeDir, sym, interval string) string {
-	pattern := filepath.Join(storeDir, sym, interval, "*.bin")
+	pattern := filepath.Join(storeDir, sym, interval, "*")
 	matches, err := filepath.Glob(pattern)
 	if err != nil || len(matches) == 0 {
 		return ""
 	}
 	earliest := ""
 	for _, m := range matches {
-		base := strings.TrimSuffix(filepath.Base(m), ".bin")
+		ext := strings.ToLower(filepath.Ext(m))
+		if ext != ".bin" && ext != ".csv" {
+			continue
+		}
+		base := strings.TrimSuffix(filepath.Base(m), filepath.Ext(m))
 		if len(base) != 7 || base[4] != '-' {
+			continue
+		}
+		if _, err := time.Parse("2006-01", base); err != nil {
 			continue
 		}
 		if earliest == "" || base < earliest {
@@ -804,6 +829,47 @@ func findEarliestStoreMonth(storeDir, sym, interval string) string {
 		}
 	}
 	return earliest
+}
+
+func computePreFromWarmupLead(appCfg *config.Config, candleDur time.Duration) time.Duration {
+	minLead := 24 * time.Hour
+	if barLead := time.Duration(200) * candleDur; barLead > minLead {
+		minLead = barLead
+	}
+	if appCfg != nil && appCfg.Duo.SLV2.Enabled && minLead < 100*24*time.Hour {
+		minLead = 100 * 24 * time.Hour
+	} else if appCfg != nil && appCfg.Duo.SLV3.Enabled && minLead < 50*24*time.Hour {
+		minLead = 50 * 24 * time.Hour
+	}
+	return minLead
+}
+
+func countUniquePreCutoffBars(candleMap map[string][]data.HistoricalCandle, cutoff time.Time) int {
+	if cutoff.IsZero() {
+		return 0
+	}
+	preCutoff := make(map[int64]struct{})
+	for _, bars := range candleMap {
+		for _, c := range bars {
+			if c.CloseTime.Before(cutoff) {
+				preCutoff[c.CloseTime.UnixMilli()] = struct{}{}
+			}
+		}
+	}
+	return len(preCutoff)
+}
+
+func trimEquityCurveFrom(curve []simbroker.EquityPoint, from time.Time) []simbroker.EquityPoint {
+	if from.IsZero() || len(curve) == 0 {
+		return curve
+	}
+	out := make([]simbroker.EquityPoint, 0, len(curve))
+	for _, pt := range curve {
+		if !pt.Time.Before(from) {
+			out = append(out, pt)
+		}
+	}
+	return out
 }
 
 // --- Shared Config & Universe Loaders (reused by cmd/backtest & tests) ---
@@ -1042,7 +1108,7 @@ func BuildSimBrokerConfigFromAppConfig(cfg *config.Config, equity float64) simbr
 			SignalDelayBars:         1,
 			LimitTimeoutBars:        16,
 			LimitOrderTimeout:       4 * time.Hour,
-			MaxEntryRepegAttempts:   0,
+			MaxEntryRepegAttempts:   2,
 			MaxEntryRepegDriftPct:   0.005,
 			PenetrationTicks:        1,
 			IntrabarConflictSLFirst: true,
@@ -1050,6 +1116,7 @@ func BuildSimBrokerConfigFromAppConfig(cfg *config.Config, equity float64) simbr
 			Tier1BEEnabled:          false,
 			Tier2ProfitLockEnabled:  false,
 			TrailingEnabled:         true,
+			ChandelierTrailing:      true,
 			TrailingActivateATR:     0.0,
 			TrailingDistanceATR:     2.8,
 			MaxHoldingDuration:      168 * time.Hour,
@@ -1128,6 +1195,7 @@ func BuildSimBrokerConfigFromAppConfig(cfg *config.Config, equity float64) simbr
 		Tier1BEEnabled:          false,
 		Tier2ProfitLockEnabled:  false,
 		TrailingEnabled:         cfg.TrailingEnabled,
+		ChandelierTrailing:      cfg.ChandelierTrailing,
 		TrailingActivateATR:     cfg.TrailingActivateATR,
 		TrailingDistanceATR:     trailDist,
 		MaxHoldingDuration:      maxHold,
@@ -1174,7 +1242,7 @@ func BuildEvaluatorConfigFromAppConfig(cfg *config.Config) strategy.EvaluatorCon
 				MaxHoldingDuration:  168 * time.Hour,
 				CooldownMinutes:     480,
 				EntryOrderType:      "MARKET",
-				MaxLongFundingRate:  0.0005,
+				MaxLongFundingRate:  0.99,
 			},
 			SLV3: strategy.DuoSleeveConfig{
 				Enabled:             true,
@@ -1195,7 +1263,7 @@ func BuildEvaluatorConfigFromAppConfig(cfg *config.Config) strategy.EvaluatorCon
 				LimitTTL:            4 * time.Hour,
 				CooldownMinutes:     360,
 				EntryOrderType:      "LIMIT",
-				MinShortFundingRate: -0.0005,
+				MinShortFundingRate: -0.99,
 			},
 			Sizing: strategy.SizingConfig{
 				RiskPerTradePct:                decimal.NewFromFloat(0.015),

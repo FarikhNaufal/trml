@@ -7289,3 +7289,170 @@ func TestLiveBroker_ChandelierNoTP_SkipsTPAlgoAndRestoresCleanly(t *testing.T) {
 		t.Fatalf("expected SLStatus=Acked and TPStatus=Acked after restore of Chandelier no-TP position, got %+v", prot)
 	}
 }
+
+func TestBrokers_LimitTTLAndZeroTPAndChandelierWiring(t *testing.T) {
+	// 1. DryRunBroker honors intent.LimitTTL over LimitOrderTimeout and wires ChandelierTrailing
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	dry := NewDryRunBroker(decimal.NewFromFloat(1000.0), DryRunConfig{
+		MaxSlots:            2,
+		MaxDailyDrawdownPct: -0.25,
+		AccountLeverage:     5.0,
+		EntryOrderType:      "LIMIT",
+		LimitOrderTimeout:   45 * time.Second,
+		TrailingEnabled:     true,
+		ChandelierTrailing:  true,
+		TrailingActivateATR: 0.0,
+		TrailingDistanceATR: 3.0,
+	})
+	defer dry.Close()
+	if !dry.toProtectionConfig().ChandelierTrailing {
+		t.Fatalf("expected DryRunBroker toProtectionConfig().ChandelierTrailing == true")
+	}
+	ok, err := dry.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID: "DRY_TTL_TEST",
+		Symbol:        "SOLUSDT", Side: model.SideShort, StrategyID: "SLV3_TREND2H_S",
+		Qty: decimal.NewFromFloat(1.0), LimitPrice: decimal.NewFromFloat(100.0),
+		LimitTTL:   2 * time.Hour,
+		SLPrice:    decimal.NewFromFloat(106.0), TPPrice: decimal.Zero,
+		ATRAtEntry: decimal.NewFromFloat(2.0), CreatedAt: now,
+	})
+	if !ok || err != nil {
+		t.Fatalf("dry SubmitLimitEntry failed: ok=%v err=%v", ok, err)
+	}
+	// At +5m (> 45s default, < 2h LimitTTL), pending order MUST remain alive
+	dry.CheckTimeouts(now.Add(5 * time.Minute))
+	dry.Mu.Lock()
+	_, stillPending := dry.PendingOrders["SOLUSDT"]
+	dry.Mu.Unlock()
+	if !stillPending {
+		t.Fatalf("expected pending order with LimitTTL=2h to survive past 45s LimitOrderTimeout")
+	}
+	// At +2h1s (> 2h LimitTTL), pending order MUST time out
+	dry.CheckTimeouts(now.Add(2*time.Hour + time.Second))
+	dry.Mu.Lock()
+	_, afterTTL := dry.PendingOrders["SOLUSDT"]
+	dry.Mu.Unlock()
+	if afterTTL {
+		t.Fatalf("expected pending order with LimitTTL=2h to expire after 2h1s")
+	}
+
+	// 2. LiveBroker propagates intent.LimitTTL in ReserveEntryIntent, wires ChandelierTrailing,
+	// and never fails/places TP on SubmitLimitEntry/RestoreOpenPosition when TPPrice <= 0.
+	live := NewBinanceLiveBroker(LiveBrokerConfig{
+		MaxSlots:            2,
+		MaxDailyDrawdownPct: -0.25,
+		AccountLeverage:     5.0,
+		MaxAccountStaleness: 60 * time.Second,
+		LimitOrderTimeout:   45 * time.Second,
+		TrailingEnabled:     false,
+		ChandelierTrailing:  false,
+	})
+	defer live.Close()
+	if live.toProtectionConfig().ChandelierTrailing {
+		t.Fatalf("expected ChandelierTrailing=false when configured false")
+	}
+	liveNow := time.Now().UTC()
+	live.HandleAccountUpdate(decimal.NewFromFloat(10000), decimal.Zero, decimal.NewFromFloat(10000), nil, liveNow)
+	live.GetExchangeFilterFn = func(symbol string) (model.ExchangeFilter, bool) {
+		return model.ExchangeFilter{
+			TickSize:    decimal.NewFromFloat(0.01),
+			StepSize:    decimal.NewFromFloat(0.1),
+			MinQty:      decimal.NewFromFloat(0.1),
+			MinNotional: decimal.NewFromFloat(5.0),
+		}, true
+	}
+	reserved, err := live.ReserveEntryIntent(model.OrderIntent{
+		ClientOrderID: "ENTRY_TTL_TEST",
+		Symbol:        "ETHUSDT",
+		Side:          model.SideLong,
+		StrategyID:    "SLV2_CTA4H_L_100M",
+		Qty:           decimal.NewFromFloat(0.1),
+		LimitPrice:    decimal.NewFromFloat(2000.0),
+		LimitTTL:      4 * time.Hour,
+		SLPrice:       decimal.NewFromFloat(1800.0),
+		TPPrice:       decimal.Zero,
+	})
+	if !reserved || err != nil {
+		t.Fatalf("ReserveEntryIntent failed: reserved=%v err=%v", reserved, err)
+	}
+	live.Mu.Lock()
+	rec := live.OrdersByClient["ENTRY_TTL_TEST"]
+	rec.Status = model.StatusNew
+	rec.CreatedAt = liveNow
+	limitTTL := rec.LimitTTL
+	live.Mu.Unlock()
+	if limitTTL != 4*time.Hour {
+		t.Fatalf("expected reserved LiveOrderRecord.LimitTTL=4h, got %s", limitTTL)
+	}
+
+	// CheckPendingEntryTimeouts with liveNow+5m must NOT expire 4h LimitTTL entry (no REST client cancel attempted)
+	live.CheckPendingEntryTimeouts(liveNow.Add(5 * time.Minute))
+	live.Mu.Lock()
+	stillPresent := live.OrdersByClient["ENTRY_TTL_TEST"] != nil
+	live.Mu.Unlock()
+	if !stillPresent {
+		t.Fatalf("expected 4h LimitTTL entry to remain tracked at +5m")
+	}
+
+	// Filled MARKET entry with TPPrice=0 even with ChandelierTrailing=false must place ONLY STOP_MARKET algo order
+	var algoMu sync.Mutex
+	var algoTypes []string
+	var algoSeq atomic.Int64
+	algoSeq.Store(8000)
+	live.PlaceMarketEntryWithResultFn = func(ctx context.Context, intent model.OrderIntent) (int64, decimal.Decimal, decimal.Decimal, model.OrderLifecycleStatus, error) {
+		return 99100, decimal.NewFromFloat(150.0), intent.Qty, model.StatusFilled, nil
+	}
+	live.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
+		algoMu.Lock()
+		algoTypes = append(algoTypes, orderType)
+		algoMu.Unlock()
+		return algoSeq.Add(1), nil
+	}
+	okMkt, errMkt := live.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID:  "MKT_ZERO_TP",
+		Symbol:         "SOLUSDT",
+		Side:           model.SideShort,
+		StrategyID:     "SLV3_TREND2H_S",
+		EntryOrderType: "MARKET",
+		Qty:            decimal.NewFromFloat(1.0),
+		LimitPrice:     decimal.NewFromFloat(150.0),
+		SLPrice:        decimal.NewFromFloat(160.0),
+		TPPrice:        decimal.Zero,
+		ATRAtEntry:     decimal.NewFromFloat(3.0),
+		CreatedAt:      liveNow,
+	})
+	if !okMkt || errMkt != nil {
+		t.Fatalf("SubmitLimitEntry MARKET zero-TP failed: ok=%v err=%v", okMkt, errMkt)
+	}
+	live.Close()
+	algoMu.Lock()
+	if len(algoTypes) != 1 || algoTypes[0] != "STOP_MARKET" {
+		algoMu.Unlock()
+		t.Fatalf("expected only STOP_MARKET when TPPrice=0, got %v", algoTypes)
+	}
+	algoMu.Unlock()
+
+	live2 := NewBinanceLiveBroker(LiveBrokerConfig{
+		MaxSlots:            2,
+		MaxDailyDrawdownPct: -0.25,
+		AccountLeverage:     5.0,
+		MaxAccountStaleness: 60 * time.Second,
+		LimitOrderTimeout:   45 * time.Second,
+		TrailingEnabled:     false,
+		ChandelierTrailing:  false,
+	})
+	defer live2.Close()
+	live2.RestoreOpenPosition(&LiveOpenPosition{
+		Symbol: "ETHUSDT", Side: model.SideLong, StrategyID: "SLV2_CTA4H_L_100M",
+		Qty: decimal.NewFromFloat(0.1), ProtectedQty: decimal.NewFromFloat(0.1),
+		EntryPrice: decimal.NewFromFloat(2000.0), SLOrderID: 1234, SLClientAlgoID: "ALGO_SL_ETH",
+		SLPrice: decimal.NewFromFloat(1800.0), InitialSLPrice: decimal.NewFromFloat(1800.0),
+		TPOrderID: 0, TPPrice: decimal.Zero, ATRAtEntry: decimal.NewFromFloat(50.0),
+	})
+	live2.Mu.Lock()
+	restoredProt := live2.Protections["ETHUSDT"]
+	live2.Mu.Unlock()
+	if restoredProt == nil || restoredProt.TPStatus != model.ProtectionAcked {
+		t.Fatalf("expected TPStatus=Acked when restoring TPPrice=0 position, got %+v", restoredProt)
+	}
+}

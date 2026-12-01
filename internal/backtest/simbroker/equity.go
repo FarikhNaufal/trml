@@ -97,7 +97,9 @@ func (s *SimBroker) ForceClosePosition(symbol string, fallbackPrice decimal.Deci
 	s.recordClosedTradeLocked(pos, pos.Qty, exitPrice, reason, closedAt, holdingBars)
 	delete(s.OpenPositions, symbol)
 	delete(s.PendingOrders, symbol)
-	s.Stats.DelistSettled++
+	if reason == "DELIST_OR_DATA_END_SETTLE" {
+		s.Stats.DelistSettled++
+	}
 	return true
 }
 

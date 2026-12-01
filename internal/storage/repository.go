@@ -928,13 +928,13 @@ func (r *SQLiteRepository) GetRecentStopLossTimesForMode(ctx context.Context, mo
 		normMode := normalizeDailyStateMode(mode)
 		rows, err = r.db.conn.QueryContext(
 			ctx,
-			`SELECT closed_at_utc FROM trade_ledger WHERE exit_reason = 'STOP_LOSS' AND mode = ? AND closed_at_utc >= ? ORDER BY closed_at_utc ASC;`,
+			`SELECT closed_at_utc FROM trade_ledger WHERE exit_reason = 'STOP_LOSS' AND mode = ? AND closed_at_utc >= ? AND COALESCE(NULLIF(strategy_id, ''), '') IN ('SLV2_CTA4H_L_100M', 'SLV3_TREND2H_S') ORDER BY closed_at_utc ASC;`,
 			normMode, sinceStr,
 		)
 	} else {
 		rows, err = r.db.conn.QueryContext(
 			ctx,
-			`SELECT closed_at_utc FROM trade_ledger WHERE exit_reason = 'STOP_LOSS' AND closed_at_utc >= ? ORDER BY closed_at_utc ASC;`,
+			`SELECT closed_at_utc FROM trade_ledger WHERE exit_reason = 'STOP_LOSS' AND closed_at_utc >= ? AND COALESCE(NULLIF(strategy_id, ''), '') IN ('SLV2_CTA4H_L_100M', 'SLV3_TREND2H_S') ORDER BY closed_at_utc ASC;`,
 			sinceStr,
 		)
 	}

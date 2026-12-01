@@ -222,3 +222,85 @@ func TestBuildEngineConfigs_PreservesAppCfgAndFractionalSpreadAndOverrideCompoun
 		t.Fatalf("expected TodayMode WarmupBars=96 pre-today bars on 15m, got %d", replayCfg.WarmupBars)
 	}
 }
+
+func TestRunner_RequestedFromWarmup_ForceMarket_Chandelier_And_InferListingTimes(t *testing.T) {
+	// 1. Pre-RequestedFrom warmup counting + ForceMarket propagating to SLV2/SLV3 + ChandelierTrailing wiring
+	reqFrom := time.Date(2025, 4, 1, 0, 0, 0, 0, time.UTC)
+	bars := make([]data.HistoricalCandle, 16)
+	start := reqFrom.Add(-2 * time.Hour) // 8 bars before reqFrom + 8 bars from reqFrom onward on 15m
+	for i := range bars {
+		bars[i] = data.HistoricalCandle{
+			Symbol:    "SOLUSDT",
+			OpenTime:  start.Add(time.Duration(i) * 15 * time.Minute),
+			CloseTime: start.Add(time.Duration(i+1)*15*time.Minute - time.Millisecond),
+			Open:      100, High: 101, Low: 99, Close: 100.5, Volume: 1000,
+		}
+	}
+	ds := &LoadedDataset{
+		AppCfg: &config.Config{
+			Timeframe:          "15m",
+			CandleDuration:     15 * time.Minute,
+			MaxSlots:           6,
+			TrailingEnabled:    true,
+			ChandelierTrailing: true,
+			Duo: config.DuoStrategyConfig{
+				SLV2: config.DuoSleeveConfig{Enabled: true, EntryOrderType: "LIMIT"},
+				SLV3: config.DuoSleeveConfig{Enabled: true, EntryOrderType: "LIMIT"},
+			},
+		},
+		Interval:      "15m",
+		CandleDur:     15 * time.Minute,
+		RequestedFrom: reqFrom,
+		CandleMap:     map[string][]data.HistoricalCandle{"SOLUSDT": bars},
+		InitialEquity: 500.0,
+	}
+	evalCfg, brokerCfg, replayCfg := BuildEngineConfigs(ds, RunOptions{
+		CommonOptions: CommonOptions{ForceMarket: true},
+	})
+	if replayCfg.WarmupBars != 8 {
+		t.Fatalf("expected pre-RequestedFrom WarmupBars=8, got %d", replayCfg.WarmupBars)
+	}
+	if !brokerCfg.ChandelierTrailing {
+		t.Fatalf("expected SimBrokerConfig.ChandelierTrailing=true")
+	}
+	if !brokerCfg.ForceMarketEntry || evalCfg.SLV2.EntryOrderType != "MARKET" || evalCfg.SLV3.EntryOrderType != "MARKET" {
+		t.Fatalf("expected ForceMarket to force MARKET on broker, SLV2 (%s), and SLV3 (%s)", evalCfg.SLV2.EntryOrderType, evalCfg.SLV3.EntryOrderType)
+	}
+
+	// Nil AppCfg fallback uses 0.99 / -0.99 funding defaults and ChandelierTrailing=true
+	nilEval := BuildEvaluatorConfigFromAppConfig(nil)
+	nilBroker := BuildSimBrokerConfigFromAppConfig(nil, 200.0)
+	if nilEval.SLV2.MaxLongFundingRate != 0.99 || nilEval.SLV3.MinShortFundingRate != -0.99 || !nilBroker.ChandelierTrailing {
+		t.Fatalf("unexpected nil config defaults: SLV2Fund=%.2f SLV3Fund=%.2f Chandelier=%v",
+			nilEval.SLV2.MaxLongFundingRate, nilEval.SLV3.MinShortFundingRate, nilBroker.ChandelierTrailing)
+	}
+
+	// 2. inferListingTimes supports .csv + dynamic global archive earliest month (e.g. 2025-01 -> 2024-01-01)
+	tmpStore := t.TempDir()
+	btcDir := filepath.Join(tmpStore, "BTCUSDT", "15m")
+	altDir := filepath.Join(tmpStore, "NEWCSVUSDT", "15m")
+	if err := os.MkdirAll(btcDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(altDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(btcDir, "2025-01.bin"), []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(altDir, "2025-06.csv"), []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	inferred := inferListingTimes(
+		data.BacktestDirs{StoreDir: tmpStore},
+		map[string][]data.HistoricalCandle{"BTCUSDT": nil, "NEWCSVUSDT": nil},
+		data.CatalogedExchangeInfo{},
+		"15m",
+	)
+	if got := inferred["BTCUSDT"]; !got.Equal(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("expected global earliest 2025-01 symbol matured to 2024-01-01, got %v", got)
+	}
+	if got := inferred["NEWCSVUSDT"]; !got.Equal(time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("expected .csv listing month 2025-06, got %v", got)
+	}
+}

@@ -36,6 +36,7 @@ type LiveBrokerConfig struct {
 	PartialTP1ATRMult        float64
 	RunnerBECushionATR       float64
 	TrailingEnabled          bool
+	ChandelierTrailing       bool
 	TrailingActivateATR      float64
 	TrailingDistanceATR      float64
 	MinBreakEvenOffsetPct    float64
@@ -379,8 +380,8 @@ func (b *BinanceLiveBroker) RestoreOpenPosition(pos *LiveOpenPosition) {
 		slStatus = model.ProtectionFailed
 	}
 	tpStatus := model.ProtectionAcked
-	needTP := !protCfg.ChandelierTrailing || !pos.TPPrice.IsZero()
-	if needTP && (!partialTPEnabled || !trailingEnabled) && (pos.TPOrderID == 0 || pos.TPPrice.IsZero()) {
+	needTP := pos.TPPrice.GreaterThan(decimal.Zero)
+	if needTP && (!partialTPEnabled || !trailingEnabled) && pos.TPOrderID == 0 {
 		tpStatus = model.ProtectionFailed
 	}
 
@@ -708,6 +709,7 @@ func (b *BinanceLiveBroker) ReserveEntryIntent(intent model.OrderIntent) (bool, 
 		TargetQty:           intent.Qty,
 		CumulativeFilledQty: decimal.Zero,
 		LimitPrice:          intent.LimitPrice,
+		LimitTTL:            intent.LimitTTL,
 		SLPrice:             intent.SLPrice,
 		InitialSLPrice:      intent.SLPrice,
 		TPPrice:             intent.TPPrice,
@@ -2376,7 +2378,7 @@ func (b *BinanceLiveBroker) planProtectionSyncLocked(entryRec *model.LiveOrderRe
 	protCfg := b.toProtectionConfigFor(stratID)
 
 	needTP := !protCfg.PartialTPEnabled || !protCfg.TrailingEnabled
-	if protCfg.ChandelierTrailing && entryRec.TPPrice.LessThanOrEqual(decimal.Zero) {
+	if entryRec.TPPrice.LessThanOrEqual(decimal.Zero) {
 		needTP = false
 	}
 	action := model.ProtectionPlanAction{
@@ -2772,7 +2774,8 @@ func (b *BinanceLiveBroker) CheckPendingEntryTimeouts(now time.Time) {
 	b.Mu.Lock()
 	for _, ord := range b.OrdersByClient {
 		if ord != nil && ord.IsEntry && (ord.Status == model.StatusNew || ord.Status == model.StatusPendingNew || ord.Status == model.StatusPartiallyFilled) {
-			if now.Sub(ord.CreatedAt) > b.Cfg.LimitOrderTimeout {
+			ttl := resolveOrderLimitTimeout(ord.LimitTTL, b.Cfg.LimitOrderTimeout)
+			if ttl > 0 && now.Sub(ord.CreatedAt) > ttl {
 				expiredOrders = append(expiredOrders, *ord)
 			}
 		}
@@ -4856,6 +4859,7 @@ func (b *BinanceLiveBroker) toProtectionConfig() protection.ProtectionConfig {
 		Tier2ProfitLockATR:       b.Cfg.Tier2ProfitLockATR,
 		Tier2ProfitLockOffsetATR: b.Cfg.Tier2ProfitLockOffsetATR,
 		TrailingEnabled:          b.Cfg.TrailingEnabled,
+		ChandelierTrailing:       b.Cfg.ChandelierTrailing,
 		TrailingActivateATR:      b.Cfg.TrailingActivateATR,
 		TrailingDistanceATR:      b.Cfg.TrailingDistanceATR,
 		PartialTPEnabled:         b.Cfg.PartialTPEnabled,

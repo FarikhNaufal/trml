@@ -131,18 +131,18 @@ func TestCalculateMetrics_NetProfitFactor(t *testing.T) {
 func TestCalculateMetricsV2_MTMDrawdownRegimeAndAttribution(t *testing.T) {
 	t0 := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
 
-	// Build 60 BTC bull trend candles (rising smoothly so Close > EMA & VWAP).
-	btc := make([]data.HistoricalCandle, 60)
+	// Build 220 BTC 4h bull trend candles (rising smoothly so Close > EMA50 > EMA200 and ER20 >= 0.25).
+	btc := make([]data.HistoricalCandle, 220)
 	price := 40000.0
 	for i := range btc {
-		price += 20.0
+		price += 50.0
 		btc[i] = data.HistoricalCandle{
 			Symbol:    "BTCUSDT",
-			OpenTime:  t0.Add(time.Duration(i) * 5 * time.Minute),
-			CloseTime: t0.Add(time.Duration(i+1) * 5 * time.Minute),
-			Open:      price - 10,
-			High:      price + 20,
-			Low:       price - 20,
+			OpenTime:  t0.Add(time.Duration(i) * 4 * time.Hour),
+			CloseTime: t0.Add(time.Duration(i+1)*4*time.Hour - time.Millisecond),
+			Open:      price - 20,
+			High:      price + 40,
+			Low:       price - 40,
 			Close:     price,
 			Volume:    100,
 		}
@@ -151,7 +151,7 @@ func TestCalculateMetricsV2_MTMDrawdownRegimeAndAttribution(t *testing.T) {
 	raw := []simbroker.SimTradeRecord{
 		{
 			ID: "T1", Symbol: "SOLUSDT", Side: model.SideLong,
-			EntryTime: btc[50].CloseTime, ExitTime: btc[50].CloseTime.Add(20 * time.Minute),
+			EntryTime: btc[210].CloseTime.Add(time.Millisecond), ExitTime: btc[210].CloseTime.Add(20 * time.Minute),
 			EntryPrice: decimal.NewFromFloat(100), SLPrice: decimal.NewFromFloat(98),
 			InitialQty: decimal.NewFromFloat(5), Qty: decimal.NewFromFloat(5),
 			GrossPnL: decimal.NewFromFloat(25), NetPnL: decimal.NewFromFloat(24),
@@ -159,7 +159,7 @@ func TestCalculateMetricsV2_MTMDrawdownRegimeAndAttribution(t *testing.T) {
 		},
 		{
 			ID: "T2", Symbol: "DOGEUSDT", Side: model.SideLong,
-			EntryTime: btc[52].CloseTime, ExitTime: btc[52].CloseTime.Add(10 * time.Minute),
+			EntryTime: btc[212].CloseTime.Add(time.Millisecond), ExitTime: btc[212].CloseTime.Add(10 * time.Minute),
 			EntryPrice: decimal.NewFromFloat(1), SLPrice: decimal.NewFromFloat(0.95),
 			InitialQty: decimal.NewFromFloat(100), Qty: decimal.NewFromFloat(100),
 			GrossPnL: decimal.NewFromFloat(-4), NetPnL: decimal.NewFromFloat(-5),
@@ -252,6 +252,62 @@ func TestCalculateMetricsV2_FullWinWithoutTP1ChronologicalDDAndRuinCAGR(t *testi
 	sr := CalculateMetricsV2(ruin, nil, 100.0, nil, nil)
 	if sr.CAGR != -100.0 {
 		t.Fatalf("expected CAGR -100.0 on ruin, got %.2f", sr.CAGR)
+	}
+}
+
+func TestClassifyBTCRegimes_4hEMAAndER20(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	// 220 x 4h falling bars -> BTC_BEAR after bar 200, BTC_UNCLASSIFIED before bar 200
+	bearBars := make([]data.HistoricalCandle, 220)
+	p := 80000.0
+	for i := range bearBars {
+		p -= 100.0
+		bearBars[i] = data.HistoricalCandle{
+			Symbol: "BTCUSDT", OpenTime: t0.Add(time.Duration(i) * 4 * time.Hour),
+			CloseTime: t0.Add(time.Duration(i+1)*4*time.Hour - time.Millisecond),
+			Open: p + 20, High: p + 40, Low: p - 40, Close: p, Volume: 100,
+		}
+	}
+	trades := []AggregatedTrade{
+		{Symbol: "SOLUSDT", EntryTime: bearBars[50].CloseTime.Add(time.Millisecond), NetPnL: 10},
+		{Symbol: "ETHUSDT", EntryTime: bearBars[215].CloseTime.Add(time.Millisecond), NetPnL: 15},
+	}
+	segs := ClassifyBTCRegimes(trades, bearBars)
+	got := make(map[string]int)
+	for _, s := range segs {
+		got[s.Name] = s.TotalTrades
+	}
+	if got[RegimeUnknown] != 1 || got[RegimeBTCBear] != 1 {
+		t.Fatalf("expected UNCLASSIFIED=1 & BTC_BEAR=1, got %+v", got)
+	}
+
+	// Resample 15m oscillating bars (ER20 < 0.25) -> BTC_CHOP_HIGH_VOL
+	chop15m := make([]data.HistoricalCandle, 220*16)
+	for i := range chop15m {
+		b4 := i / 16
+		cp := 50000.0
+		if b4%2 == 0 {
+			cp += 800.0
+		} else {
+			cp -= 800.0
+		}
+		chop15m[i] = data.HistoricalCandle{
+			Symbol: "BTCUSDT", OpenTime: t0.Add(time.Duration(i) * 15 * time.Minute),
+			CloseTime: t0.Add(time.Duration(i+1)*15*time.Minute - time.Millisecond),
+			Open: cp, High: cp + 50, Low: cp - 50, Close: cp, Volume: 50,
+		}
+	}
+	chopTrades := []AggregatedTrade{
+		{Symbol: "ETHUSDT", EntryTime: t0.Add(215 * 4 * time.Hour), NetPnL: 5},
+	}
+	chopSegs := ClassifyBTCRegimes(chopTrades, chop15m)
+	gotChop := make(map[string]int)
+	for _, s := range chopSegs {
+		gotChop[s.Name] = s.TotalTrades
+	}
+	if gotChop[RegimeBTCChopVol] != 1 {
+		t.Fatalf("expected 15m resampled chop -> BTC_CHOP_HIGH_VOL=1, got %+v", gotChop)
 	}
 }
 

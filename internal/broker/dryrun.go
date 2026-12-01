@@ -78,6 +78,7 @@ type DryRunConfig struct {
 	TakerFeeRate             float64
 	SlippageRate             float64
 	SLGapFillEnabled         bool
+	ChandelierTrailing       bool
 	EntryOrderType           string
 	MaxEntryRepegAttempts    int
 	MaxEntryRepegDriftPct    float64
@@ -125,22 +126,22 @@ type PositionEvent struct {
 }
 
 type DryRunBroker struct {
-	Mu                    sync.Mutex
-	Cfg                   DryRunConfig
-	SessionDayEpochUTC    int64
-	SessionStartEquity      decimal.Decimal
-	RealizedEquityUSDT      decimal.Decimal
-	PeakEffectiveEquityUSDT decimal.Decimal
-	CircuitBreakerTripped   bool
-	PendingOrders         map[string]*VirtualPendingOrder
-	OpenPositions         map[string]*VirtualOpenPosition
-	OnTradeClosedFn               func(rec TradeClosedRecord)
-	OnCooldownRecordedFn          func(symbol string, closedAt time.Time, exitReason string)
-	OnStrategyCooldownRecordedFn  func(symbol, strategyID string, closedAt time.Time, exitReason string)
-	OnPositionSavedFn     func(pos VirtualOpenPosition)
-	OnPositionDeletedFn   func(clientOrderIDOrSymbol string)
-	GetExchangeFilterFn   func(symbol string) (model.ExchangeFilter, bool)
-	GetBestQuoteFn        func(symbol string) (bestBid, bestAsk float64, ok bool)
+	Mu                           sync.Mutex
+	Cfg                          DryRunConfig
+	SessionDayEpochUTC           int64
+	SessionStartEquity           decimal.Decimal
+	RealizedEquityUSDT           decimal.Decimal
+	PeakEffectiveEquityUSDT      decimal.Decimal
+	CircuitBreakerTripped        bool
+	PendingOrders                map[string]*VirtualPendingOrder
+	OpenPositions                map[string]*VirtualOpenPosition
+	OnTradeClosedFn              func(rec TradeClosedRecord)
+	OnCooldownRecordedFn         func(symbol string, closedAt time.Time, exitReason string)
+	OnStrategyCooldownRecordedFn func(symbol, strategyID string, closedAt time.Time, exitReason string)
+	OnPositionSavedFn            func(pos VirtualOpenPosition)
+	OnPositionDeletedFn          func(clientOrderIDOrSymbol string)
+	GetExchangeFilterFn          func(symbol string) (model.ExchangeFilter, bool)
+	GetBestQuoteFn               func(symbol string) (bestBid, bestAsk float64, ok bool)
 
 	eventQueue       []PositionEvent
 	eventCond        *sync.Cond
@@ -587,7 +588,8 @@ func (d *DryRunBroker) OnRealtimeTick(
 		}
 
 		// Timeout antrean limit order
-		if now.Sub(ord.Intent.CreatedAt) > d.Cfg.LimitOrderTimeout {
+		limitTimeout := resolveOrderLimitTimeout(ord.Intent.LimitTTL, d.Cfg.LimitOrderTimeout)
+		if limitTimeout > 0 && now.Sub(ord.Intent.CreatedAt) > limitTimeout {
 			slog.Warn("dryrun: limit entry EXPIRED (unfilled after timeout)",
 				"symbol", symbol, "clientOrderID", ord.Intent.ClientOrderID,
 				"limitPrice", ord.Intent.LimitPrice, "timeout", d.Cfg.LimitOrderTimeout,
@@ -1263,23 +1265,22 @@ func (d *DryRunBroker) CheckTimeouts(now time.Time) {
 		d.cancelAllPendingOrdersLocked("CIRCUIT_BREAKER_BREACHED")
 	}
 
-	if d.Cfg.LimitOrderTimeout > 0 {
-		for sym, ord := range d.PendingOrders {
-			if now.Sub(ord.Intent.CreatedAt) > d.Cfg.LimitOrderTimeout {
-				slog.Warn("dryrun: pending limit order timed out via CheckTimeouts",
-					"symbol", sym, "clientOrderID", ord.Intent.ClientOrderID,
-					"limitPrice", ord.Intent.LimitPrice, "timeout", d.Cfg.LimitOrderTimeout)
-				if ord.FilledQty.GreaterThan(decimal.Zero) {
-					if pos, exists := d.OpenPositions[sym]; exists {
-						pos.InitialQty = ord.FilledQty
-						d.enqueuePositionEvent(PositionEvent{
-							Type: PositionEventSave,
-							Pos:  *pos,
-						})
-					}
+	for sym, ord := range d.PendingOrders {
+		limitTimeout := resolveOrderLimitTimeout(ord.Intent.LimitTTL, d.Cfg.LimitOrderTimeout)
+		if limitTimeout > 0 && now.Sub(ord.Intent.CreatedAt) > limitTimeout {
+			slog.Warn("dryrun: pending limit order timed out via CheckTimeouts",
+				"symbol", sym, "clientOrderID", ord.Intent.ClientOrderID,
+				"limitPrice", ord.Intent.LimitPrice, "timeout", limitTimeout)
+			if ord.FilledQty.GreaterThan(decimal.Zero) {
+				if pos, exists := d.OpenPositions[sym]; exists {
+					pos.InitialQty = ord.FilledQty
+					d.enqueuePositionEvent(PositionEvent{
+						Type: PositionEventSave,
+						Pos:  *pos,
+					})
 				}
-				delete(d.PendingOrders, sym)
 			}
+			delete(d.PendingOrders, sym)
 		}
 	}
 
@@ -1426,6 +1427,7 @@ func (d *DryRunBroker) toProtectionConfig() protection.ProtectionConfig {
 		Tier2ProfitLockATR:       d.Cfg.Tier2ProfitLockATR,
 		Tier2ProfitLockOffsetATR: d.Cfg.Tier2ProfitLockOffsetATR,
 		TrailingEnabled:          d.Cfg.TrailingEnabled,
+		ChandelierTrailing:       d.Cfg.ChandelierTrailing,
 		TrailingActivateATR:      d.Cfg.TrailingActivateATR,
 		TrailingDistanceATR:      d.Cfg.TrailingDistanceATR,
 		PartialTPEnabled:         d.Cfg.PartialTPEnabled,
@@ -1434,6 +1436,13 @@ func (d *DryRunBroker) toProtectionConfig() protection.ProtectionConfig {
 		TakerFeeRate:             decimal.NewFromFloat(d.Cfg.TakerFeeRate),
 		SlippageRate:             decimal.NewFromFloat(d.Cfg.SlippageRate),
 	}
+}
+
+func resolveOrderLimitTimeout(intentTTL, cfgTimeout time.Duration) time.Duration {
+	if intentTTL > 0 {
+		return intentTTL
+	}
+	return cfgTimeout
 }
 
 func (pos *VirtualOpenPosition) toSnapshot(tickSize decimal.Decimal) protection.PositionSnapshot {

@@ -634,13 +634,16 @@ func TestSQLiteTimestampFixedWidthOrdering_ModeExits_AndLiveOpenedAtUpdate(t *te
 	t2 := baseSec.Add(199999999 * time.Nanosecond)        // 15:00:00.199999999Z
 	qtyOne := decimal.NewFromInt(1)
 
-	_ = repo.LogTradeForMode(ctx, "LIVE", "E_EARLY", "ETHUSDT", "SHORT", qtyOne, decimal.NewFromInt(100), decimal.NewFromInt(102), decimal.NewFromInt(102), decimal.NewFromInt(95), decimal.NewFromInt(-2), "STOP_LOSS", t0.Add(-5*time.Minute), t1, 0, 0, 1)
-	_ = repo.LogTradeForMode(ctx, "LIVE", "E_LATER", "ETHUSDT", "SHORT", qtyOne, decimal.NewFromInt(100), decimal.NewFromInt(95), decimal.NewFromInt(102), decimal.NewFromInt(95), decimal.NewFromInt(5), "TAKE_PROFIT", t0.Add(-4*time.Minute), t2, 0, 0, 2)
+	_ = repo.LogTradeForMode(ctx, "LIVE", "E_EARLY", "ETHUSDT", "SHORT", qtyOne, decimal.NewFromInt(100), decimal.NewFromInt(102), decimal.NewFromInt(102), decimal.NewFromInt(95), decimal.NewFromInt(-2), "STOP_LOSS", t0.Add(-5*time.Minute), t1, 0, 0, 1, "SLV3_TREND2H_S")
+	_ = repo.LogTradeForMode(ctx, "LIVE", "E_LATER", "ETHUSDT", "SHORT", qtyOne, decimal.NewFromInt(100), decimal.NewFromInt(95), decimal.NewFromInt(102), decimal.NewFromInt(95), decimal.NewFromInt(5), "TAKE_PROFIT", t0.Add(-4*time.Minute), t2, 0, 0, 2, "SLV3_TREND2H_S")
 	// Same timestamp PARTIAL_TAKE_PROFIT + STOP_LOSS -> outer join must ignore PARTIAL_TAKE_PROFIT
-	_ = repo.LogTradeForMode(ctx, "LIVE", "SOL_SL", "SOLUSDT", "SHORT", qtyOne, decimal.NewFromInt(100), decimal.NewFromInt(102), decimal.NewFromInt(102), decimal.NewFromInt(95), decimal.NewFromInt(-2), "STOP_LOSS", t0.Add(-5*time.Minute), t2, 0, 0, 3)
-	_ = repo.LogTradeForMode(ctx, "LIVE", "SOL_SL_TP1", "SOLUSDT", "SHORT", qtyOne, decimal.NewFromInt(100), decimal.NewFromInt(98), decimal.NewFromInt(102), decimal.NewFromInt(95), decimal.NewFromInt(2), "PARTIAL_TAKE_PROFIT", t0.Add(-5*time.Minute), t2, 0, 0, 3)
+	_ = repo.LogTradeForMode(ctx, "LIVE", "SOL_SL", "SOLUSDT", "SHORT", qtyOne, decimal.NewFromInt(100), decimal.NewFromInt(102), decimal.NewFromInt(102), decimal.NewFromInt(95), decimal.NewFromInt(-2), "STOP_LOSS", t0.Add(-5*time.Minute), t2, 0, 0, 3, "SLV3_TREND2H_S")
+	_ = repo.LogTradeForMode(ctx, "LIVE", "SOL_SL_TP1", "SOLUSDT", "SHORT", qtyOne, decimal.NewFromInt(100), decimal.NewFromInt(98), decimal.NewFromInt(102), decimal.NewFromInt(95), decimal.NewFromInt(2), "PARTIAL_TAKE_PROFIT", t0.Add(-5*time.Minute), t2, 0, 0, 3, "SLV3_TREND2H_S")
+	// Legacy/empty strategy STOP_LOSS must NEVER trip StoplossGuard for active SLV2/SLV3 sleeves
+	_ = repo.LogTradeForMode(ctx, "LIVE", "LEG_SL_1", "BTCUSDT", "SHORT", qtyOne, decimal.NewFromInt(100), decimal.NewFromInt(102), decimal.NewFromInt(102), decimal.NewFromInt(95), decimal.NewFromInt(-2), "STOP_LOSS", t0.Add(-5*time.Minute), t2, 0, 0, 4, "OLD_LEGACY_STRAT")
+	_ = repo.LogTradeForMode(ctx, "LIVE", "LEG_SL_2", "BNBUSDT", "SHORT", qtyOne, decimal.NewFromInt(100), decimal.NewFromInt(102), decimal.NewFromInt(102), decimal.NewFromInt(95), decimal.NewFromInt(-2), "STOP_LOSS", t0.Add(-5*time.Minute), t2, 0, 0, 5)
 	// DRY_RUN exit must NOT leak into GetRecentExitsForMode(LIVE)
-	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "DRY_DOGE", "DOGEUSDT", "SHORT", qtyOne, decimal.NewFromInt(100), decimal.NewFromInt(102), decimal.NewFromInt(102), decimal.NewFromInt(95), decimal.NewFromInt(-2), "STOP_LOSS", t0.Add(-5*time.Minute), t2, 0, 0, 4)
+	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "DRY_DOGE", "DOGEUSDT", "SHORT", qtyOne, decimal.NewFromInt(100), decimal.NewFromInt(102), decimal.NewFromInt(102), decimal.NewFromInt(95), decimal.NewFromInt(-2), "STOP_LOSS", t0.Add(-5*time.Minute), t2, 0, 0, 6, "SLV3_TREND2H_S")
 
 	liveExits, err := repo.GetRecentExitsForMode(ctx, "LIVE", baseSec.Add(150*time.Millisecond))
 	if err != nil {

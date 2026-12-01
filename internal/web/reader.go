@@ -284,11 +284,11 @@ func (r *WebReader) GetTradesPaginated(ctx context.Context, page, limit int, sta
 		sf := strings.ToUpper(strings.TrimSpace(statusFilter))
 		switch sf {
 		case "TAKE_PROFIT", "TP", "WIN":
-			whereClauses = append(whereClauses, "(exit_reason IN ('TAKE_PROFIT', 'TP', 'PROFIT_LOCK', 'PARTIAL_TAKE_PROFIT') OR (exit_reason = 'TRAILING_STOP' AND CAST(net_pnl_usdt AS REAL) > 0))")
+			whereClauses = append(whereClauses, "(exit_reason IN ('TAKE_PROFIT', 'TP', 'PROFIT_LOCK', 'PARTIAL_TAKE_PROFIT') OR (exit_reason IN ('TRAILING_STOP', 'TIME_STOP_MAX_HOLDING', 'TIME_STOP_STALE_LOSS', 'OFFLINE_CLOSED') AND CAST(net_pnl_usdt AS REAL) > 0))")
 		case "BREAK_EVEN", "BE":
 			whereClauses = append(whereClauses, "exit_reason IN ('BREAK_EVEN', 'BE')")
-		case "STOP_LOSS", "SL":
-			whereClauses = append(whereClauses, "(exit_reason IN ('STOP_LOSS', 'SL') OR (exit_reason = 'TRAILING_STOP' AND CAST(net_pnl_usdt AS REAL) <= 0))")
+		case "STOP_LOSS", "SL", "LOSS":
+			whereClauses = append(whereClauses, "(exit_reason IN ('STOP_LOSS', 'SL') OR (exit_reason IN ('TRAILING_STOP', 'TIME_STOP_MAX_HOLDING', 'TIME_STOP_STALE_LOSS', 'OFFLINE_CLOSED') AND CAST(net_pnl_usdt AS REAL) <= 0))")
 		default:
 			whereClauses = append(whereClauses, "exit_reason = ?")
 			args = append(args, statusFilter)
@@ -394,6 +394,8 @@ func (r *WebReader) GetTradeByClientOrderID(ctx context.Context, clientOrderID s
 	return &it, nil
 }
 
+const activeStrategyAllowlistClause = "COALESCE(NULLIF(strategy_id, ''), 'UNKNOWN') IN ('SLV2_CTA4H_L_100M', 'SLV3_TREND2H_S', 'UNKNOWN')"
+
 func (r *WebReader) GetSignalsPaginated(ctx context.Context, page, limit int, decisionFilter, symbolFilter string, strategyFilter ...string) ([]SignalItem, int, error) {
 	if r == nil || r.db == nil {
 		return nil, 0, errors.New("reader: database not available")
@@ -406,7 +408,7 @@ func (r *WebReader) GetSignalsPaginated(ctx context.Context, page, limit int, de
 	}
 	offset := (page - 1) * limit
 
-	var whereClauses []string
+	whereClauses := []string{activeStrategyAllowlistClause}
 	var args []any
 
 	if decisionFilter != "" && decisionFilter != "ALL" {
@@ -648,8 +650,8 @@ func (r *WebReader) GetSignalAuditSummary(ctx context.Context) (SignalAuditSumma
 		return summary, errors.New("reader: database not available")
 	}
 
-	// 1. Agregasi total evaluasi, approved, rejected
-	rows, err := r.db.QueryContext(ctx, `SELECT decision, COUNT(*) FROM signal_audit_log GROUP BY decision`)
+	// 1. Agregasi total evaluasi, approved, rejected (dibatasi pada strategi aktif saat ini)
+	rows, err := r.db.QueryContext(ctx, `SELECT decision, COUNT(*) FROM signal_audit_log WHERE `+activeStrategyAllowlistClause+` GROUP BY decision`)
 	if err != nil {
 		return summary, fmt.Errorf("query decision counts: %w", err)
 	}
@@ -661,7 +663,7 @@ func (r *WebReader) GetSignalAuditSummary(ctx context.Context) (SignalAuditSumma
 		if err := rows.Scan(&dec, &cnt); err == nil {
 			summary.TotalEvaluated += cnt
 			u := strings.ToUpper(strings.TrimSpace(dec))
-			if u == "APPROVE" || u == "APPROVED" {
+			if u == "APPROVE" || u == "APPROVED" || u == "EXECUTED" {
 				summary.TotalApproved += cnt
 			} else {
 				summary.TotalRejected += cnt
@@ -680,7 +682,7 @@ func (r *WebReader) GetSignalAuditSummary(ctx context.Context) (SignalAuditSumma
 	rejRows, err := r.db.QueryContext(ctx, `
 		SELECT reject_reason_code, COUNT(*) as cnt 
 		FROM signal_audit_log 
-		WHERE decision IN ('REJECT', 'REJECTED')
+		WHERE `+activeStrategyAllowlistClause+` AND decision IN ('REJECT', 'REJECTED')
 		GROUP BY reject_reason_code 
 		ORDER BY cnt DESC 
 		LIMIT 5

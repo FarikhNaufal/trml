@@ -153,3 +153,51 @@ func TestLoadBacktestEnvFile(t *testing.T) {
 		t.Errorf("expected both SLV2 and SLV3 enabled in backtest.env")
 	}
 }
+
+func TestConfig_LegacyAliasesDDThrottleFractionAndLimitTTL(t *testing.T) {
+	t.Setenv("DRY_RUN_MODE", "true")
+	t.Setenv("ORPHAN_POSITION_POLICY", "CLOSE")
+	t.Setenv("MAX_SLOTS", "")
+	t.Setenv("MAX_CONCURRENT_SLOTS", "3")
+	t.Setenv("MAX_MARGIN_AVAILABLE_FRACTION", "")
+	t.Setenv("MAX_MARGIN_AVAIL_FRAC", "0.75")
+	t.Setenv("SL_GAP_FILL_ENABLED", "")
+	t.Setenv("FLAG_SL_GAP_FILL", "false")
+	t.Setenv("DEDUCT_PENDING_MARGIN", "")
+	t.Setenv("FLAG_DEDUCT_PENDING_MARGIN", "false")
+	t.Setenv("DD_THROTTLE_THRESHOLD_PCT", "0.05")
+	t.Setenv("SLV2_LIMIT_TTL", "2h")
+	t.Setenv("SLV3_LIMIT_TTL", "6h")
+
+	cfg, err := LoadConfigFile("")
+	if err != nil {
+		t.Fatalf("unexpected error loading legacy aliases: %v", err)
+	}
+	if cfg.OrphanPositionPolicy != "CLOSE_IMMEDIATELY" {
+		t.Errorf("expected CLOSE normalized to CLOSE_IMMEDIATELY, got %s", cfg.OrphanPositionPolicy)
+	}
+	if cfg.MaxSlots != 3 || !cfg.MaxMarginAvailFrac.Equal(cfg.MaxMarginAvailFrac) {
+		t.Errorf("expected MaxSlots=3 from MAX_CONCURRENT_SLOTS, got %d", cfg.MaxSlots)
+	}
+	if cfg.MaxMarginAvailFrac.InexactFloat64() != 0.75 || cfg.SLGapFillEnabled || cfg.DeductPendingMargin {
+		t.Errorf("expected legacy margin/gap/pending aliases applied, got avail=%s gap=%v pending=%v",
+			cfg.MaxMarginAvailFrac, cfg.SLGapFillEnabled, cfg.DeductPendingMargin)
+	}
+	if cfg.DDThrottleThresholdPct != 0.05 {
+		t.Errorf("expected DDThrottleThresholdPct=0.05, got %f", cfg.DDThrottleThresholdPct)
+	}
+	if cfg.Duo.SLV2.LimitTTL != 2*time.Hour || cfg.Duo.SLV3.LimitTTL != 6*time.Hour {
+		t.Errorf("expected SLV2=2h SLV3=6h LimitTTL, got %v / %v", cfg.Duo.SLV2.LimitTTL, cfg.Duo.SLV3.LimitTTL)
+	}
+
+	t.Setenv("ORPHAN_POSITION_POLICY", "ADOPT")
+	cfgAdopt, err := LoadConfigFile("")
+	if err != nil || cfgAdopt.OrphanPositionPolicy != "PROTECT_ONLY" {
+		t.Errorf("expected ADOPT normalized to PROTECT_ONLY, got %v err=%v", cfgAdopt, err)
+	}
+
+	t.Setenv("DD_THROTTLE_THRESHOLD_PCT", "5.0")
+	if _, err := LoadConfigFile(""); err == nil {
+		t.Errorf("expected percentage-scale DD_THROTTLE_THRESHOLD_PCT=5.0 (>=0.90) to be rejected")
+	}
+}

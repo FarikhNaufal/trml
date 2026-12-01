@@ -47,6 +47,7 @@ type SimBrokerConfig struct {
 	Tier2ProfitLockATR       float64         // default 1.55 (atau 1.80)
 	Tier2ProfitLockOffsetATR float64         // default 0.75 (atau 0.90)
 	TrailingEnabled          bool            // default true
+	ChandelierTrailing       bool
 	TrailingActivateATR      float64         // default 1.10
 	TrailingDistanceATR      float64         // default 0.55
 	MaxHoldingDuration       time.Duration                             // default 4 hours

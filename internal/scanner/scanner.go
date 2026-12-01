@@ -73,6 +73,7 @@ type UniverseDiagnostics struct {
 	SLV2Eligible    int `json:"slv2_eligible"`
 	SLV3Eligible    int `json:"slv3_eligible"`
 	BookMissing     int `json:"book_missing"`
+	SelectedCount   int `json:"selected_count"`
 }
 
 // UniverseScanResult holds ranked universe slices for SLV2 (4h Long) and SLV3 (2h Short).
@@ -187,5 +188,6 @@ func SelectLiquidUniverse(
 	for _, c := range res.Symbols {
 		res.AllMonitored = append(res.AllMonitored, c.Symbol)
 	}
+	res.Diagnostics.SelectedCount = len(res.AllMonitored)
 	return res
 }

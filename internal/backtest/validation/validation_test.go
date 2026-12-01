@@ -292,3 +292,73 @@ func TestFrictionStressMatrix_WithMarketOnly(t *testing.T) {
 		t.Fatalf("expected 4th scenario '100%% MARKET + 2.0x Slippage', got %+v", stress)
 	}
 }
+
+func TestWFA_NoOOSTradesExcludedAndBoundaryBarIncluded(t *testing.T) {
+	t0 := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
+	// Build 12 days of 15m bars -> check boundary bar at 23:45..23:59:59.999 is included by winToExcl
+	candles := make([]data.HistoricalCandle, 12*96)
+	for i := range candles {
+		candles[i] = data.HistoricalCandle{
+			Symbol:      "SOLUSDT",
+			OpenTime:    t0.Add(time.Duration(i) * 15 * time.Minute),
+			CloseTime:   t0.Add(time.Duration(i+1)*15*time.Minute - time.Millisecond),
+			Open:        100, High: 101, Low: 99, Close: 100.1,
+			Volume:      1000, QuoteVolume: 100000,
+		}
+	}
+	wfa, err := RunWalkForward(context.Background(), WalkForwardConfig{
+		TrainDays:     4,
+		TestDays:      4,
+		StepDays:      2,
+		From:          t0,
+		To:            t0.Add(12 * 24 * time.Hour),
+		InitialEquity: 1000.0,
+		BenchmarkSym:  "SOLUSDT",
+		ReplayCfg:     replay.ReplayConfig{WarmupBars: 10, BenchmarkSym: "SOLUSDT"},
+		EvalCfg:       strategy.EvaluatorConfig{CandleDuration: 15 * time.Minute, MaxDailyDrawdownPct: -0.03},
+		BrokerCfg:     simbroker.SimBrokerConfig{InitialEquityUSDT: decimal.NewFromFloat(1000), MaxSlots: 3},
+		CandleMap:     map[string][]data.HistoricalCandle{"SOLUSDT": candles},
+		Filters:       map[string]model.ExchangeFilter{"SOLUSDT": {TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.1), MinNotional: decimal.NewFromFloat(5)}},
+	})
+	if err != nil {
+		t.Fatalf("RunWalkForward failed: %v", err)
+	}
+	if len(wfa.Folds) < 2 {
+		t.Fatalf("expected >= 2 WFA folds, got %d", len(wfa.Folds))
+	}
+	if wfa.MeanDegradationPct != 0 {
+		t.Fatalf("expected MeanDegradationPct=0 when all folds are NO_OOS_TRADES, got %.2f", wfa.MeanDegradationPct)
+	}
+	lastPt := wfa.StitchedOOSCurve[len(wfa.StitchedOOSCurve)-1]
+	if lastPt.Time.Hour() != 23 || lastPt.Time.Minute() < 45 {
+		t.Fatalf("expected final 23:45+ boundary bar included in StitchedOOSCurve, got %v", lastPt.Time)
+	}
+}
+
+func TestStress_ScalesDynamicSlippageLatencyHonestPenAndMarket(t *testing.T) {
+	t0 := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
+	candles := make([]data.HistoricalCandle, 32)
+	for i := range candles {
+		candles[i] = data.HistoricalCandle{
+			Symbol: "SOLUSDT", OpenTime: t0.Add(time.Duration(i) * time.Hour), CloseTime: t0.Add(time.Duration(i+1) * time.Hour),
+			Open: 100, High: 102, Low: 98, Close: 100.5, Volume: 1000, QuoteVolume: 100000,
+		}
+	}
+	stress, err := RunFrictionStressMatrix(context.Background(), StressConfig{
+		BaseReplayCfg:  replay.ReplayConfig{WarmupBars: 5, BenchmarkSym: "SOLUSDT"},
+		EvalCfg:        strategy.EvaluatorConfig{CandleDuration: time.Hour, MaxDailyDrawdownPct: -0.03, SLV2: strategy.DuoSleeveConfig{EntryOrderType: "LIMIT"}, SLV3: strategy.DuoSleeveConfig{EntryOrderType: "LIMIT"}},
+		BaseBrokerCfg:  simbroker.SimBrokerConfig{InitialEquityUSDT: decimal.NewFromFloat(1000), MaxSlots: 3, SlippageRate: decimal.NewFromFloat(0.0002), DynamicSlippageRangeMult: 0.05, LatencyAdverseBps: 1.5, LimitMinPenetrationBps: 4.0, PenetrationTicks: 1},
+		CandleMap:      map[string][]data.HistoricalCandle{"SOLUSDT": candles},
+		Filters:        map[string]model.ExchangeFilter{"SOLUSDT": {TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.1), MinNotional: decimal.NewFromFloat(5)}},
+		BenchmarkSym:   "SOLUSDT",
+		Multipliers:    []float64{2.0},
+		TestPen2:       true,
+		TestMarketOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("RunFrictionStressMatrix failed: %v", err)
+	}
+	if len(stress) != 3 {
+		t.Fatalf("expected 3 scenarios, got %d", len(stress))
+	}
+}

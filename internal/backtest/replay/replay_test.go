@@ -302,3 +302,70 @@ func TestReplayEngine_D1DuoPure_ExecutesSLV2AndSLV3_EnforcesListingAgeAndSlots(t
 		t.Fatalf("expected SYMBOL_IMMATURE_LISTING reject reason for YOUNGUSDT, got %+v", eng.RejectReasons)
 	}
 }
+
+func TestReplayEngine_TopNUniverseCap(t *testing.T) {
+	t0 := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	total4h := 260
+	bullCrossCurve := func(b int) float64 {
+		switch {
+		case b < 210:
+			return 100.0 + float64(b)*0.15
+		case b < 250:
+			return 100.0 + 210*0.15 - float64(b-210)*0.25
+		default:
+			return 100.0 + 210*0.15 - 40*0.25 + float64(b-249)*3.5
+		}
+	}
+	aLowBars := make15mFor4hHistSeries("ALOWUSDT", t0, total4h, bullCrossCurve)
+	zHighBars := make15mFor4hHistSeries("ZHIGHUSDT", t0, total4h, bullCrossCurve)
+	for i := range zHighBars {
+		zHighBars[i].QuoteVolume *= 3.0 // higher 24h volume than ALOWUSDT despite sorting later alphabetically
+	}
+	btcBars := make15mFor4hHistSeries("BTCUSDT", t0, total4h, func(b int) float64 {
+		return 60000.0 + float64(b)*40.0
+	})
+	f := model.ExchangeFilter{
+		TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.01),
+		MinQty: decimal.NewFromFloat(0.01), MinNotional: decimal.NewFromFloat(5.0),
+	}
+	appCfg, _ := config.LoadConfigFile("")
+	evalCfg := strategy.FromAppConfig(*appCfg)
+	evalCfg.Sizing.RiskPerTradePct = decimal.NewFromFloat(0.015)
+	evalCfg.SLV2.Enabled = true
+	evalCfg.SLV2.TopN = 1
+	evalCfg.SLV3.Enabled = false
+
+	sim := simbroker.NewSimBroker(simbroker.SimBrokerConfig{
+		InitialEquityUSDT:    decimal.NewFromFloat(1000.0),
+		CandleDuration:       15 * time.Minute,
+		MaxSlots:             6,
+		AccountLeverage:      8.0,
+		LimitOrderTimeout:    4 * time.Hour,
+		MaxDailyDrawdownPct:  -0.03,
+		StrategyExitProfiles: strategy.BuildDuoExitProfiles(appCfg),
+	})
+	matureDate := t0.AddDate(-1, 0, 0)
+	eng := NewReplayEngine(ReplayConfig{
+		WarmupBars:               210 * 16,
+		SettleOpenPositionsAtEnd: true,
+		ListingTimes:             map[string]time.Time{"ALOWUSDT": matureDate, "ZHIGHUSDT": matureDate},
+	}, evalCfg, sim, map[string][]data.HistoricalCandle{
+		"BTCUSDT": btcBars, "ALOWUSDT": aLowBars, "ZHIGHUSDT": zHighBars,
+	}, map[string]model.ExchangeFilter{
+		"BTCUSDT": f, "ALOWUSDT": f, "ZHIGHUSDT": f,
+	})
+	if err := eng.Run(context.Background()); err != nil {
+		t.Fatalf("replay run failed: %v", err)
+	}
+	if len(sim.ClosedTrades) == 0 {
+		t.Fatalf("expected ZHIGHUSDT trade under TopN=1, got 0 trades (rejects=%+v)", eng.RejectReasons)
+	}
+	for _, tr := range sim.ClosedTrades {
+		if tr.Symbol == "ALOWUSDT" {
+			t.Fatalf("expected ALOWUSDT excluded by SLV2 TopN=1 ranking, got trade %+v", tr)
+		}
+	}
+	if eng.RejectReasons["UNIVERSE_TOPN_EXCLUDED"] == 0 {
+		t.Fatalf("expected UNIVERSE_TOPN_EXCLUDED rejections, got %+v", eng.RejectReasons)
+	}
+}

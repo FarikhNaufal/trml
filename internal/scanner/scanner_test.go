@@ -59,26 +59,7 @@ func TestSelectLiquidUniverse_FiltersAndRanking(t *testing.T) {
 	if len(res.SLV3Symbols) != 3 || res.SLV3Symbols[2] != "DOGEUSDT" {
 		t.Fatalf("expected 3 SLV3Symbols ending with DOGEUSDT, got %v", res.SLV3Symbols)
 	}
-}
-
-func TestBootstrapSymbolState_ResetsOnGapAndMaintainsCap(t *testing.T) {
-	base := time.Date(2026, 10, 15, 0, 0, 0, 0, time.UTC)
-	st := model.NewSymbolState("SOLUSDT", model.ExchangeFilter{}, 10, 5)
-	bars := make([]model.Candle, 12)
-	for i := range bars {
-		bars[i] = model.Candle{
-			OpenTime:  base.Add(time.Duration(i) * 15 * time.Minute),
-			CloseTime: base.Add(time.Duration(i+1)*15*time.Minute - time.Millisecond),
-			Open:      100,
-			High:      102,
-			Low:       99,
-			Close:     101,
-		}
-	}
-	if err := BootstrapSymbolState(st, bars, base.Add(200*time.Minute), 10, 5, 15*time.Minute); err != nil {
-		t.Fatalf("BootstrapSymbolState failed: %v", err)
-	}
-	if len(st.ClosedCandles) != 10 {
-		t.Fatalf("expected ClosedCandles capped at 10, got %d", len(st.ClosedCandles))
+	if res.Diagnostics.SelectedCount != 3 {
+		t.Fatalf("expected SelectedCount=3, got %d", res.Diagnostics.SelectedCount)
 	}
 }
