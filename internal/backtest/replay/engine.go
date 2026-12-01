@@ -10,41 +10,28 @@ import (
 	"trml/internal/backtest/data"
 	"trml/internal/backtest/simbroker"
 	"trml/internal/model"
-	"trml/internal/scanner"
 	"trml/internal/strategy"
 )
 
-// ReplayConfig configures synchronized multi-symbol bar-by-bar simulation.
+// ReplayConfig configures synchronized multi-symbol D1_DUO_PURE bar-by-bar simulation.
 type ReplayConfig struct {
-	WarmupBars            int                              // jumlah bar awal untuk warmup indikator (default 200)
-	SpreadPct             float64                          // baseline estimasi spread jika dyn calc gagal (default 0.0002)
-	FundingRate           float64                          // default fallback funding jika manager kosong (0.01% = 0.0001)
-	FundingMgr            *data.FundingManager             // manager data historical funding rate Binance Vision/API
-	OIMode                string                           // "auto" | "strict" | "off" (default "auto")
-	OIMgr                 *data.MetricsOIDownloader        // loader 5m historical OI metrics Binance Vision
-	ExecCandleMap         map[string][]data.HistoricalCandle // opsional: bar eksekusi 1m untuk sub-bar step broker
-	BenchmarkSym          string                           // default "BTCUSDT"
-	DynamicScannerEnabled bool                             // apakah dynamic rolling scanner aktif
-	ScannerInterval       time.Duration                    // interval scanning ulang (default 15 menit)
-	ScannerCfg            scanner.ScannerConfig            // konfigurasi scanner produksi
-	UnconstrainedMode     bool                             // mode evaluasi sinyal murni (tanpa batas slot portofolio & cooldown)
-	DeductPendingMargin      bool          // kurangi available margin intra-bar saat order disubmit
-	EquityModeCompounding    bool          // compounding vs modal tetap
-	MaxNewEntriesPerBar      int           // batas maksimal entry baru dalam satu bar (0 = unlimited)
-	PortfolioClusterSLCount  int           // jumlah SL dalam 60 menit untuk memicu jeda portofolio (0 = off)
-	PortfolioClusterCooldown time.Duration // durasi jeda saat cluster SL tercapai
-	SettleOpenPositionsAtEnd bool          // tutup posisi terbuka di akhir timeline (untuk WFA window boundary)
+	WarmupBars               int                              // sub-bar warmup count before recording equity / signals
+	SpreadPct                float64                          // baseline spread fallback (default 0.0002)
+	FundingRate              float64                          // fallback funding rate when manager absent (0.0001)
+	FundingMgr               *data.FundingManager             // historical funding rate manager
+	ExecCandleMap            map[string][]data.HistoricalCandle // optional 1m candles for sub-bar execution
+	BenchmarkSym             string                           // default "BTCUSDT"
+	ListingTimes             map[string]time.Time             // optional per-symbol onboard timestamps for 180d age filter
+	UnconstrainedMode        bool                             // signal evaluation mode ignoring slot limits/cooldowns
+	DeductPendingMargin      bool                             // deduct pending order margin inside the same bar
+	EquityModeCompounding    bool                             // compounding vs fixed initial equity
+	SettleOpenPositionsAtEnd bool                             // force-close open positions at WFA window boundary
 }
 
-// ReplayStats captures execution, scanner, and data-coverage telemetry produced by a ReplayEngine run.
+// ReplayStats captures execution and delisting telemetry produced by a ReplayEngine run.
 type ReplayStats struct {
-	OICoveredCount    int64             `json:"oi_covered_count"`
-	OIFallbackCount   int64             `json:"oi_fallback_count"`
-	OIMissingCount    int64             `json:"oi_missing_count"`
-	OICoveragePct     float64           `json:"oi_coverage_pct"`
-	SubBarExecCount   int64             `json:"sub_bar_exec_count"`
-	DelistForceClosed int64             `json:"delist_force_closed"`
-	ScannerStats      ScannerAuditStats `json:"scanner_stats"`
+	SubBarExecCount   int64 `json:"sub_bar_exec_count"`
+	DelistForceClosed int64 `json:"delist_force_closed"`
 }
 
 type lastExitInfo struct {
@@ -52,23 +39,17 @@ type lastExitInfo struct {
 	reason string
 }
 
-// ReplayEngine replays historical market candles, scanner cycles, signal generation, and simulated execution.
+// ReplayEngine replays historical market candles, D1_DUO_PURE signals (4h Long + 2h Short), and SimBroker execution.
 type ReplayEngine struct {
-	cfg          ReplayConfig
-	evaluatorCfg strategy.EvaluatorConfig
-	broker       *simbroker.SimBroker
-	candleMap      map[string][]data.HistoricalCandle
-	filters        map[string]model.ExchangeFilter
-	fundingMgr     *data.FundingManager
-	oiMgr          *data.MetricsOIDownloader
-	lastExits      map[string]lastExitInfo
-	lastMajorExits map[string]lastExitInfo
-	lastCTAExits   map[string]lastExitInfo
-
-	clusterSL          *strategy.ClusterSLTracker
-	lastBreadthHourKey int64
-	cachedBreadthPct   float64
-	cachedBreadthValid bool
+	cfg           ReplayConfig
+	evaluatorCfg  strategy.EvaluatorConfig
+	broker        *simbroker.SimBroker
+	candleMap     map[string][]data.HistoricalCandle
+	filters       map[string]model.ExchangeFilter
+	fundingMgr    *data.FundingManager
+	lastSLV2Exits map[string]lastExitInfo
+	lastSLV3Exits map[string]lastExitInfo
+	slGuard       *strategy.StoplossGuard
 
 	// Signal observability
 	TotalSignalsEvaluated int64
@@ -94,12 +75,8 @@ func NewReplayEngine(
 	if cfg.BenchmarkSym == "" {
 		cfg.BenchmarkSym = "BTCUSDT"
 	}
-	cfg.OIMode = NormalizeOIMode(cfg.OIMode)
 	if evaluatorCfg.MaxDailyDrawdownPct >= 0 {
-		evaluatorCfg.MaxDailyDrawdownPct = -0.05
-	}
-	if cfg.DynamicScannerEnabled && cfg.ScannerInterval <= 0 {
-		cfg.ScannerInterval = 15 * time.Minute
+		evaluatorCfg.MaxDailyDrawdownPct = -0.03
 	}
 
 	return &ReplayEngine{
@@ -108,27 +85,15 @@ func NewReplayEngine(
 		broker:        broker,
 		candleMap:     candleMap,
 		filters:       filters,
-		fundingMgr:     cfg.FundingMgr,
-		oiMgr:          cfg.OIMgr,
-		lastExits:      make(map[string]lastExitInfo),
-		lastMajorExits: make(map[string]lastExitInfo),
-		lastCTAExits:   make(map[string]lastExitInfo),
-		clusterSL:      strategy.NewClusterSLTracker(cfg.PortfolioClusterSLCount, cfg.PortfolioClusterCooldown),
+		fundingMgr:    cfg.FundingMgr,
+		lastSLV2Exits: make(map[string]lastExitInfo),
+		lastSLV3Exits: make(map[string]lastExitInfo),
+		slGuard:       strategy.NewStoplossGuard(evaluatorCfg.StoplossGuard),
 		RejectReasons: make(map[string]int64),
 	}
 }
 
-// SetFundingManager menyetel atau memperbarui data funding rate historis Binance.
-func (r *ReplayEngine) SetFundingManager(fm *data.FundingManager) {
-	r.fundingMgr = fm
-}
-
-// SetOIDownloader menyetel atau memperbarui loader Open Interest 5m historis.
-func (r *ReplayEngine) SetOIDownloader(oi *data.MetricsOIDownloader) {
-	r.oiMgr = oi
-}
-
-// Run mengeksekusi replay tersinkronisasi bar-demi-bar lintas seluruh simbol.
+// Run executes deterministic chronological multi-symbol replay for D1_DUO_PURE.
 func (r *ReplayEngine) Run(ctx context.Context) error {
 	timeline := r.buildTimeline()
 	if len(timeline) == 0 {
@@ -148,72 +113,31 @@ func (r *ReplayEngine) Run(ctx context.Context) error {
 	candleIndices := make(map[string]int, len(sortedSymbols))
 	execIndices := make(map[string]int, len(r.cfg.ExecCandleMap))
 	rollingCandles := make(map[string][]model.Candle, len(sortedSymbols))
-	rollingDeltas := make(map[string][]float64, len(sortedSymbols))
 	lastSeenBarTime := make(map[string]time.Time, len(sortedSymbols))
 	lastSeenClose := make(map[string]float64, len(sortedSymbols))
 
-	candleDur := r.cfg.ScannerCfg.CandleDuration
+	candleDur := r.evaluatorCfg.CandleDuration
 	if candleDur <= 0 {
-		candleDur = r.evaluatorCfg.CandleDuration
+		candleDur = 15 * time.Minute
 	}
-	htfEMACap := r.evaluatorCfg.HTFEMAPeriod
-	if r.evaluatorCfg.MajorPod.IsEnabled() && htfEMACap < 200 {
-		htfEMACap = 200
+	bufferCap := 64
+	if req := int((4*time.Hour)/candleDur) + 8; req > bufferCap {
+		bufferCap = req
 	}
-	bufferCap := strategy.CalcRequiredHistoryBars(
-		candleDur,
-		r.cfg.WarmupBars,
-		htfEMACap,
-		r.evaluatorCfg.MarketBreadthLowThreshold > 0,
-	)
-	scanSim := NewScannerSimulator(r.cfg.ScannerCfg, r.filters, func(cList []model.Candle, lastClose float64) float64 {
-		return calculateDynamicSpread(cList, lastClose, r.cfg.SpreadPct)
-	})
 
-	var lastScanTime time.Time
-	watchedSymbols := make(map[string]bool)
-	breakoutSymbols := make(map[string]bool)
-	sweepExtraSymbols := make(map[string]bool)
-	var primaryOrder []string
-	var breakoutOrder []string
+	h4SubTail := 20
+	if req := int((4*time.Hour)/candleDur) + 4; req > h4SubTail {
+		h4SubTail = req
+	}
+	h2SubTail := 12
+	if req := int((2*time.Hour)/candleDur) + 4; req > h2SubTail {
+		h2SubTail = req
+	}
+
+	cta4hCandles := make(map[string][]model.Candle, len(sortedSymbols))
+	trend2hCandles := make(map[string][]model.Candle, len(sortedSymbols))
 	lastClosedTradeIdx := 0
 	var prevSimTime time.Time
-
-	majorPodEnabled := r.evaluatorCfg.MajorPod.IsEnabled()
-	var majorTrackSet map[string]bool
-	var majorHourlyCandles map[string][]model.Candle
-	hourlySubTail := 16
-	if candleDur > 0 && candleDur < time.Hour {
-		if req := int(time.Hour/candleDur) + 4; req > hourlySubTail {
-			hourlySubTail = req
-		}
-	}
-	if majorPodEnabled {
-		majorSyms := r.evaluatorCfg.MajorPod.Symbols
-		if len(majorSyms) == 0 {
-			majorSyms = strategy.DefaultMajorPodSymbols()
-		}
-		majorTrackSet = make(map[string]bool, len(majorSyms)+1)
-		majorTrackSet[r.cfg.BenchmarkSym] = true
-		for _, ms := range majorSyms {
-			if ms != "" {
-				majorTrackSet[ms] = true
-			}
-		}
-		majorHourlyCandles = make(map[string][]model.Candle, len(majorTrackSet))
-	}
-
-	ctaPodEnabled := r.evaluatorCfg.CTAPod.IsEnabled()
-	var cta4hCandles map[string][]model.Candle
-	cta4hSubTail := 20
-	if candleDur > 0 && candleDur < 4*time.Hour {
-		if req := int((4*time.Hour)/candleDur) + 4; req > cta4hSubTail {
-			cta4hSubTail = req
-		}
-	}
-	if ctaPodEnabled {
-		cta4hCandles = make(map[string][]model.Candle, len(sortedSymbols))
-	}
 
 	for barIdx, simTime := range timeline {
 		select {
@@ -222,37 +146,37 @@ func (r *ReplayEngine) Run(ctx context.Context) error {
 		default:
 		}
 
-		// A. Step execution & update rolling buffers per symbol at simTime
 		closedAtSimTime := make(map[string]bool, len(sortedSymbols))
 		for _, sym := range sortedSymbols {
 			if r.stepSymbolAtTime(
 				sym, simTime, prevSimTime, int64(barIdx), bufferCap,
-				candleIndices, execIndices, rollingCandles, rollingDeltas,
+				candleIndices, execIndices, rollingCandles,
 				lastSeenBarTime, lastSeenClose,
 			) {
 				closedAtSimTime[sym] = true
 			}
 		}
 
-		if majorPodEnabled && strategy.IsHourCloseTimestamp(simTime) {
-			for sym := range majorTrackSet {
-				if !closedAtSimTime[sym] {
+		is2hClose := strategy.Is2HourCloseTimestamp(simTime)
+		is4hClose := strategy.Is4HourCloseTimestamp(simTime)
+
+		if is2hClose && r.evaluatorCfg.SLV3.Enabled {
+			for _, sym := range sortedSymbols {
+				if sym == r.cfg.BenchmarkSym || !closedAtSimTime[sym] {
 					continue
 				}
 				cList := rollingCandles[sym]
 				if len(cList) == 0 {
 					continue
 				}
-				startIdx := 0
-				if len(cList) > hourlySubTail {
-					startIdx = len(cList) - hourlySubTail
-				}
-				majorHourlyCandles[sym] = strategy.MergeCompletedHourlyCandle(
-					majorHourlyCandles[sym], cList[startIdx:], candleDur, strategy.MajorPodHourlyHistoryCap,
+				startIdx := max(0, len(cList)-h2SubTail)
+				trend2hCandles[sym] = strategy.MergeCompleted2HourlyCandle(
+					trend2hCandles[sym], cList[startIdx:], candleDur, strategy.SLV3HistoryCap,
 				)
 			}
 		}
-		if ctaPodEnabled && strategy.Is4HourCloseTimestamp(simTime) {
+
+		if is4hClose && r.evaluatorCfg.SLV2.Enabled {
 			for _, sym := range sortedSymbols {
 				if !closedAtSimTime[sym] {
 					continue
@@ -261,12 +185,9 @@ func (r *ReplayEngine) Run(ctx context.Context) error {
 				if len(cList) == 0 {
 					continue
 				}
-				startIdx := 0
-				if len(cList) > cta4hSubTail {
-					startIdx = len(cList) - cta4hSubTail
-				}
+				startIdx := max(0, len(cList)-h4SubTail)
 				cta4hCandles[sym] = strategy.MergeCompleted4HourlyCandle(
-					cta4hCandles[sym], cList[startIdx:], candleDur, strategy.CTAPod4hHistoryCap,
+					cta4hCandles[sym], cList[startIdx:], candleDur, strategy.SLV2HistoryCap,
 				)
 			}
 		}
@@ -280,47 +201,17 @@ func (r *ReplayEngine) Run(ctx context.Context) error {
 
 		if barIdx >= r.cfg.WarmupBars {
 			r.broker.RecordTimelineEquity(simTime)
-
-			// B. Prepare BTC macro snapshot and evaluate signals on active/watched symbols
-			btcSnap := r.buildBTCMacro(simTime, rollingCandles, rollingDeltas)
-			r.evaluateSignalsAtBar(simTime, sortedSymbols, primaryOrder, breakoutOrder, closedAtSimTime, watchedSymbols, breakoutSymbols, sweepExtraSymbols, rollingCandles, rollingDeltas, majorHourlyCandles, cta4hCandles, btcSnap)
-		}
-
-		// C. Post-bar dynamic scan cadence: new watchlist activates on subsequent closed bars
-		// (begins at the end of the final warmup bar so barIdx == WarmupBars has an active watchlist).
-		if r.cfg.DynamicScannerEnabled && barIdx >= r.cfg.WarmupBars-1 &&
-			(lastScanTime.IsZero() || simTime.Sub(lastScanTime) >= r.cfg.ScannerInterval) {
-			nextWatch, nextSweepExtra := scanSim.RunCyclePartitioned(sortedSymbols, rollingCandles, simTime)
-			nextPrimaryOrder := append([]string(nil), scanSim.LastPrimaryOrder...)
-			nextBreakoutOrder := append([]string(nil), scanSim.LastBreakoutOrder...)
-			nextBreakout := make(map[string]bool, len(scanSim.LastBreakoutSet))
-			for sym, ok := range scanSim.LastBreakoutSet {
-				if ok {
-					nextBreakout[sym] = true
-				}
-			}
-
-			// Synchronize entry watchlist cleanly with BotEngine once warmup has completed
-			// (a valid scan returning 0 candidates clears entry watchlists, while open positions continue stepping via stepSymbolAtTime).
-			emaReq := r.cfg.ScannerCfg.EMAPeriod
-			if emaReq <= 0 {
-				emaReq = 200
-			}
-			scanWarmedUp := !lastScanTime.IsZero() || len(nextWatch) > 0 || len(nextBreakout) > 0 || len(nextSweepExtra) > 0 || barIdx >= emaReq
-			if scanWarmedUp {
-				watchedSymbols = nextWatch
-				sweepExtraSymbols = nextSweepExtra
-				primaryOrder = nextPrimaryOrder
-				breakoutOrder = nextBreakoutOrder
-				breakoutSymbols = nextBreakout
-				lastScanTime = simTime
+			if is2hClose || is4hClose {
+				r.evaluateDuoAtBarClose(
+					simTime, is2hClose, is4hClose, sortedSymbols, closedAtSimTime,
+					rollingCandles, trend2hCandles, cta4hCandles,
+				)
 			}
 		}
 
 		prevSimTime = simTime
 	}
 
-	// Settle any dangling positions whose symbol data ended prematurely before the simulation horizon.
 	lastTime := timeline[len(timeline)-1]
 	lastBarIdx := int64(len(timeline) - 1)
 	for _, sym := range sortedSymbols {
@@ -328,7 +219,7 @@ func (r *ReplayEngine) Run(ctx context.Context) error {
 			continue
 		}
 		lastSymTime := lastSeenBarTime[sym]
-		if !lastSymTime.IsZero() && lastTime.Sub(lastSymTime) >= 15*time.Minute {
+		if !lastSymTime.IsZero() && lastTime.Sub(lastSymTime) >= 2*time.Hour {
 			if r.broker.ForceClosePosition(sym, decimal.NewFromFloat(lastSeenClose[sym]), "DELIST_OR_DATA_END_SETTLE", lastTime, lastBarIdx) {
 				r.Stats.DelistForceClosed++
 			}
@@ -348,8 +239,6 @@ func (r *ReplayEngine) Run(ctx context.Context) error {
 			r.broker.RecordTimelineEquity(lastTime)
 		}
 	}
-
-	r.finalizeStats(scanSim.Stats)
 	return nil
 }
 
@@ -377,7 +266,6 @@ func (r *ReplayEngine) stepSymbolAtTime(
 	bufferCap int,
 	candleIndices, execIndices map[string]int,
 	rollingCandles map[string][]model.Candle,
-	rollingDeltas map[string][]float64,
 	lastSeenBarTime map[string]time.Time,
 	lastSeenClose map[string]float64,
 ) bool {
@@ -405,18 +293,13 @@ func (r *ReplayEngine) stepSymbolAtTime(
 		}
 
 		rollingCandles[sym] = append(rollingCandles[sym], c.ToModelCandle())
-		rollingDeltas[sym] = append(rollingDeltas[sym], c.BarDeltaUSDT)
 		if len(rollingCandles[sym]) > bufferCap {
 			rollingCandles[sym] = rollingCandles[sym][len(rollingCandles[sym])-bufferCap:]
-		}
-		if len(rollingDeltas[sym]) > bufferCap {
-			rollingDeltas[sym] = rollingDeltas[sym][len(rollingDeltas[sym])-bufferCap:]
 		}
 		candleIndices[sym]++
 		return true
 	}
 
-	// No base bar at simTime: advance any 1m cursor cleanly and settle delisted/stale open positions.
 	_ = r.processExecSubBars(sym, simTime, prevSimTime, barIndex, execIndices)
 	if r.broker.HasActiveOrderOrPosition(sym) {
 		lastSym := lastSeenBarTime[sym]
@@ -476,493 +359,135 @@ func (r *ReplayEngine) syncLastExits(fromIdx int) int {
 			time:   tr.ExitTime,
 			reason: tr.ExitReason,
 		}
-		if strategy.IsMajorPodStrategy(tr.StrategyID) {
-			r.lastMajorExits[tr.Symbol] = info
-			continue
+		if strategy.IsSLV2Strategy(tr.StrategyID) {
+			r.lastSLV2Exits[tr.Symbol] = info
+		} else if strategy.IsSLV3Strategy(tr.StrategyID) {
+			r.lastSLV3Exits[tr.Symbol] = info
 		}
-		if strategy.IsCTAPodStrategy(tr.StrategyID) {
-			r.lastCTAExits[tr.Symbol] = info
-			continue
-		}
-		r.lastExits[tr.Symbol] = info
-		if r.clusterSL != nil {
-			r.clusterSL.RecordExit(tr.ExitTime, tr.ExitReason)
+		if tr.ExitReason == "STOP_LOSS" && r.slGuard != nil {
+			r.slGuard.RecordStopLoss(tr.ExitTime)
 		}
 	}
 	return len(r.broker.ClosedTrades)
 }
 
-func (r *ReplayEngine) buildBTCMacro(
-	simTime time.Time,
-	rollingCandles map[string][]model.Candle,
-	rollingDeltas map[string][]float64,
-) *model.MarketSnapshot {
-	if !strategy.NeedsBTCMacroSnapshot(r.evaluatorCfg) {
-		return nil
+func (r *ReplayEngine) symbolListingTime(sym string) time.Time {
+	if len(r.cfg.ListingTimes) > 0 {
+		if t, ok := r.cfg.ListingTimes[sym]; ok && !t.IsZero() {
+			return t
+		}
 	}
-	return BuildBTCMacroSnapshot(
-		r.cfg.BenchmarkSym,
-		simTime,
-		rollingCandles[r.cfg.BenchmarkSym],
-		rollingDeltas[r.cfg.BenchmarkSym],
-		r.cfg.SpreadPct,
-		r.evaluatorCfg.RollingVWAPBars,
-	)
+	if f, ok := r.filters[sym]; ok && !f.OnboardDate.IsZero() {
+		return f.OnboardDate
+	}
+	return time.Time{}
 }
 
-func (r *ReplayEngine) evaluateSignalsAtBar(
-	simTime time.Time,
-	sortedSymbols []string,
-	primaryOrder []string,
-	breakoutOrder []string,
-	closedAtSimTime map[string]bool,
-	watchedSymbols map[string]bool,
-	breakoutSymbols map[string]bool,
-	sweepExtraSymbols map[string]bool,
-	rollingCandles map[string][]model.Candle,
-	rollingDeltas map[string][]float64,
-	majorHourlyCandles map[string][]model.Candle,
-	cta4hCandles map[string][]model.Candle,
-	btcSnap *model.MarketSnapshot,
-) {
-	majorPodEnabled := r.evaluatorCfg.MajorPod.IsEnabled()
-	ctaPodEnabled := r.evaluatorCfg.CTAPod.IsEnabled()
-	activeSlots := r.broker.GetActiveSlotCount()
-	if majorPodEnabled || ctaPodEnabled {
-		activeSlots = r.broker.GetActiveSlotCountByFilter(func(sid string) bool {
-			return !strategy.IsMajorPodStrategy(sid) && !strategy.IsCTAPodStrategy(sid)
-		})
-	}
-	availBal := r.broker.GetAvailableBalanceUSDT()
-	totEq := r.broker.GetEffectiveTotalEquityUSDT()
-	isDailyBreached := r.broker.IsCircuitBreakerTripped() || (r.broker.GetDailyTotalDrawdownPct() <= r.evaluatorCfg.MaxDailyDrawdownPct)
-
-	if r.cfg.UnconstrainedMode {
-		activeSlots = 0
-		isDailyBreached = false
-		availBal = decimal.NewFromFloat(1000000.0)
-	}
-	entriesThisBar := 0
-	clusterPaused := false
-	if !r.cfg.UnconstrainedMode && r.clusterSL != nil {
-		clusterPaused, _ = r.clusterSL.IsPaused(simTime)
-	}
-	breadthPct, breadthValid := r.getMarketBreadth(simTime, sortedSymbols, rollingCandles)
-	portDD := r.broker.GetDrawdownFromPeakPct()
-
-	evalOrder := sortedSymbols
-	if r.cfg.DynamicScannerEnabled && (len(primaryOrder) > 0 || len(breakoutOrder) > 0) {
-		ordered := make([]string, 0, len(sortedSymbols))
-		seen := make(map[string]bool, len(sortedSymbols))
-		for _, sym := range primaryOrder {
-			if !seen[sym] {
-				seen[sym] = true
-				ordered = append(ordered, sym)
-			}
-		}
-		for _, sym := range breakoutOrder {
-			if !seen[sym] {
-				seen[sym] = true
-				ordered = append(ordered, sym)
-			}
-		}
-		for _, sym := range sortedSymbols {
-			if !seen[sym] {
-				ordered = append(ordered, sym)
-			}
-		}
-		evalOrder = ordered
-	}
-
-	for _, sym := range evalOrder {
-		if !closedAtSimTime[sym] {
-			continue
-		}
-		cList, ok := rollingCandles[sym]
-		if !ok {
-			continue
-		}
-		if sym == r.cfg.BenchmarkSym && (len(sortedSymbols) > 1 || !r.isSymbolTarget(sym)) {
-			continue
-		}
-		hasActive := r.broker.HasActiveOrderOrPosition(sym)
-		inPrimary := !r.cfg.DynamicScannerEnabled || watchedSymbols[sym]
-		inBreakout := !r.cfg.DynamicScannerEnabled || breakoutSymbols[sym]
-		inSweepExtra := r.cfg.DynamicScannerEnabled && sweepExtraSymbols[sym]
-		if r.cfg.DynamicScannerEnabled && !inPrimary && !inBreakout && !inSweepExtra && !hasActive {
-			continue
-		}
-		if len(cList) < r.evaluatorCfg.EMAPeriod {
-			continue
-		}
-
-		exitInfo := r.lastExits[sym]
-		if r.cfg.UnconstrainedMode {
-			exitInfo = lastExitInfo{}
-		}
-
-		fundingRate := r.cfg.FundingRate
-		if r.fundingMgr != nil {
-			fundingRate = r.fundingMgr.GetFundingRate(sym, simTime)
-		}
-
-		snap, evalCfg, oiStatus, okSnap := BuildSymbolSnapshot(
-			sym, simTime, cList, rollingDeltas[sym], r.filters[sym], exitInfo,
-			r.cfg.SpreadPct, fundingRate, r.cfg.OIMode, r.oiMgr, r.evaluatorCfg,
-		)
-		if !okSnap {
-			continue
-		}
-		snap.MarketBreadthPct = breadthPct
-		snap.MarketBreadthValid = breadthValid
-		snap.PortfolioDrawdownPct = portDD
-		switch oiStatus {
-		case oiStatusCovered:
-			r.Stats.OICoveredCount++
-		case oiStatusFallback:
-			r.Stats.OIFallbackCount++
-		case oiStatusMissing:
-			r.Stats.OIMissingCount++
-		}
-
-		r.TotalSignalsEvaluated++
-		if clusterPaused {
-			r.SignalsRejected++
-			r.RejectReasons["PORTFOLIO_CLUSTER_SL_COOLDOWN"]++
-			continue
-		}
-		if !r.cfg.UnconstrainedMode && r.cfg.MaxNewEntriesPerBar > 0 && entriesThisBar >= r.cfg.MaxNewEntriesPerBar {
-			r.SignalsRejected++
-			r.RejectReasons["BAR_ENTRY_CAP_REACHED"]++
-			continue
-		}
-		scope := strategy.SymbolScope{
-			AllowPrimary:          inPrimary,
-			AllowBreakout:         inBreakout,
-			BreakoutScopeExplicit: r.cfg.ScannerCfg.BreakoutScannerEnabled,
-			AllowSweep:            inPrimary || inSweepExtra,
-		}
-		dec := strategy.EvaluatePortfolio(
-			snap,
-			btcSnap,
-			activeSlots,
-			isDailyBreached,
-			hasActive,
-			totEq,
-			availBal,
-			scope,
-			evalCfg,
-		)
-
-		if dec.Approved {
-			if okSub, _ := r.broker.SubmitLimitEntry(dec.Intent); okSub {
-				r.SignalsApproved++
-				entriesThisBar++
-			} else {
-				r.SignalsRejected++
-				r.RejectReasons["BROKER_SUBMIT_REJECTED"]++
-			}
-			if !r.cfg.UnconstrainedMode {
-				if majorPodEnabled || ctaPodEnabled {
-					activeSlots = r.broker.GetActiveSlotCountByFilter(func(sid string) bool {
-						return !strategy.IsMajorPodStrategy(sid) && !strategy.IsCTAPodStrategy(sid)
-					})
-				} else {
-					activeSlots = r.broker.GetActiveSlotCount()
-				}
-				if r.cfg.DeductPendingMargin {
-					availBal = r.broker.GetAvailableBalanceUSDT()
-				}
-			}
-		} else {
-			r.SignalsRejected++
-			r.RejectReasons[dec.Reason]++
-		}
-	}
-
-	if majorPodEnabled && strategy.IsHourCloseTimestamp(simTime) {
-		r.evaluateMajorPodAtHourClose(simTime, closedAtSimTime, rollingCandles, rollingDeltas, majorHourlyCandles, btcSnap, isDailyBreached, portDD)
-	}
-	if ctaPodEnabled && strategy.Is4HourCloseTimestamp(simTime) {
-		r.evaluateCTAPodAt4hClose(simTime, sortedSymbols, closedAtSimTime, rollingCandles, rollingDeltas, cta4hCandles, isDailyBreached, portDD)
-	}
-}
-
-type majorPodApprovedItem struct {
-	cand strategy.MajorRSMomCandidate
+type duoApprovedItem struct {
+	cand strategy.DuoCandidate
 	snap model.MarketSnapshot
 }
 
-func (r *ReplayEngine) evaluateMajorPodAtHourClose(
+func (r *ReplayEngine) evaluateDuoAtBarClose(
 	simTime time.Time,
+	is2hClose, is4hClose bool,
+	sortedSymbols []string,
 	closedAtSimTime map[string]bool,
 	rollingCandles map[string][]model.Candle,
-	rollingDeltas map[string][]float64,
-	majorHourlyCandles map[string][]model.Candle,
-	btcSnap *model.MarketSnapshot,
-	isDailyBreached bool,
-	portDD float64,
+	trend2hCandles map[string][]model.Candle,
+	cta4hCandles map[string][]model.Candle,
 ) {
-	symbols := r.evaluatorCfg.MajorPod.Symbols
-	if len(symbols) == 0 {
-		symbols = strategy.DefaultMajorPodSymbols()
+	simClose := effectiveEvalTime(simTime)
+	isDailyBreached := r.broker.IsCircuitBreakerTripped()
+	if !r.cfg.UnconstrainedMode && r.slGuard != nil {
+		if paused, _ := r.slGuard.IsPaused(simClose); paused {
+			isDailyBreached = true
+		}
+	}
+	portDD := r.broker.GetDrawdownFromPeakPct()
+
+	var btcRegime strategy.BTC4hRegime
+	var btcRegimeValid bool
+	if is4hClose && r.evaluatorCfg.SLV2.Enabled {
+		btcRegime, btcRegimeValid = strategy.ClassifyBTC4hRegime(cta4hCandles[r.cfg.BenchmarkSym])
 	}
 
-	btcForMajor := btcSnap
-	if btcSnap != nil && len(majorHourlyCandles[r.cfg.BenchmarkSym]) > 0 {
-		cp := *btcSnap
-		cp.ClosedHourlyCandles = majorHourlyCandles[r.cfg.BenchmarkSym]
-		btcForMajor = &cp
-	}
-	simClose := simTime
-	if simClose.UnixMilli()%1000 == 999 {
-		simClose = simClose.Add(time.Millisecond)
-	}
-
-	var approved []majorPodApprovedItem
-	for _, sym := range symbols {
+	var approved []duoApprovedItem
+	for _, sym := range sortedSymbols {
 		if sym == r.cfg.BenchmarkSym || !closedAtSimTime[sym] {
 			continue
 		}
-		cList, ok := rollingCandles[sym]
-		if !ok || len(cList) == 0 {
+		cList := rollingCandles[sym]
+		if len(cList) == 0 {
 			continue
 		}
 
-		exitInfo := r.lastMajorExits[sym]
-		if r.cfg.UnconstrainedMode {
-			exitInfo = lastExitInfo{}
-		}
 		fundingRate := r.cfg.FundingRate
 		if r.fundingMgr != nil {
 			fundingRate = r.fundingMgr.GetFundingRate(sym, simTime)
 		}
-
-		snap, evalCfg, _, okSnap := BuildSymbolSnapshot(
-			sym, simTime, cList, rollingDeltas[sym], r.filters[sym], exitInfo,
-			r.cfg.SpreadPct, fundingRate, OIModeOff, nil, r.evaluatorCfg,
-		)
-		if !okSnap {
-			continue
-		}
-		snap.PortfolioDrawdownPct = portDD
-		if len(majorHourlyCandles[sym]) > 0 {
-			snap.ClosedHourlyCandles = majorHourlyCandles[sym]
-		}
-		if len(snap.ClosedHourlyCandles) > 0 {
-			lastH := snap.ClosedHourlyCandles[len(snap.ClosedHourlyCandles)-1]
-			hClose := lastH.CloseTime
-			if hClose.UnixMilli()%1000 == 999 {
-				hClose = hClose.Add(time.Millisecond)
-			}
-			if hClose.IsZero() {
-				hClose = lastH.OpenTime.Add(time.Hour)
-			}
-			if hClose.Before(simClose) {
-				r.TotalSignalsEvaluated++
-				r.SignalsRejected++
-				r.RejectReasons["STALE_SYM_1H_BAR"]++
-				continue
-			}
-		}
 		hasActive := r.broker.HasActiveOrderOrPosition(sym)
+		if r.cfg.UnconstrainedMode {
+			hasActive = false
+			isDailyBreached = false
+		}
+		listTime := r.symbolListingTime(sym)
 
-		r.TotalSignalsEvaluated++
-		cand := strategy.EvaluateMajorRSMomCandidate(snap, btcForMajor, hasActive, isDailyBreached, evalCfg)
-		if !cand.Approved {
-			r.SignalsRejected++
-			r.RejectReasons[cand.Reason]++
-			continue
-		}
-		approved = append(approved, majorPodApprovedItem{cand: cand, snap: snap})
-	}
-
-	if len(approved) == 0 {
-		return
-	}
-	sort.Slice(approved, func(i, j int) bool {
-		if approved[i].cand.AbsRS24hPct != approved[j].cand.AbsRS24hPct {
-			return approved[i].cand.AbsRS24hPct > approved[j].cand.AbsRS24hPct
-		}
-		return approved[i].cand.Symbol < approved[j].cand.Symbol
-	})
-
-	maxMajorSlots := r.evaluatorCfg.MajorPod.MaxSlots
-	if maxMajorSlots <= 0 {
-		maxMajorSlots = 3
-	}
-	majorSlots := r.broker.GetActiveSlotCountByFilter(strategy.IsMajorPodStrategy)
-	totEq := r.broker.GetEffectiveTotalEquityUSDT()
-	availBal := r.broker.GetAvailableBalanceUSDT()
-	if r.cfg.UnconstrainedMode {
-		majorSlots = 0
-		availBal = decimal.NewFromFloat(1000000.0)
-	}
-
-	for _, item := range approved {
-		if !r.cfg.UnconstrainedMode && majorSlots >= maxMajorSlots {
-			r.SignalsRejected++
-			r.RejectReasons["MAJOR_POD_SLOTS_FULL"]++
-			continue
-		}
-		if r.broker.HasActiveOrderOrPosition(item.cand.Symbol) {
-			r.SignalsRejected++
-			r.RejectReasons["SYMBOL_ALREADY_ACTIVE"]++
-			continue
-		}
-		intent, okBuild, buildReason := strategy.BuildMajorRSMomOrderIntent(item.cand, item.snap, totEq, availBal, r.evaluatorCfg)
-		if !okBuild {
-			r.SignalsRejected++
-			r.RejectReasons[buildReason]++
-			continue
-		}
-		if okSub, _ := r.broker.SubmitLimitEntry(intent); okSub {
-			r.SignalsApproved++
-			if !r.cfg.UnconstrainedMode {
-				majorSlots = r.broker.GetActiveSlotCountByFilter(strategy.IsMajorPodStrategy)
-				if r.cfg.DeductPendingMargin {
-					availBal = r.broker.GetAvailableBalanceUSDT()
+		// Evaluate Sleeve 2: 2h Short
+		if is2hClose && r.evaluatorCfg.SLV3.Enabled {
+			sym2h := trend2hCandles[sym]
+			if len(sym2h) > 0 {
+				h2Close := effectiveEvalTime(sym2h[len(sym2h)-1].CloseTime)
+				if h2Close.IsZero() {
+					h2Close = sym2h[len(sym2h)-1].OpenTime.Add(2 * time.Hour)
+				}
+				if !h2Close.Before(simClose) {
+					exitInfo := r.lastSLV3Exits[sym]
+					if r.cfg.UnconstrainedMode {
+						exitInfo = lastExitInfo{}
+					}
+					if snap, okSnap := BuildSymbolSnapshot(sym, simTime, cList, r.filters[sym], exitInfo, r.cfg.SpreadPct, fundingRate, r.evaluatorCfg); okSnap {
+						snap.PortfolioDrawdownPct = portDD
+						r.TotalSignalsEvaluated++
+						cand := strategy.EvaluateSLV3ShortCandidate(snap, sym2h, listTime, hasActive, isDailyBreached, r.evaluatorCfg)
+						if cand.Approved {
+							approved = append(approved, duoApprovedItem{cand: cand, snap: snap})
+						} else {
+							r.SignalsRejected++
+							r.RejectReasons[cand.Reason]++
+						}
+					}
 				}
 			}
-		} else {
-			r.SignalsRejected++
-			r.RejectReasons["BROKER_SUBMIT_REJECTED"]++
 		}
-	}
-}
 
-type ctaPodLiquidSym struct {
-	sym  string
-	qv24 float64
-}
-
-type ctaPodApprovedItem struct {
-	cand strategy.CTA4hCandidate
-	snap model.MarketSnapshot
-}
-
-func (r *ReplayEngine) evaluateCTAPodAt4hClose(
-	simTime time.Time,
-	sortedSymbols []string,
-	closedAtSimTime map[string]bool,
-	rollingCandles map[string][]model.Candle,
-	rollingDeltas map[string][]float64,
-	cta4hCandles map[string][]model.Candle,
-	isDailyBreached bool,
-	portDD float64,
-) {
-	simClose := effectiveEvalTime(simTime)
-	candleDur := r.cfg.ScannerCfg.CandleDuration
-	if candleDur <= 0 {
-		candleDur = r.evaluatorCfg.CandleDuration
-	}
-	if candleDur <= 0 {
-		candleDur = 15 * time.Minute
-	}
-	bars24h := int((24 * time.Hour) / candleDur)
-	if bars24h <= 0 {
-		bars24h = 96
-	}
-	minBars24h := (bars24h * 5) / 6 // 80 of 96 bars on 15m
-	if minBars24h < 1 {
-		minBars24h = 1
-	}
-	windowStart := simClose.Add(-24 * time.Hour)
-
-	minVol := r.evaluatorCfg.CTAPod.MinVolume24hUSDT
-	if minVol <= 0 {
-		minVol = 25_000_000.0
-	}
-	topN := r.evaluatorCfg.CTAPod.TopN
-	if topN <= 0 {
-		topN = 25
-	}
-
-	liquid := make([]ctaPodLiquidSym, 0, len(sortedSymbols))
-	for _, sym := range sortedSymbols {
-		if !closedAtSimTime[sym] {
-			continue
-		}
-		cList := rollingCandles[sym]
-		if len(cList) < minBars24h {
-			continue
-		}
-		qv24 := 0.0
-		cnt24 := 0
-		for i := len(cList) - 1; i >= 0; i-- {
-			if cList[i].OpenTime.Before(windowStart) {
-				break
+		// Evaluate Sleeve 1: 4h Long
+		if is4hClose && r.evaluatorCfg.SLV2.Enabled {
+			sym4h := cta4hCandles[sym]
+			if len(sym4h) > 0 {
+				h4Close := effectiveEvalTime(sym4h[len(sym4h)-1].CloseTime)
+				if h4Close.IsZero() {
+					h4Close = sym4h[len(sym4h)-1].OpenTime.Add(4 * time.Hour)
+				}
+				if !h4Close.Before(simClose) {
+					exitInfo := r.lastSLV2Exits[sym]
+					if r.cfg.UnconstrainedMode {
+						exitInfo = lastExitInfo{}
+					}
+					if snap, okSnap := BuildSymbolSnapshot(sym, simTime, cList, r.filters[sym], exitInfo, r.cfg.SpreadPct, fundingRate, r.evaluatorCfg); okSnap {
+						snap.PortfolioDrawdownPct = portDD
+						r.TotalSignalsEvaluated++
+						cand := strategy.EvaluateSLV2LongCandidate(snap, sym4h, btcRegime, btcRegimeValid, listTime, hasActive, isDailyBreached, r.evaluatorCfg)
+						if cand.Approved {
+							approved = append(approved, duoApprovedItem{cand: cand, snap: snap})
+						} else {
+							r.SignalsRejected++
+							r.RejectReasons[cand.Reason]++
+						}
+					}
+				}
 			}
-			qv24 += cList[i].QuoteVolumeUSDT
-			cnt24++
 		}
-		if cnt24 < minBars24h || qv24 < minVol {
-			continue
-		}
-		liquid = append(liquid, ctaPodLiquidSym{sym: sym, qv24: qv24})
-	}
-	if len(liquid) == 0 {
-		return
-	}
-	sort.Slice(liquid, func(i, j int) bool {
-		if liquid[i].qv24 != liquid[j].qv24 {
-			return liquid[i].qv24 > liquid[j].qv24
-		}
-		return liquid[i].sym < liquid[j].sym
-	})
-	if len(liquid) > topN {
-		liquid = liquid[:topN]
-	}
-
-	var approved []ctaPodApprovedItem
-	for _, item := range liquid {
-		sym := item.sym
-		sym4h := cta4hCandles[sym]
-		if len(sym4h) == 0 {
-			r.TotalSignalsEvaluated++
-			r.SignalsRejected++
-			r.RejectReasons["INSUFFICIENT_4H_HISTORY"]++
-			continue
-		}
-		last4h := sym4h[len(sym4h)-1]
-		h4Close := effectiveEvalTime(last4h.CloseTime)
-		if h4Close.IsZero() {
-			h4Close = last4h.OpenTime.Add(4 * time.Hour)
-		}
-		if h4Close.Before(simClose) {
-			r.TotalSignalsEvaluated++
-			r.SignalsRejected++
-			r.RejectReasons["STALE_SYM_4H_BAR"]++
-			continue
-		}
-
-		exitInfo := r.lastCTAExits[sym]
-		if r.cfg.UnconstrainedMode {
-			exitInfo = lastExitInfo{}
-		}
-		fundingRate := r.cfg.FundingRate
-		if r.fundingMgr != nil {
-			fundingRate = r.fundingMgr.GetFundingRate(sym, simTime)
-		}
-
-		snap, evalCfg, _, okSnap := BuildSymbolSnapshot(
-			sym, simTime, rollingCandles[sym], rollingDeltas[sym], r.filters[sym], exitInfo,
-			r.cfg.SpreadPct, fundingRate, OIModeOff, nil, r.evaluatorCfg,
-		)
-		if !okSnap {
-			continue
-		}
-		snap.PortfolioDrawdownPct = portDD
-		hasActive := r.broker.HasActiveOrderOrPosition(sym)
-
-		r.TotalSignalsEvaluated++
-		cand := strategy.EvaluateCTA4hCandidate(snap, sym4h, hasActive, isDailyBreached, evalCfg)
-		if !cand.Approved {
-			r.SignalsRejected++
-			r.RejectReasons[cand.Reason]++
-			continue
-		}
-		approved = append(approved, ctaPodApprovedItem{cand: cand, snap: snap})
 	}
 
 	if len(approved) == 0 {
@@ -972,33 +497,36 @@ func (r *ReplayEngine) evaluateCTAPodAt4hClose(
 		if approved[i].cand.Score != approved[j].cand.Score {
 			return approved[i].cand.Score > approved[j].cand.Score
 		}
-		return approved[i].cand.Symbol < approved[j].cand.Symbol
+		if approved[i].cand.Symbol != approved[j].cand.Symbol {
+			return approved[i].cand.Symbol < approved[j].cand.Symbol
+		}
+		return approved[i].cand.StrategyID < approved[j].cand.StrategyID
 	})
 
-	maxCTASlots := r.evaluatorCfg.CTAPod.MaxSlots
-	if maxCTASlots <= 0 {
-		maxCTASlots = 3
+	maxSlots := r.evaluatorCfg.MaxSlots
+	if maxSlots <= 0 {
+		maxSlots = 6
 	}
-	ctaSlots := r.broker.GetActiveSlotCountByFilter(strategy.IsCTAPodStrategy)
+	activeSlots := r.broker.GetActiveSlotCount()
 	totEq := r.broker.GetEffectiveTotalEquityUSDT()
 	availBal := r.broker.GetAvailableBalanceUSDT()
 	if r.cfg.UnconstrainedMode {
-		ctaSlots = 0
-		availBal = decimal.NewFromFloat(1000000.0)
+		activeSlots = 0
+		availBal = decimal.NewFromFloat(1_000_000.0)
 	}
 
 	for _, item := range approved {
-		if !r.cfg.UnconstrainedMode && ctaSlots >= maxCTASlots {
+		if !r.cfg.UnconstrainedMode && activeSlots >= maxSlots {
 			r.SignalsRejected++
-			r.RejectReasons["CTA_POD_SLOTS_FULL"]++
+			r.RejectReasons["MAX_SLOTS_REACHED"]++
 			continue
 		}
-		if r.broker.HasActiveOrderOrPosition(item.cand.Symbol) {
+		if !r.cfg.UnconstrainedMode && r.broker.HasActiveOrderOrPosition(item.cand.Symbol) {
 			r.SignalsRejected++
 			r.RejectReasons["SYMBOL_ALREADY_ACTIVE"]++
 			continue
 		}
-		intent, okBuild, buildReason := strategy.BuildCTA4hOrderIntent(item.cand, item.snap, totEq, availBal, r.evaluatorCfg)
+		intent, okBuild, buildReason := strategy.BuildDuoOrderIntent(item.cand, item.snap, totEq, availBal, r.evaluatorCfg)
 		if !okBuild {
 			r.SignalsRejected++
 			r.RejectReasons[buildReason]++
@@ -1007,7 +535,7 @@ func (r *ReplayEngine) evaluateCTAPodAt4hClose(
 		if okSub, _ := r.broker.SubmitLimitEntry(intent); okSub {
 			r.SignalsApproved++
 			if !r.cfg.UnconstrainedMode {
-				ctaSlots = r.broker.GetActiveSlotCountByFilter(strategy.IsCTAPodStrategy)
+				activeSlots = r.broker.GetActiveSlotCount()
 				if r.cfg.DeductPendingMargin {
 					availBal = r.broker.GetAvailableBalanceUSDT()
 				}
@@ -1018,82 +546,3 @@ func (r *ReplayEngine) evaluateCTAPodAt4hClose(
 		}
 	}
 }
-
-func (r *ReplayEngine) getMarketBreadth(
-	simTime time.Time,
-	sortedSymbols []string,
-	rollingCandles map[string][]model.Candle,
-) (float64, bool) {
-	if r.evaluatorCfg.MarketBreadthLowThreshold <= 0 {
-		return 0, false
-	}
-	hourKey := effectiveEvalTime(simTime).UTC().Unix() / 3600
-	if hourKey == r.lastBreadthHourKey && r.lastBreadthHourKey != 0 {
-		return r.cachedBreadthPct, r.cachedBreadthValid
-	}
-
-	candleDur := r.cfg.ScannerCfg.CandleDuration
-	if candleDur <= 0 {
-		candleDur = r.evaluatorCfg.CandleDuration
-	}
-	if candleDur <= 0 {
-		candleDur = 15 * time.Minute
-	}
-	bars24h := int((24 * time.Hour) / candleDur)
-	if bars24h <= 0 {
-		bars24h = 96
-	}
-	minVol := r.cfg.ScannerCfg.MinVolume24hUSDT
-	if minVol <= 0 {
-		minVol = 15_000_000.0
-	}
-
-	above := 0
-	total := 0
-	for _, sym := range sortedSymbols {
-		if sym == r.cfg.BenchmarkSym {
-			continue
-		}
-		cList := rollingCandles[sym]
-		if len(cList) < 200 {
-			continue
-		}
-		startVol := len(cList) - bars24h
-		if startVol < 0 {
-			startVol = 0
-		}
-		vol24h := 0.0
-		for _, c := range cList[startVol:] {
-			vol24h += c.QuoteVolumeUSDT
-		}
-		if vol24h < minVol {
-			continue
-		}
-		if isAbove, ok := strategy.IsAboveHourlyEMA200(cList); ok {
-			total++
-			if isAbove {
-				above++
-			}
-		}
-	}
-
-	pct, valid := strategy.FinalizeMarketBreadth(above, total, strategy.DefaultMinBreadthSymbols)
-	r.lastBreadthHourKey = hourKey
-	r.cachedBreadthPct = pct
-	r.cachedBreadthValid = valid
-	return pct, valid
-}
-
-func (r *ReplayEngine) finalizeStats(scanStats ScannerAuditStats) {
-	r.Stats.ScannerStats = scanStats
-	totalOI := r.Stats.OICoveredCount + r.Stats.OIFallbackCount + r.Stats.OIMissingCount
-	if totalOI > 0 {
-		r.Stats.OICoveragePct = (float64(r.Stats.OICoveredCount) / float64(totalOI)) * 100.0
-	}
-}
-
-func (r *ReplayEngine) isSymbolTarget(symbol string) bool {
-	_, ok := r.filters[symbol]
-	return ok
-}
-

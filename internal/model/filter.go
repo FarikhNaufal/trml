@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/shopspring/decimal"
 )
@@ -15,6 +16,7 @@ type ExchangeFilter struct {
 	MarketStepSize decimal.Decimal
 	MarketMinQty   decimal.Decimal
 	MarketMaxQty   decimal.Decimal
+	OnboardDate    time.Time
 }
 
 // EffectiveStepSize returns the lot step size that satisfies both order entry and market/stop-market exits.

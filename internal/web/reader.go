@@ -248,7 +248,7 @@ func (r *WebReader) buildSetupStatsQuery() (string, []any) {
 				WHEN client_order_id LIKE 'ALGO_TP1_%' THEN 'ALGO_LIVE_' || SUBSTR(client_order_id, 10)
 				ELSE client_order_id
 			END AS setup_id,
-			COALESCE(MAX(NULLIF(strategy_id, '')), 'VWAP_PULLBACK') AS strategy_id,
+			COALESCE(MAX(NULLIF(strategy_id, '')), 'UNKNOWN') AS strategy_id,
 			SUM(CAST(net_pnl_usdt AS REAL)) AS setup_net_pnl,
 			MAX(CASE WHEN exit_reason = 'PARTIAL_TAKE_PROFIT' THEN 1 ELSE 0 END) AS has_tp1,
 			MAX(CASE WHEN exit_reason IN ('TAKE_PROFIT', 'TRAILING_STOP', 'PROFIT_LOCK') THEN 1 ELSE 0 END) AS has_runner_win,
@@ -298,7 +298,7 @@ func (r *WebReader) GetTradesPaginated(ctx context.Context, page, limit int, sta
 	if len(strategyFilter) > 0 {
 		strat := strings.ToUpper(strings.TrimSpace(strategyFilter[0]))
 		if strat != "" && strat != "ALL" {
-			whereClauses = append(whereClauses, "COALESCE(NULLIF(strategy_id, ''), 'VWAP_PULLBACK') = ?")
+			whereClauses = append(whereClauses, "COALESCE(NULLIF(strategy_id, ''), 'UNKNOWN') = ?")
 			args = append(args, strat)
 		}
 	}
@@ -315,7 +315,7 @@ func (r *WebReader) GetTradesPaginated(ctx context.Context, page, limit int, sta
 	}
 
 	query := `
-		SELECT client_order_id, symbol, side, COALESCE(strategy_id, 'VWAP_PULLBACK'), qty, entry_price, exit_price,
+		SELECT client_order_id, symbol, side, COALESCE(NULLIF(strategy_id, ''), 'UNKNOWN'), qty, entry_price, exit_price,
 		       COALESCE(sl_price_initial, ''), COALESCE(tp_price_initial, ''),
 		       net_pnl_usdt, mae_pct, mfe_pct, exit_reason, opened_at_utc, closed_at_utc, signal_audit_id,
 		       COALESCE(ai_autopsy, '')
@@ -366,7 +366,7 @@ func (r *WebReader) GetTradeByClientOrderID(ctx context.Context, clientOrderID s
 		args = append(args, modeArgs...)
 	}
 	query := `
-		SELECT client_order_id, symbol, side, COALESCE(strategy_id, 'VWAP_PULLBACK'), qty, entry_price, exit_price,
+		SELECT client_order_id, symbol, side, COALESCE(NULLIF(strategy_id, ''), 'UNKNOWN'), qty, entry_price, exit_price,
 		       COALESCE(sl_price_initial, ''), COALESCE(tp_price_initial, ''),
 		       net_pnl_usdt, mae_pct, mfe_pct, exit_reason, opened_at_utc, closed_at_utc, signal_audit_id,
 		       COALESCE(ai_autopsy, '')
@@ -430,7 +430,7 @@ func (r *WebReader) GetSignalsPaginated(ctx context.Context, page, limit int, de
 	if len(strategyFilter) > 0 {
 		strat := strings.ToUpper(strings.TrimSpace(strategyFilter[0]))
 		if strat != "" && strat != "ALL" {
-			whereClauses = append(whereClauses, "COALESCE(NULLIF(strategy_id, ''), 'VWAP_PULLBACK') = ?")
+			whereClauses = append(whereClauses, "COALESCE(NULLIF(strategy_id, ''), 'UNKNOWN') = ?")
 			args = append(args, strat)
 		}
 	}
@@ -447,7 +447,7 @@ func (r *WebReader) GetSignalsPaginated(ctx context.Context, page, limit int, de
 	}
 
 	query := `
-		SELECT id, candle_open_time_utc, symbol, side, COALESCE(strategy_id, 'VWAP_PULLBACK'), close_price, ema200, session_vwap, 
+		SELECT id, candle_open_time_utc, symbol, side, COALESCE(NULLIF(strategy_id, ''), 'UNKNOWN'), close_price, ema200, session_vwap, 
 		       atr14, bar_delta_zscore, oi_delta_pct, funding_rate, spread_pct, rvol, 
 		       impulse_atr_mult, decision, reject_reason_code, reject_sub_reason, created_at_utc
 		FROM signal_audit_log` + whereSQL + `

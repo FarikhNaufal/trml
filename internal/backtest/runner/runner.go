@@ -28,23 +28,20 @@ import (
 	"trml/internal/strategy"
 )
 
-// CommonOptions holds shared CLI/runner parameters across run, walkforward, stress, and ablate.
+// CommonOptions holds shared CLI/runner parameters across run, walkforward, and stress.
 type CommonOptions struct {
-	EnvPath           string
-	CacheDir          string
-	SymbolsCSV        string
-	Interval          string
-	ExecTF            string
-	OIMode            string
-	UniverseMode      string
-	From              time.Time
-	To                time.Time
-	InitialEquity     float64
-	Offline           bool
-	AllowRESTFallback bool
-	DynamicScanner    bool
-	ScannerRanking    string
-	MaxWatched        int
+	EnvPath             string
+	CacheDir            string
+	SymbolsCSV          string
+	Interval            string
+	ExecTF              string
+	UniverseMode        string
+	From                time.Time
+	To                  time.Time
+	InitialEquity       float64
+	Offline             bool
+	AllowRESTFallback   bool
+	DynamicUniverse     bool
 	WarmupBars          int
 	TodayMode           bool
 	TodayStartUTC       time.Time
@@ -65,21 +62,11 @@ type CommonOptions struct {
 	OutJSON      string
 }
 
-// RunOptions configures a single full backtest run (optionally with knockout/override flags).
+// RunOptions configures a single full backtest run.
 type RunOptions struct {
 	CommonOptions
-	RandomSeed                  int64
-	RandomProb                  float64
-	KnockoutDelta               bool
-	KnockoutBTC                 bool
-	KnockoutRVOL                bool
-	KnockoutNATR                bool
-	BTCGateShortOnly            bool
-	Tier1EarlyBE                bool
 	SLGapFill                   bool
 	DeductPendingMargin         bool
-	OverrideBTCGateShortOnly    *bool
-	OverrideTier1EarlyBE        *bool
 	OverrideSLGapFill           *bool
 	OverrideDeductPendingMargin *bool
 	OverrideCompounding         *bool
@@ -101,24 +88,23 @@ type StressOptions struct {
 	TestMarketOnly bool
 }
 
-// LoadedDataset bundles point-in-time universe, OHLCV, optional 1m sub-bars, funding, OI, and SQLite store.
+// LoadedDataset bundles point-in-time universe, OHLCV, optional 1m sub-bars, funding, onboard dates, and SQLite store.
 type LoadedDataset struct {
 	AppCfg        *config.Config
 	Interval      string
 	CandleDur     time.Duration
 	ExecTF        string
-	OIMode        string
 	TodayStartUTC time.Time
-	ScannerCfg    scanner.ScannerConfig
+	UniverseCfg   scanner.UniverseConfig
 	InitialEquity float64
 	Symbols       []string
 	Catalog       data.CatalogedExchangeInfo
+	ListingTimes  map[string]time.Time
 	UniverseRes   data.UniverseResolution
 	CandleMap     map[string][]data.HistoricalCandle
 	ExecCandles   map[string][]data.HistoricalCandle
 	Filters       map[string]model.ExchangeFilter
 	FundingMgr    *data.FundingManager
-	OIMgr         *data.MetricsOIDownloader
 	Store         *data.BacktestStore
 	HTTPClient    *data.BacktestHTTPClient
 }
@@ -131,7 +117,7 @@ func (d *LoadedDataset) Close() {
 	}
 }
 
-// RunOutput holds results, metrics, Monte Carlo telemetry, and formatted markdown output.
+// RunOutput holds results, metrics, Monte Carlo telemetry, DSR, and formatted markdown output.
 type RunOutput struct {
 	RunID          string
 	Summary        metrics.BacktestSummary
@@ -144,25 +130,21 @@ type RunOutput struct {
 	Meta           report.ReportMeta
 }
 
-// PrepareDataset loads configuration, universe, klines, optional 1m execution bars, funding, and 5m OI.
+// PrepareDataset loads configuration, universe, klines, optional 1m execution bars, funding, and onboard listing times.
 func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, error) {
 	if opts.CacheDir == "" {
 		opts.CacheDir = filepath.Join("data", "backtest", "cache")
 	}
 	if opts.BenchmarkSym == "" {
-		opts.BenchmarkSym = "BTCUSDT"
+		opts.BenchmarkSym = scanner.BenchmarkSymbol
 	}
 	if opts.UniverseMode == "" {
 		opts.UniverseMode = "pit"
 	}
-	oiMode := replay.NormalizeOIMode(opts.OIMode)
 
 	appCfg, err := LoadConfigForBacktest(opts.EnvPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed loading backtest config (%s): %w", opts.EnvPath, err)
-	}
-	if appCfg != nil && appCfg.DisableOIFilter && oiMode != replay.OIModeStrict {
-		oiMode = replay.OIModeOff
 	}
 
 	initEq := 125.0
@@ -173,13 +155,7 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 		initEq = opts.InitialEquity
 	}
 
-	interval, candleDur, scannerCfg := ResolveBacktestScannerConfig(appCfg, opts.Interval)
-	if opts.ScannerRanking != "" {
-		scannerCfg.RankingMode = opts.ScannerRanking
-	}
-	if opts.MaxWatched > 0 {
-		scannerCfg.MaxWatchedCoins = opts.MaxWatched
-	}
+	interval, candleDur, univCfg := ResolveBacktestUniverseConfig(appCfg, opts.Interval)
 
 	todayStart := opts.TodayStartUTC
 	if opts.TodayMode {
@@ -191,20 +167,13 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 			todayStart = time.Date(ref.Year(), ref.Month(), ref.Day(), 0, 0, 0, 0, time.UTC)
 		}
 		minLead := 24 * time.Hour
-		if barLead := time.Duration(220) * candleDur; barLead > minLead {
+		if barLead := time.Duration(200) * candleDur; barLead > minLead {
 			minLead = barLead
 		}
-		if appCfg != nil && appCfg.MajorPod.IsEnabled() && minLead < 220*time.Hour {
-			minLead = 220 * time.Hour
-		}
-		if appCfg != nil && appCfg.CTAPod.IsEnabled() {
-			ctaLead := 240 * time.Hour
-			if strings.EqualFold(appCfg.CTAPod.Mode, "EMA_CROSS") {
-				ctaLead = 1000 * time.Hour
-			}
-			if minLead < ctaLead {
-				minLead = ctaLead
-			}
+		if appCfg != nil && appCfg.Duo.SLV2.Enabled && minLead < 100*24*time.Hour {
+			minLead = 100 * 24 * time.Hour
+		} else if appCfg != nil && appCfg.Duo.SLV3.Enabled && minLead < 50*24*time.Hour {
+			minLead = 50 * 24 * time.Hour
 		}
 		if requiredFrom := todayStart.Add(-minLead); opts.From.IsZero() || opts.From.After(requiredFrom) {
 			opts.From = requiredFrom
@@ -219,8 +188,8 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 
 	httpClient := data.NewBacktestHTTPClient(data.BacktestHTTPConfig{AllowRESTFallback: opts.AllowRESTFallback})
 	symbols, cat, univRes := ResolveDatasetSymbols(
-		ctx, opts.SymbolsCSV, opts.UniverseMode, opts.DynamicScanner,
-		opts.Offline, opts.CacheDir, scannerCfg.MinVolume24hUSDT, httpClient, store,
+		ctx, opts.SymbolsCSV, opts.UniverseMode, opts.DynamicUniverse,
+		opts.Offline, opts.CacheDir, univCfg.SLV3MinVol24h, httpClient, store,
 	)
 
 	dl := data.NewDownloader(opts.CacheDir)
@@ -238,6 +207,8 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 		}
 		return nil, fmt.Errorf("no candle data available in [%s..%s]", opts.From.Format("2006-01-02"), opts.To.Format("2006-01-02"))
 	}
+
+	listingTimes := inferListingTimes(dirs, candleMap, cat, interval)
 
 	rawExecTF := strings.ToLower(strings.TrimSpace(opts.ExecTF))
 	execTF := rawExecTF
@@ -264,34 +235,22 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 	}
 	_ = fundingMgr.LoadFundingRates(ctx, symbols, opts.From, opts.To)
 
-	var oiMgr *data.MetricsOIDownloader
-	if oiMode != replay.OIModeOff {
-		oiMgr = data.NewMetricsOIDownloader(opts.CacheDir, httpClient, store)
-		if opts.Offline {
-			oiMgr.SetOffline(true)
-		}
-		if oiErr := oiMgr.LoadOpenInterestRange(ctx, symbols, opts.From, opts.To); oiErr != nil {
-			slog.Warn("Open Interest 5m load incomplete", "mode", oiMode, "err", oiErr)
-		}
-	}
-
 	return &LoadedDataset{
 		AppCfg:        appCfg,
 		Interval:      interval,
 		CandleDur:     candleDur,
 		ExecTF:        execTF,
-		OIMode:        oiMode,
 		TodayStartUTC: todayStart,
-		ScannerCfg:    scannerCfg,
+		UniverseCfg:   univCfg,
 		InitialEquity: initEq,
 		Symbols:       symbols,
 		Catalog:       cat,
+		ListingTimes:  listingTimes,
 		UniverseRes:   univRes,
 		CandleMap:     candleMap,
 		ExecCandles:   execCandles,
 		Filters:       filters,
 		FundingMgr:    fundingMgr,
-		OIMgr:         oiMgr,
 		Store:         store,
 		HTTPClient:    httpClient,
 	}, nil
@@ -312,10 +271,9 @@ func ExecuteRun(ctx context.Context, ds *LoadedDataset, opts RunOptions) (*RunOu
 	}
 
 	execAudit := BuildExecutionAudit(sim.Stats, eng.Stats)
-	scanAudit := BuildScannerAudit(eng.Stats.ScannerStats)
 	summary := metrics.CalculateMetricsV2(
 		sim.ClosedTrades, sim.EquityCurve, ds.InitialEquity,
-		ds.CandleMap[ds.getBenchmarkSym(opts.BenchmarkSym)], scanAudit, execAudit,
+		ds.CandleMap[ds.getBenchmarkSym(opts.BenchmarkSym)], execAudit,
 	)
 
 	var mc validation.MonteCarloResult
@@ -331,7 +289,7 @@ func ExecuteRun(ctx context.Context, ds *LoadedDataset, opts RunOptions) (*RunOu
 	dsr := validation.CalculateDeflatedSharpe(sim.EquityCurve, ds.InitialEquity, dsrTrials)
 	runID := generateRunID("run")
 
-	meta := buildReportMeta(runID, ds, opts.CommonOptions, brokerCfg, evalCfg, execAudit, sim.ClosedTrades, &mc, &dsr, nil, nil)
+	meta := buildReportMeta(runID, ds, opts.CommonOptions, brokerCfg, evalCfg, sim.ClosedTrades, &mc, &dsr, nil, nil)
 	md := report.GenerateMarkdownReport(summary, meta, eng.RejectReasons)
 
 	out := &RunOutput{
@@ -347,7 +305,7 @@ func ExecuteRun(ctx context.Context, ds *LoadedDataset, opts RunOptions) (*RunOu
 	}
 
 	if opts.SaveToDB && ds.Store != nil {
-		if err := persistRunResult(ctx, ds.Store, runID, "run", ds, opts.CommonOptions, brokerCfg.EquityModeCompounding, brokerCfg.SLGapFillEnabled, replayCfg.DeductPendingMargin, summary, sim.ClosedTrades, sim.EquityCurve, nil); err != nil {
+		if err := persistRunResult(ctx, ds.Store, runID, "run", ds, opts.CommonOptions, brokerCfg.EquityModeCompounding, brokerCfg.SLGapFillEnabled, replayCfg.DeductPendingMargin, opts.HonestMode, summary, sim.ClosedTrades, sim.EquityCurve, nil); err != nil {
 			slog.Warn("gagal menyimpan run ke backtest.db", "run_id", runID, "err", err)
 		}
 	}
@@ -374,8 +332,7 @@ func ExecuteWalkForward(ctx context.Context, ds *LoadedDataset, opts WalkForward
 	if ds == nil {
 		return nil, "", fmt.Errorf("nil dataset")
 	}
-	btcShortOnly := ds.AppCfg == nil || ds.AppCfg.BTCGateShortOnly
-	runOpts := RunOptions{CommonOptions: opts.CommonOptions, BTCGateShortOnly: btcShortOnly}
+	runOpts := RunOptions{CommonOptions: opts.CommonOptions}
 	evalCfg, brokerCfg, replayCfg := BuildEngineConfigs(ds, runOpts)
 
 	bench := ds.getBenchmarkSym(opts.BenchmarkSym)
@@ -420,7 +377,7 @@ func ExecuteWalkForward(ctx context.Context, ds *LoadedDataset, opts WalkForward
 		})
 	}
 	if opts.SaveToDB && ds.Store != nil {
-		if err := persistRunResult(ctx, ds.Store, runID, "walkforward", ds, opts.CommonOptions, brokerCfg.EquityModeCompounding, brokerCfg.SLGapFillEnabled, replayCfg.DeductPendingMargin, wfaRes.StitchedOOSSummary, nil, wfaRes.StitchedOOSCurve, storedFolds); err != nil {
+		if err := persistRunResult(ctx, ds.Store, runID, "walkforward", ds, opts.CommonOptions, brokerCfg.EquityModeCompounding, brokerCfg.SLGapFillEnabled, replayCfg.DeductPendingMargin, opts.HonestMode, wfaRes.StitchedOOSSummary, nil, wfaRes.StitchedOOSCurve, storedFolds); err != nil {
 			slog.Warn("gagal menyimpan walkforward run ke backtest.db", "run_id", runID, "err", err)
 		}
 	}
@@ -431,7 +388,7 @@ func ExecuteWalkForward(ctx context.Context, ds *LoadedDataset, opts WalkForward
 	}
 	dsr := validation.CalculateDeflatedSharpe(wfaRes.StitchedOOSCurve, ds.InitialEquity, dsrTrials)
 
-	meta := buildReportMeta(runID, ds, opts.CommonOptions, brokerCfg, evalCfg, wfaRes.StitchedOOSSummary.ExecutionAudit, nil, &mc, &dsr, nil, &wfaRes)
+	meta := buildReportMeta(runID, ds, opts.CommonOptions, brokerCfg, evalCfg, nil, &mc, &dsr, nil, &wfaRes)
 	md := report.GenerateMarkdownReport(wfaRes.StitchedOOSSummary, meta, nil)
 
 	if err := exportArtifacts(opts.CommonOptions, md, report.JSONReportPayload{
@@ -455,8 +412,7 @@ func ExecuteStress(ctx context.Context, ds *LoadedDataset, opts StressOptions) (
 	if ds == nil {
 		return nil, "", fmt.Errorf("nil dataset")
 	}
-	btcShortOnly := ds.AppCfg == nil || ds.AppCfg.BTCGateShortOnly
-	runOpts := RunOptions{CommonOptions: opts.CommonOptions, BTCGateShortOnly: btcShortOnly}
+	runOpts := RunOptions{CommonOptions: opts.CommonOptions}
 	evalCfg, brokerCfg, replayCfg := BuildEngineConfigs(ds, runOpts)
 	bench := ds.getBenchmarkSym(opts.BenchmarkSym)
 
@@ -480,7 +436,7 @@ func ExecuteStress(ctx context.Context, ds *LoadedDataset, opts StressOptions) (
 		baseSummary = scenarios[0].Summary
 	}
 	runID := generateRunID("stress")
-	meta := buildReportMeta(runID, ds, opts.CommonOptions, brokerCfg, evalCfg, baseSummary.ExecutionAudit, nil, nil, nil, scenarios, nil)
+	meta := buildReportMeta(runID, ds, opts.CommonOptions, brokerCfg, evalCfg, nil, nil, nil, scenarios, nil)
 	md := report.GenerateMarkdownReport(baseSummary, meta, nil)
 
 	if err := exportArtifacts(opts.CommonOptions, md, report.JSONReportPayload{
@@ -501,7 +457,6 @@ func BuildEngineConfigs(ds *LoadedDataset, opts RunOptions) (strategy.EvaluatorC
 	var evalCfg strategy.EvaluatorConfig
 	var brokerCfg simbroker.SimBrokerConfig
 	if ds.AppCfg != nil {
-		// SSOT: use in-memory ds.AppCfg directly without re-reading disk or mutating global env.
 		evalCfg = BuildEvaluatorConfigFromAppConfig(ds.AppCfg)
 		brokerCfg = BuildSimBrokerConfigFromAppConfig(ds.AppCfg, ds.InitialEquity)
 	} else {
@@ -512,47 +467,9 @@ func BuildEngineConfigs(ds *LoadedDataset, opts RunOptions) (strategy.EvaluatorC
 		evalCfg.CandleDuration = ds.CandleDur
 		brokerCfg.CandleDuration = ds.CandleDur
 	}
-	evalCfg.DisableOIFilter = ds.OIMode == replay.OIModeOff || (ds.AppCfg != nil && ds.AppCfg.DisableOIFilter && ds.OIMode != replay.OIModeStrict)
-
-	if opts.RandomSeed != 0 || opts.RandomProb > 0 {
-		evalCfg.RandomEntrySeed = opts.RandomSeed
-		evalCfg.RandomEntryProb = opts.RandomProb
-	}
-	if opts.KnockoutDelta {
-		evalCfg.MinBounceZScore = -999.0
-		evalCfg.MinBounceZScoreLong = -999.0
-		evalCfg.MinBounceZScoreShort = -999.0
-	}
-	if opts.KnockoutBTC {
-		evalCfg.BTCGateEnabled = false
-		evalCfg.BTCChopBlockLong = false
-		evalCfg.BTCChopBlockShort = false
-		evalCfg.BTCChopRiskMult = 1.0
-	}
-	if opts.KnockoutRVOL {
-		evalCfg.MinSignalRVOL = 0.0
-		evalCfg.MaxFrenzyRVOL = 999.0
-	}
-	if opts.KnockoutNATR {
-		evalCfg.MinNATRPct = 0.0
-		evalCfg.MinNATRLongPct = 0.0
-		evalCfg.MaxNATRPct = 999.0
-	}
-	if opts.OverrideBTCGateShortOnly != nil {
-		evalCfg.BTCGateShortOnly = *opts.OverrideBTCGateShortOnly
-	} else if ds.AppCfg == nil && opts.BTCGateShortOnly {
-		evalCfg.BTCGateShortOnly = true
-	}
 
 	if ds.AppCfg != nil && ds.AppCfg.MaxSlots > 0 {
-		totalSlots := ds.AppCfg.MaxSlots
-		if ds.AppCfg.MajorPod.IsEnabled() && ds.AppCfg.MajorPod.MaxSlots > 0 {
-			totalSlots += ds.AppCfg.MajorPod.MaxSlots
-		}
-		if ds.AppCfg.CTAPod.IsEnabled() && ds.AppCfg.CTAPod.MaxSlots > 0 {
-			totalSlots += ds.AppCfg.CTAPod.MaxSlots
-		}
-		brokerCfg.MaxSlots = totalSlots
+		brokerCfg.MaxSlots = ds.AppCfg.MaxSlots
 	}
 	if opts.OverrideCompounding != nil {
 		brokerCfg.EquityModeCompounding = *opts.OverrideCompounding
@@ -560,11 +477,6 @@ func BuildEngineConfigs(ds *LoadedDataset, opts RunOptions) (strategy.EvaluatorC
 		brokerCfg.EquityModeCompounding = *opts.CommonOptions.OverrideCompounding
 	} else if opts.Compounding || (ds.AppCfg != nil && ds.AppCfg.EquityModeCompounding) {
 		brokerCfg.EquityModeCompounding = true
-	}
-	if opts.OverrideTier1EarlyBE != nil {
-		brokerCfg.Tier1BEEnabled = *opts.OverrideTier1EarlyBE
-	} else if opts.Tier1EarlyBE {
-		brokerCfg.Tier1BEEnabled = true
 	}
 	if opts.OverrideSLGapFill != nil {
 		brokerCfg.SLGapFillEnabled = *opts.OverrideSLGapFill
@@ -585,13 +497,9 @@ func BuildEngineConfigs(ds *LoadedDataset, opts RunOptions) (strategy.EvaluatorC
 		brokerCfg.MaxSlots = 1000
 		brokerCfg.MaxDailyDrawdownPct = -1.0
 		evalCfg.MaxSlots = 1000
-		evalCfg.CooldownAfterExitMinutes = 0
-		evalCfg.CooldownLossMinutes = 0
-		evalCfg.CooldownProfitMinutes = 0
-		evalCfg.MajorPod.MaxSlots = 1000
-		evalCfg.MajorPod.CooldownMinutes = 0
-		evalCfg.CTAPod.MaxSlots = 1000
-		evalCfg.CTAPod.CooldownMinutes = 0
+		evalCfg.SLV2.CooldownMinutes = 0
+		evalCfg.SLV3.CooldownMinutes = 0
+		evalCfg.StoplossGuard.TradeLimit = 0
 	}
 
 	warmup := opts.WarmupBars
@@ -622,23 +530,10 @@ func BuildEngineConfigs(ds *LoadedDataset, opts RunOptions) (strategy.EvaluatorC
 			warmup = len(preToday)
 		}
 	}
-	scanInterval := 15 * time.Minute
-	if ds.AppCfg != nil && ds.AppCfg.ScannerInterval > 0 {
-		scanInterval = ds.AppCfg.ScannerInterval
-	}
 
 	deductPending := opts.DeductPendingMargin || (ds.AppCfg != nil && ds.AppCfg.DeductPendingMargin)
 	if opts.OverrideDeductPendingMargin != nil {
 		deductPending = *opts.OverrideDeductPendingMargin
-	}
-
-	maxEntriesBar := 0
-	clusterSLCount := 0
-	var clusterCooldown time.Duration
-	if ds.AppCfg != nil {
-		maxEntriesBar = ds.AppCfg.MaxNewEntriesPerBar
-		clusterSLCount = ds.AppCfg.PortfolioClusterSLCount
-		clusterCooldown = time.Duration(ds.AppCfg.PortfolioClusterCooldownMins) * time.Minute
 	}
 
 	spreadFrac := evalCfg.MaxSpreadPct / 100.0
@@ -647,23 +542,16 @@ func BuildEngineConfigs(ds *LoadedDataset, opts RunOptions) (strategy.EvaluatorC
 	}
 
 	replayCfg := replay.ReplayConfig{
-		WarmupBars:               warmup,
-		SpreadPct:                spreadFrac,
-		FundingRate:              0.0001,
-		FundingMgr:               ds.FundingMgr,
-		OIMode:                   ds.OIMode,
-		OIMgr:                    ds.OIMgr,
-		ExecCandleMap:            ds.ExecCandles,
-		BenchmarkSym:             ds.getBenchmarkSym(opts.BenchmarkSym),
-		DynamicScannerEnabled:    opts.DynamicScanner,
-		ScannerInterval:          scanInterval,
-		ScannerCfg:               ds.ScannerCfg,
-		UnconstrainedMode:        opts.Unconstrained,
-		DeductPendingMargin:      deductPending,
-		EquityModeCompounding:    brokerCfg.EquityModeCompounding,
-		MaxNewEntriesPerBar:      maxEntriesBar,
-		PortfolioClusterSLCount:  clusterSLCount,
-		PortfolioClusterCooldown: clusterCooldown,
+		WarmupBars:            warmup,
+		SpreadPct:             spreadFrac,
+		FundingRate:           0.0001,
+		FundingMgr:            ds.FundingMgr,
+		ExecCandleMap:         ds.ExecCandles,
+		BenchmarkSym:          ds.getBenchmarkSym(opts.BenchmarkSym),
+		ListingTimes:          ds.ListingTimes,
+		UnconstrainedMode:     opts.Unconstrained,
+		DeductPendingMargin:   deductPending,
+		EquityModeCompounding: brokerCfg.EquityModeCompounding,
 	}
 	return evalCfg, brokerCfg, replayCfg
 }
@@ -674,25 +562,6 @@ func BuildExecutionAudit(bStats simbroker.SimExecutionStats, rStats replay.Repla
 		SimExecutionStats: bStats,
 		SubBarExecCount:   rStats.SubBarExecCount,
 		DelistForceClosed: rStats.DelistForceClosed,
-		OICoveredCount:    rStats.OICoveredCount,
-		OIFallbackCount:   rStats.OIFallbackCount,
-		OIMissingCount:    rStats.OIMissingCount,
-		OICoveragePct:     rStats.OICoveragePct,
-	}
-}
-
-// BuildScannerAudit adapts replay scanner telemetry into metrics.ScannerAudit.
-func BuildScannerAudit(s replay.ScannerAuditStats) *metrics.ScannerAudit {
-	return &metrics.ScannerAudit{
-		CyclesRun:          s.CyclesRun,
-		FallbackCycles:     s.FallbackCycles,
-		AvgCandidatesValid: s.AvgCandidatesValid,
-		AvgSelectedCoins:   s.AvgSelectedCoins,
-		WatchlistTurnover:  s.WatchlistTurnover,
-		TotalVolRejected:   s.TotalVolRejected,
-		TotalSpreadReject:  s.TotalSpreadReject,
-		TotalNATRReject:    s.TotalNATRReject,
-		TotalVWAPReject:    s.TotalVWAPReject,
 	}
 }
 
@@ -700,7 +569,7 @@ func (d *LoadedDataset) getBenchmarkSym(override string) string {
 	if override != "" {
 		return override
 	}
-	return "BTCUSDT"
+	return scanner.BenchmarkSymbol
 }
 
 func generateRunID(prefix string) string {
@@ -715,7 +584,6 @@ func buildReportMeta(
 	opts CommonOptions,
 	brokerCfg simbroker.SimBrokerConfig,
 	evalCfg strategy.EvaluatorConfig,
-	execAudit *metrics.ExecutionAudit,
 	trades []simbroker.SimTradeRecord,
 	mc *validation.MonteCarloResult,
 	dsr *validation.DeflatedSharpeResult,
@@ -745,10 +613,6 @@ func buildReportMeta(
 		execMode = "UNCONSTRAINED SIGNAL EVALUATION (1 R flat, unlimited concurrent slots, 0 cooldown)"
 	}
 
-	oiCov := 0.0
-	if execAudit != nil {
-		oiCov = execAudit.OICoveragePct
-	}
 	univInfo := fmt.Sprintf("mode=%s | %d loaded (%d active, %d delisted, %d TradFi blocklisted)",
 		opts.UniverseMode, len(ds.CandleMap), ds.UniverseRes.ActiveCryptoCount, ds.UniverseRes.DelistedCount, ds.UniverseRes.BlocklistedTradFi)
 
@@ -761,7 +625,7 @@ func buildReportMeta(
 		UniverseDisclosure: univInfo,
 		ExecutionMode:      execMode,
 		FeeModel:           feeModel,
-		FeaturesMode:       fmt.Sprintf("Kline %s (Exec %s) + Exact Net Bar Delta + OI %s (%.1f%% cov) + Real Binance Filters & Funding", ds.Interval, ds.ExecTF, ds.OIMode, oiCov),
+		FeaturesMode:       fmt.Sprintf("D1_DUO_PURE (4h Long + 2h Short) | Kline %s (Exec %s) + Real Binance Filters, OnboardDate & Funding", ds.Interval, ds.ExecTF),
 		Trades:             trades,
 		MonteCarlo:         mc,
 		DeflatedSharpe:     dsr,
@@ -776,46 +640,37 @@ func persistRunResult(
 	runID, mode string,
 	ds *LoadedDataset,
 	opts CommonOptions,
-	compounding, slGapFill, deductPendingMargin bool,
+	compounding, slGapFill, deductPendingMargin, honestMode bool,
 	summary metrics.BacktestSummary,
 	trades []simbroker.SimTradeRecord,
 	curve []simbroker.EquityPoint,
 	folds []data.WalkForwardFoldRecord,
 ) error {
 	maxSlots := 0
-	btcChopBlockShort := false
-	btcChopRiskMult := 1.0
-	var blockedUTCHours []int
+	slv2Enabled := false
+	slv3Enabled := false
+	minAgeDays := 0
 	if ds.AppCfg != nil {
 		maxSlots = ds.AppCfg.MaxSlots
-		btcChopBlockShort = ds.AppCfg.BTCChopBlockShort
-		btcChopRiskMult = ds.AppCfg.BTCChopRiskMult
-		for h := 0; h < 24; h++ {
-			if ds.AppCfg.BlockedUTCHours[h] {
-				blockedUTCHours = append(blockedUTCHours, h)
-			}
-		}
+		slv2Enabled = ds.AppCfg.Duo.SLV2.Enabled
+		slv3Enabled = ds.AppCfg.Duo.SLV3.Enabled
+		minAgeDays = ds.AppCfg.Duo.MinListingAgeDays
 	}
 	cfgBytes, _ := json.Marshal(map[string]any{
+		"strategy":              "D1_DUO_PURE",
 		"interval":              ds.Interval,
 		"exec_tf":               ds.ExecTF,
-		"oi_mode":               ds.OIMode,
 		"universe":              opts.UniverseMode,
 		"compounding":           compounding,
 		"symbols_cnt":           len(ds.Symbols),
 		"max_slots":             maxSlots,
-		"sweep_enabled":         ds.AppCfg != nil && ds.AppCfg.Sweep.Enabled,
-		"sweep_ext_vwap":        ds.AppCfg != nil && ds.AppCfg.Sweep.ScannerAllowExtendedVWAP,
-		"blocked_utc_hours":     blockedUTCHours,
-		"btc_chop_block_short":  btcChopBlockShort,
-		"btc_chop_risk_mult":    btcChopRiskMult,
+		"slv2_enabled":          slv2Enabled,
+		"slv3_enabled":          slv3Enabled,
+		"min_listing_age_days":  minAgeDays,
 		"sl_gap_fill":           slGapFill,
 		"deduct_pending_margin": deductPendingMargin,
+		"honest_mode":           honestMode,
 	})
-	oiCov := 0.0
-	if summary.ExecutionAudit != nil {
-		oiCov = summary.ExecutionAudit.OICoveragePct
-	}
 	runRec := data.BacktestRunRecord{
 		RunID:         runID,
 		CommitHash:    opts.CommitHash,
@@ -823,7 +678,7 @@ func persistRunResult(
 		FromUTC:       opts.From.UTC().Format("2006-01-02"),
 		ToUTC:         opts.To.UTC().Format("2006-01-02"),
 		ExecTF:        ds.ExecTF,
-		OIMode:        ds.OIMode,
+		OIMode:        "none",
 		UniverseMode:  opts.UniverseMode,
 		TotalTrades:   summary.TotalTrades,
 		WinRatePct:    summary.WinRatePct,
@@ -831,7 +686,7 @@ func persistRunResult(
 		ProfitFactor:  summary.ProfitFactor,
 		MTMMaxDDPct:   summary.MTMMaxDrawdownPct,
 		ExpectancyUSD: summary.ExpectancyUSDT,
-		OICoveragePct: oiCov,
+		OICoveragePct: 0,
 		ConfigJSON:    string(cfgBytes),
 	}
 
@@ -897,6 +752,60 @@ func exportArtifacts(
 	return nil
 }
 
+// inferListingTimes resolves point-in-time onboard timestamps from exchange_info.json
+// or falls back to the earliest cached .bin month for delisted/archived symbols.
+func inferListingTimes(
+	dirs data.BacktestDirs,
+	candleMap map[string][]data.HistoricalCandle,
+	cat data.CatalogedExchangeInfo,
+	interval string,
+) map[string]time.Time {
+	out := make(map[string]time.Time, len(candleMap))
+	pre2024Mature := time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	for sym := range candleMap {
+		if ts, ok := cat.OnboardDates[sym]; ok && !ts.IsZero() {
+			out[sym] = ts.UTC()
+			continue
+		}
+		if dirs.StoreDir == "" {
+			continue
+		}
+		earliestMonth := findEarliestStoreMonth(dirs.StoreDir, sym, interval)
+		if earliestMonth == "" && interval != "15m" {
+			earliestMonth = findEarliestStoreMonth(dirs.StoreDir, sym, "15m")
+		}
+		if earliestMonth == "" {
+			continue
+		}
+		if earliestMonth <= "2024-01" {
+			out[sym] = pre2024Mature
+		} else if parsed, err := time.Parse("2006-01", earliestMonth); err == nil {
+			out[sym] = parsed.UTC()
+		}
+	}
+	return out
+}
+
+func findEarliestStoreMonth(storeDir, sym, interval string) string {
+	pattern := filepath.Join(storeDir, sym, interval, "*.bin")
+	matches, err := filepath.Glob(pattern)
+	if err != nil || len(matches) == 0 {
+		return ""
+	}
+	earliest := ""
+	for _, m := range matches {
+		base := strings.TrimSuffix(filepath.Base(m), ".bin")
+		if len(base) != 7 || base[4] != '-' {
+			continue
+		}
+		if earliest == "" || base < earliest {
+			earliest = base
+		}
+	}
+	return earliest
+}
+
 // --- Shared Config & Universe Loaders (reused by cmd/backtest & tests) ---
 
 // LoadConfigForBacktest safely loads config/env files even when live trading API keys are absent.
@@ -912,9 +821,9 @@ func LoadConfigForBacktest(envPath string) (*config.Config, error) {
 	return config.LoadConfig()
 }
 
-// ResolveBacktestScannerConfig determines active interval, bar duration, and ScannerConfig.
-func ResolveBacktestScannerConfig(cfg *config.Config, intervalOverride string) (string, time.Duration, scanner.ScannerConfig) {
-	interval := "5m"
+// ResolveBacktestUniverseConfig determines active interval, bar duration, and UniverseConfig.
+func ResolveBacktestUniverseConfig(cfg *config.Config, intervalOverride string) (string, time.Duration, scanner.UniverseConfig) {
+	interval := "15m"
 	if cfg != nil && cfg.Timeframe != "" {
 		interval = cfg.Timeframe
 	}
@@ -923,14 +832,9 @@ func ResolveBacktestScannerConfig(cfg *config.Config, intervalOverride string) (
 	}
 	candleDur, tfErr := config.ParseTimeframeToDuration(interval)
 	if tfErr != nil || candleDur <= 0 {
-		candleDur = 5 * time.Minute
+		candleDur = 15 * time.Minute
 	}
-	scannerCfg := scanner.FromAppConfig(cfg, 600)
-	scannerCfg.Timeframe = interval
-	scannerCfg.CandleDuration = candleDur
-	// ReplayEngine.getMarketBreadth computes full-universe 1h breadth once per hour; disable redundant per-scan breadth work here.
-	scannerCfg.ComputeMarketBreadth = false
-	return interval, candleDur, scannerCfg
+	return interval, candleDur, scanner.FromAppConfig(cfg)
 }
 
 // SplitSymbols parses comma/newline-delimited symbols or a symbol list file (.txt/.csv).
@@ -952,21 +856,21 @@ func SplitSymbols(s string) []string {
 	return res
 }
 
-// EnsureBenchmarkSymbol guarantees BTCUSDT is included in the dataset for macro regime gates.
+// EnsureBenchmarkSymbol guarantees BTCUSDT is included in the dataset for 4h regime gates.
 func EnsureBenchmarkSymbol(symbols []string) []string {
 	for _, s := range symbols {
-		if s == "BTCUSDT" {
+		if s == scanner.BenchmarkSymbol {
 			return symbols
 		}
 	}
-	return append([]string{"BTCUSDT"}, symbols...)
+	return append([]string{scanner.BenchmarkSymbol}, symbols...)
 }
 
 // ResolveDatasetSymbols resolves point-in-time historical, cached, or explicit symbol lists.
 func ResolveDatasetSymbols(
 	ctx context.Context,
 	symbolsFlag, universeMode string,
-	scannerEnabled, offline bool,
+	universeScan, offline bool,
 	cacheDir string,
 	minVolume24h float64,
 	httpClient *data.BacktestHTTPClient,
@@ -984,7 +888,7 @@ func ResolveDatasetSymbols(
 
 	if strings.TrimSpace(symbolsFlag) != "" {
 		symbols = SplitSymbols(symbolsFlag)
-	} else if !scannerEnabled {
+	} else if !universeScan {
 		symbols = []string{"SOLUSDT", "DOGEUSDT", "NEARUSDT"}
 	} else {
 		switch strings.ToLower(strings.TrimSpace(universeMode)) {
@@ -1114,7 +1018,7 @@ func LoadCandlesParallelWithCatalog(
 	return candleMap, filters
 }
 
-// BuildSimBrokerConfigFromAppConfig translates an in-memory Config struct into SimBrokerConfig with full Live parity.
+// BuildSimBrokerConfigFromAppConfig translates an in-memory Config struct into SimBrokerConfig for D1_DUO_PURE.
 func BuildSimBrokerConfigFromAppConfig(cfg *config.Config, equity float64) simbroker.SimBrokerConfig {
 	if cfg == nil {
 		eqDec := decimal.NewFromFloat(125.0)
@@ -1122,38 +1026,34 @@ func BuildSimBrokerConfigFromAppConfig(cfg *config.Config, equity float64) simbr
 			eqDec = decimal.NewFromFloat(equity)
 		}
 		return simbroker.SimBrokerConfig{
-			InitialEquityUSDT:        eqDec,
-			MaxSlots:                 3,
-			MaxDailyDrawdownPct:      -0.05,
-			AccountLeverage:          8.0,
-			EntryOrderType:           "LIMIT",
-			MakerFeeRate:             decimal.NewFromFloat(0.0002),
-			TakerFeeRate:             decimal.NewFromFloat(0.0005),
-			SlippageRate:             decimal.NewFromFloat(0.0002),
-			MakerFeeSet:              true,
-			TakerFeeSet:              true,
-			SlippageSet:              true,
-			PenetrationTicksSet:      true,
-			CandleDuration:           5 * time.Minute,
-			SignalDelayBars:          1,
-			LimitTimeoutBars:         1,
-			LimitOrderTimeout:        150 * time.Second,
-			PenetrationTicks:         1,
-			IntrabarConflictSLFirst:  true,
-			PartialTPEnabled:         true,
-			PartialTP1Ratio:          0.50,
-			PartialTP1ATRMult:        1.00,
-			Tier1BEEnabled:           true,
-			Tier1BETriggerLongATR:    0.70,
-			Tier1BETriggerShortATR:   0.90,
-			MinBreakEvenOffsetPct:    0.0010,
-			Tier2ProfitLockATR:       1.55,
-			Tier2ProfitLockOffsetATR: 0.75,
-			TrailingEnabled:          true,
-			TrailingActivateATR:      1.10,
-			TrailingDistanceATR:      0.55,
-			MaxHoldingDuration:       4 * time.Hour,
-			EquityModeCompounding:    false,
+			InitialEquityUSDT:       eqDec,
+			MaxSlots:                6,
+			MaxDailyDrawdownPct:     -0.03,
+			AccountLeverage:         8.0,
+			EntryOrderType:          "LIMIT",
+			MakerFeeRate:            decimal.NewFromFloat(0.0002),
+			TakerFeeRate:            decimal.NewFromFloat(0.0005),
+			SlippageRate:            decimal.NewFromFloat(0.0002),
+			MakerFeeSet:             true,
+			TakerFeeSet:             true,
+			SlippageSet:             true,
+			PenetrationTicksSet:     true,
+			CandleDuration:          15 * time.Minute,
+			SignalDelayBars:         1,
+			LimitTimeoutBars:        16,
+			LimitOrderTimeout:       4 * time.Hour,
+			MaxEntryRepegAttempts:   0,
+			MaxEntryRepegDriftPct:   0.005,
+			PenetrationTicks:        1,
+			IntrabarConflictSLFirst: true,
+			PartialTPEnabled:        false,
+			Tier1BEEnabled:          false,
+			Tier2ProfitLockEnabled:  false,
+			TrailingEnabled:         true,
+			TrailingActivateATR:     0.0,
+			TrailingDistanceATR:     2.8,
+			MaxHoldingDuration:      168 * time.Hour,
+			EquityModeCompounding:   true,
 		}
 	}
 
@@ -1165,25 +1065,13 @@ func BuildSimBrokerConfigFromAppConfig(cfg *config.Config, equity float64) simbr
 	}
 	maxDD := cfg.MaxDailyDrawdown
 	if maxDD >= 0 {
-		maxDD = -0.05
-	}
-	pRatio := cfg.PartialTP1Ratio
-	if pRatio <= 0 {
-		pRatio = 0.50
-	}
-	tp1Mult := cfg.PartialTP1ATRMult
-	if tp1Mult <= 0 {
-		tp1Mult = 1.00
-	}
-	trailAct := cfg.TrailingActivateATR
-	if trailAct <= 0 {
-		trailAct = 1.10
+		maxDD = -0.03
 	}
 	trailDist := cfg.TrailingDistanceATR
 	if trailDist <= 0 {
-		trailDist = 0.55
+		trailDist = 2.8
 	}
-	maxHold := 4 * time.Hour
+	maxHold := 168 * time.Hour
 	if cfg.MaxHoldingDuration > 0 {
 		maxHold = cfg.MaxHoldingDuration
 	}
@@ -1207,61 +1095,45 @@ func BuildSimBrokerConfigFromAppConfig(cfg *config.Config, equity float64) simbr
 	}
 	limitTimeout := cfg.LimitOrderTimeout
 	if limitTimeout <= 0 {
-		limitTimeout = 150 * time.Second
+		limitTimeout = 4 * time.Hour
 	}
 	candleDur := cfg.CandleDuration
 	if candleDur <= 0 {
-		candleDur = 5 * time.Minute
-	}
-
-	totalSlots := cfg.MaxSlots
-	if cfg.MajorPod.IsEnabled() && cfg.MajorPod.MaxSlots > 0 {
-		totalSlots += cfg.MajorPod.MaxSlots
-	}
-	if cfg.CTAPod.IsEnabled() && cfg.CTAPod.MaxSlots > 0 {
-		totalSlots += cfg.CTAPod.MaxSlots
+		candleDur = 15 * time.Minute
 	}
 
 	return simbroker.SimBrokerConfig{
-		InitialEquityUSDT:        eqDec,
-		MaxSlots:                 totalSlots,
-		MaxDailyDrawdownPct:      maxDD,
-		AccountLeverage:          cfg.Leverage,
-		EntryOrderType:           entryOrderType,
-		MakerFeeRate:             cfg.MakerFeeRate,
-		TakerFeeRate:             cfg.TakerFeeRate,
-		SlippageRate:             cfg.SlippageRate,
-		MakerFeeSet:              true,
-		TakerFeeSet:              true,
-		SlippageSet:              true,
-		PenetrationTicksSet:      true,
-		CandleDuration:           candleDur,
-		SLGapFillEnabled:         cfg.SLGapFillEnabled,
-		SignalDelayBars:          sigDelay,
-		LimitTimeoutBars:         1,
-		LimitOrderTimeout:        limitTimeout,
-		MaxEntryRepegAttempts:    cfg.EntryRepegMaxAttempts,
-		MaxEntryRepegDriftPct:    cfg.EntryRepegMaxDriftPct,
-		PenetrationTicks:         penTicks,
-		IntrabarConflictSLFirst:  true,
-		PartialTPEnabled:         cfg.PartialTPEnabled,
-		PartialTP1Ratio:          pRatio,
-		PartialTP1ATRMult:        tp1Mult,
-		Tier1BEEnabled:           cfg.Tier1BEEnabled,
-		Tier1BETriggerLongATR:    cfg.Tier1BETriggerLongATR,
-		Tier1BETriggerShortATR:   cfg.Tier1BETriggerShortATR,
-		MinBreakEvenOffsetPct:    0.0010,
-		Tier2ProfitLockEnabled:   cfg.Tier2ProfitLockEnabled,
-		Tier2ProfitLockATR:       cfg.Tier2ProfitLockATR,
-		Tier2ProfitLockOffsetATR: cfg.Tier2ProfitLockOffsetATR,
-		RunnerBECushionATR:       cfg.RunnerBECushionATR,
-		TrailingEnabled:          cfg.TrailingEnabled,
-		TrailingActivateATR:      trailAct,
-		TrailingDistanceATR:      trailDist,
-		MaxHoldingDuration:       maxHold,
-		StaleLossExitDuration:    cfg.StaleLossExitDuration,
-		EquityModeCompounding:    cfg.EquityModeCompounding,
-		StrategyExitProfiles:     strategy.BuildAllPodExitProfiles(cfg),
+		InitialEquityUSDT:       eqDec,
+		MaxSlots:                cfg.MaxSlots,
+		MaxDailyDrawdownPct:     maxDD,
+		AccountLeverage:         cfg.Leverage,
+		EntryOrderType:          entryOrderType,
+		MakerFeeRate:            cfg.MakerFeeRate,
+		TakerFeeRate:            cfg.TakerFeeRate,
+		SlippageRate:            cfg.SlippageRate,
+		MakerFeeSet:             true,
+		TakerFeeSet:             true,
+		SlippageSet:             true,
+		PenetrationTicksSet:     true,
+		CandleDuration:          candleDur,
+		SLGapFillEnabled:        cfg.SLGapFillEnabled,
+		SignalDelayBars:         sigDelay,
+		LimitTimeoutBars:        16,
+		LimitOrderTimeout:       limitTimeout,
+		MaxEntryRepegAttempts:   cfg.EntryRepegMaxAttempts,
+		MaxEntryRepegDriftPct:   cfg.EntryRepegMaxDriftPct,
+		PenetrationTicks:        penTicks,
+		IntrabarConflictSLFirst: true,
+		PartialTPEnabled:        false,
+		Tier1BEEnabled:          false,
+		Tier2ProfitLockEnabled:  false,
+		TrailingEnabled:         cfg.TrailingEnabled,
+		TrailingActivateATR:     cfg.TrailingActivateATR,
+		TrailingDistanceATR:     trailDist,
+		MaxHoldingDuration:      maxHold,
+		StaleLossExitDuration:   cfg.StaleLossExitDuration,
+		EquityModeCompounding:   cfg.EquityModeCompounding,
+		StrategyExitProfiles:    strategy.BuildDuoExitProfiles(cfg),
 	}
 }
 
@@ -1274,78 +1146,81 @@ func BuildSimBrokerConfig(envPath string, equity float64) simbroker.SimBrokerCon
 	return BuildSimBrokerConfigFromAppConfig(cfg, equity)
 }
 
-// BuildEvaluatorConfigFromAppConfig builds EvaluatorConfig aligned with an in-memory Config struct.
+// BuildEvaluatorConfigFromAppConfig builds D1_DUO_PURE EvaluatorConfig aligned with an in-memory Config struct.
 func BuildEvaluatorConfigFromAppConfig(cfg *config.Config) strategy.EvaluatorConfig {
 	if cfg == nil {
 		return strategy.EvaluatorConfig{
-			CandleDuration:           5 * time.Minute,
-			MaxDailyDrawdownPct:      -0.05,
-			MaxSlots:                 3,
-			MaxSpreadPct:             0.06,
-			MinNATRPct:               0.50,
-			MaxNATRPct:               1.80,
-			EMAPeriod:                200,
-			ATRPeriod:                14,
-			DeltaZScoreWindow:        50,
-			MinBarDeltaZScore:        0.85,
-			DisableOIFilter:          false,
-			MinBounceZScore:          0.85,
-			PullbackToleranceATR:     0.25,
-			MinEMA200DistanceATR:     0.50,
-			MaxEMA200DistanceATR:     3.00,
-			LookbackImpulseBars:      18,
-			RetestLookbackBars:       6,
-			MinImpulseATR:            0.75,
-			MaxEntryDistanceATR:      1.15,
-			EntryOrderType:           "LIMIT",
-			BTCGateEnabled:           true,
-			BTCMax5mDumpPct:          1.00,
-			BTCMax5mPumpPct:          1.00,
-			BTCGatePersistenceBars:   3,
-			BTCCounterMomentumPct:    0.30,
-			AllowedSide:              "BOTH",
-			MaxFrenzyRVOL:            2.50,
-			MaxCounterImpulseATR:     0.80,
-			MinSignalRVOL:            0.75,
-			CooldownAfterExitMinutes: 30,
-			CooldownLossMinutes:      60,
-			CooldownProfitMinutes:    30,
-			VWAPSessionWarmupMinutes: 60,
+			CandleDuration:      15 * time.Minute,
+			MaxSpreadPct:        0.15,
+			MaxSlots:            6,
+			MaxDailyDrawdownPct: -0.03,
+			MinListingAgeDays:   180,
+			SLV2: strategy.DuoSleeveConfig{
+				Enabled:             true,
+				TopN:                60,
+				MinVolume24hUSDT:    100_000_000,
+				MinER20:             0.20,
+				EMAFast:             12,
+				EMASlow:             36,
+				EMATrend:            200,
+				BlockBTC4hBear:      true,
+				SLATRMultiplier:     2.8,
+				MinSLDistancePct:    decimal.NewFromFloat(0.020),
+				MaxSLDistancePct:    0.08,
+				TrailingEnabled:     true,
+				ChandelierTrailing:  true,
+				TrailingActivateATR: 0.0,
+				TrailingDistanceATR: 2.8,
+				MaxHoldingDuration:  168 * time.Hour,
+				CooldownMinutes:     480,
+				EntryOrderType:      "MARKET",
+				MaxLongFundingRate:  0.0005,
+			},
+			SLV3: strategy.DuoSleeveConfig{
+				Enabled:             true,
+				TopN:                250,
+				MinVolume24hUSDT:    25_000_000,
+				MinER20:             0.25,
+				EMAFast:             12,
+				EMASlow:             36,
+				EMATrend:            200,
+				SLATRMultiplier:     2.8,
+				MinSLDistancePct:    decimal.NewFromFloat(0.018),
+				MaxSLDistancePct:    0.08,
+				TrailingEnabled:     true,
+				ChandelierTrailing:  true,
+				TrailingActivateATR: 0.0,
+				TrailingDistanceATR: 2.8,
+				MaxHoldingDuration:  144 * time.Hour,
+				LimitTTL:            4 * time.Hour,
+				CooldownMinutes:     360,
+				EntryOrderType:      "LIMIT",
+				MinShortFundingRate: -0.0005,
+			},
 			Sizing: strategy.SizingConfig{
-				RiskPerTradePct:                decimal.NewFromFloat(0.02),
-				MaxSlotMarginFraction:          decimal.NewFromFloat(0.25),
-				AvailableBalanceBufferFraction: decimal.NewFromFloat(0.10),
+				RiskPerTradePct:                decimal.NewFromFloat(0.015),
+				MaxSlotMarginFraction:          decimal.NewFromFloat(0.30),
+				AvailableBalanceBufferFraction: decimal.NewFromFloat(0.90),
 				AccountLeverage:                8.0,
-				SLMultiplier:                   1.75,
-				TPMultiplier:                   3.00,
-				TP1Multiplier:                  1.00,
-				MinSLDistancePct:               decimal.NewFromFloat(0.0150),
+				SLMultiplier:                   2.8,
+				TPMultiplier:                   0.0,
+				MinSLDistancePct:               decimal.NewFromFloat(0.018),
+				MaxSLDistancePct:               0.08,
 				MakerFeeRate:                   decimal.NewFromFloat(0.0002),
 				TakerFeeRate:                   decimal.NewFromFloat(0.0005),
-				SlippageRate:                   decimal.NewFromFloat(0.0005),
+				SlippageRate:                   decimal.NewFromFloat(0.0002),
 				EntryOrderType:                 "LIMIT",
+				DisableTakeProfit:              true,
 			},
 		}
 	}
 
-	evalCfg := strategy.FromAppConfig(cfg)
+	evalCfg := strategy.FromAppConfig(*cfg)
 	maxDD := cfg.MaxDailyDrawdown
 	if maxDD >= 0 {
-		maxDD = -0.05
+		maxDD = -0.03
 	}
 	evalCfg.MaxDailyDrawdownPct = maxDD
-
-	if seedStr := os.Getenv("RANDOM_ENTRY_SEED"); seedStr != "" {
-		if s, err := strconv.ParseInt(seedStr, 10, 64); err == nil {
-			evalCfg.RandomEntrySeed = s
-		}
-	}
-	if probStr := os.Getenv("RANDOM_ENTRY_PROB"); probStr != "" {
-		if p, err := strconv.ParseFloat(probStr, 64); err == nil {
-			evalCfg.RandomEntryProb = p
-		}
-	}
-
 	return evalCfg
 }
 

@@ -1624,7 +1624,7 @@ func TestDryRunBrokerChandelierBreakEvenAndExitReason(t *testing.T) {
 		TakerFeeRate:        0.0005,
 		SlippageRate:        0.0,
 		StrategyExitProfiles: map[string]protection.StrategyExitProfile{
-			"CTA_4H_SHORT": {
+			"SLV3_TREND2H_S": {
 				HasOverride:         true,
 				TrailingEnabled:     true,
 				ChandelierTrailing:  true,
@@ -1646,7 +1646,7 @@ func TestDryRunBrokerChandelierBreakEvenAndExitReason(t *testing.T) {
 	ok, err := b.SubmitLimitEntry(model.OrderIntent{
 		ClientOrderID: "CTA_LOSS_TRAIL",
 		Symbol:        "XRPUSDT",
-		StrategyID:    "CTA_4H_SHORT",
+		StrategyID:    "SLV3_TREND2H_S",
 		Side:          model.SideShort,
 		Qty:           decimal.NewFromFloat(10.0),
 		LimitPrice:    decimal.NewFromFloat(100.0),
@@ -1682,14 +1682,14 @@ func TestDryRunBrokerChandelierBreakEvenAndExitReason(t *testing.T) {
 		}
 	}
 
-	// Verify standard VWAP_PULLBACK position exposes non-zero TrailActivatePrice (entry - 2.5*ATR) and PeakPrice
+	// Verify standard default position exposes non-zero TrailActivatePrice (entry - 2.5*ATR) and PeakPrice
 	b.Cfg.TrailingEnabled = true
 	b.Cfg.TrailingActivateATR = 2.5
 	b.Cfg.TrailingDistanceATR = 1.0
 	okVWAP, errVWAP := b.SubmitLimitEntry(model.OrderIntent{
 		ClientOrderID: "VWAP_TRIG_DTO",
 		Symbol:        "BLESSUSDT",
-		StrategyID:    "VWAP_PULLBACK",
+		StrategyID:    "DEFAULT_BASE",
 		Side:          model.SideShort,
 		Qty:           decimal.NewFromFloat(2.0),
 		LimitPrice:    decimal.NewFromFloat(100.0),
@@ -1725,7 +1725,7 @@ func TestDryRunBrokerChandelierBreakEvenAndExitReason(t *testing.T) {
 	ok, err = b.SubmitLimitEntry(model.OrderIntent{
 		ClientOrderID: "CTA_WIN_TRAIL",
 		Symbol:        "SOLUSDT",
-		StrategyID:    "CTA_4H_SHORT",
+		StrategyID:    "SLV3_TREND2H_S",
 		Side:          model.SideShort,
 		Qty:           decimal.NewFromFloat(5.0),
 		LimitPrice:    decimal.NewFromFloat(100.0),
@@ -5797,7 +5797,7 @@ func TestDryRunBroker_StaleLossExit_And_PeakDrawdown(t *testing.T) {
 			ClientOrderID:  "MKT_" + sym,
 			Symbol:         sym,
 			Side:           model.SideShort,
-			StrategyID:     "VOL_BREAKOUT",
+			StrategyID:     "SLV3_TREND2H_S",
 			EntryOrderType: "MARKET", // overrides default LIMIT
 			Qty:            decimal.NewFromFloat(1.0),
 			LimitPrice:     decimal.NewFromFloat(100.0),
@@ -7011,7 +7011,7 @@ func TestDryRunBroker_StrategyExitProfilesAndFilteredSlots(t *testing.T) {
 		MaxHoldingDuration:    18 * time.Hour,
 		MaxMarkStaleness:      15 * time.Second,
 		StrategyExitProfiles: map[string]protection.StrategyExitProfile{
-			"MAJOR_RSMOM_LONG": {
+			"SLV2_CTA4H_L_100M": {
 				HasOverride:           true,
 				TrailingEnabled:       true,
 				TrailingActivateATR:   2.5,
@@ -7024,7 +7024,7 @@ func TestDryRunBroker_StrategyExitProfilesAndFilteredSlots(t *testing.T) {
 	defer d.Close()
 
 	_, err := d.SubmitLimitEntry(model.OrderIntent{
-		ClientOrderID: "ALT_VWAP_1", Symbol: "ALTUSDT", Side: model.SideShort, StrategyID: "VWAP_PULLBACK",
+		ClientOrderID: "ALT_VWAP_1", Symbol: "ALTUSDT", Side: model.SideShort, StrategyID: "DEFAULT_BASE",
 		Qty: decimal.NewFromFloat(1), LimitPrice: decimal.NewFromFloat(100), SLPrice: decimal.NewFromFloat(110),
 		TPPrice: decimal.NewFromFloat(80), ATRAtEntry: decimal.NewFromFloat(2), CreatedAt: t0,
 	})
@@ -7032,7 +7032,7 @@ func TestDryRunBroker_StrategyExitProfilesAndFilteredSlots(t *testing.T) {
 		t.Fatalf("ALT submit err: %v", err)
 	}
 	_, err = d.SubmitLimitEntry(model.OrderIntent{
-		ClientOrderID: "SOL_MAJ_1", Symbol: "SOLUSDT", Side: model.SideLong, StrategyID: "MAJOR_RSMOM_LONG",
+		ClientOrderID: "SOL_MAJ_1", Symbol: "SOLUSDT", Side: model.SideLong, StrategyID: "SLV2_CTA4H_L_100M",
 		Qty: decimal.NewFromFloat(1), LimitPrice: decimal.NewFromFloat(100), SLPrice: decimal.NewFromFloat(90),
 		TPPrice: decimal.NewFromFloat(120), ATRAtEntry: decimal.NewFromFloat(2), CreatedAt: t0,
 	})
@@ -7040,10 +7040,10 @@ func TestDryRunBroker_StrategyExitProfilesAndFilteredSlots(t *testing.T) {
 		t.Fatalf("SOL submit err: %v", err)
 	}
 
-	if majSlots := d.GetActiveSlotCountByFilter(func(s string) bool { return s == "MAJOR_RSMOM_LONG" }); majSlots != 1 {
-		t.Fatalf("expected 1 MAJOR_RSMOM_LONG slot, got %d", majSlots)
+	if majSlots := d.GetActiveSlotCountByFilter(func(s string) bool { return s == "SLV2_CTA4H_L_100M" }); majSlots != 1 {
+		t.Fatalf("expected 1 SLV2_CTA4H_L_100M slot, got %d", majSlots)
 	}
-	if nonMaj := d.GetActiveSlotCountByFilter(func(s string) bool { return s != "MAJOR_RSMOM_LONG" }); nonMaj != 1 {
+	if nonMaj := d.GetActiveSlotCountByFilter(func(s string) bool { return s != "SLV2_CTA4H_L_100M" }); nonMaj != 1 {
 		t.Fatalf("expected 1 non-major slot, got %d", nonMaj)
 	}
 
@@ -7083,7 +7083,7 @@ func TestBinanceLiveBroker_MarketEntryWithResultArmsProtectionSynchronously(t *t
 		TakerFeeRate:    0.0005,
 		MakerFeeRate:    0.0002,
 		StrategyExitProfiles: map[string]protection.StrategyExitProfile{
-			"MAJOR_RSMOM_LONG": {
+			"SLV2_CTA4H_L_100M": {
 				HasOverride:           true,
 				TrailingEnabled:       true,
 				TrailingActivateATR:   2.5,
@@ -7110,7 +7110,7 @@ func TestBinanceLiveBroker_MarketEntryWithResultArmsProtectionSynchronously(t *t
 		ClientOrderID:  "SOL_MKT_FAIL",
 		Symbol:         "SOLUSDT",
 		Side:           model.SideLong,
-		StrategyID:     "MAJOR_RSMOM_LONG",
+		StrategyID:     "SLV2_CTA4H_L_100M",
 		EntryOrderType: "MARKET",
 		Qty:            decimal.NewFromFloat(1.0),
 		LimitPrice:     decimal.NewFromFloat(100.0),
@@ -7156,7 +7156,7 @@ func TestBinanceLiveBroker_MarketEntryWithResultArmsProtectionSynchronously(t *t
 		ClientOrderID:  "SOL_MKT_SYNC",
 		Symbol:         "SOLUSDT",
 		Side:           model.SideLong,
-		StrategyID:     "MAJOR_RSMOM_LONG",
+		StrategyID:     "SLV2_CTA4H_L_100M",
 		EntryOrderType: "MARKET",
 		Qty:            decimal.NewFromFloat(1.5),
 		LimitPrice:     decimal.NewFromFloat(100.10),
@@ -7189,8 +7189,8 @@ func TestBinanceLiveBroker_MarketEntryWithResultArmsProtectionSynchronously(t *t
 		t.Fatalf("expected OnPositionSavedFn invoked synchronously after MARKET fill")
 	}
 	lastSaved := savedPositions[len(savedPositions)-1]
-	if lastSaved.StrategyID != "MAJOR_RSMOM_LONG" || !lastSaved.ATRAtEntry.Equal(decimal.NewFromFloat(2.00)) {
-		t.Fatalf("expected persisted StrategyID=MAJOR_RSMOM_LONG and ATRAtEntry=2.00, got %+v", lastSaved)
+	if lastSaved.StrategyID != "SLV2_CTA4H_L_100M" || !lastSaved.ATRAtEntry.Equal(decimal.NewFromFloat(2.00)) {
+		t.Fatalf("expected persisted StrategyID=SLV2_CTA4H_L_100M and ATRAtEntry=2.00, got %+v", lastSaved)
 	}
 }
 
@@ -7201,7 +7201,7 @@ func TestLiveBroker_ChandelierNoTP_SkipsTPAlgoAndRestoresCleanly(t *testing.T) {
 		MaxAccountStaleness: 60 * time.Second,
 		LimitOrderTimeout:   45 * time.Second,
 		StrategyExitProfiles: map[string]protection.StrategyExitProfile{
-			"CTA_4H_SHORT": {
+			"SLV3_TREND2H_S": {
 				HasOverride:         true,
 				TrailingEnabled:     true,
 				ChandelierTrailing:  true,
@@ -7242,7 +7242,7 @@ func TestLiveBroker_ChandelierNoTP_SkipsTPAlgoAndRestoresCleanly(t *testing.T) {
 		ClientOrderID:  "CTA_SHORT_NOTP",
 		Symbol:         "LINKUSDT",
 		Side:           model.SideShort,
-		StrategyID:     "CTA_4H_SHORT",
+		StrategyID:     "SLV3_TREND2H_S",
 		EntryOrderType: "MARKET",
 		Qty:            decimal.NewFromFloat(2.0),
 		LimitPrice:     decimal.NewFromFloat(100.00),
@@ -7270,7 +7270,7 @@ func TestLiveBroker_ChandelierNoTP_SkipsTPAlgoAndRestoresCleanly(t *testing.T) {
 	b2.RestoreOpenPosition(&LiveOpenPosition{
 		Symbol:         "LINKUSDT",
 		Side:           model.SideShort,
-		StrategyID:     "CTA_4H_SHORT",
+		StrategyID:     "SLV3_TREND2H_S",
 		Qty:            decimal.NewFromFloat(2.0),
 		ProtectedQty:   decimal.NewFromFloat(2.0),
 		EntryPrice:     decimal.NewFromFloat(100.00),

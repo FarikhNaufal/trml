@@ -93,7 +93,7 @@ func NewSimBroker(cfg SimBrokerConfig) *SimBroker {
 		cfg.MaxSlots = 3
 	}
 	if cfg.MaxDailyDrawdownPct >= 0 {
-		cfg.MaxDailyDrawdownPct = -0.05 // default -5%
+		cfg.MaxDailyDrawdownPct = -0.03 // default -3% daily breaker
 	}
 	if !cfg.MakerFeeSet && cfg.MakerFeeRate.IsZero() {
 		cfg.MakerFeeRate = decimal.NewFromFloat(0.0002) // 2.0 bps
@@ -708,7 +708,7 @@ func (s *SimBroker) recordClosedTradeLocked(
 
 	stratID := strings.TrimSpace(pos.StrategyID)
 	if stratID == "" {
-		stratID = "VWAP_PULLBACK"
+		stratID = "UNKNOWN"
 	}
 
 	tradeID := fmt.Sprintf("SIM_%s_%d", pos.Symbol, closedAt.UnixNano())
@@ -866,7 +866,7 @@ func (s *SimBroker) GetActiveSlotCountByFilter(match func(strategyID string) boo
 	for sym, pos := range s.OpenPositions {
 		sid := strings.TrimSpace(pos.StrategyID)
 		if sid == "" {
-			sid = "VWAP_PULLBACK"
+			sid = "UNKNOWN"
 		}
 		if match(sid) {
 			symbols[sym] = struct{}{}
@@ -878,7 +878,7 @@ func (s *SimBroker) GetActiveSlotCountByFilter(match func(strategyID string) boo
 		}
 		sid := strings.TrimSpace(ord.Intent.StrategyID)
 		if sid == "" {
-			sid = "VWAP_PULLBACK"
+			sid = "UNKNOWN"
 		}
 		if match(sid) {
 			symbols[sym] = struct{}{}
@@ -946,7 +946,7 @@ func (s *SimBroker) newSimPositionLocked(
 ) *SimPosition {
 	stratID := strings.TrimSpace(pending.Intent.StrategyID)
 	if stratID == "" {
-		stratID = "VWAP_PULLBACK"
+		stratID = "UNKNOWN"
 	}
 	return &SimPosition{
 		Symbol:         c.Symbol,

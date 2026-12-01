@@ -9,7 +9,6 @@ import (
 )
 
 func TestCalculateEMA(t *testing.T) {
-	// Buat 10 candle dengan close konstan 100
 	candles := make([]model.Candle, 10)
 	now := time.Now().UTC()
 	for i := 0; i < 10; i++ {
@@ -25,57 +24,73 @@ func TestCalculateEMA(t *testing.T) {
 	}
 }
 
-func TestCalculateBarDeltaZScore(t *testing.T) {
-	// Buat 51 deltas: 50 bernilai 10.0, delta ke-51 bernilai 20.0
-	deltas := make([]float64, 51)
-	for i := 0; i < 50; i++ {
-		// variasikan sedikit agar stddev > 0
-		if i%2 == 0 {
-			deltas[i] = 10.0
-		} else {
-			deltas[i] = 12.0
+func TestCalculateEfficiencyRatio(t *testing.T) {
+	now := time.Now().UTC()
+
+	// Straight monotonic trend => ER == 1.0
+	trend := make([]model.Candle, 21)
+	for i := range trend {
+		trend[i] = model.Candle{
+			OpenTime: now.Add(time.Duration(i) * 4 * time.Hour),
+			Close:    100.0 + float64(i)*2.0,
 		}
 	}
-	deltas[50] = 25.0 // Lonjakan agresi signifikan
-
-	z, ok := CalculateBarDeltaZScore(deltas, 50)
-	if !ok {
-		t.Fatalf("expected valid Z-Score calculation")
+	erTrend, ok := CalculateEfficiencyRatio(trend, 20)
+	if !ok || math.Abs(erTrend-1.0) > 1e-9 {
+		t.Fatalf("expected ER=1.0 for monotonic trend, got %.6f (ok=%v)", erTrend, ok)
 	}
-	if z <= 2.0 {
-		t.Errorf("expected high positive Z-Score (> 2.0), got %f", z)
+
+	// Oscillating back to origin => ER == 0.0
+	chop := make([]model.Candle, 21)
+	for i := range chop {
+		c := 100.0
+		if i%2 == 1 {
+			c = 104.0
+		}
+		chop[i] = model.Candle{
+			OpenTime: now.Add(time.Duration(i) * 4 * time.Hour),
+			Close:    c,
+		}
+	}
+	erChop, ok := CalculateEfficiencyRatio(chop, 20)
+	if !ok || erChop > 1e-9 {
+		t.Fatalf("expected ER=0.0 for full mean-reverting chop, got %.6f (ok=%v)", erChop, ok)
+	}
+
+	// Insufficient bars => ok=false
+	if _, okShort := CalculateEfficiencyRatio(trend[:20], 20); okShort {
+		t.Fatalf("expected ok=false when candle count <= period")
+	}
+}
+
+func TestCalculateVolumeRatio(t *testing.T) {
+	now := time.Now().UTC()
+	candles := make([]model.Candle, 21)
+	for i := 0; i < 20; i++ {
+		candles[i] = model.Candle{
+			OpenTime:        now.Add(time.Duration(i) * time.Hour),
+			QuoteVolumeUSDT: 1_000_000.0,
+		}
+	}
+	candles[20] = model.Candle{
+		OpenTime:        now.Add(20 * time.Hour),
+		QuoteVolumeUSDT: 2_500_000.0,
+	}
+	vr := CalculateVolumeRatio(candles, 20)
+	if math.Abs(vr-2.5) > 1e-9 {
+		t.Fatalf("expected volume ratio 2.5, got %.6f", vr)
+	}
+
+	candles[5].QuoteVolumeUSDT = math.NaN()
+	if vrNaN := CalculateVolumeRatio(candles, 20); vrNaN != 0.0 {
+		t.Fatalf("expected 0.0 on NaN quote volume, got %f", vrNaN)
 	}
 }
 
 func TestIndicators_NaNAndInfRejection(t *testing.T) {
 	now := time.Now().UTC()
 
-	// 1. BarDeltaZScore dengan NaN atau Inf
-	deltas := make([]float64, 51)
-	for i := 0; i < 50; i++ {
-		deltas[i] = 10.0
-	}
-	deltas[25] = math.NaN()
-	deltas[50] = 25.0
-	if _, ok := CalculateBarDeltaZScore(deltas, 50); ok {
-		t.Errorf("expected CalculateBarDeltaZScore to reject NaN delta")
-	}
-
-	deltas[25] = math.Inf(1)
-	if _, ok := CalculateBarDeltaZScore(deltas, 50); ok {
-		t.Errorf("expected CalculateBarDeltaZScore to reject +Inf delta")
-	}
-
-	// Zero stddev
-	for i := 0; i < 50; i++ {
-		deltas[i] = 10.0
-	}
-	deltas[50] = 10.0
-	if _, ok := CalculateBarDeltaZScore(deltas, 50); ok {
-		t.Errorf("expected CalculateBarDeltaZScore to reject zero variance baseline")
-	}
-
-	// 2. EMA Safe dengan NaN / Inf
+	// 1. EMA Safe with NaN / Inf
 	candles := make([]model.Candle, 10)
 	for i := 0; i < 10; i++ {
 		candles[i] = model.Candle{
@@ -88,7 +103,7 @@ func TestIndicators_NaNAndInfRejection(t *testing.T) {
 		t.Errorf("expected CalculateEMASafe to reject NaN close")
 	}
 
-	// 3. ATR Safe dengan NaN / Inf
+	// 2. ATR Safe with NaN / Inf
 	candlesATR := make([]model.Candle, 20)
 	for i := 0; i < 20; i++ {
 		candlesATR[i] = model.Candle{
@@ -103,32 +118,16 @@ func TestIndicators_NaNAndInfRejection(t *testing.T) {
 		t.Errorf("expected CalculateATRSafe to reject NaN high")
 	}
 
-	// 4. RVOL dengan NaN
-	candlesRVOL := make([]model.Candle, 25)
-	for i := 0; i < 25; i++ {
-		candlesRVOL[i] = model.Candle{
-			OpenTime:   now.Add(time.Duration(i*5) * time.Minute),
-			VolumeBase: 1000.0,
+	// 3. Efficiency Ratio with NaN / Inf
+	candlesER := make([]model.Candle, 21)
+	for i := range candlesER {
+		candlesER[i] = model.Candle{
+			OpenTime: now.Add(time.Duration(i) * time.Hour),
+			Close:    100.0 + float64(i),
 		}
 	}
-	candlesRVOL[10].VolumeBase = math.NaN()
-	if rvol := CalculateRVOL(candlesRVOL, 20); rvol != 0.0 {
-		t.Errorf("expected CalculateRVOL to return 0 on NaN volume, got %f", rvol)
-	}
-
-	// 5. Session VWAP dengan NaN
-	candlesVWAP := make([]model.Candle, 10)
-	for i := 0; i < 10; i++ {
-		candlesVWAP[i] = model.Candle{
-			OpenTime:   now.Add(time.Duration(i*5) * time.Minute),
-			High:       105.0,
-			Low:        95.0,
-			Close:      100.0,
-			VolumeBase: 500.0,
-		}
-	}
-	candlesVWAP[3].Close = math.NaN()
-	if vwap := CalculateSessionVWAP(candlesVWAP); vwap != 0.0 {
-		t.Errorf("expected CalculateSessionVWAP to return 0 on NaN close, got %f", vwap)
+	candlesER[10].Close = math.Inf(1)
+	if _, ok := CalculateEfficiencyRatio(candlesER, 20); ok {
+		t.Errorf("expected CalculateEfficiencyRatio to reject +Inf close")
 	}
 }

@@ -17,22 +17,22 @@ func TestBuildSimBrokerConfig_FromEnvFile(t *testing.T) {
 	envFile := filepath.Join(tmpDir, "test_backtest.env")
 	content := `ENV=development
 TRADING_MODE=PAPER
-ALLOWED_SIDE=SHORT_ONLY
 TIMEFRAME=15m
-MAX_CONCURRENT_SLOTS=10
-MAX_DAILY_DRAWDOWN_PCT=-0.05
+MAX_SLOTS=6
+MAX_DAILY_DRAWDOWN_PCT=-0.03
 ACCOUNT_LEVERAGE=8
 ENTRY_ORDER_TYPE=LIMIT
 MAKER_FEE_RATE=0.0002
 TAKER_FEE_RATE=0.0005
 SLIPPAGE_RATE=0.0002
-PARTIAL_TP_ENABLED=true
-PARTIAL_TP1_RATIO=0.45
-PARTIAL_TP1_ATR_MULT=1.20
 TRAILING_ENABLED=true
-TRAILING_ACTIVATE_ATR=1.50
-TRAILING_DISTANCE_ATR=0.60
-MAX_HOLDING_DURATION=6h
+CHANDELIER_TRAILING=true
+TRAILING_ACTIVATE_ATR=0.0
+TRAILING_DISTANCE_ATR=2.8
+MAX_HOLDING_DURATION=168h
+LIMIT_ORDER_TIMEOUT=4h
+ENTRY_REPEG_MAX_ATTEMPTS=0
+MIN_LISTING_AGE_DAYS=180
 EQUITY_MODE_COMPOUNDING=true
 `
 	if err := os.WriteFile(envFile, []byte(content), 0644); err != nil {
@@ -43,28 +43,25 @@ EQUITY_MODE_COMPOUNDING=true
 	if !simCfg.InitialEquityUSDT.Equal(decimal.NewFromFloat(250.0)) {
 		t.Errorf("expected equity override 250.0, got %s", simCfg.InitialEquityUSDT)
 	}
-	if simCfg.MaxSlots != 10 {
-		t.Errorf("expected MaxSlots 10, got %d", simCfg.MaxSlots)
+	if simCfg.MaxSlots != 6 {
+		t.Errorf("expected MaxSlots 6, got %d", simCfg.MaxSlots)
 	}
 	if !simCfg.EquityModeCompounding {
 		t.Errorf("expected EquityModeCompounding true from env file")
 	}
-	if simCfg.MaxHoldingDuration != 6*time.Hour {
-		t.Errorf("expected 6h max holding, got %v", simCfg.MaxHoldingDuration)
+	if simCfg.MaxHoldingDuration != 168*time.Hour {
+		t.Errorf("expected 168h max holding, got %v", simCfg.MaxHoldingDuration)
 	}
-	if simCfg.PartialTP1Ratio != 0.45 {
-		t.Errorf("expected PartialTP1Ratio 0.45, got %f", simCfg.PartialTP1Ratio)
+	if simCfg.LimitOrderTimeout != 4*time.Hour {
+		t.Errorf("expected LimitOrderTimeout 4h, got %v", simCfg.LimitOrderTimeout)
 	}
-	if simCfg.LimitOrderTimeout != 150*time.Second {
-		t.Errorf("expected default LimitOrderTimeout 150s, got %v", simCfg.LimitOrderTimeout)
-	}
-	if simCfg.MaxEntryRepegAttempts != 3 || simCfg.EntryOrderType != "LIMIT" {
-		t.Errorf("expected default LIMIT repeg=3, got type=%s repeg=%d", simCfg.EntryOrderType, simCfg.MaxEntryRepegAttempts)
+	if simCfg.MaxEntryRepegAttempts != 0 || simCfg.EntryOrderType != "LIMIT" {
+		t.Errorf("expected LIMIT repeg=0, got type=%s repeg=%d", simCfg.EntryOrderType, simCfg.MaxEntryRepegAttempts)
 	}
 
 	evalCfg := buildDefaultEvaluatorConfig(envFile)
-	if evalCfg.AllowedSide != "SHORT_ONLY" {
-		t.Errorf("expected AllowedSide SHORT_ONLY, got %s", evalCfg.AllowedSide)
+	if evalCfg.MinListingAgeDays != 180 {
+		t.Errorf("expected MinListingAgeDays 180, got %d", evalCfg.MinListingAgeDays)
 	}
 	if evalCfg.CandleDuration != 15*time.Minute {
 		t.Errorf("expected CandleDuration 15m, got %v", evalCfg.CandleDuration)
@@ -74,9 +71,9 @@ EQUITY_MODE_COMPOUNDING=true
 	if err != nil {
 		t.Fatalf("loadConfigForBacktest failed: %v", err)
 	}
-	interval, dur, scanCfg := resolveBacktestScannerConfig(cfg, "")
-	if interval != "15m" || dur != 15*time.Minute || scanCfg.Timeframe != "15m" {
-		t.Errorf("unexpected scanner config resolution: interval=%s dur=%v tf=%s", interval, dur, scanCfg.Timeframe)
+	interval, dur, univCfg := resolveBacktestUniverseConfig(cfg, "")
+	if interval != "15m" || dur != 15*time.Minute || !univCfg.SLV2Enabled || !univCfg.SLV3Enabled {
+		t.Errorf("unexpected universe config resolution: interval=%s dur=%v univ=%+v", interval, dur, univCfg)
 	}
 
 	if !isCompoundingConfigured(envFile) {

@@ -16,11 +16,9 @@ import (
 
 const (
 	barBinMagic     = "TRMLBAR1"
-	oiBinMagic      = "TRMLOI01"
 	fundingBinMagic = "TRMLFND1"
 	binHeaderSize   = 16 // 8B magic + 4B uint32 count + 4B uint32 crc32
 	barRecordSize   = 88 // 3*int64 + 8*float64
-	oiRecordSize    = 24 // int64 + 2*float64
 	fundRecordSize  = 24 // int64 + float64 + int64
 )
 
@@ -177,38 +175,6 @@ func ReadCompactBarsBin(path, symbol string) ([]HistoricalCandle, error) {
 	return bars, nil
 }
 
-func WriteCompactOIBin(path string, points []OpenInterestPoint) error {
-	payload := make([]byte, len(points)*oiRecordSize)
-	for i, pt := range points {
-		off := i * oiRecordSize
-		binary.LittleEndian.PutUint64(payload[off+0:], uint64(pt.Timestamp.UTC().UnixMilli()))
-		binary.LittleEndian.PutUint64(payload[off+8:], math.Float64bits(pt.SumOpenInterest))
-		binary.LittleEndian.PutUint64(payload[off+16:], math.Float64bits(pt.SumOpenInterestValue))
-	}
-	return writeBinaryWithHeader(path, oiBinMagic, len(points), payload)
-}
-
-func ReadCompactOIBin(path, symbol string) ([]OpenInterestPoint, error) {
-	count, payload, err := readBinaryWithHeader(path, oiBinMagic, oiRecordSize)
-	if err != nil {
-		return nil, err
-	}
-	points := make([]OpenInterestPoint, count)
-	for i := 0; i < count; i++ {
-		off := i * oiRecordSize
-		ms := int64(binary.LittleEndian.Uint64(payload[off+0:]))
-		oi := math.Float64frombits(binary.LittleEndian.Uint64(payload[off+8:]))
-		val := math.Float64frombits(binary.LittleEndian.Uint64(payload[off+16:]))
-		points[i] = OpenInterestPoint{
-			Symbol:               symbol,
-			Timestamp:            time.UnixMilli(ms).UTC(),
-			SumOpenInterest:      oi,
-			SumOpenInterestValue: val,
-		}
-	}
-	return points, nil
-}
-
 func WriteCompactFundingBin(path string, rates []HistoricalFundingRate) error {
 	payload := make([]byte, len(rates)*fundRecordSize)
 	for i, r := range rates {
@@ -278,7 +244,6 @@ type ImportStats struct {
 	KlineFiles     int
 	KlineBars      int
 	FundingFiles   int
-	OIFiles        int
 	SkippedPartial int
 }
 
@@ -361,58 +326,6 @@ func ImportLegacyCSVCache(
 						}
 					}
 				}
-			case "metrics":
-				monthlyBuckets := make(map[string][]OpenInterestPoint)
-				daysByMonth := make(map[string]map[string]struct{})
-				for _, f := range files {
-					if f.IsDir() || !strings.HasSuffix(f.Name(), ".csv") {
-						continue
-					}
-					ym, ok := extractYearMonthFromFilename(f.Name())
-					if !ok || isCurrentOrFutureMonth(ym, referenceNow) {
-						stats.SkippedPartial++
-						continue
-					}
-					raw, err := os.ReadFile(filepath.Join(kindDir, f.Name()))
-					if err != nil || len(raw) == 0 {
-						continue
-					}
-					pts, err := ParseBinanceMetricsCSV(bytes.NewReader(raw), sym)
-					if err != nil || len(pts) == 0 {
-						continue
-					}
-					if daysByMonth[ym] == nil {
-						daysByMonth[ym] = make(map[string]struct{})
-					}
-					for _, pt := range pts {
-						daysByMonth[ym][pt.Timestamp.UTC().Format("2006-01-02")] = struct{}{}
-					}
-					monthlyBuckets[ym] = append(monthlyBuckets[ym], pts...)
-				}
-				for ym, pts := range monthlyBuckets {
-					mStart, pErr := time.Parse("2006-01", ym)
-					if pErr != nil {
-						continue
-					}
-					expectedDays := time.Date(mStart.Year(), mStart.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
-					if len(daysByMonth[ym]) < expectedDays {
-						stats.SkippedPartial++
-						continue
-					}
-					deduped := sortAndDedupeOIPoints(pts)
-					if len(deduped) == 0 {
-						continue
-					}
-					binPath := filepath.Join(dirs.StoreDir, sym, "oi", ym+".bin")
-					if err := WriteCompactOIBin(binPath, deduped); err == nil {
-						stats.OIFiles++
-						if sqliteStore != nil {
-							startMs := deduped[0].Timestamp.UnixMilli()
-							endMs := deduped[len(deduped)-1].Timestamp.UnixMilli()
-							_ = sqliteStore.UpsertCacheManifest(ctx, fmt.Sprintf("oi:%s:%s", sym, ym), len(deduped), startMs, endMs, false)
-						}
-					}
-				}
 			default:
 				dur, tfErr := parseIntervalDurationStrict(kind)
 				if tfErr != nil {
@@ -462,23 +375,6 @@ func ImportLegacyCSVCache(
 	}
 
 	return stats, nil
-}
-
-func sortAndDedupeOIPoints(pts []OpenInterestPoint) []OpenInterestPoint {
-	sort.Slice(pts, func(i, j int) bool {
-		return pts[i].Timestamp.Before(pts[j].Timestamp)
-	})
-	out := make([]OpenInterestPoint, 0, len(pts))
-	var lastMs int64 = -1
-	for _, pt := range pts {
-		ms := pt.Timestamp.UnixMilli()
-		if ms == lastMs {
-			continue
-		}
-		lastMs = ms
-		out = append(out, pt)
-	}
-	return out
 }
 
 func sortAndDedupeBars(bars []HistoricalCandle) []HistoricalCandle {

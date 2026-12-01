@@ -279,7 +279,7 @@ func TestResolveStrategyExitProfiles(t *testing.T) {
 		PartialTPEnabled:       true,
 	}
 	profiles := map[string]StrategyExitProfile{
-		"MAJOR_RSMOM_SHORT": {
+		"SLV2_CTA4H_L_100M": {
 			HasOverride:            true,
 			PartialTPEnabled:       false,
 			Tier1BEEnabled:         false,
@@ -292,31 +292,31 @@ func TestResolveStrategyExitProfiles(t *testing.T) {
 		},
 	}
 
-	// Base QMAX strategy retains base untouched
-	gotBase := ResolveProtectionConfig(baseProt, profiles, "VWAP_PULLBACK")
+	// Base strategy retains defaults untouched
+	gotBase := ResolveProtectionConfig(baseProt, profiles, "DEFAULT_BASE")
 	if !gotBase.PartialTPEnabled || !gotBase.Tier1BEEnabled || gotBase.TrailingActivateATR != 2.0 {
-		t.Fatalf("expected base QMAX protection untouched, got %+v", gotBase)
+		t.Fatalf("expected base protection untouched, got %+v", gotBase)
 	}
-	if d := ResolveMaxHoldingDuration(18*time.Hour, profiles, "VWAP_PULLBACK"); d != 18*time.Hour {
+	if d := ResolveMaxHoldingDuration(18*time.Hour, profiles, "DEFAULT_BASE"); d != 18*time.Hour {
 		t.Fatalf("expected base max holding 18h, got %v", d)
 	}
-	if s := ResolveStaleLossExitDuration(6*time.Hour, profiles, "VWAP_PULLBACK"); s != 6*time.Hour {
+	if s := ResolveStaleLossExitDuration(6*time.Hour, profiles, "DEFAULT_BASE"); s != 6*time.Hour {
 		t.Fatalf("expected base stale loss 6h, got %v", s)
 	}
 
-	// MajorPod strategy overrides cleanly, including explicit 0s stale loss
-	gotMaj := ResolveProtectionConfig(baseProt, profiles, "MAJOR_RSMOM_SHORT")
-	if gotMaj.PartialTPEnabled || gotMaj.Tier1BEEnabled || gotMaj.Tier2ProfitLockEnabled || !gotMaj.TrailingEnabled {
-		t.Fatalf("unexpected MajorPod protection override flags: %+v", gotMaj)
+	// Duo sleeve strategy overrides cleanly, including explicit 0s stale loss
+	gotDuo := ResolveProtectionConfig(baseProt, profiles, "SLV2_CTA4H_L_100M")
+	if gotDuo.PartialTPEnabled || gotDuo.Tier1BEEnabled || gotDuo.Tier2ProfitLockEnabled || !gotDuo.TrailingEnabled {
+		t.Fatalf("unexpected Duo protection override flags: %+v", gotDuo)
 	}
-	if gotMaj.TrailingActivateATR != 2.5 || gotMaj.TrailingDistanceATR != 1.2 {
-		t.Fatalf("unexpected MajorPod trailing params: %+v", gotMaj)
+	if gotDuo.TrailingActivateATR != 2.5 || gotDuo.TrailingDistanceATR != 1.2 {
+		t.Fatalf("unexpected Duo trailing params: %+v", gotDuo)
 	}
-	if d := ResolveMaxHoldingDuration(18*time.Hour, profiles, "MAJOR_RSMOM_SHORT"); d != 48*time.Hour {
-		t.Fatalf("expected MajorPod max holding 48h, got %v", d)
+	if d := ResolveMaxHoldingDuration(18*time.Hour, profiles, "SLV2_CTA4H_L_100M"); d != 48*time.Hour {
+		t.Fatalf("expected Duo max holding 48h, got %v", d)
 	}
-	if s := ResolveStaleLossExitDuration(6*time.Hour, profiles, "MAJOR_RSMOM_SHORT"); s != 0 {
-		t.Fatalf("expected MajorPod stale loss 0, got %v", s)
+	if s := ResolveStaleLossExitDuration(6*time.Hour, profiles, "SLV2_CTA4H_L_100M"); s != 0 {
+		t.Fatalf("expected Duo stale loss 0, got %v", s)
 	}
 }
 

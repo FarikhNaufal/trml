@@ -95,8 +95,7 @@ type Repository interface {
 	GetTradeAutopsy(ctx context.Context, clientOrderID string) (string, error)
 	GetRecentExits(ctx context.Context, since time.Time) (map[string]RecentExitRecord, error)
 	GetRecentExitsForMode(ctx context.Context, mode string, since time.Time) (map[string]RecentExitRecord, error)
-	GetRecentExitsByPodForMode(ctx context.Context, mode string, majorPodOnly bool, since time.Time) (map[string]RecentExitRecord, error)
-	GetRecentCTAPodExitsForMode(ctx context.Context, mode string, since time.Time) (map[string]RecentExitRecord, error)
+	GetRecentExitsByStrategyForMode(ctx context.Context, mode string, strategyID string, since time.Time) (map[string]RecentExitRecord, error)
 	GetPeakEquityForMode(ctx context.Context, mode string) (decimal.Decimal, bool, error)
 	GetRecentStopLossTimes(ctx context.Context, since time.Time) ([]time.Time, error)
 	GetRecentStopLossTimesForMode(ctx context.Context, mode string, since time.Time) ([]time.Time, error)
@@ -348,7 +347,7 @@ func resolveRepoStrategyID(strategyID ...string) string {
 			return trimmed
 		}
 	}
-	return "VWAP_PULLBACK"
+	return "UNKNOWN"
 }
 
 func (r *SQLiteRepository) LogTrade(
@@ -611,7 +610,7 @@ func (r *SQLiteRepository) DeleteDryRunPosition(ctx context.Context, clientOrder
 // GetAllDryRunPositions mengambil seluruh posisi terbuka yang tersimpan saat startup bot
 func (r *SQLiteRepository) GetAllDryRunPositions(ctx context.Context) ([]StoredDryRunPosition, error) {
 	query := `
-	SELECT symbol, client_order_id, side, COALESCE(strategy_id, 'VWAP_PULLBACK'), qty, initial_qty, entry_price, entry_fee,
+	SELECT symbol, client_order_id, side, COALESCE(strategy_id, 'UNKNOWN'), qty, initial_qty, entry_price, entry_fee,
 	       current_sl_price, initial_sl_price, tp_price, tp1_price, is_tp1_hit, atr_at_entry, last_mark_price,
 	       mark_updated_at_utc, opened_at_utc, is_breakeven_moved, protection_tier,
 	       signal_audit_id, max_mae, max_mfe, peak_price, funding_paid, last_funding_epoch
@@ -792,22 +791,13 @@ func (r *SQLiteRepository) GetRecentExitsForMode(ctx context.Context, mode strin
 	return r.queryRecentExitsForMode(ctx, mode, "", since)
 }
 
-// GetRecentExitsByPodForMode returns the latest closed-position exit per symbol scoped to either MajorPod strategies (majorPodOnly=true)
-// or Pod #1 strategies (majorPodOnly=false), ensuring restarts keep per-pod cooldown histories strictly isolated.
-func (r *SQLiteRepository) GetRecentExitsByPodForMode(ctx context.Context, mode string, majorPodOnly bool, since time.Time) (map[string]RecentExitRecord, error) {
-	scope := "CORE"
-	if majorPodOnly {
-		scope = "MAJOR"
-	}
-	return r.queryRecentExitsForMode(ctx, mode, scope, since)
+// GetRecentExitsByStrategyForMode returns the latest closed-position exit per symbol filtered strictly
+// to strategyID when non-empty (keeping per-sleeve cooldown isolation cleanly across restarts).
+func (r *SQLiteRepository) GetRecentExitsByStrategyForMode(ctx context.Context, mode string, strategyID string, since time.Time) (map[string]RecentExitRecord, error) {
+	return r.queryRecentExitsForMode(ctx, mode, strings.TrimSpace(strategyID), since)
 }
 
-// GetRecentCTAPodExitsForMode returns the latest closed-position exit per symbol scoped strictly to CTA 4h Pod strategies.
-func (r *SQLiteRepository) GetRecentCTAPodExitsForMode(ctx context.Context, mode string, since time.Time) (map[string]RecentExitRecord, error) {
-	return r.queryRecentExitsForMode(ctx, mode, "CTA", since)
-}
-
-func (r *SQLiteRepository) queryRecentExitsForMode(ctx context.Context, mode string, podScope string, since time.Time) (map[string]RecentExitRecord, error) {
+func (r *SQLiteRepository) queryRecentExitsForMode(ctx context.Context, mode string, strategyFilter string, since time.Time) (map[string]RecentExitRecord, error) {
 	sinceStr := formatSQLiteTime(since)
 	whereClauses := []string{"exit_reason != 'PARTIAL_TAKE_PROFIT'", "closed_at_utc >= ?"}
 	outerClauses := []string{"t.exit_reason != 'PARTIAL_TAKE_PROFIT'"}
@@ -822,16 +812,11 @@ func (r *SQLiteRepository) queryRecentExitsForMode(ctx context.Context, mode str
 		innerArgs = append(innerArgs, normMode)
 		outerArgs = append(outerArgs, normMode)
 	}
-	switch podScope {
-	case "MAJOR":
-		whereClauses = append(whereClauses, "strategy_id IN ('MAJOR_RSMOM_SHORT', 'MAJOR_RSMOM_LONG')")
-		outerClauses = append(outerClauses, "t.strategy_id IN ('MAJOR_RSMOM_SHORT', 'MAJOR_RSMOM_LONG')")
-	case "CTA":
-		whereClauses = append(whereClauses, "strategy_id IN ('CTA_4H_SHORT', 'CTA_4H_LONG')")
-		outerClauses = append(outerClauses, "t.strategy_id IN ('CTA_4H_SHORT', 'CTA_4H_LONG')")
-	case "CORE":
-		whereClauses = append(whereClauses, "COALESCE(strategy_id, '') NOT IN ('MAJOR_RSMOM_SHORT', 'MAJOR_RSMOM_LONG', 'CTA_4H_SHORT', 'CTA_4H_LONG')")
-		outerClauses = append(outerClauses, "COALESCE(t.strategy_id, '') NOT IN ('MAJOR_RSMOM_SHORT', 'MAJOR_RSMOM_LONG', 'CTA_4H_SHORT', 'CTA_4H_LONG')")
+	if strategyFilter != "" {
+		whereClauses = append(whereClauses, "strategy_id = ?")
+		outerClauses = append(outerClauses, "t.strategy_id = ?")
+		innerArgs = append(innerArgs, strategyFilter)
+		outerArgs = append(outerArgs, strategyFilter)
 	}
 
 	query := fmt.Sprintf(`
@@ -943,13 +928,13 @@ func (r *SQLiteRepository) GetRecentStopLossTimesForMode(ctx context.Context, mo
 		normMode := normalizeDailyStateMode(mode)
 		rows, err = r.db.conn.QueryContext(
 			ctx,
-			`SELECT closed_at_utc FROM trade_ledger WHERE exit_reason = 'STOP_LOSS' AND COALESCE(strategy_id, '') NOT IN ('MAJOR_RSMOM_SHORT', 'MAJOR_RSMOM_LONG', 'CTA_4H_SHORT', 'CTA_4H_LONG') AND mode = ? AND closed_at_utc >= ? ORDER BY closed_at_utc ASC;`,
+			`SELECT closed_at_utc FROM trade_ledger WHERE exit_reason = 'STOP_LOSS' AND mode = ? AND closed_at_utc >= ? ORDER BY closed_at_utc ASC;`,
 			normMode, sinceStr,
 		)
 	} else {
 		rows, err = r.db.conn.QueryContext(
 			ctx,
-			`SELECT closed_at_utc FROM trade_ledger WHERE exit_reason = 'STOP_LOSS' AND COALESCE(strategy_id, '') NOT IN ('MAJOR_RSMOM_SHORT', 'MAJOR_RSMOM_LONG', 'CTA_4H_SHORT', 'CTA_4H_LONG') AND closed_at_utc >= ? ORDER BY closed_at_utc ASC;`,
+			`SELECT closed_at_utc FROM trade_ledger WHERE exit_reason = 'STOP_LOSS' AND closed_at_utc >= ? ORDER BY closed_at_utc ASC;`,
 			sinceStr,
 		)
 	}
@@ -1089,7 +1074,7 @@ func (r *SQLiteRepository) DeleteLivePosition(ctx context.Context, symbol string
 // GetAllLivePositions mengambil seluruh posisi live terbuka yang tersimpan saat startup bot
 func (r *SQLiteRepository) GetAllLivePositions(ctx context.Context) ([]StoredLivePosition, error) {
 	query := `
-	SELECT symbol, side, COALESCE(strategy_id, 'VWAP_PULLBACK'), qty, initial_qty, entry_price, sl_order_id, sl_client_algo_id,
+	SELECT symbol, side, COALESCE(strategy_id, 'UNKNOWN'), qty, initial_qty, entry_price, sl_order_id, sl_client_algo_id,
 	       sl_price, initial_sl_price, tp_order_id, tp_client_algo_id, tp_price, tp1_price,
 	       COALESCE(tp1_order_id, 0), COALESCE(tp1_client_order_id, ''), is_tp1_hit,
 	       atr_at_entry, protection_tier, signal_audit_id, opened_at_utc, max_mae, max_mfe, updated_at_utc, peak_price

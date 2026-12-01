@@ -75,13 +75,9 @@ func TestRunWalkForwardAndFrictionStressMatrix(t *testing.T) {
 
 	evalCfg := strategy.EvaluatorConfig{
 		CandleDuration:      time.Hour,
-		EMAPeriod:           20,
-		ATRPeriod:           14,
 		MaxSlots:            3,
 		MaxSpreadPct:        0.10,
-		DisableOIFilter:     true,
-		BTCGateEnabled:      false,
-		MaxDailyDrawdownPct: -0.05,
+		MaxDailyDrawdownPct: -0.03,
 	}
 	brokerCfg := simbroker.SimBrokerConfig{
 		InitialEquityUSDT: decimal.NewFromFloat(1000),
@@ -101,7 +97,7 @@ func TestRunWalkForwardAndFrictionStressMatrix(t *testing.T) {
 		To:            t0.Add(18 * 24 * time.Hour),
 		InitialEquity: 1000.0,
 		BenchmarkSym:  "SOLUSDT",
-		ReplayCfg:     replay.ReplayConfig{WarmupBars: 10, OIMode: replay.OIModeOff, BenchmarkSym: "SOLUSDT"},
+		ReplayCfg:     replay.ReplayConfig{WarmupBars: 10, BenchmarkSym: "SOLUSDT"},
 		EvalCfg:       evalCfg,
 		BrokerCfg:     brokerCfg,
 		CandleMap:     cMap,
@@ -123,7 +119,7 @@ func TestRunWalkForwardAndFrictionStressMatrix(t *testing.T) {
 	}
 
 	stress, err := RunFrictionStressMatrix(context.Background(), StressConfig{
-		BaseReplayCfg: replay.ReplayConfig{WarmupBars: 25, OIMode: replay.OIModeOff, BenchmarkSym: "SOLUSDT"},
+		BaseReplayCfg: replay.ReplayConfig{WarmupBars: 25, BenchmarkSym: "SOLUSDT"},
 		EvalCfg:       evalCfg,
 		BaseBrokerCfg: brokerCfg,
 		CandleMap:     cMap,
@@ -205,8 +201,8 @@ func TestMonteCarlo_AdditiveDrawdownClampedAt100PctAndOverlappingWFADedupe(t *te
 		To:            t0.Add(16 * 24 * time.Hour),
 		InitialEquity: 1000.0,
 		BenchmarkSym:  "SOLUSDT",
-		ReplayCfg:     replay.ReplayConfig{WarmupBars: 10, OIMode: replay.OIModeOff, BenchmarkSym: "SOLUSDT"},
-		EvalCfg:       strategy.EvaluatorConfig{CandleDuration: time.Hour, EMAPeriod: 20, ATRPeriod: 14, DisableOIFilter: true, MaxDailyDrawdownPct: -0.05},
+		ReplayCfg:     replay.ReplayConfig{WarmupBars: 10, BenchmarkSym: "SOLUSDT"},
+		EvalCfg:       strategy.EvaluatorConfig{CandleDuration: time.Hour, MaxDailyDrawdownPct: -0.03},
 		BrokerCfg:     simbroker.SimBrokerConfig{InitialEquityUSDT: decimal.NewFromFloat(1000), MaxSlots: 3},
 		CandleMap:     map[string][]data.HistoricalCandle{"SOLUSDT": candles},
 		Filters:       map[string]model.ExchangeFilter{"SOLUSDT": {TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.1), MinNotional: decimal.NewFromFloat(5)}},
@@ -279,8 +275,8 @@ func TestFrictionStressMatrix_WithMarketOnly(t *testing.T) {
 		}
 	}
 	stress, err := RunFrictionStressMatrix(context.Background(), StressConfig{
-		BaseReplayCfg:  replay.ReplayConfig{WarmupBars: 10, OIMode: replay.OIModeOff, BenchmarkSym: "SOLUSDT"},
-		EvalCfg:        strategy.EvaluatorConfig{CandleDuration: time.Hour, EMAPeriod: 20, ATRPeriod: 14, DisableOIFilter: true, MaxDailyDrawdownPct: -0.05},
+		BaseReplayCfg:  replay.ReplayConfig{WarmupBars: 10, BenchmarkSym: "SOLUSDT"},
+		EvalCfg:        strategy.EvaluatorConfig{CandleDuration: time.Hour, MaxDailyDrawdownPct: -0.03},
 		BaseBrokerCfg:  simbroker.SimBrokerConfig{InitialEquityUSDT: decimal.NewFromFloat(1000), MaxSlots: 3, SlippageRate: decimal.NewFromFloat(0.0002), PenetrationTicks: 1},
 		CandleMap:      map[string][]data.HistoricalCandle{"SOLUSDT": candles},
 		Filters:        map[string]model.ExchangeFilter{"SOLUSDT": {TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.1), MinNotional: decimal.NewFromFloat(5)}},

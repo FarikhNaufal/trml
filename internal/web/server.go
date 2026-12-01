@@ -28,8 +28,6 @@ type ScannerCoinDTO struct {
 	MetricTone    string   `json:"metric_tone,omitempty"`
 	VolLabel      string   `json:"vol_label,omitempty"`
 	MarkPrice     float64  `json:"mark_price"`
-	SessionVWAP   float64  `json:"session_vwap"`
-	DistVWAPPct   float64  `json:"dist_vwap_pct"`
 	SpreadPct     float64  `json:"spread_pct"`
 	FundingRate   float64  `json:"funding_rate"`
 	NATRPct       float64  `json:"natr_pct"`
@@ -49,55 +47,31 @@ type ActivePodDTO struct {
 }
 
 type TelemetryDTO struct {
-	MacroRegime          string  `json:"macro_regime"`
-	MacroER              float64 `json:"macro_er"`
-	MacroVolRatio        float64 `json:"macro_vol_ratio"`
-	MacroReturn24hPct    float64 `json:"macro_return_24h_pct"`
-	RangeRiskMult        float64 `json:"range_risk_mult"`
-	VolExpansionRatio    float64 `json:"vol_expansion_ratio"`
-	VolExpansionRiskMult float64 `json:"vol_expansion_risk_mult"`
-	MarketBreadthPct     float64 `json:"market_breadth_pct"`
-	MarketBreadthValid   bool    `json:"market_breadth_valid"`
-	ClusterSLPaused      bool    `json:"cluster_sl_paused"`
-	ClusterSLUntilUTC    string  `json:"cluster_sl_until_utc,omitempty"`
-	Timeframe            string  `json:"timeframe"`
-	ScannerInterval      string  `json:"scanner_interval"`
-	AllowedSide          string  `json:"allowed_side"`
-	DisableOIFilter      bool    `json:"disable_oi_filter"`
-	MajorShortEnabled    bool    `json:"major_short_enabled,omitempty"`
-	MajorLongEnabled     bool    `json:"major_long_enabled,omitempty"`
-	MajorPodCount        int     `json:"major_pod_count,omitempty"`
-	MajorMaxSlots        int     `json:"major_max_slots,omitempty"`
-	CoreMaxSlots         int     `json:"core_max_slots,omitempty"`
-	CTAShortEnabled      bool    `json:"cta_short_enabled,omitempty"`
-	CTALongEnabled       bool    `json:"cta_long_enabled,omitempty"`
-	CTAPodMode           string         `json:"cta_pod_mode,omitempty"`
-	CTAPodCount          int            `json:"cta_pod_count,omitempty"`
-	CTAMaxSlots          int            `json:"cta_max_slots,omitempty"`
-	ActivePods           []ActivePodDTO `json:"active_pods,omitempty"`
+	MacroRegime           string         `json:"macro_regime"`
+	MacroER               float64        `json:"macro_er"`
+	MacroReturn24hPct     float64        `json:"macro_return_24h_pct"`
+	StoplossGuardPaused   bool           `json:"stoploss_guard_paused"`
+	StoplossGuardUntilUTC string         `json:"stoploss_guard_until_utc,omitempty"`
+	Timeframe             string         `json:"timeframe"`
+	ScannerInterval       string         `json:"scanner_interval"`
+	AllowedSide           string         `json:"allowed_side"`
+	SLV2Enabled           bool           `json:"slv2_enabled"`
+	SLV2Count             int            `json:"slv2_count"`
+	SLV3Enabled           bool           `json:"slv3_enabled"`
+	SLV3Count             int            `json:"slv3_count"`
+	ActivePods            []ActivePodDTO `json:"active_pods,omitempty"`
 }
 
 type ScanDiagnosticsDTO struct {
-	TotalPerpUSDT     int    `json:"total_perp_usdt"`
-	VolRejected       int    `json:"vol_rejected"`
-	BookMissing       int    `json:"book_missing"`
-	SpreadRejected    int    `json:"spread_rejected"`
-	PreFilterPassed   int    `json:"pre_filter_passed"`
-	KlineFetchFailed  int    `json:"kline_fetch_failed"`
-	KlineShort        int    `json:"kline_short"`
-	KlineInvalidOrGap int    `json:"kline_invalid_or_gap"`
-	ATRInvalid        int    `json:"atr_invalid"`
-	NATRRejected      int    `json:"natr_rejected"`
-	SideRejected      int    `json:"side_rejected"`
-	VWAPDistRejected  int    `json:"vwap_dist_rejected"`
-	CandidatesValid   int    `json:"candidates_valid"`
-	PrimaryPassed     int    `json:"primary_passed"`
-	FallbackUsed      int    `json:"fallback_used"`
-	SelectedCount     int    `json:"selected_count"`
-	BreakoutCount     int    `json:"breakout_count"`
-	SweepExtraCount   int    `json:"sweep_extra_count"`
-	RankingMode       string `json:"ranking_mode"`
-	ScannedAtUTC      string `json:"scanned_at_utc"`
+	TotalPerpUSDT  int    `json:"total_perp_usdt"`
+	VolRejected    int    `json:"vol_rejected"`
+	BookMissing    int    `json:"book_missing"`
+	SpreadRejected int    `json:"spread_rejected"`
+	AgeRejected    int    `json:"age_rejected"`
+	SLV2Eligible   int    `json:"slv2_eligible"`
+	SLV3Eligible   int    `json:"slv3_eligible"`
+	SelectedCount  int    `json:"selected_count"`
+	ScannedAtUTC   string `json:"scanned_at_utc"`
 }
 
 type ServerConfig struct {
@@ -624,19 +598,7 @@ func (s *Server) handleAIPositionHealth(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	var sessionVWAP, distVWAPPct float64
-	if s.cfg.GetScannerCoinsFn != nil {
-		coins := s.cfg.GetScannerCoinsFn()
-		for _, c := range coins {
-			if c.Symbol == symbol {
-				sessionVWAP = c.SessionVWAP
-				distVWAPPct = c.DistVWAPPct
-				break
-			}
-		}
-	}
-
-	// Kalkulasi matematis jarak persentase ke target TP dan batas SL
+	// Kalkulasi matematis jarak persentase ke batas SL dan TP/Trailing
 	var distToTPPct, distToSLPct, tpProgressPct float64
 	if targetPos.EntryPrice > 0 && targetPos.MarkPrice > 0 {
 		if strings.ToUpper(targetPos.Side) == "LONG" {
@@ -666,6 +628,7 @@ func (s *Server) handleAIPositionHealth(w http.ResponseWriter, r *http.Request) 
 
 	payload := map[string]any{
 		"symbol":              ai.SanitizePromptInput(targetPos.Symbol),
+		"strategy_id":         targetPos.StrategyID,
 		"side":                targetPos.Side,
 		"entry_price":         targetPos.EntryPrice,
 		"mark_price":          targetPos.MarkPrice,
@@ -676,10 +639,10 @@ func (s *Server) handleAIPositionHealth(w http.ResponseWriter, r *http.Request) 
 		"dist_to_tp_pct":      distToTPPct,
 		"dist_to_sl_pct":      distToSLPct,
 		"tp_progress_pct":     tpProgressPct,
+		"trailing_active":     targetPos.ProtectionTier >= 2,
+		"peak_price":          targetPos.PeakPrice,
 		"is_break_even_moved": targetPos.IsBreakEven,
 		"duration_sec":        targetPos.DurationSec,
-		"session_vwap":        sessionVWAP,
-		"dist_to_vwap_pct":    distVWAPPct,
 	}
 
 	aiResp := s.gemini.GeneratePositionHealth(ctx, payload)

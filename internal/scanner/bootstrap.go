@@ -6,7 +6,7 @@ import (
 	"trml/internal/model"
 )
 
-// BootstrapSymbolState memuat hingga BootstrapCount bar untuk konvergensi EMA200 dan menghitung VWAP Midnight-UTC (Solusi P1-3 & P1-4)
+// BootstrapSymbolState memuat hingga BootstrapCount bar untuk konvergensi EMA200 dan history candle.
 func BootstrapSymbolState(state *model.SymbolState, candles1000 []model.Candle, serverTime time.Time, bootstrapCap, deltaCap int, expectedStep ...time.Duration) error {
 	targetStep := 5 * time.Minute
 	if len(expectedStep) > 0 && expectedStep[0] > 0 {

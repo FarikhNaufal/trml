@@ -1,0 +1,314 @@
+package strategy
+
+import (
+	"math"
+	"testing"
+	"time"
+
+	"github.com/shopspring/decimal"
+	"trml/internal/config"
+	"trml/internal/model"
+)
+
+func makeDuoEvalConfig() EvaluatorConfig {
+	cfg, _ := config.LoadConfigFile("")
+	return FromAppConfig(*cfg)
+}
+
+func makeReadySnap(sym string, now time.Time, mid float64) model.MarketSnapshot {
+	return model.MarketSnapshot{
+		Symbol:             sym,
+		BestBid:            mid * 0.9998,
+		BestAsk:            mid * 1.0002,
+		MarkPrice:          mid,
+		FundingRate:        0.0001,
+		BookUpdatedAt:      now,
+		MarkPriceUpdatedAt: now,
+		FundingUpdatedAt:   now,
+		Now:                now,
+		Filter: model.ExchangeFilter{
+			TickSize:    decimal.NewFromFloat(0.01),
+			StepSize:    decimal.NewFromFloat(0.01),
+			MinQty:      decimal.NewFromFloat(0.01),
+			MinNotional: decimal.NewFromFloat(5.0),
+		},
+	}
+}
+
+func buildBullCrossBars(count int, start time.Time, dur time.Duration, quoteVol float64) []model.Candle {
+	bars := make([]model.Candle, count)
+	for i := 0; i < count; i++ {
+		var closeP float64
+		switch {
+		case i < count-45:
+			// Gentle uptrend so EMA200 stays well below recent prices
+			closeP = 100.0 + float64(i)*0.20
+		case i < count-5:
+			// Pullback phase so EMA12 <= EMA36
+			closeP = 100.0 + float64(count-45)*0.20 - float64(i-(count-45))*0.30
+		default:
+			// Clean bullish surge so EMA12 crosses above EMA36 with Close > EMA200 and ER20 >= 0.20
+			closeP = 100.0 + float64(count-45)*0.20 - 40*0.30 + float64(i-(count-6))*5.0
+		}
+		bars[i] = model.Candle{
+			OpenTime:        start.Add(time.Duration(i) * dur),
+			CloseTime:       start.Add(time.Duration(i+1)*dur - time.Millisecond),
+			Open:            closeP * 0.995,
+			High:            closeP * 1.006,
+			Low:             closeP * 0.992,
+			Close:           closeP,
+			VolumeBase:      quoteVol / closeP,
+			QuoteVolumeUSDT: quoteVol,
+		}
+	}
+	return bars
+}
+
+func buildBearCrossBars(count int, start time.Time, dur time.Duration, quoteVol float64) []model.Candle {
+	bars := make([]model.Candle, count)
+	for i := 0; i < count; i++ {
+		var closeP float64
+		switch {
+		case i < count-45:
+			closeP = 400.0 - float64(i)*0.20
+		case i < count-5:
+			closeP = 400.0 - float64(count-45)*0.20 + float64(i-(count-45))*0.35
+		default:
+			closeP = 400.0 - float64(count-45)*0.20 + 40*0.35 - float64(i-(count-6))*6.0
+		}
+		bars[i] = model.Candle{
+			OpenTime:        start.Add(time.Duration(i) * dur),
+			CloseTime:       start.Add(time.Duration(i+1)*dur - time.Millisecond),
+			Open:            closeP * 1.005,
+			High:            closeP * 1.008,
+			Low:             closeP * 0.994,
+			Close:           closeP,
+			VolumeBase:      quoteVol / closeP,
+			QuoteVolumeUSDT: quoteVol,
+		}
+	}
+	return bars
+}
+
+func findFirstBullCrossIdx(bars []model.Candle) int {
+	for i := 201; i <= len(bars); i++ {
+		sub := bars[:i]
+		pf, cf, okF := calculateEMALastTwo(sub, 12)
+		ps, cs, okS := calculateEMALastTwo(sub, 36)
+		if okF && okS && pf <= ps && cf > ps && cf > cs {
+			return i
+		}
+	}
+	return len(bars)
+}
+
+func findFirstBearCrossIdx(bars []model.Candle) int {
+	for i := 201; i <= len(bars); i++ {
+		sub := bars[:i]
+		pf, cf, okF := calculateEMALastTwo(sub, 12)
+		ps, cs, okS := calculateEMALastTwo(sub, 36)
+		if okF && okS && pf >= ps && cf < ps && cf < cs {
+			return i
+		}
+	}
+	return len(bars)
+}
+
+func TestIs4HourAnd2HourCloseTimestampAndResample(t *testing.T) {
+	t4 := time.Date(2026, 10, 1, 8, 0, 0, 0, time.UTC)
+	t4ms := time.Date(2026, 10, 1, 7, 59, 59, 999_000_000, time.UTC)
+	t2 := time.Date(2026, 10, 1, 6, 0, 0, 0, time.UTC)
+	tOdd := time.Date(2026, 10, 1, 5, 0, 0, 0, time.UTC)
+
+	if !Is4HourCloseTimestamp(t4) || !Is4HourCloseTimestamp(t4ms) {
+		t.Fatalf("expected 08:00 and 07:59:59.999 to be 4h close boundaries")
+	}
+	if Is4HourCloseTimestamp(t2) {
+		t.Fatalf("expected 06:00 not to be a 4h boundary")
+	}
+	if !Is2HourCloseTimestamp(t2) || !Is2HourCloseTimestamp(t4) {
+		t.Fatalf("expected 06:00 and 08:00 to be 2h close boundaries")
+	}
+	if Is2HourCloseTimestamp(tOdd) {
+		t.Fatalf("expected 05:00 not to be a 2h boundary")
+	}
+
+	// Build 16x 15m candles = 1x 4h bar and 2x 2h bars
+	base := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	c15 := make([]model.Candle, 16)
+	for i := 0; i < 16; i++ {
+		c15[i] = model.Candle{
+			OpenTime:        base.Add(time.Duration(i) * 15 * time.Minute),
+			CloseTime:       base.Add(time.Duration(i+1)*15*time.Minute - time.Millisecond),
+			Open:            100 + float64(i),
+			High:            102 + float64(i),
+			Low:             99 + float64(i),
+			Close:           101 + float64(i),
+			QuoteVolumeUSDT: 1_000_000,
+		}
+	}
+	c4h := ResampleCompleted4HourlyStrict(c15, 15*time.Minute)
+	c2h := ResampleCompleted2HourlyStrict(c15, 15*time.Minute)
+	if len(c4h) != 1 || c4h[0].QuoteVolumeUSDT != 16_000_000 {
+		t.Fatalf("expected 1 completed 4h candle with 16M qv, got len=%d", len(c4h))
+	}
+	if len(c2h) != 2 || c2h[0].QuoteVolumeUSDT != 8_000_000 || c2h[1].QuoteVolumeUSDT != 8_000_000 {
+		t.Fatalf("expected 2 completed 2h candles with 8M qv each, got len=%d", len(c2h))
+	}
+}
+
+func TestSLV2LongCandidate_FiltersCrossAndOrderIntent(t *testing.T) {
+	cfg := makeDuoEvalConfig()
+	now := time.Date(2026, 10, 15, 8, 0, 0, 0, time.UTC)
+	bars := buildBullCrossBars(260, now.Add(-260*4*time.Hour), 4*time.Hour, 25_000_000) // 6 * 25M = $150M/24h
+	crossLen := findFirstBullCrossIdx(bars)
+	sub := bars[:crossLen]
+	lastClose := sub[len(sub)-1].Close
+	snap := makeReadySnap("SOLUSDT", now, lastClose)
+	matureList := now.AddDate(0, 0, -200)
+
+	// 1. Approved in BTC CHOP/BULL
+	cand := EvaluateSLV2LongCandidate(snap, sub, BTCRegimeChop, true, matureList, false, false, cfg)
+	if !cand.Approved || cand.StrategyID != StrategyIDSLV2CTA4hLong || cand.Side != model.SideLong {
+		t.Fatalf("expected SLV2 approval, got reason=%s sub=%s", cand.Reason, cand.SubReason)
+	}
+
+	// Build Market OrderIntent -> verify 2.0% floor / 8% cap / MARKET mode
+	intent, ok, reason := BuildDuoOrderIntent(cand, snap, decimal.NewFromFloat(1000), decimal.NewFromFloat(1000), cfg)
+	if !ok {
+		t.Fatalf("expected BuildDuoOrderIntent success, got %s", reason)
+	}
+	if intent.EntryOrderType != "MARKET" || !intent.TPPrice.IsZero() {
+		t.Fatalf("expected MARKET entry and TPPrice=0, got type=%s tp=%s", intent.EntryOrderType, intent.TPPrice)
+	}
+
+	// 2. Blocked in BTC 4h BEAR
+	bearCand := EvaluateSLV2LongCandidate(snap, sub, BTCRegimeBear, true, matureList, false, false, cfg)
+	if bearCand.Approved || bearCand.Reason != "BTC_4H_BEAR_BLOCKED" {
+		t.Fatalf("expected BTC_4H_BEAR_BLOCKED, got approved=%v reason=%s", bearCand.Approved, bearCand.Reason)
+	}
+
+	// 3. Blocked when 24h Volume < $100M
+	lowVol := buildBullCrossBars(260, now.Add(-260*4*time.Hour), 4*time.Hour, 10_000_000)[:crossLen] // $60M < $100M
+	lvCand := EvaluateSLV2LongCandidate(snap, lowVol, BTCRegimeBull, true, matureList, false, false, cfg)
+	if lvCand.Approved || lvCand.Reason != "SLV2_LOW_24H_VOLUME" {
+		t.Fatalf("expected SLV2_LOW_24H_VOLUME, got approved=%v reason=%s", lvCand.Approved, lvCand.Reason)
+	}
+
+	// 4. Blocked when listing age < 180 days
+	youngList := now.AddDate(0, 0, -90)
+	ymCand := EvaluateSLV2LongCandidate(snap, sub, BTCRegimeBull, true, youngList, false, false, cfg)
+	if ymCand.Approved || ymCand.Reason != "SYMBOL_IMMATURE_LISTING" {
+		t.Fatalf("expected SYMBOL_IMMATURE_LISTING, got approved=%v reason=%s", ymCand.Approved, ymCand.Reason)
+	}
+}
+
+func TestSLV3ShortCandidate_CrossLimitTTLAndGuards(t *testing.T) {
+	cfg := makeDuoEvalConfig()
+	now := time.Date(2026, 10, 15, 6, 0, 0, 0, time.UTC)
+	bars := buildBearCrossBars(260, now.Add(-260*2*time.Hour), 2*time.Hour, 3_000_000) // 12 * 3M = $36M/24h
+	crossLen := findFirstBearCrossIdx(bars)
+	sub := bars[:crossLen]
+	lastClose := sub[len(sub)-1].Close
+	snap := makeReadySnap("DOGEUSDT", now, lastClose)
+	matureList := now.AddDate(0, 0, -250)
+
+	cand := EvaluateSLV3ShortCandidate(snap, sub, matureList, false, false, cfg)
+	if !cand.Approved || cand.StrategyID != StrategyIDSLV3Trend2hShort || cand.Side != model.SideShort {
+		t.Fatalf("expected SLV3 approval, got reason=%s sub=%s", cand.Reason, cand.SubReason)
+	}
+
+	intent, ok, reason := BuildDuoOrderIntent(cand, snap, decimal.NewFromFloat(1000), decimal.NewFromFloat(1000), cfg)
+	if !ok {
+		t.Fatalf("expected BuildDuoOrderIntent success, got %s", reason)
+	}
+	if intent.EntryOrderType != "LIMIT" || !intent.TPPrice.IsZero() {
+		t.Fatalf("expected LIMIT entry at close and TPPrice=0, got type=%s tp=%s", intent.EntryOrderType, intent.TPPrice)
+	}
+	if math.Abs(intent.LimitPrice.InexactFloat64()-lastClose) > 0.02 {
+		t.Fatalf("expected LimitPrice ~ close %.2f, got %s", lastClose, intent.LimitPrice)
+	}
+}
+
+func TestBuildDuoExitProfiles_AndStoplossGuard(t *testing.T) {
+	appCfg, err := config.LoadConfigFile("")
+	if err != nil {
+		t.Fatalf("LoadConfigFile: %v", err)
+	}
+	profiles := BuildDuoExitProfiles(appCfg)
+	if len(profiles) != 2 {
+		t.Fatalf("expected 2 Duo exit profiles, got %d", len(profiles))
+	}
+	if !profiles[StrategyIDSLV2CTA4hLong].ChandelierTrailing || !profiles[StrategyIDSLV3Trend2hShort].ChandelierTrailing {
+		t.Fatalf("expected ChandelierTrailing=true on both Duo sleeves")
+	}
+
+	guard := NewStoplossGuard(StoplossGuardConfig{
+		TradeLimit:   3,
+		Lookback:     24 * time.Hour,
+		StopDuration: 12 * time.Hour,
+	})
+	base := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	guard.RecordStopLoss(base)
+	guard.RecordStopLoss(base.Add(2 * time.Hour))
+	if paused, _ := guard.IsPaused(base.Add(3 * time.Hour)); paused {
+		t.Fatalf("should not pause before TradeLimit=3")
+	}
+	guard.RecordStopLoss(base.Add(4 * time.Hour))
+	if paused, until := guard.IsPaused(base.Add(5 * time.Hour)); !paused || !until.Equal(base.Add(16*time.Hour)) {
+		t.Fatalf("expected StoplossGuard paused until %v, got paused=%v until=%v", base.Add(16*time.Hour), paused, until)
+	}
+	if paused, _ := guard.IsPaused(base.Add(17 * time.Hour)); paused {
+		t.Fatalf("expected StoplossGuard to unpause after stop duration")
+	}
+}
+
+// TestDuoLookaheadZero mirrors Freqtrade lookahead-analysis: signal and indicators at bar t
+// must be bit-identical whether evaluated on prefix [0..t] or inside a longer array [0..N].
+func TestDuoLookaheadZero(t *testing.T) {
+	cfg := makeDuoEvalConfig()
+	now := time.Date(2026, 10, 15, 8, 0, 0, 0, time.UTC)
+	full := buildBullCrossBars(300, now.Add(-300*4*time.Hour), 4*time.Hour, 30_000_000)
+	crossIdx := findFirstBullCrossIdx(full)
+	matureList := now.AddDate(0, 0, -300)
+
+	// Prefix up to crossIdx vs copying exact prefix before mutating future bars heavily
+	prefixA := make([]model.Candle, crossIdx)
+	copy(prefixA, full[:crossIdx])
+
+	withFuture := make([]model.Candle, len(full))
+	copy(withFuture, full)
+	for i := crossIdx; i < len(withFuture); i++ {
+		withFuture[i].Close = 10.0
+		withFuture[i].High = 12.0
+		withFuture[i].Low = 9.0
+	}
+
+	snap := makeReadySnap("SOLUSDT", now, prefixA[len(prefixA)-1].Close)
+	cA := EvaluateSLV2LongCandidate(snap, prefixA, BTCRegimeBull, true, matureList, false, false, cfg)
+	cB := EvaluateSLV2LongCandidate(snap, withFuture[:crossIdx], BTCRegimeBull, true, matureList, false, false, cfg)
+
+	if cA.Approved != cB.Approved || cA.Score != cB.Score || cA.EMAFast != cB.EMAFast ||
+		cA.EMASlow != cB.EMASlow || cA.EMATrend != cB.EMATrend || cA.ATR14 != cB.ATR14 {
+		t.Fatalf("lookahead divergence detected: %+v vs %+v", cA, cB)
+	}
+}
+
+// TestDuoRecursiveWarmupStability mirrors Freqtrade recursive-analysis:
+// 600 startup candles must converge within <0.1% of a 1200-candle history.
+func TestDuoRecursiveWarmupStability(t *testing.T) {
+	now := time.Date(2026, 10, 15, 8, 0, 0, 0, time.UTC)
+	longHist := buildBullCrossBars(1200, now.Add(-1200*4*time.Hour), 4*time.Hour, 25_000_000)
+	shortHist := longHist[len(longHist)-SLV2HistoryCap:]
+
+	_, e12Full, _ := calculateEMALastTwo(longHist, 12)
+	_, e12Short, _ := calculateEMALastTwo(shortHist, 12)
+	_, e36Full, _ := calculateEMALastTwo(longHist, 36)
+	_, e36Short, _ := calculateEMALastTwo(shortHist, 36)
+
+	rel12 := math.Abs(e12Full-e12Short) / e12Full
+	rel36 := math.Abs(e36Full-e36Short) / e36Full
+	if rel12 > 1e-3 || rel36 > 1e-3 {
+		t.Fatalf("recursive warmup drift too high with 600-bar cap: rel12=%.6f rel36=%.6f", rel12, rel36)
+	}
+}

@@ -55,10 +55,10 @@ func CalculateSegmentation(trades []AggregatedTrade) SegmentationReport {
 	sideLong := newSegment("LONG Positions")
 	sideShort := newSegment("SHORT Positions")
 
-	holdQuick := newSegment("< 15m (Scalp)")
-	holdShort := newSegment("15m - 1h")
-	holdMed := newSegment("1h - 4h")
-	holdLong := newSegment("> 4h")
+	holdQuick := newSegment("< 12h")
+	holdShort := newSegment("12h - 48h")
+	holdMed := newSegment("48h - 96h")
+	holdLong := newSegment("> 96h")
 
 	entryCleanLimit := newSegment("Clean Limit (No Repeg)")
 	entryRepegged := newSegment("GTX Repeg")
@@ -69,7 +69,7 @@ func CalculateSegmentation(trades []AggregatedTrade) SegmentationReport {
 	for _, t := range trades {
 		stratKey := t.StrategyID
 		if stratKey == "" {
-			stratKey = "VWAP_PULLBACK"
+			stratKey = "UNKNOWN"
 		}
 		stratSeg, exists := byStrategy[stratKey]
 		if !exists {
@@ -103,11 +103,11 @@ func CalculateSegmentation(trades []AggregatedTrade) SegmentationReport {
 
 		dur := t.ExitTime.Sub(t.EntryTime)
 		switch {
-		case dur < 15*time.Minute:
+		case dur < 12*time.Hour:
 			holdQuick.addTrade(t)
-		case dur < time.Hour:
+		case dur < 48*time.Hour:
 			holdShort.addTrade(t)
-		case dur <= 4*time.Hour:
+		case dur <= 96*time.Hour:
 			holdMed.addTrade(t)
 		default:
 			holdLong.addTrade(t)

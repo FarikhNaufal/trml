@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"trml/internal/backtest/data"
-	"trml/internal/backtest/replay"
 	"trml/internal/backtest/runner"
 	"trml/internal/backtest/simbroker"
 	"trml/internal/config"
@@ -40,8 +39,6 @@ func main() {
 		handleDataCommand(os.Args[2:])
 	case "run":
 		handleRunCommand(os.Args[2:])
-	case "ablate":
-		handleAblateCommand(os.Args[2:])
 	case "walkforward":
 		handleWalkForwardCommand(os.Args[2:])
 	case "stress":
@@ -58,30 +55,30 @@ func main() {
 }
 
 func printHelp() {
-	fmt.Println("TRML Backtest v2 Engine - Point-in-Time Binance Ground Truth")
+	fmt.Println("TRML Backtest v2.1 Engine - D1_DUO_PURE Point-in-Time Binance Ground Truth")
 	fmt.Println("\nSubcommands:")
 	fmt.Println("  data [fetch|verify|import-legacy]   Download, audit, or convert legacy CSV -> .bin + backtest.db")
-	fmt.Println("  run                                 Full single-window simulation + MTM/Regime/Monte Carlo report")
+	fmt.Println("  run                                 Full single-window simulation + MTM/Regime/Monte Carlo/DSR report")
 	fmt.Println("  walkforward                         Rolling IS/OOS Walk-Forward Validation (--train-days=45 --test-days=15 --step-days=15)")
 	fmt.Println("  stress                              Friction stress matrix across escalating slippage/penetration assumptions")
-	fmt.Println("  ablate                              Filter knockout analysis measuring per-filter expectancy impact")
 	fmt.Println("  history                             Inspect persisted backtest runs in data/backtest/backtest.db")
 	fmt.Println("\nOpsi Umum:")
 	fmt.Println("  --today / --past-week / --past-month / --from --to")
-	fmt.Println("  --exec-tf=5m|1m     --oi-mode=auto|strict|off     --universe=pit|cache|legacy-ticker")
-	fmt.Println("  --offline           --allow-rest-fallback         --equity <USDT>     --compounding")
-	fmt.Println("  --out <file.md>     --csv-out <trades.csv>        --equity-csv-out <eq.csv>  --json-out <file.json>")
+	fmt.Println("  --interval=15m      --exec-tf=15m|1m     --universe=pit|cache|legacy-ticker")
+	fmt.Println("  --honest            --force-market       --dsr-trials=50   --compounding   --unconstrained")
+	fmt.Println("  --offline           --allow-rest-fallback --equity <USDT>  --env <file.env>")
+	fmt.Println("  --out <file.md>     --csv-out <trades.csv> --equity-csv-out <eq.csv> --json-out <file.json>")
 }
 
 type commonFlagRefs struct {
 	symbols       *string
 	interval      *string
+	timeframe     *string
 	from          *string
 	to            *string
 	pastMonth     *bool
 	pastWeek      *bool
 	today         *bool
-	scanner       *bool
 	cacheDir      *string
 	env           *string
 	equity        *float64
@@ -89,9 +86,6 @@ type commonFlagRefs struct {
 	universe      *string
 	allowREST     *bool
 	execTF        *string
-	oiMode        *string
-	scannerRank   *string
-	maxWatched    *int
 	compounding   *bool
 	unconstrained *bool
 	honest        *bool
@@ -106,13 +100,13 @@ type commonFlagRefs struct {
 func registerCommonFlags(fs *flag.FlagSet, defaultUnconstrained bool) *commonFlagRefs {
 	return &commonFlagRefs{
 		symbols:       fs.String("symbols", "", "Comma-separated symbols (if omitted, resolves via --universe)"),
-		interval:      fs.String("interval", "", "Candle interval (e.g. 5m, 15m, 1h). Default from env or 5m"),
+		interval:      fs.String("interval", "", "Candle interval (e.g. 15m, 1h). Default from env or 15m"),
+		timeframe:     fs.String("timeframe", "", "Alias for --interval"),
 		from:          fs.String("from", "2026-10-01", "Start date (YYYY-MM-DD)"),
 		to:            fs.String("to", "2026-10-31", "End date (YYYY-MM-DD)"),
 		pastMonth:     fs.Bool("past-month", false, "Use past full calendar month"),
 		pastWeek:      fs.Bool("past-week", false, "Use latest 7 completed days"),
-		today:         fs.Bool("today", false, "Simulate today UTC (+288 bar yesterday warmup)"),
-		scanner:       fs.Bool("scanner", true, "Enable dynamic rolling market scanner"),
+		today:         fs.Bool("today", false, "Simulate today UTC (+warmup lookback)"),
 		cacheDir:      fs.String("cache-dir", filepath.Join("data", "backtest", "cache"), "Cache directory"),
 		env:           fs.String("env", "backtest.env", "Environment config file path"),
 		equity:        fs.Float64("equity", 0.0, "Initial Equity USDT (override env)"),
@@ -120,11 +114,8 @@ func registerCommonFlags(fs *flag.FlagSet, defaultUnconstrained bool) *commonFla
 		universe:      fs.String("universe", "pit", "Universe discovery: pit | cache | legacy-ticker"),
 		allowREST:     fs.Bool("allow-rest-fallback", false, "Allow rate-limited REST fallback if Vision returns 404"),
 		execTF:        fs.String("exec-tf", "", "Broker execution resolution: 1m (sub-bar parity) or match candle interval (default)"),
-		oiMode:        fs.String("oi-mode", replay.OIModeAuto, "Historical 5m OI mode: auto | strict | off"),
-		scannerRank:   fs.String("scanner-rank", "", "Scanner ranking mode override (pullback, rvol)"),
-		maxWatched:    fs.Int("max-watched", 0, "Override MAX_WATCHED_COINS"),
 		compounding:   fs.Bool("compounding", false, "Enable compounding position sizing"),
-		unconstrained: fs.Bool("unconstrained", defaultUnconstrained, "Unconstrained 1R signal evaluation (ignore slots/cooldown)"),
+		unconstrained: fs.Bool("unconstrained", defaultUnconstrained, "Unconstrained evaluation (ignore slots/cooldown)"),
 		honest:        fs.Bool("honest", false, "Enable Backtest v2.1 Honest Execution preset (Pen>=4bps, Vol>=10x, DynSlip, Latency, GapFill)"),
 		forceMarket:   fs.Bool("force-market", false, "Force all entries as MARKET orders (zero limit-fill illusion test)"),
 		dsrTrials:     fs.Int("dsr-trials", 50, "Number of historical search trials N for Deflated Sharpe Ratio"),
@@ -150,6 +141,10 @@ func (f *commonFlagRefs) toRunnerOptions(visited map[string]bool) runner.CommonO
 		ref := to.UTC()
 		todayStartUTC = time.Date(ref.Year(), ref.Month(), ref.Day(), 0, 0, 0, 0, time.UTC)
 	}
+	interval := *f.interval
+	if interval == "" {
+		interval = *f.timeframe
+	}
 	var overrideCompounding *bool
 	if visited != nil && visited["compounding"] {
 		overrideCompounding = f.compounding
@@ -158,18 +153,15 @@ func (f *commonFlagRefs) toRunnerOptions(visited map[string]bool) runner.CommonO
 		EnvPath:             *f.env,
 		CacheDir:            *f.cacheDir,
 		SymbolsCSV:          *f.symbols,
-		Interval:            *f.interval,
+		Interval:            interval,
 		ExecTF:              *f.execTF,
-		OIMode:              *f.oiMode,
 		UniverseMode:        *f.universe,
 		From:                from,
 		To:                  to,
 		InitialEquity:       *f.equity,
 		Offline:             *f.offline,
 		AllowRESTFallback:   *f.allowREST || *f.today,
-		DynamicScanner:      *f.scanner,
-		ScannerRanking:      *f.scannerRank,
-		MaxWatched:          *f.maxWatched,
+		DynamicUniverse:     strings.TrimSpace(*f.symbols) == "",
 		WarmupBars:          200,
 		TodayMode:           *f.today,
 		TodayStartUTC:       todayStartUTC,
@@ -177,7 +169,7 @@ func (f *commonFlagRefs) toRunnerOptions(visited map[string]bool) runner.CommonO
 		Unconstrained:       *f.unconstrained,
 		Compounding:         *f.compounding,
 		CommitHash:          getGitCommitHash(),
-		BenchmarkSym:        "BTCUSDT",
+		BenchmarkSym:        scanner.BenchmarkSymbol,
 		SaveToDB:            true,
 		HonestMode:          *f.honest,
 		ForceMarket:         *f.forceMarket,
@@ -221,14 +213,13 @@ func handleDataCommand(args []string) {
 	sub := args[0]
 	fs := flag.NewFlagSet("data "+sub, flag.ExitOnError)
 	symbolsFlag := fs.String("symbols", "", "Comma-separated symbols (default: resolves point-in-time universe)")
-	intervalFlag := fs.String("interval", "", "Candle interval (default from env or 5m)")
+	intervalFlag := fs.String("interval", "", "Candle interval (default from env or 15m)")
 	envFlag := fs.String("env", "backtest.env", "Environment config file path")
 	fromFlag := fs.String("from", "2026-10-01", "Start date (YYYY-MM-DD)")
 	toFlag := fs.String("to", "2026-10-31", "End date (YYYY-MM-DD)")
 	pastMonthFlag := fs.Bool("past-month", false, "Use past full calendar month")
 	cacheDirFlag := fs.String("cache-dir", filepath.Join("data", "backtest", "cache"), "Cache directory")
 	universeFlag := fs.String("universe", "pit", "Universe discovery: pit | cache | legacy-ticker")
-	withOIFlag := fs.Bool("with-oi", false, "Download/verify 5m Open Interest archives from daily/metrics")
 	execTFFlag := fs.String("exec-tf", "", "Optional execution sub-bar timeframe to also fetch (e.g. 1m)")
 	allowRESTFlag := fs.Bool("allow-rest-fallback", false, "Allow rate-limited REST fallback if Vision returns 404")
 	offlineFlag := fs.Bool("offline", false, "Strict offline mode: zero network requests")
@@ -255,12 +246,12 @@ func handleDataCommand(args []string) {
 	}
 
 	cfg, _ := runner.LoadConfigForBacktest(*envFlag)
-	interval, candleDur, _ := runner.ResolveBacktestScannerConfig(cfg, *intervalFlag)
+	interval, candleDur, _ := runner.ResolveBacktestUniverseConfig(cfg, *intervalFlag)
 	from, to := resolveDateRange(false, false, *pastMonthFlag, *fromFlag, *toFlag)
 
 	ctx := context.Background()
 	httpClient := data.NewBacktestHTTPClient(data.BacktestHTTPConfig{AllowRESTFallback: *allowRESTFlag})
-	symbols, _, univRes := runner.ResolveDatasetSymbols(ctx, *symbolsFlag, *universeFlag, true, *offlineFlag, *cacheDirFlag, 15_000_000.0, httpClient, store)
+	symbols, _, univRes := runner.ResolveDatasetSymbols(ctx, *symbolsFlag, *universeFlag, true, *offlineFlag, *cacheDirFlag, 25_000_000.0, httpClient, store)
 	if univRes.DelistedCount > 0 || univRes.BlocklistedTradFi > 0 {
 		fmt.Printf("Universe (%s): %d simbol (%d active crypto, %d delisted/archived, %d TradFi blocklisted)\n",
 			*universeFlag, len(symbols), univRes.ActiveCryptoCount, univRes.DelistedCount, univRes.BlocklistedTradFi)
@@ -271,14 +262,6 @@ func handleDataCommand(args []string) {
 	dl.SetStore(store)
 	if *offlineFlag {
 		dl.SetOffline(true)
-	}
-
-	var oiDownloader *data.MetricsOIDownloader
-	if *withOIFlag {
-		oiDownloader = data.NewMetricsOIDownloader(*cacheDirFlag, httpClient, store)
-		if *offlineFlag {
-			oiDownloader.SetOffline(true)
-		}
 	}
 
 	switch sub {
@@ -325,11 +308,6 @@ func handleDataCommand(args []string) {
 							extraMsg += fmt.Sprintf(" | 1m: %d bars", len(c1m))
 						}
 					}
-					if oiDownloader != nil {
-						if pts, oiErr := oiDownloader.FetchOpenInterestRange(ctx, sym, from, to); oiErr == nil {
-							extraMsg += fmt.Sprintf(" | OI 5m: %d pts", len(pts))
-						}
-					}
 					printMu.Lock()
 					fmt.Printf("    [%3d/%3d OK] %-12s: %d bars (Gaps: %d, ZeroVol: %d, Anomalies: %d)%s\n",
 						curIdx, totalSyms, sym, rep.TotalBars, rep.GapsCount, rep.ZeroVolCount, rep.OHLCAnomalies, extraMsg)
@@ -352,35 +330,15 @@ func handleDataCommand(args []string) {
 	case "verify":
 		fmt.Printf("Memverifikasi cache (%s) untuk %d simbol [%s s/d %s]...\n",
 			interval, len(symbols), from.Format("2006-01-02"), to.Format("2006-01-02"))
-		if oiDownloader != nil {
-			_ = oiDownloader.LoadOpenInterestRange(ctx, symbols, from, to)
-		}
-		minOI, maxOI, maxStale := 4*time.Minute, 7*time.Minute, 10*time.Minute
-		if cfg != nil {
-			evalCfg := strategy.FromAppConfig(cfg)
-			if evalCfg.MinOIInterval > 0 {
-				minOI = evalCfg.MinOIInterval
-			}
-			if evalCfg.MaxOIInterval > 0 {
-				maxOI = evalCfg.MaxOIInterval
-			}
-			if evalCfg.MaxOIStaleness > 0 {
-				maxStale = evalCfg.MaxOIStaleness
-			}
-		}
 		for _, sym := range symbols {
 			candles, err := dl.FetchCandleRange(ctx, sym, interval, from, to)
 			if err != nil {
 				fmt.Printf("[GAGAL] %s: %v\n", sym, err)
 				continue
 			}
-			rep := data.ValidateCandlesWithOI(sym, candles, candleDur, oiDownloader, minOI, maxOI, maxStale)
-			oiInfo := ""
-			if oiDownloader != nil {
-				oiInfo = fmt.Sprintf(" | OI Cov: %.1f%%", rep.OICoveragePct)
-			}
-			fmt.Printf("[OK] %s: %d bars | Gaps: %d | Duplikat: %d | ZeroVol: %d | Anomali: %d%s\n",
-				sym, rep.TotalBars, rep.GapsCount, rep.Duplicates, rep.ZeroVolCount, rep.OHLCAnomalies, oiInfo)
+			rep := data.ValidateCandles(sym, candles, candleDur)
+			fmt.Printf("[OK] %s: %d bars | Gaps: %d | Duplikat: %d | ZeroVol: %d | Anomali: %d\n",
+				sym, rep.TotalBars, rep.GapsCount, rep.Duplicates, rep.ZeroVolCount, rep.OHLCAnomalies)
 			for _, w := range rep.Warnings {
 				fmt.Printf("    * Peringatan: %s\n", w)
 			}
@@ -394,14 +352,6 @@ func handleDataCommand(args []string) {
 func handleRunCommand(args []string) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	cf := registerCommonFlags(fs, false)
-	randomSeedFlag := fs.Int64("random-seed", 0, "Pseudo-random seed for random entry benchmark")
-	randomProbFlag := fs.Float64("random-prob", 0.0, "Random entry probability per coin per bar")
-	knockoutDeltaFlag := fs.Bool("knockout-delta", false, "Disable delta z-score filter")
-	knockoutBTCFlag := fs.Bool("knockout-btc", false, "Disable BTC macro gate")
-	knockoutRVOLFlag := fs.Bool("knockout-rvol", false, "Disable RVOL filter")
-	knockoutNATRFlag := fs.Bool("knockout-natr", false, "Disable NATR filter")
-	flagBTCGateShortOnly := fs.Bool("flag-btc-gate-short-only", true, "Enable Tier 2 BTC Gate for SHORT_ONLY")
-	flagTier1EarlyBE := fs.Bool("flag-tier1-early-be", false, "Force enable Tier 1 Early BE before TP1")
 	flagSLGapFill := fs.Bool("flag-sl-gap-fill", false, "Force enable SL gap fill at candle open + slippage")
 	flagDeductPendingMargin := fs.Bool("flag-deduct-pending-margin", false, "Deduct available margin intra-bar upon limit submit")
 	_ = fs.Parse(args)
@@ -417,33 +367,19 @@ func handleRunCommand(args []string) {
 	if execLabel == "" {
 		execLabel = "auto"
 	}
-	fmt.Printf("Menyiapkan dataset (%s, exec=%s, oi=%s, universe=%s)...\n", intervalLabel, execLabel, common.OIMode, common.UniverseMode)
+	fmt.Printf("Menyiapkan dataset D1_DUO_PURE (%s, exec=%s, universe=%s)...\n", intervalLabel, execLabel, common.UniverseMode)
 	ds, err := runner.PrepareDataset(ctx, common)
 	if err != nil {
 		slog.Error("Gagal menyiapkan dataset", "err", err)
 		os.Exit(1)
 	}
 	defer ds.Close()
-	fmt.Printf("Dataset siap (%s, exec=%s, oi=%s, %d simbol)\n", ds.Interval, ds.ExecTF, ds.OIMode, len(ds.CandleMap))
+	fmt.Printf("Dataset siap (%s, exec=%s, %d simbol)\n", ds.Interval, ds.ExecTF, len(ds.CandleMap))
 
 	runOpts := runner.RunOptions{
 		CommonOptions:       common,
-		RandomSeed:          *randomSeedFlag,
-		RandomProb:          *randomProbFlag,
-		KnockoutDelta:       *knockoutDeltaFlag,
-		KnockoutBTC:         *knockoutBTCFlag,
-		KnockoutRVOL:        *knockoutRVOLFlag,
-		KnockoutNATR:        *knockoutNATRFlag,
-		BTCGateShortOnly:    *flagBTCGateShortOnly,
-		Tier1EarlyBE:        *flagTier1EarlyBE,
 		SLGapFill:           *flagSLGapFill,
 		DeductPendingMargin: *flagDeductPendingMargin,
-	}
-	if visited["flag-btc-gate-short-only"] {
-		runOpts.OverrideBTCGateShortOnly = flagBTCGateShortOnly
-	}
-	if visited["flag-tier1-early-be"] {
-		runOpts.OverrideTier1EarlyBE = flagTier1EarlyBE
 	}
 	if visited["flag-sl-gap-fill"] {
 		runOpts.OverrideSLGapFill = flagSLGapFill
@@ -537,54 +473,6 @@ func handleStressCommand(args []string) {
 	fmt.Println(md)
 }
 
-func handleAblateCommand(args []string) {
-	fs := flag.NewFlagSet("ablate", flag.ExitOnError)
-	cf := registerCommonFlags(fs, true)
-	_ = fs.Parse(args)
-	visited := visitedFlags(fs)
-
-	ctx := context.Background()
-	common := cf.toRunnerOptions(visited)
-	common.SaveToDB = false
-	ds, err := runner.PrepareDataset(ctx, common)
-	if err != nil {
-		slog.Error("Gagal menyiapkan dataset ablasi", "err", err)
-		os.Exit(1)
-	}
-	defer ds.Close()
-
-	fmt.Println("========================================================================================")
-	fmt.Println("TRML ABLATION TEST RUNNER (FILTER KNOCKOUT ANALYSIS)")
-	fmt.Println("========================================================================================")
-	fmt.Printf("| %-38s | %-8s | %-10s | %-12s | %-12s | %-10s |\n",
-		"Eksperimen Filter", "Trades", "Win Rate", "Net PnL", "Expectancy", "MTM MaxDD")
-	fmt.Println("|:---------------------------------------|:---------|:-----------|:-------------|:-------------|:-----------|")
-
-	type expCase struct {
-		name string
-		opts runner.RunOptions
-	}
-	cases := []expCase{
-		{name: "Baseline (Semua Filter Aktif)", opts: runner.RunOptions{CommonOptions: common, BTCGateShortOnly: true}},
-		{name: "Knockout 1: Tanpa Delta Z-score", opts: runner.RunOptions{CommonOptions: common, BTCGateShortOnly: true, KnockoutDelta: true}},
-		{name: "Knockout 2: Tanpa BTC Macro Gate", opts: runner.RunOptions{CommonOptions: common, BTCGateShortOnly: true, KnockoutBTC: true}},
-		{name: "Knockout 3: Tanpa RVOL Filter", opts: runner.RunOptions{CommonOptions: common, BTCGateShortOnly: true, KnockoutRVOL: true}},
-		{name: "Knockout 4: Tanpa NATR Cap", opts: runner.RunOptions{CommonOptions: common, BTCGateShortOnly: true, KnockoutNATR: true}},
-	}
-
-	for _, c := range cases {
-		out, err := runner.ExecuteRun(ctx, ds, c.opts)
-		if err != nil {
-			fmt.Printf("| %-38s | ERROR: %v |\n", c.name, err)
-			continue
-		}
-		s := out.Summary
-		fmt.Printf("| %-38s | %-8d | %-8.2f%%  | $%-10.2f | $%-10.2f | -%.2f%% |\n",
-			c.name, s.TotalTrades, s.WinRatePct, s.TotalNetPnL, s.ExpectancyUSDT, s.MTMMaxDrawdownPct)
-	}
-	fmt.Println("========================================================================================")
-}
-
 func handleHistoryCommand(args []string) {
 	fs := flag.NewFlagSet("history", flag.ExitOnError)
 	cacheDirFlag := fs.String("cache-dir", filepath.Join("data", "backtest", "cache"), "Cache directory")
@@ -650,7 +538,7 @@ func getGitCommitHash() string {
 			return h
 		}
 	}
-	return "8c35d9e"
+	return "unknown"
 }
 
 // --- Thin Test-Compatibility Delegates (Logic lives in internal/backtest/runner) ---
@@ -659,8 +547,8 @@ func loadConfigForBacktest(envPath string) (*config.Config, error) {
 	return runner.LoadConfigForBacktest(envPath)
 }
 
-func resolveBacktestScannerConfig(cfg *config.Config, intervalOverride string) (string, time.Duration, scanner.ScannerConfig) {
-	return runner.ResolveBacktestScannerConfig(cfg, intervalOverride)
+func resolveBacktestUniverseConfig(cfg *config.Config, intervalOverride string) (string, time.Duration, scanner.UniverseConfig) {
+	return runner.ResolveBacktestUniverseConfig(cfg, intervalOverride)
 }
 
 func buildSimBrokerConfig(envPath string, equity float64) simbroker.SimBrokerConfig {

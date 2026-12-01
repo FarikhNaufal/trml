@@ -8,14 +8,15 @@ import (
 
 	"github.com/shopspring/decimal"
 	"trml/internal/broker"
+	"trml/internal/config"
 	"trml/internal/indicator"
 	"trml/internal/model"
 	"trml/internal/strategy"
 )
 
-// Acceptance Test Suite: Memverifikasi integrasi antar-modul bebas regresi
+// Acceptance Test Suite: Memverifikasi integrasi penuh D1_DUO_PURE bebas regresi hingga eksekusi broker live.
 func TestFullPipelineIntegration(t *testing.T) {
-	now := time.Now().UTC()
+	now := time.Now().UTC().Truncate(4 * time.Hour)
 
 	// 1. Verifikasi Model & Kuantisasi
 	filter := model.ExchangeFilter{
@@ -23,6 +24,7 @@ func TestFullPipelineIntegration(t *testing.T) {
 		StepSize:    decimal.NewFromFloat(0.1),
 		MinQty:      decimal.NewFromFloat(0.1),
 		MinNotional: decimal.NewFromFloat(5.0),
+		OnboardDate: now.AddDate(-1, 0, 0),
 	}
 
 	qPrice, err := model.QuantizePrice(decimal.NewFromFloat(150.126), filter.TickSize, false)
@@ -30,124 +32,135 @@ func TestFullPipelineIntegration(t *testing.T) {
 		t.Fatalf("quantize price failed: %v, got %s", err, qPrice)
 	}
 
-	// 2. Verifikasi Indikator
-	deltas := make([]float64, 51)
-	for i := 0; i < 50; i++ {
-		deltas[i] = 10.0 + float64(i%3)
+	// 2. Verifikasi Indikator Trend (Kaufman Efficiency Ratio) pada series tren bersih
+	btc4h := make([]model.Candle, 220)
+	for i := 0; i < 220; i++ {
+		tOpen := now.Add(time.Duration(i-220) * 4 * time.Hour)
+		px := 50000.0 + float64(i)*120.0
+		btc4h[i] = model.Candle{
+			OpenTime:        tOpen,
+			CloseTime:       tOpen.Add(4*time.Hour - time.Millisecond),
+			Open:            px - 30.0,
+			High:            px + 50.0,
+			Low:             px - 50.0,
+			Close:           px,
+			VolumeBase:      1000.0,
+			QuoteVolumeUSDT: 300_000_000.0,
+		}
 	}
-	deltas[50] = 30.0 // lonjakan volume delta
-	zScore, zOk := indicator.CalculateBarDeltaZScore(deltas, 50)
-	if !zOk || zScore <= 1.50 {
-		t.Fatalf("expected Z-Score > 1.50, got %f", zScore)
+	er, erOk := indicator.CalculateEfficiencyRatio(btc4h, 20)
+	if !erOk || er < 0.25 {
+		t.Fatalf("expected valid Efficiency Ratio >= 0.25 on clean trend, got er=%.3f ok=%v", er, erOk)
+	}
+	btcRegime, btcValid := strategy.ClassifyBTC4hRegime(btc4h)
+	if !btcValid || btcRegime != strategy.BTCRegimeBull {
+		t.Fatalf("expected BULL BTC 4h regime, got %v valid=%v", btcRegime, btcValid)
 	}
 
-	// 3. Verifikasi Strategy Evaluator & Sizing (VWAP Pullback / Retest)
-	closedCandles := make([]model.Candle, 201)
-	for i := 0; i < 201; i++ {
-		tOpen := now.Add(time.Duration(i-201) * 5 * time.Minute)
-		closedCandles[i] = model.Candle{
+	// 3. Verifikasi Evaluasi & Sizing D1_DUO_PURE (SLV2 4h Long Breakout $100M+)
+	sol4h := make([]model.Candle, 220)
+	for i := 0; i < 220; i++ {
+		tOpen := now.Add(time.Duration(i-220) * 4 * time.Hour)
+		px := 100.0 + float64(i)*0.02
+		if i >= 180 && i < 219 {
+			px = 99.5
+		}
+		if i == 219 {
+			px = 115.0
+		}
+		sol4h[i] = model.Candle{
 			OpenTime:        tOpen,
-			CloseTime:       tOpen.Add(5 * time.Minute),
-			Open:            140.0 + float64(i)*0.1,
-			High:            142.0 + float64(i)*0.1,
-			Low:             139.0 + float64(i)*0.1,
-			Close:           141.0 + float64(i)*0.1,
-			VolumeBase:      100.0,
-			QuoteVolumeUSDT: 15000.0,
+			CloseTime:       tOpen.Add(4*time.Hour - time.Millisecond),
+			Open:            px - 0.1,
+			High:            px + 0.5,
+			Low:             px - 0.5,
+			Close:           px,
+			VolumeBase:      200000.0,
+			QuoteVolumeUSDT: 25_000_000.0,
 		}
 	}
 
-	vwap := 160.0
-	// Prior impulse at i=195 (High >= VWAP + 1.0*ATR)
-	closedCandles[195].High = 165.0
-	// Latest candle (i=200): Pullback to VWAP (Low <= VWAP + 0.35*ATR) and green bounce
-	closedCandles[200].Open = 160.2
-	closedCandles[200].Low = 159.9
-	closedCandles[200].High = 161.2
-	closedCandles[200].Close = 160.8
-
-	snap := model.MarketSnapshot{
-		Symbol:              "SOLUSDT",
-		Filter:              filter,
-		Now:                 now,
-		BestBid:             160.80,
-		BestAsk:             160.82,
-		BookUpdatedAt:       now,
-		MarkPrice:           160.81,
-		MarkPriceUpdatedAt:  now,
-		FundingRate:         0.0001,
-		FundingUpdatedAt:    now,
-		PrevOpenInterest:    1000.0,
-		CurrOpenInterest:    1010.0,
-		PrevOIUpdatedAt:     now.Add(-5 * time.Minute),
-		CurrOIUpdatedAt:     now,
-		CurrentSessionVWAP:  vwap,
-		ClosedCandles:       closedCandles,
-		ClosedBarDeltasUSDT: deltas,
-	}
-
-	stratCfg := strategy.EvaluatorConfig{
-		MaxSlots:              3,
-		MaxBookStaleness:      5 * time.Second,
-		MaxMarkStaleness:      15 * time.Second,
-		MaxDataStaleness:      330 * time.Second,
-		MinOIInterval:         4 * time.Minute,
-		MaxOIInterval:         7 * time.Minute,
-		MaxOIStaleness:        30 * time.Second,
-		MaxSpreadPct:          0.03,
-		MinNATRPct:            0.10,
-		MaxNATRPct:            5.0,
-		EMAPeriod:             200,
-		ATRPeriod:             14,
-		DeltaZScoreWindow:     50,
-		MinBarDeltaZScore:     1.20,
-		MinOIDeltaPct:         -0.10,
-		MaxAdverseFundingRate: 0.0005,
-		PullbackToleranceATR:  0.35,
-		MinBounceZScore:       1.20,
-		LookbackImpulseBars:   12,
-		MinImpulseATR:         1.0,
-		Sizing: strategy.SizingConfig{
-			RiskPerTradePct:       decimal.NewFromFloat(0.01),
-			MaxSlotMarginFraction: decimal.NewFromFloat(0.30),
-			AccountLeverage:       5.0,
-			SLMultiplier:          1.0,
-			TPMultiplier:          2.0,
-			MakerFeeRate:          decimal.NewFromFloat(0.0002),
-			TakerFeeRate:          decimal.NewFromFloat(0.0005),
-			SlippageRate:          decimal.NewFromFloat(0.0002),
+	appCfg := config.Config{
+		MaxSlots:           6,
+		MaxDailyDrawdown:   -0.03,
+		Leverage:           8.0,
+		RiskPerTradePct:    decimal.NewFromFloat(0.015),
+		MaxSlotMarginFrac:  decimal.NewFromFloat(0.30),
+		MaxMarginAvailFrac: decimal.NewFromFloat(0.90),
+		MakerFeeRate:       decimal.NewFromFloat(0.0002),
+		TakerFeeRate:       decimal.NewFromFloat(0.0005),
+		SlippageRate:       decimal.NewFromFloat(0.0002),
+		EntryOrderType:     "LIMIT",
+		MinSLDistancePct:   decimal.NewFromFloat(0.018),
+		MaxSLDistancePct:   0.08,
+		Duo: config.DuoStrategyConfig{
+			MinListingAgeDays: 180,
+			SLV2: config.DuoSleeveConfig{
+				Enabled:             true,
+				TopN:                60,
+				MinVolume24hUSDT:    100_000_000,
+				MinER20:             0.20,
+				EMAFast:             12,
+				EMASlow:             36,
+				EMATrend:            200,
+				BlockBTC4hBear:      true,
+				SLATRMultiplier:     2.8,
+				MinSLDistancePct:    decimal.NewFromFloat(0.020),
+				MaxSLDistancePct:    0.08,
+				TrailingEnabled:     true,
+				ChandelierTrailing:  true,
+				TrailingDistanceATR: 2.8,
+				MaxHoldingDuration:  168 * time.Hour,
+				CooldownMinutes:     480,
+				EntryOrderType:      "MARKET",
+				MaxLongFundingRate:  0.0005,
+			},
 		},
 	}
-
-	intent, ok, reason, _ := strategy.EvaluateSignal(
-		snap,
-		nil,
-		0,
-		false,
-		false,
-		decimal.NewFromFloat(10000.0),
-		decimal.NewFromFloat(10000.0),
-		stratCfg,
-	)
-	if !ok || reason != "SIGNAL_APPROVED" {
-		t.Fatalf("expected signal approved, got ok=%v reason=%s", ok, reason)
+	evalCfg := strategy.FromAppConfig(appCfg)
+	wallNow := time.Now().UTC()
+	snap := model.MarketSnapshot{
+		Symbol:             "SOLUSDT",
+		Filter:             filter,
+		Now:                wallNow,
+		BestBid:            114.98,
+		BestAsk:            115.02,
+		BookUpdatedAt:      wallNow,
+		MarkPrice:          115.00,
+		MarkPriceUpdatedAt: wallNow,
+		FundingRate:        0.0001,
+		FundingUpdatedAt:   wallNow,
 	}
 
-	// 4. Verifikasi Live Broker Two-Phase Execution
-	liveBroker := broker.NewBinanceLiveBroker(broker.LiveBrokerConfig{
-		MaxSlots:            3,
-		MaxDailyDrawdownPct: -0.03,
-		MaxAccountStaleness: 60 * time.Second,
-		LimitOrderTimeout:   45 * time.Second,
-	})
+	cand := strategy.EvaluateSLV2LongCandidate(snap, sol4h, btcRegime, btcValid, filter.OnboardDate, false, false, evalCfg)
+	if !cand.Approved {
+		t.Fatalf("expected SLV2 candidate approved, got reason=%s sub=%s", cand.Reason, cand.SubReason)
+	}
+	intent, ok, reason := strategy.BuildDuoOrderIntent(cand, snap, decimal.NewFromFloat(10000.0), decimal.NewFromFloat(10000.0), evalCfg)
+	if !ok || reason != "SIGNAL_APPROVED" || intent.StrategyID != strategy.StrategyIDSLV2CTA4hLong || !intent.TPPrice.IsZero() {
+		t.Fatalf("unexpected Duo OrderIntent: ok=%v reason=%s intent=%+v", ok, reason, intent)
+	}
 
-	liveBroker.HandleAccountUpdate(decimal.NewFromFloat(10000.0), decimal.Zero, decimal.NewFromFloat(10000.0), nil, now)
+	// 4. Verifikasi Live Broker Execution Pipeline
+	liveBroker := broker.NewBinanceLiveBroker(broker.LiveBrokerConfig{
+		MaxSlots:             6,
+		MaxDailyDrawdownPct:  -0.03,
+		MaxAccountStaleness:  60 * time.Second,
+		LimitOrderTimeout:    4 * time.Hour,
+		TrailingEnabled:      true,
+		TrailingDistanceATR:  2.8,
+		StrategyExitProfiles: strategy.BuildDuoExitProfiles(&appCfg),
+	})
+	defer liveBroker.Close()
+
+	liveBroker.HandleAccountUpdate(decimal.NewFromFloat(10000.0), decimal.Zero, decimal.NewFromFloat(10000.0), nil, wallNow)
 
 	var entryDispatched int32
-	liveBroker.PlaceEntryFn = func(ctx context.Context, intent model.OrderIntent) (int64, error) {
+	liveBroker.PlaceMarketEntryFn = func(ctx context.Context, intent model.OrderIntent) (int64, error) {
 		atomic.AddInt32(&entryDispatched, 1)
 		return 888777, nil
 	}
+	liveBroker.PlaceEntryFn = liveBroker.PlaceMarketEntryFn
 
 	var slDispatched int32
 	liveBroker.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
@@ -158,19 +171,32 @@ func TestFullPipelineIntegration(t *testing.T) {
 		return 666222, nil
 	}
 
-	reserved, err := liveBroker.SubmitLimitEntry(intent)
-	if !reserved || err != nil {
-		t.Fatalf("expected order submitted cleanly: %v", err)
+	submitted, err := liveBroker.SubmitLimitEntry(intent)
+	if err != nil || !submitted {
+		t.Fatalf("SubmitLimitEntry failed: submitted=%v, err=%v", submitted, err)
 	}
 	if atomic.LoadInt32(&entryDispatched) != 1 {
-		t.Errorf("expected 1 entry dispatched")
+		t.Fatalf("expected PlaceEntryFn called once, got %d", entryDispatched)
 	}
 
-	// Simulasi fill
-	liveBroker.HandleUserDataOrderUpdate(intent.ClientOrderID, 888777, "SOLUSDT", model.StatusFilled, intent.Qty, decimal.NewFromFloat(150.0), decimal.Zero)
-	time.Sleep(100 * time.Millisecond)
+	liveBroker.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
+		Symbol:          "SOLUSDT",
+		ClientOrderID:   intent.ClientOrderID,
+		ExchangeOrderID: 888777,
+		Status:          model.StatusFilled,
+		CumFilledQty:    intent.Qty,
+		LastFilledQty:   intent.Qty,
+		AvgPrice:        intent.LimitPrice,
+	})
 
-	if atomic.LoadInt32(&slDispatched) != 1 {
-		t.Errorf("expected 1 SL algo order placed after fill")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if atomic.LoadInt32(&slDispatched) >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if atomic.LoadInt32(&slDispatched) < 1 {
+		t.Fatalf("expected STOP_MARKET algo order placed after fill, got sl=%d", slDispatched)
 	}
 }

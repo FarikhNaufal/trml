@@ -38,7 +38,7 @@ func (m *mockBroker) GetActivePositions() []broker.ActivePositionDTO {
 		{
 			Symbol:           "BTCUSDT",
 			Side:             "LONG",
-			StrategyID:       "VWAP_PULLBACK",
+			StrategyID:       "SLV2_CTA4H_L_100M",
 			Qty:              "0.05",
 			EntryPrice:       65000,
 			MarkPrice:        65500,
@@ -64,7 +64,7 @@ func setupTestDB(t *testing.T) (*sql.DB, func()) {
 		client_order_id TEXT PRIMARY KEY,
 		symbol TEXT NOT NULL,
 		side TEXT NOT NULL,
-		strategy_id TEXT NOT NULL DEFAULT 'VWAP_PULLBACK',
+		strategy_id TEXT NOT NULL DEFAULT 'UNKNOWN',
 		qty TEXT NOT NULL,
 		entry_price TEXT NOT NULL,
 		exit_price TEXT NOT NULL,
@@ -86,7 +86,7 @@ func setupTestDB(t *testing.T) (*sql.DB, func()) {
 		candle_open_time_utc TEXT NOT NULL,
 		symbol TEXT NOT NULL,
 		side TEXT NOT NULL,
-		strategy_id TEXT NOT NULL DEFAULT 'VWAP_PULLBACK',
+		strategy_id TEXT NOT NULL DEFAULT 'UNKNOWN',
 		close_price REAL NOT NULL,
 		ema200 REAL NOT NULL,
 		session_vwap REAL NOT NULL,
@@ -155,10 +155,14 @@ func TestServerEndpoints(t *testing.T) {
 		GetScannerCoinsFn: func() []ScannerCoinDTO {
 			return []ScannerCoinDTO{
 				{
-					Symbol:      "BTCUSDT",
-					MarkPrice:   65000,
-					SessionVWAP: 65100,
-					DistVWAPPct: -0.15,
+					Symbol:      "SOLUSDT",
+					Pod:         "SLV2",
+					Pods:        []string{"SLV2"},
+					Strategies:  []string{"SLV2_CTA4H_L_100M"},
+					Timeframe:   "4h",
+					MarkPrice:   150,
+					MetricLabel: "24H",
+					MetricValue: "$180M",
 					RVOL:        2.1,
 				},
 			}
@@ -248,8 +252,8 @@ func TestServerEndpoints(t *testing.T) {
 	if firstTrade["roe_pct"] == nil || firstTrade["price_change_pct"] == nil {
 		t.Errorf("expected roe_pct and price_change_pct to be present, got %v", firstTrade)
 	}
-	if firstTrade["strategy_id"] != "VWAP_PULLBACK" {
-		t.Errorf("expected strategy_id VWAP_PULLBACK, got %v", firstTrade["strategy_id"])
+	if firstTrade["strategy_id"] != "UNKNOWN" {
+		t.Errorf("expected strategy_id UNKNOWN, got %v", firstTrade["strategy_id"])
 	}
 
 	// 7. Test Signals Endpoint
@@ -271,8 +275,8 @@ func TestServerEndpoints(t *testing.T) {
 		t.Fatalf("expected 2 signal items, got %v", signalsList)
 	}
 	firstSig := signalsList[0].(map[string]any)
-	if firstSig["strategy_id"] != "VWAP_PULLBACK" {
-		t.Errorf("expected signal strategy_id VWAP_PULLBACK, got %v", firstSig["strategy_id"])
+	if firstSig["strategy_id"] != "UNKNOWN" {
+		t.Errorf("expected signal strategy_id UNKNOWN, got %v", firstSig["strategy_id"])
 	}
 
 	// 7b. Test Signals Filter by APPROVED
@@ -624,9 +628,9 @@ func TestStrategyStatsAndFiltering(t *testing.T) {
 	_, err := db.ExecContext(ctx, `
 		INSERT INTO trade_ledger (client_order_id, symbol, side, strategy_id, qty, entry_price, exit_price, sl_price_initial, tp_price_initial, net_pnl_usdt, exit_reason, opened_at_utc, closed_at_utc, signal_audit_id, created_at_utc)
 		VALUES
-		('ORD_VWAP_1', 'BTCUSDT', 'LONG', 'VWAP_PULLBACK', '1', '100', '103', '98', '104', '3.0', 'TAKE_PROFIT', '2026-11-04 10:00:00', '2026-11-04 10:10:00', 201, '2026-11-04 10:10:00'),
-		('ORD_SWEEP_1', 'SOLUSDT', 'SHORT', 'LIQUIDITY_SWEEP_SHORT', '2', '200', '195', '202', '192', '10.0', 'TRAILING_STOP', '2026-11-04 11:00:00', '2026-11-04 11:15:00', 202, '2026-11-04 11:15:00'),
-		('ORD_SWEEP_2', 'ETHUSDT', 'SHORT', 'LIQUIDITY_SWEEP_SHORT', '1', '3000', '3005', '3005', '2980', '-5.0', 'STOP_LOSS', '2026-11-04 12:00:00', '2026-11-04 12:05:00', 203, '2026-11-04 12:05:00');
+		('ORD_SLV2_1', 'BTCUSDT', 'LONG', 'SLV2_CTA4H_L_100M', '1', '100', '103', '98', '104', '3.0', 'TAKE_PROFIT', '2026-11-04 10:00:00', '2026-11-04 10:10:00', 201, '2026-11-04 10:10:00'),
+		('ORD_SLV3_1', 'SOLUSDT', 'SHORT', 'SLV3_TREND2H_S', '2', '200', '195', '202', '192', '10.0', 'TRAILING_STOP', '2026-11-04 11:00:00', '2026-11-04 11:15:00', 202, '2026-11-04 11:15:00'),
+		('ORD_SLV3_2', 'ETHUSDT', 'SHORT', 'SLV3_TREND2H_S', '1', '3000', '3005', '3005', '2980', '-5.0', 'STOP_LOSS', '2026-11-04 12:00:00', '2026-11-04 12:05:00', 203, '2026-11-04 12:05:00');
 	`)
 	if err != nil {
 		t.Fatalf("failed seed trades: %v", err)
@@ -635,8 +639,8 @@ func TestStrategyStatsAndFiltering(t *testing.T) {
 	_, err = db.ExecContext(ctx, `
 		INSERT INTO signal_audit_log (candle_open_time_utc, symbol, side, strategy_id, close_price, ema200, session_vwap, atr14, bar_delta_zscore, oi_delta_pct, funding_rate, spread_pct, rvol, impulse_atr_mult, decision, reject_reason_code, reject_sub_reason, created_at_utc)
 		VALUES
-		('2026-11-04T10:00:00Z', 'BTCUSDT', 'LONG', 'VWAP_PULLBACK', 100, 99, 100, 1, 2.0, 0.1, 0.0001, 0.01, 1.5, 1.0, 'APPROVE', 'SIGNAL_APPROVED', '', '2026-11-04T10:00:00Z'),
-		('2026-11-04T11:00:00Z', 'SOLUSDT', 'SHORT', 'LIQUIDITY_SWEEP_SHORT', 200, 205, 201, 2, -0.8, 0.2, 0.0001, 0.01, 1.8, 0.0, 'APPROVE', 'SIGNAL_APPROVED', 'LIQUIDITY_SWEEP_SHORT', '2026-11-04T11:00:00Z');
+		('2026-11-04T10:00:00Z', 'BTCUSDT', 'LONG', 'SLV2_CTA4H_L_100M', 100, 99, 100, 1, 0.35, 0.0, 0.0001, 0.01, 150.0, 1.0, 'APPROVE', 'SIGNAL_APPROVED', '', '2026-11-04T10:00:00Z'),
+		('2026-11-04T11:00:00Z', 'SOLUSDT', 'SHORT', 'SLV3_TREND2H_S', 200, 205, 201, 2, 0.40, 0.0, 0.0001, 0.01, 50.0, 0.8, 'APPROVE', 'SIGNAL_APPROVED', 'SLV3_TREND2H_S', '2026-11-04T11:00:00Z');
 	`)
 	if err != nil {
 		t.Fatalf("failed seed signals: %v", err)
@@ -669,13 +673,19 @@ func TestStrategyStatsAndFiltering(t *testing.T) {
 	if len(sumResp.StrategyStats) != 2 {
 		t.Fatalf("expected 2 strategy_stats entries, got %+v", sumResp.StrategyStats)
 	}
-	sweepStat := sumResp.StrategyStats[0] // LIQUIDITY_SWEEP_SHORT sorts first
-	if sweepStat.StrategyID != "LIQUIDITY_SWEEP_SHORT" || sweepStat.TotalTrades != 2 || math.Abs(sweepStat.TotalNetPnLUSDT-5.0) > 0.01 || math.Abs(sweepStat.ProfitFactor-2.0) > 0.01 {
-		t.Fatalf("unexpected sweep strategy stats: %+v", sweepStat)
+	var slv3Stat StrategyStatsItem
+	for _, st := range sumResp.StrategyStats {
+		if st.StrategyID == "SLV3_TREND2H_S" {
+			slv3Stat = st
+			break
+		}
+	}
+	if slv3Stat.StrategyID != "SLV3_TREND2H_S" || slv3Stat.TotalTrades != 2 || math.Abs(slv3Stat.TotalNetPnLUSDT-5.0) > 0.01 || math.Abs(slv3Stat.ProfitFactor-2.0) > 0.01 {
+		t.Fatalf("unexpected SLV3 strategy stats: %+v", slv3Stat)
 	}
 
-	// 2. Verify /api/trades?strategy=LIQUIDITY_SWEEP_SHORT filters cleanly
-	req = httptest.NewRequest("GET", "/api/trades?page=1&limit=10&strategy=LIQUIDITY_SWEEP_SHORT", nil)
+	// 2. Verify /api/trades?strategy=SLV3_TREND2H_S filters cleanly
+	req = httptest.NewRequest("GET", "/api/trades?page=1&limit=10&strategy=SLV3_TREND2H_S", nil)
 	rec = httptest.NewRecorder()
 	server.httpServer.Handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -688,11 +698,11 @@ func TestStrategyStatsAndFiltering(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &trResp); err != nil {
 		t.Fatalf("unmarshal trades: %v", err)
 	}
-	if trResp.Total != 2 || len(trResp.Trades) != 2 || trResp.Trades[0].StrategyID != "LIQUIDITY_SWEEP_SHORT" {
+	if trResp.Total != 2 || len(trResp.Trades) != 2 || trResp.Trades[0].StrategyID != "SLV3_TREND2H_S" {
 		t.Fatalf("unexpected filtered trades: %+v", trResp)
 	}
 
-	// 2b. Verify status=TAKE_PROFIT includes TRAILING_STOP (ORD_SWEEP_1) as well as TAKE_PROFIT (ORD_VWAP_1)
+	// 2b. Verify status=TAKE_PROFIT includes TRAILING_STOP (ORD_SLV3_1) as well as TAKE_PROFIT (ORD_SLV2_1)
 	req = httptest.NewRequest("GET", "/api/trades?page=1&limit=10&status=TAKE_PROFIT", nil)
 	rec = httptest.NewRecorder()
 	server.httpServer.Handler.ServeHTTP(rec, req)
@@ -707,8 +717,8 @@ func TestStrategyStatsAndFiltering(t *testing.T) {
 		t.Fatalf("expected status=TAKE_PROFIT to include TRAILING_STOP and TAKE_PROFIT (2 rows), got %d", tpFilterResp.Total)
 	}
 
-	// 3. Verify /api/signals?strategy=LIQUIDITY_SWEEP_SHORT filters cleanly
-	req = httptest.NewRequest("GET", "/api/signals?page=1&limit=10&strategy=LIQUIDITY_SWEEP_SHORT", nil)
+	// 3. Verify /api/signals?strategy=SLV3_TREND2H_S filters cleanly
+	req = httptest.NewRequest("GET", "/api/signals?page=1&limit=10&strategy=SLV3_TREND2H_S", nil)
 	rec = httptest.NewRecorder()
 	server.httpServer.Handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -721,7 +731,7 @@ func TestStrategyStatsAndFiltering(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &sgResp); err != nil {
 		t.Fatalf("unmarshal signals: %v", err)
 	}
-	if sgResp.Total != 1 || len(sgResp.Signals) != 1 || sgResp.Signals[0].StrategyID != "LIQUIDITY_SWEEP_SHORT" {
+	if sgResp.Total != 1 || len(sgResp.Signals) != 1 || sgResp.Signals[0].StrategyID != "SLV3_TREND2H_S" {
 		t.Fatalf("unexpected filtered signals: %+v", sgResp)
 	}
 }
@@ -829,7 +839,7 @@ func TestWebReader_ModeIsolation(t *testing.T) {
 			mode TEXT NOT NULL DEFAULT '',
 			symbol TEXT NOT NULL,
 			side TEXT NOT NULL,
-			strategy_id TEXT NOT NULL DEFAULT 'VWAP_PULLBACK',
+			strategy_id TEXT NOT NULL DEFAULT 'UNKNOWN',
 			qty TEXT NOT NULL,
 			entry_price TEXT NOT NULL,
 			exit_price TEXT NOT NULL,
@@ -963,21 +973,18 @@ func TestServer_SummaryTelemetryAndImmutableVendorAssets(t *testing.T) {
 		Broker: &mockBroker{},
 		GetTelemetryFn: func() *TelemetryDTO {
 			return &TelemetryDTO{
-				MacroRegime:          "TREND_UP",
-				MacroER:              0.42,
-				MacroVolRatio:        1.12,
-				MacroReturn24hPct:    2.85,
-				RangeRiskMult:        0.5,
-				VolExpansionRatio:    1.15,
-				VolExpansionRiskMult: 0.75,
-				MarketBreadthPct:     68.0,
-				MarketBreadthValid:   true,
-				ClusterSLPaused:      true,
-				ClusterSLUntilUTC:    "2026-11-26T04:00:00Z",
-				Timeframe:            "5m",
-				ScannerInterval:      "15m",
-				AllowedSide:          "BOTH",
-				DisableOIFilter:      false,
+				MacroRegime:           "BULL",
+				MacroER:               0.42,
+				MacroReturn24hPct:     2.85,
+				StoplossGuardPaused:   true,
+				StoplossGuardUntilUTC: "2026-11-26T04:00:00Z",
+				Timeframe:             "15m",
+				ScannerInterval:       "15m",
+				AllowedSide:           "BOTH",
+				SLV2Enabled:           true,
+				SLV2Count:             45,
+				SLV3Enabled:           true,
+				SLV3Count:             120,
 			}
 		},
 	})
@@ -999,7 +1006,7 @@ func TestServer_SummaryTelemetryAndImmutableVendorAssets(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected telemetry object in summary, got %#v", sum["telemetry"])
 	}
-	if telem["macro_regime"] != "TREND_UP" || telem["cluster_sl_paused"] != true || telem["timeframe"] != "5m" {
+	if telem["macro_regime"] != "BULL" || telem["stoploss_guard_paused"] != true || telem["timeframe"] != "15m" {
 		t.Fatalf("unexpected telemetry payload: %#v", telem)
 	}
 
@@ -1062,14 +1069,14 @@ func TestServer_SummaryTelemetryAndImmutableVendorAssets(t *testing.T) {
 	if !strings.Contains(jsStr, "localStorage.getItem('trml_pin')") || !strings.Contains(jsStr, "localStorage.setItem('trml_pin', pin)") {
 		t.Fatalf("expected persistent localStorage PIN storage in /app.js")
 	}
-	if !strings.Contains(jsStr, "tag-pod-maj") || !strings.Contains(jsStr, "SIDE: S+L (3-POD)") {
-		t.Fatalf("expected MajorPod watchlist badge and 3-POD pill formatting in /app.js")
+	if !strings.Contains(jsStr, "SLV2_CTA4H_L_100M") || !strings.Contains(jsStr, "SLV3_TREND2H_S") || !strings.Contains(jsStr, "SIDE: S+L (2-SLEEVE)") {
+		t.Fatalf("expected D1_DUO_PURE sleeve definitions and 2-SLEEVE pill formatting in /app.js")
 	}
-	if !strings.Contains(jsStr, "tag-pod-cta") || !strings.Contains(jsStr, "CTA_4H_SHORT") || !strings.Contains(jsStr, "TRAIL") || !strings.Contains(jsStr, "-POD)") || !strings.Contains(jsStr, "[TRAIL+]") || !strings.Contains(jsStr, "sl-trl-hint") {
-		t.Fatalf("expected CTAPod watchlist badge, CTA_4H_SHORT label, TRAIL/[TRAIL+]/sl-trl-hint SL indicators, and dynamic POD pill formatting in /app.js")
+	if !strings.Contains(jsStr, "TRAIL") || !strings.Contains(jsStr, "[TRAIL+]") || !strings.Contains(jsStr, "sl-trl-hint") {
+		t.Fatalf("expected TRAIL/[TRAIL+]/sl-trl-hint SL indicators in /app.js")
 	}
-	if !strings.Contains(jsStr, "STRATEGY_META") || !strings.Contains(jsStr, "macro-pods-list") || !strings.Contains(jsStr, "tag-strat-bo") || !strings.Contains(jsStr, "renderStrategyTag") || !strings.Contains(jsStr, "E36") || !strings.Contains(jsStr, "RS 24H VS BTC") || !strings.Contains(jsStr, "isDailyProfit") {
-		t.Fatalf("expected normalized STRATEGY_META, macro-pods-list, strategy tags, normalized RS/E36 formatting, and positive daily PnL bar in /app.js")
+	if !strings.Contains(jsStr, "STRATEGY_META") || !strings.Contains(jsStr, "macro-pods-list") || !strings.Contains(jsStr, "tag-pod-cta") || !strings.Contains(jsStr, "renderStrategyTag") || !strings.Contains(jsStr, "E36") || !strings.Contains(jsStr, "isDailyProfit") {
+		t.Fatalf("expected normalized STRATEGY_META, macro-pods-list, strategy tags, normalized E36 formatting, and positive daily PnL bar in /app.js")
 	}
 	if !strings.Contains(recHTML.Body.String(), "data-scan-pod") {
 		t.Fatalf("expected pod filter controls (data-scan-pod) in /")
@@ -1089,10 +1096,10 @@ func TestWebReader_GetEquityCurveAndServerDiagnostics(t *testing.T) {
 
 	ctx := context.Background()
 	t0 := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
-	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "DRY_1", "SOLUSDT", "SHORT", decimal.NewFromInt(1), decimal.NewFromInt(100), decimal.NewFromInt(95), decimal.NewFromInt(102), decimal.NewFromInt(94), decimal.NewFromFloat(5.0), "TAKE_PROFIT", t0, t0.Add(15*time.Minute), 0.5, 5.0, 1, "VOL_BREAKOUT")
-	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "DRY_2", "ETHUSDT", "SHORT", decimal.NewFromInt(1), decimal.NewFromInt(200), decimal.NewFromInt(202), decimal.NewFromInt(204), decimal.NewFromInt(190), decimal.NewFromFloat(-2.0), "STOP_LOSS", t0.Add(20*time.Minute), t0.Add(35*time.Minute), 1.0, 0.2, 2, "VWAP_PULLBACK")
+	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "DRY_1", "SOLUSDT", "SHORT", decimal.NewFromInt(1), decimal.NewFromInt(100), decimal.NewFromInt(95), decimal.NewFromInt(102), decimal.NewFromInt(94), decimal.NewFromFloat(5.0), "TAKE_PROFIT", t0, t0.Add(15*time.Minute), 0.5, 5.0, 1, "SLV3_TREND2H_S")
+	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "DRY_2", "ETHUSDT", "LONG", decimal.NewFromInt(1), decimal.NewFromInt(200), decimal.NewFromInt(198), decimal.NewFromInt(195), decimal.NewFromInt(210), decimal.NewFromFloat(-2.0), "STOP_LOSS", t0.Add(20*time.Minute), t0.Add(35*time.Minute), 1.0, 0.2, 2, "SLV2_CTA4H_L_100M")
 	// Separate LIVE mode row must NOT leak into DRY_RUN equity curve
-	_ = repo.LogTradeForMode(ctx, "LIVE", "LIVE_1", "BTCUSDT", "LONG", decimal.NewFromInt(1), decimal.NewFromInt(50000), decimal.NewFromInt(51000), decimal.NewFromInt(49000), decimal.NewFromInt(52000), decimal.NewFromFloat(1000.0), "TAKE_PROFIT", t0, t0.Add(10*time.Minute), 0.1, 2.0, 3, "VWAP_PULLBACK")
+	_ = repo.LogTradeForMode(ctx, "LIVE", "LIVE_1", "BTCUSDT", "LONG", decimal.NewFromInt(1), decimal.NewFromInt(50000), decimal.NewFromInt(51000), decimal.NewFromInt(49000), decimal.NewFromInt(52000), decimal.NewFromFloat(1000.0), "TAKE_PROFIT", t0, t0.Add(10*time.Minute), 0.1, 2.0, 3, "SLV2_CTA4H_L_100M")
 
 	reader := &WebReader{db: db.RawConn(), leverage: 8.0, mode: "DRY_RUN"}
 	curve, err := reader.GetEquityCurve(ctx, 103.0, 120)
@@ -1112,13 +1119,14 @@ func TestWebReader_GetEquityCurveAndServerDiagnostics(t *testing.T) {
 		Reader: reader,
 		GetScanDiagnosticsFn: func() *ScanDiagnosticsDTO {
 			return &ScanDiagnosticsDTO{
-				PreFilterPassed:  68,
-				NATRRejected:     54,
-				SideRejected:     9,
-				VWAPDistRejected: 4,
-				KlineFetchFailed: 0,
-				SelectedCount:    0,
-				ScannedAtUTC:     "2026-11-26T18:42:34Z",
+				TotalPerpUSDT:  280,
+				AgeRejected:    25,
+				VolRejected:    120,
+				SpreadRejected: 5,
+				SLV2Eligible:   42,
+				SLV3Eligible:   110,
+				SelectedCount:  110,
+				ScannedAtUTC:   "2026-11-26T18:42:34Z",
 			}
 		},
 	})
@@ -1155,7 +1163,7 @@ func TestWebReader_GetEquityCurveAndServerDiagnostics(t *testing.T) {
 		t.Fatalf("decode /api/scanner: %v", err)
 	}
 	diag, ok := scanPayload["diagnostics"].(map[string]any)
-	if !ok || int(diag["pre_filter_passed"].(float64)) != 68 || int(diag["natr_rejected"].(float64)) != 54 {
+	if !ok || int(diag["total_perp_usdt"].(float64)) != 280 || int(diag["age_rejected"].(float64)) != 25 || int(diag["slv2_eligible"].(float64)) != 42 {
 		t.Fatalf("unexpected diagnostics in /api/scanner: %#v", scanPayload["diagnostics"])
 	}
 }
@@ -1170,9 +1178,9 @@ func TestWebSummaryRealizedEquityAndLedgerWinFilter(t *testing.T) {
 
 	ctx := context.Background()
 	t0 := time.Date(2026, 11, 29, 1, 0, 0, 0, time.UTC)
-	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "WIN_1", "SOLUSDT", "SHORT", decimal.NewFromInt(1), decimal.NewFromInt(100), decimal.NewFromInt(95), decimal.NewFromInt(102), decimal.NewFromInt(94), decimal.NewFromFloat(5.0), "TRAILING_STOP", t0, t0.Add(15*time.Minute), 0.2, 5.0, 1, "VWAP_PULLBACK")
+	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "WIN_1", "SOLUSDT", "SHORT", decimal.NewFromInt(1), decimal.NewFromInt(100), decimal.NewFromInt(95), decimal.NewFromInt(102), decimal.NewFromInt(94), decimal.NewFromFloat(5.0), "TRAILING_STOP", t0, t0.Add(15*time.Minute), 0.2, 5.0, 1, "SLV3_TREND2H_S")
 	// Legacy/losing TRAILING_STOP row must NOT appear under WIN filter, but SHOULD appear under SL filter
-	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "LOSS_TRAIL_1", "XRPUSDT", "SHORT", decimal.NewFromInt(10), decimal.NewFromInt(1), decimal.NewFromFloat(1.15), decimal.NewFromFloat(1.2), decimal.Zero, decimal.NewFromFloat(-1.5), "TRAILING_STOP", t0.Add(20*time.Minute), t0.Add(40*time.Minute), 1.5, 0.1, 2, "CTA_4H_SHORT")
+	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "LOSS_TRAIL_1", "XRPUSDT", "LONG", decimal.NewFromInt(10), decimal.NewFromInt(1), decimal.NewFromFloat(0.95), decimal.NewFromFloat(0.90), decimal.Zero, decimal.NewFromFloat(-1.5), "TRAILING_STOP", t0.Add(20*time.Minute), t0.Add(40*time.Minute), 1.5, 0.1, 2, "SLV2_CTA4H_L_100M")
 
 	reader := &WebReader{db: db.RawConn(), leverage: 8.0, mode: "DRY_RUN"}
 	winTrades, winTotal, err := reader.GetTradesPaginated(ctx, 1, 10, "WIN")
@@ -1196,7 +1204,7 @@ func TestWebSummaryRealizedEquityAndLedgerWinFilter(t *testing.T) {
 	okOpen, errOpen := dry.SubmitLimitEntry(model.OrderIntent{
 		ClientOrderID: "OPEN_1",
 		Symbol:        "BLESSUSDT",
-		StrategyID:    "VWAP_PULLBACK",
+		StrategyID:    "SLV3_TREND2H_S",
 		Side:          model.SideShort,
 		Qty:           decimal.NewFromInt(1),
 		LimitPrice:    decimal.NewFromInt(100),

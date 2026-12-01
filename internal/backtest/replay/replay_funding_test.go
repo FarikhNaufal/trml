@@ -8,97 +8,87 @@ import (
 	"github.com/shopspring/decimal"
 	"trml/internal/backtest/data"
 	"trml/internal/backtest/simbroker"
+	"trml/internal/config"
 	"trml/internal/model"
 	"trml/internal/strategy"
 )
 
 func TestReplayEngine_WithFundingAndDynamicSpread(t *testing.T) {
 	sym := "SOLUSDT"
-	start := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
-	// Buat 100 candle 5m
-	candles := make([]data.HistoricalCandle, 100)
-	for i := 0; i < 100; i++ {
-		tOpen := start.Add(time.Duration(i*5) * time.Minute)
-		tClose := tOpen.Add(5*time.Minute - time.Millisecond)
-		price := 100.0 + float64(i)*0.1
-		candles[i] = data.HistoricalCandle{
-			Symbol:           sym,
-			OpenTime:         tOpen,
-			CloseTime:        tClose,
-			Open:             price - 0.05,
-			High:             price + 0.20,
-			Low:              price - 0.20,
-			Close:            price,
-			Volume:           1000.0,
-			QuoteVolume:         100000.0,
-			BarDeltaUSDT:        5000.0,
-			TakerBuyQuoteVolume: 52500.0,
+	// 250 completed 4h bars mapped as 15m sub-bars (~42 days)
+	total4h := 250
+	solCandles := make15mFor4hHistSeries(sym, start, total4h, func(b int) float64 {
+		switch {
+		case b < 205:
+			return 100.0 + float64(b)*0.15
+		case b < 245:
+			return 100.0 + 205*0.15 - float64(b-205)*0.25
+		default:
+			return 100.0 + 205*0.15 - 40*0.25 + float64(b-244)*3.5
 		}
-	}
-
-	candleMap := map[string][]data.HistoricalCandle{
-		sym: candles,
-	}
+	})
+	btcCandles := make15mFor4hHistSeries("BTCUSDT", start, total4h, func(b int) float64 {
+		return 60000.0 + float64(b)*50.0
+	})
 
 	filters := map[string]model.ExchangeFilter{
 		sym: {
 			TickSize:    decimal.NewFromFloat(0.01),
-			StepSize:    decimal.NewFromFloat(0.1),
+			StepSize:    decimal.NewFromFloat(0.01),
+			MinQty:      decimal.NewFromFloat(0.01),
+			MinNotional: decimal.NewFromFloat(5.0),
+			OnboardDate: start.AddDate(-1, 0, 0),
+		},
+		"BTCUSDT": {
+			TickSize:    decimal.NewFromFloat(0.1),
+			StepSize:    decimal.NewFromFloat(0.001),
 			MinNotional: decimal.NewFromFloat(5.0),
 		},
 	}
 
-	// Funding manager dengan rate 0.0001 pada 08:00
 	fm := data.NewFundingManager("")
-	fm.SetRatesForTesting(sym, []data.HistoricalFundingRate{
-		{
-			FundingTime:   start.Add(8 * time.Hour),
+	var frList []data.HistoricalFundingRate
+	for ft := start; ft.Before(start.Add(time.Duration(total4h) * 4 * time.Hour)); ft = ft.Add(8 * time.Hour) {
+		frList = append(frList, data.HistoricalFundingRate{
+			FundingTime:   ft,
 			FundingRate:   0.0001,
 			IntervalHours: 8,
-		},
+		})
+	}
+	fm.SetRatesForTesting(sym, frList)
+
+	appCfg, _ := config.LoadConfigFile("")
+	evalCfg := strategy.FromAppConfig(*appCfg)
+	evalCfg.Sizing.RiskPerTradePct = decimal.NewFromFloat(0.015)
+
+	sim := simbroker.NewSimBroker(simbroker.SimBrokerConfig{
+		InitialEquityUSDT:    decimal.NewFromFloat(1000.0),
+		MaxSlots:             6,
+		CandleDuration:       15 * time.Minute,
+		AccountLeverage:      8.0,
+		MakerFeeRate:         decimal.NewFromFloat(0.0002),
+		TakerFeeRate:         decimal.NewFromFloat(0.0005),
+		MaxDailyDrawdownPct:  -0.03,
+		StrategyExitProfiles: strategy.BuildDuoExitProfiles(appCfg),
 	})
 
-	brokerCfg := simbroker.SimBrokerConfig{
-		InitialEquityUSDT: decimal.NewFromFloat(1000.0),
-		MaxSlots:          3,
-		MakerFeeRate:      decimal.NewFromFloat(0.0002),
-		TakerFeeRate:      decimal.NewFromFloat(0.0005),
-	}
-	sim := simbroker.NewSimBroker(brokerCfg)
+	eng := NewReplayEngine(ReplayConfig{
+		WarmupBars:               210 * 16,
+		FundingMgr:               fm,
+		SpreadPct:                0.0002,
+		BenchmarkSym:             "BTCUSDT",
+		SettleOpenPositionsAtEnd: true,
+	}, evalCfg, sim, map[string][]data.HistoricalCandle{
+		sym:       solCandles,
+		"BTCUSDT": btcCandles,
+	}, filters)
 
-	evalCfg := strategy.EvaluatorConfig{
-		MaxDailyDrawdownPct: -0.05,
-		MaxSlots:            3,
-		EMAPeriod:           50,
-		ATRPeriod:           14,
-		BTCGateEnabled:      false,
-		EntryOrderType:      "LIMIT",
-		Sizing: strategy.SizingConfig{
-			RiskPerTradePct:       decimal.NewFromFloat(0.02),
-			MaxSlotMarginFraction: decimal.NewFromFloat(0.25),
-			AccountLeverage:       8.0,
-			SLMultiplier:          1.75,
-			TPMultiplier:          3.00,
-			MakerFeeRate:          decimal.NewFromFloat(0.0002),
-			TakerFeeRate:          decimal.NewFromFloat(0.0005),
-		},
-	}
-
-	replayCfg := ReplayConfig{
-		WarmupBars:   50,
-		FundingMgr:   fm,
-		SpreadPct:    0.0002,
-		BenchmarkSym: "BTCUSDT",
-	}
-
-	engine := NewReplayEngine(replayCfg, evalCfg, sim, candleMap, filters)
-	err := engine.Run(context.Background())
-	if err != nil {
+	if err := eng.Run(context.Background()); err != nil {
 		t.Fatalf("engine.Run failed: %v", err)
 	}
-
-	if engine.TotalSignalsEvaluated == 0 {
-		t.Errorf("expected signals to be evaluated")
+	if eng.TotalSignalsEvaluated == 0 {
+		t.Fatalf("expected Duo signals to be evaluated")
 	}
 }

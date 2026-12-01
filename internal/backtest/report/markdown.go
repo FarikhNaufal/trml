@@ -86,7 +86,7 @@ func renderCoreSummarySection(sb *strings.Builder, summary metrics.BacktestSumma
 	sb.WriteString("### 1. Ringkasan Kinerja & Risk-Adjusted Metrics\n\n")
 	sb.WriteString("| Metrik Performa | Nilai Hasil Uji | Keterangan Standar |\n")
 	sb.WriteString("| :--- | :--- | :--- |\n")
-	fmt.Fprintf(sb, "| **Total Trade Selesai** | `%d` setup | TP1 + Runner diagregasi 1 setup |\n", summary.TotalTrades)
+	fmt.Fprintf(sb, "| **Total Trade Selesai** | `%d` setup | Trade selesai (per posisi) |\n", summary.TotalTrades)
 	fmt.Fprintf(sb, "| **Win Rate (All-Inclusive)** | `%.2f%%` | %d Win / %d Loss / %d BE |\n", summary.WinRatePct, summary.WinsCount, summary.LossesCount, summary.BreakEvenCount)
 	fmt.Fprintf(sb, "| **Adjusted Win Rate (Pure)** | `%.2f%%` | Win / (Win + Loss), mengabaikan BE |\n", summary.AdjustedWinRatePct)
 	fmt.Fprintf(sb, "| **Payoff Ratio (Avg W/L)** | `%.2f` | Rata-rata Win ($%.2f) / Loss ($%.2f) |\n", summary.PayoffRatio, summary.AvgWinUSDT, summary.AvgLossUSDT)
@@ -141,26 +141,16 @@ func renderExitAndHoldingSection(sb *strings.Builder, summary metrics.BacktestSu
 }
 
 func renderMicrostructureAndScannerSection(sb *strings.Builder, summary metrics.BacktestSummary) {
-	if summary.ExecutionAudit == nil && summary.ScannerAudit == nil {
+	if summary.ExecutionAudit == nil {
 		return
 	}
-	sb.WriteString("### 3. Audit Mikrostruktur Eksekusi & Scanner Dinamis\n\n")
+	sb.WriteString("### 3. Audit Mikrostruktur Eksekusi\n\n")
 	if ea := summary.ExecutionAudit; ea != nil {
 		sb.WriteString("| Telemetri Eksekusi | Nilai |\n| :--- | :--- |\n")
 		fmt.Fprintf(sb, "| Orders Submitted / Filled | %d / %d (Market=%d) |\n", ea.Submitted, ea.Filled, ea.MarketFilled)
 		fmt.Fprintf(sb, "| Timed Out / Limit Vol Reject / GTX Repeg / Aborted | %d / %d / %d / %d |\n", ea.TimedOut, ea.LimitVolRejected, ea.Repegged, ea.RepegAborted)
 		fmt.Fprintf(sb, "| Unsplittable TP1 / SL-First Conflict / Delist Settled | %d / %d / %d |\n", ea.UnsplittableTP1, ea.SLFirstConflicts, ea.DelistSettled)
-		fmt.Fprintf(sb, "| Sub-Bar 1m Steps | %d steps |\n", ea.SubBarExecCount)
-		fmt.Fprintf(sb, "| OI 5m Coverage | %.1f%% (covered=%d fallback=%d miss=%d) |\n\n",
-			ea.OICoveragePct, ea.OICoveredCount, ea.OIFallbackCount, ea.OIMissingCount)
-	}
-	if sa := summary.ScannerAudit; sa != nil && sa.CyclesRun > 0 {
-		sb.WriteString("| Telemetri Scanner | Nilai |\n| :--- | :--- |\n")
-		fmt.Fprintf(sb, "| Siklus Scan / Fallback Cycles | %d / %d |\n", sa.CyclesRun, sa.FallbackCycles)
-		fmt.Fprintf(sb, "| Rata-rata Kandidat Valid / Dipilih | %.1f / %.1f koin |\n", sa.AvgCandidatesValid, sa.AvgSelectedCoins)
-		fmt.Fprintf(sb, "| Watchlist Turnover | %.1f%% |\n", sa.WatchlistTurnover)
-		fmt.Fprintf(sb, "| Total Reject Scanner (Vol / Spread / NATR / VWAP) | %d / %d / %d / %d |\n\n",
-			sa.TotalVolRejected, sa.TotalSpreadReject, sa.TotalNATRReject, sa.TotalVWAPReject)
+		fmt.Fprintf(sb, "| Sub-Bar 1m Steps | %d steps |\n\n", ea.SubBarExecCount)
 	}
 }
 
@@ -329,7 +319,7 @@ func renderConclusionSection(sb *strings.Builder, summary metrics.BacktestSummar
 		sb.WriteString("> Interval kepercayaan 95% sudah sepenuhnya positif di atas nol, namun Profit Factor masih di bawah ambang ideal 1.30.\n")
 	} else if summary.ExpectancyUSDT > 0 && summary.ProfitFactor >= 1.0 {
 		sb.WriteString("> [!IMPORTANT] **KESIMPULAN: EXPECTANCY POSITIF TIPIS (BORDERLINE).**\n")
-		sb.WriteString("> Interval 95% menyentuh wilayah negatif. Disarankan menjalankan `backtest ablate` untuk membuang filter yang menambah friction drag.\n")
+		sb.WriteString("> Interval 95% menyentuh wilayah negatif. Disarankan mengaudit parameter slippage/risiko sebelum deployment live.\n")
 	} else {
 		sb.WriteString("> [!CAUTION] **KESIMPULAN: EXPECTANCY NEGATIF ATAU PROFIT FACTOR < 1.0.**\n")
 		sb.WriteString("> Biaya transaksi dan slippage mengikis sebagian besar keuntungan pada konfigurasi timeframe uji. Strategi tidak siap untuk live modal riil tanpa optimasi.\n")

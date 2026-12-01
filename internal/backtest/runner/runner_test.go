@@ -10,7 +10,6 @@ import (
 
 	"github.com/shopspring/decimal"
 	"trml/internal/backtest/data"
-	"trml/internal/backtest/replay"
 	"trml/internal/config"
 	"trml/internal/model"
 )
@@ -18,7 +17,7 @@ import (
 func TestRunner_ExecuteRunWalkForwardStressAndPersist(t *testing.T) {
 	tmp := t.TempDir()
 	envPath := filepath.Join(tmp, "test.env")
-	if err := os.WriteFile(envPath, []byte("ENV=development\nTRADING_MODE=PAPER\nTIMEFRAME=1h\nMAX_CONCURRENT_SLOTS=3\n"), 0644); err != nil {
+	if err := os.WriteFile(envPath, []byte("ENV=development\nTRADING_MODE=PAPER\nTIMEFRAME=15m\nMAX_SLOTS=6\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -51,7 +50,6 @@ func TestRunner_ExecuteRunWalkForwardStressAndPersist(t *testing.T) {
 		Interval:      "1h",
 		CandleDur:     time.Hour,
 		ExecTF:        "1h",
-		OIMode:        replay.OIModeOff,
 		InitialEquity: 1000.0,
 		Symbols:       []string{"SOLUSDT"},
 		CandleMap:     map[string][]data.HistoricalCandle{"SOLUSDT": bars},
@@ -64,7 +62,6 @@ func TestRunner_ExecuteRunWalkForwardStressAndPersist(t *testing.T) {
 	outDir := filepath.Join(tmp, "reports")
 	common := CommonOptions{
 		EnvPath:      envPath,
-		OIMode:       replay.OIModeOff,
 		UniverseMode: "symbols",
 		From:         t0,
 		To:           t0.Add(18 * 24 * time.Hour),
@@ -78,7 +75,7 @@ func TestRunner_ExecuteRunWalkForwardStressAndPersist(t *testing.T) {
 		OutJSON:      filepath.Join(outDir, "report.json"),
 	}
 
-	runOut, err := ExecuteRun(context.Background(), ds, RunOptions{CommonOptions: common, BTCGateShortOnly: true})
+	runOut, err := ExecuteRun(context.Background(), ds, RunOptions{CommonOptions: common})
 	if err != nil {
 		t.Fatalf("ExecuteRun failed: %v", err)
 	}
@@ -126,19 +123,31 @@ func TestRunner_ExecuteRunWalkForwardStressAndPersist(t *testing.T) {
 	}
 }
 
-func TestResolveBacktestScannerConfig_DisablesRedundantScannerBreadth(t *testing.T) {
+func TestResolveBacktestUniverseConfig_UsesDuoSleeves(t *testing.T) {
 	cfg := &config.Config{
-		Timeframe:                 "15m",
-		CandleDuration:            15 * time.Minute,
-		MarketBreadthLowThreshold: 0.20,
-		MinVolume24hUSDT:          15_000_000,
+		Timeframe:      "15m",
+		CandleDuration: 15 * time.Minute,
+		MaxSpreadPct:   0.15,
+		Duo: config.DuoStrategyConfig{
+			MinListingAgeDays: 180,
+			SLV2: config.DuoSleeveConfig{
+				Enabled:          true,
+				MinVolume24hUSDT: 100_000_000,
+				TopN:             60,
+			},
+			SLV3: config.DuoSleeveConfig{
+				Enabled:          true,
+				MinVolume24hUSDT: 25_000_000,
+				TopN:             250,
+			},
+		},
 	}
-	interval, dur, scanCfg := ResolveBacktestScannerConfig(cfg, "")
+	interval, dur, univCfg := ResolveBacktestUniverseConfig(cfg, "")
 	if interval != "15m" || dur != 15*time.Minute {
 		t.Fatalf("expected 15m interval, got %s %v", interval, dur)
 	}
-	if scanCfg.ComputeMarketBreadth {
-		t.Fatalf("expected backtest ResolveBacktestScannerConfig ComputeMarketBreadth=false to avoid redundant breadth passes")
+	if !univCfg.SLV2Enabled || univCfg.SLV2MinVol24h != 100_000_000 || univCfg.SLV3MinVol24h != 25_000_000 {
+		t.Fatalf("unexpected Duo universe config: %+v", univCfg)
 	}
 }
 
@@ -165,10 +174,22 @@ func TestBuildEngineConfigs_PreservesAppCfgAndFractionalSpreadAndOverrideCompoun
 			Timeframe:             "15m",
 			CandleDuration:        15 * time.Minute,
 			MaxSpreadPct:          0.06,
-			HTFEMAPeriod:          200,
 			EquityModeCompounding: true,
 			EntryOrderType:        "MARKET",
-			VolBreakout:           config.VolBreakoutStrategyConfig{Enabled: true, MaxNATRPct: 2.5},
+			MaxSlots:              6,
+			Duo: config.DuoStrategyConfig{
+				MinListingAgeDays: 180,
+				SLV2: config.DuoSleeveConfig{
+					Enabled: true,
+					EMAFast: 12,
+					EMASlow: 36,
+				},
+				SLV3: config.DuoSleeveConfig{
+					Enabled: true,
+					EMAFast: 12,
+					EMASlow: 36,
+				},
+			},
 		},
 		Interval:      "15m",
 		CandleDur:     15 * time.Minute,
@@ -183,8 +204,9 @@ func TestBuildEngineConfigs_PreservesAppCfgAndFractionalSpreadAndOverrideCompoun
 			OverrideCompounding: &falseVal,
 		},
 	})
-	if !evalCfg.VolBreakout.Enabled || evalCfg.HTFEMAPeriod != 200 {
-		t.Fatalf("expected full AppCfg fields preserved without disk re-read, got VolBreakout=%+v HTF=%d", evalCfg.VolBreakout, evalCfg.HTFEMAPeriod)
+	if !evalCfg.SLV2.Enabled || !evalCfg.SLV3.Enabled || evalCfg.MinListingAgeDays != 180 {
+		t.Fatalf("expected full Duo AppCfg fields preserved without disk re-read, got SLV2=%v SLV3=%v age=%d",
+			evalCfg.SLV2.Enabled, evalCfg.SLV3.Enabled, evalCfg.MinListingAgeDays)
 	}
 	if brokerCfg.EntryOrderType != "MARKET" {
 		t.Fatalf("expected EntryOrderType=MARKET from AppCfg, got %s", brokerCfg.EntryOrderType)
@@ -195,7 +217,7 @@ func TestBuildEngineConfigs_PreservesAppCfgAndFractionalSpreadAndOverrideCompoun
 	if replayCfg.SpreadPct < 0.00059 || replayCfg.SpreadPct > 0.00061 {
 		t.Fatalf("expected fractional SpreadPct 0.0006 (not 0.06), got %f", replayCfg.SpreadPct)
 	}
-	// 24h on 15m before todayCut = 96 bars (not hardcoded 288!)
+	// 24h on 15m before todayCut = 96 bars
 	if replayCfg.WarmupBars != 96 {
 		t.Fatalf("expected TodayMode WarmupBars=96 pre-today bars on 15m, got %d", replayCfg.WarmupBars)
 	}

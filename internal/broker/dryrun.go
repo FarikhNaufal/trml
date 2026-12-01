@@ -106,7 +106,7 @@ type TradeClosedRecord struct {
 func normalizeBrokerStrategyID(id string) string {
 	trimmed := strings.TrimSpace(id)
 	if trimmed == "" {
-		return "VWAP_PULLBACK"
+		return "UNKNOWN"
 	}
 	return trimmed
 }

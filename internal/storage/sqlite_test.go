@@ -81,8 +81,8 @@ func TestSQLiteRepository(t *testing.T) {
 	var sigAuditID int64
 	var tradeStratID string
 	err = db.conn.QueryRowContext(ctx, "SELECT signal_audit_id, strategy_id FROM trade_ledger WHERE client_order_id = 'ORDER_BTC_1'").Scan(&sigAuditID, &tradeStratID)
-	if err != nil || sigAuditID != 101 || tradeStratID != "VWAP_PULLBACK" {
-		t.Fatalf("expected signal_audit_id=101 strategy_id=VWAP_PULLBACK, got %d %q, err=%v", sigAuditID, tradeStratID, err)
+	if err != nil || sigAuditID != 101 || tradeStratID != "UNKNOWN" {
+		t.Fatalf("expected signal_audit_id=101 strategy_id=UNKNOWN, got %d %q, err=%v", sigAuditID, tradeStratID, err)
 	}
 
 	// Verify explicit strategy_id persistence on LogTrade
@@ -103,15 +103,15 @@ func TestSQLiteRepository(t *testing.T) {
 		-0.002,
 		0.028,
 		102,
-		"LIQUIDITY_SWEEP_SHORT",
+		"SLV3_TREND2H_S",
 	)
 	if err != nil {
 		t.Fatalf("failed to log sweep trade: %v", err)
 	}
 	var sweepTradeStratID string
 	err = db.conn.QueryRowContext(ctx, "SELECT strategy_id FROM trade_ledger WHERE client_order_id = 'ORDER_SWEEP_1'").Scan(&sweepTradeStratID)
-	if err != nil || sweepTradeStratID != "LIQUIDITY_SWEEP_SHORT" {
-		t.Fatalf("expected sweep trade strategy_id=LIQUIDITY_SWEEP_SHORT, got %q, err=%v", sweepTradeStratID, err)
+	if err != nil || sweepTradeStratID != "SLV3_TREND2H_S" {
+		t.Fatalf("expected SLV3 trade strategy_id=SLV3_TREND2H_S, got %q, err=%v", sweepTradeStratID, err)
 	}
 
 	// 3. Test Log Signal Audit
@@ -150,7 +150,7 @@ func TestSQLiteRepository(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to query new columns: %v", err)
 	}
-	if spreadPct != 0.025 || rvol != 1.45 || impulseATRMult != 1.20 || limitPrice != 3499.5 || slPrice != 3432.5 || tpPrice != 3633.5 || sigStratID != "VWAP_PULLBACK" {
+	if spreadPct != 0.025 || rvol != 1.45 || impulseATRMult != 1.20 || limitPrice != 3499.5 || slPrice != 3432.5 || tpPrice != 3633.5 || sigStratID != "UNKNOWN" {
 		t.Fatalf("unexpected values: spread=%.4f rvol=%.2f impulse=%.2f limit=%.2f sl=%.2f tp=%.2f strat=%q", spreadPct, rvol, impulseATRMult, limitPrice, slPrice, tpPrice, sigStratID)
 	}
 
@@ -174,16 +174,16 @@ func TestSQLiteRepository(t *testing.T) {
 		175.0,
 		"EXECUTED_SHORT",
 		"SIGNAL_APPROVED",
-		"LIQUIDITY_SWEEP_SHORT",
-		"LIQUIDITY_SWEEP_SHORT",
+		"SLV3_TREND2H_S",
+		"SLV3_TREND2H_S",
 	)
 	if err != nil {
 		t.Fatalf("failed to log sweep signal audit: %v", err)
 	}
 	var sweepSigStratID string
 	err = db.conn.QueryRowContext(ctx, "SELECT strategy_id FROM signal_audit_log WHERE id = ?", sweepSigID).Scan(&sweepSigStratID)
-	if err != nil || sweepSigStratID != "LIQUIDITY_SWEEP_SHORT" {
-		t.Fatalf("expected sweep signal strategy_id=LIQUIDITY_SWEEP_SHORT, got %q, err=%v", sweepSigStratID, err)
+	if err != nil || sweepSigStratID != "SLV3_TREND2H_S" {
+		t.Fatalf("expected SLV3 signal strategy_id=SLV3_TREND2H_S, got %q, err=%v", sweepSigStratID, err)
 	}
 
 	// 4. Test PruneOldSignalAuditLogs
@@ -214,7 +214,7 @@ func TestSQLiteRepository(t *testing.T) {
 		ClientOrderID:    "SIM-NEARUSDT-12345",
 		Symbol:           "NEARUSDT",
 		Side:             "SHORT",
-		StrategyID:       "LIQUIDITY_SWEEP_SHORT",
+		StrategyID:       "SLV3_TREND2H_S",
 		Qty:              decimal.NewFromInt(39),
 		EntryPrice:       decimal.NewFromFloat(4.4600),
 		EntryFee:         decimal.NewFromFloat(0.08697),
@@ -242,7 +242,7 @@ func TestSQLiteRepository(t *testing.T) {
 	if len(positions) != 1 {
 		t.Fatalf("expected 1 position, got %d", len(positions))
 	}
-	if positions[0].Symbol != "NEARUSDT" || positions[0].ClientOrderID != "SIM-NEARUSDT-12345" || positions[0].SignalAuditID != 4369 || positions[0].StrategyID != "LIQUIDITY_SWEEP_SHORT" {
+	if positions[0].Symbol != "NEARUSDT" || positions[0].ClientOrderID != "SIM-NEARUSDT-12345" || positions[0].SignalAuditID != 4369 || positions[0].StrategyID != "SLV3_TREND2H_S" {
 		t.Fatalf("unexpected position data: %+v", positions[0])
 	}
 	if !positions[0].PeakPrice.Equal(decimal.NewFromFloat(4.4200)) {
@@ -279,7 +279,7 @@ func TestSQLiteRepository(t *testing.T) {
 	livePos := StoredLivePosition{
 		Symbol:         "BTCUSDT",
 		Side:           "SHORT",
-		StrategyID:     "LIQUIDITY_SWEEP_SHORT",
+		StrategyID:     "SLV3_TREND2H_S",
 		Qty:            decimal.NewFromFloat(0.05),
 		EntryPrice:     decimal.NewFromFloat(81000.0),
 		SLOrderID:      1234567,
@@ -307,7 +307,7 @@ func TestSQLiteRepository(t *testing.T) {
 	if len(livePositions) != 1 {
 		t.Fatalf("expected 1 live position, got %d", len(livePositions))
 	}
-	if livePositions[0].Symbol != "BTCUSDT" || livePositions[0].SLOrderID != 1234567 || !livePositions[0].SLPrice.Equal(decimal.NewFromFloat(81500.0)) || livePositions[0].StrategyID != "LIQUIDITY_SWEEP_SHORT" {
+	if livePositions[0].Symbol != "BTCUSDT" || livePositions[0].SLOrderID != 1234567 || !livePositions[0].SLPrice.Equal(decimal.NewFromFloat(81500.0)) || livePositions[0].StrategyID != "SLV3_TREND2H_S" {
 		t.Fatalf("unexpected live position data: %+v", livePositions[0])
 	}
 	if !livePositions[0].PeakPrice.Equal(decimal.NewFromFloat(80500.0)) {
@@ -475,7 +475,7 @@ func TestModeIsolatedDailyStateAndFundingPersistence(t *testing.T) {
 		ClientOrderID:    "SIM-FUND-1",
 		Symbol:           "SOLUSDT",
 		Side:             "LONG",
-		StrategyID:       "VWAP_PULLBACK",
+		StrategyID:       "SLV2_CTA4H_L_100M",
 		Qty:              decimal.NewFromFloat(2.0),
 		InitialQty:       decimal.NewFromFloat(2.0),
 		EntryPrice:       decimal.NewFromFloat(100.0),
@@ -506,7 +506,7 @@ func TestModeIsolatedDailyStateAndFundingPersistence(t *testing.T) {
 		ClientOrderID:    "SIM-FUND-1",
 		Symbol:           "SOLUSDT",
 		Side:             "LONG",
-		StrategyID:       "VWAP_PULLBACK",
+		StrategyID:       "SLV2_CTA4H_L_100M",
 		Qty:              decimal.NewFromFloat(2.0),
 		InitialQty:       decimal.NewFromFloat(2.0),
 		EntryPrice:       decimal.NewFromFloat(100.0),
@@ -534,7 +534,7 @@ func TestModeIsolatedDailyStateAndFundingPersistence(t *testing.T) {
 	if err := repo.SaveLivePosition(ctx, StoredLivePosition{
 		Symbol:           "ETHUSDT",
 		Side:             "LONG",
-		StrategyID:       "VWAP_PULLBACK",
+		StrategyID:       "SLV2_CTA4H_L_100M",
 		Qty:              decimal.NewFromFloat(1.5),
 		InitialQty:       decimal.NewFromFloat(1.5),
 		EntryPrice:       decimal.NewFromFloat(3000.0),
@@ -585,38 +585,32 @@ func TestGetPeakEquityForMode_And_GetRecentStopLossTimes(t *testing.T) {
 	now := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
 	qtyOne := decimal.NewFromInt(1)
 	_ = repo.LogTradeForMode(ctx, "LIVE", "T1", "BTCUSDT", "SHORT", qtyOne, decimal.NewFromFloat(100), decimal.NewFromFloat(95), decimal.NewFromFloat(105), decimal.NewFromFloat(90), decimal.NewFromFloat(5), "TAKE_PROFIT", now.Add(-50*time.Minute), now.Add(-20*time.Minute), 0, 0, 1)
-	_ = repo.LogTradeForMode(ctx, "LIVE", "T2", "ETHUSDT", "SHORT", qtyOne, decimal.NewFromFloat(100), decimal.NewFromFloat(102), decimal.NewFromFloat(102), decimal.NewFromFloat(95), decimal.NewFromFloat(-2), "STOP_LOSS", now.Add(-55*time.Minute), now.Add(-40*time.Minute), 0, 0, 2)
-	_ = repo.LogTradeForMode(ctx, "LIVE", "T3", "SOLUSDT", "SHORT", qtyOne, decimal.NewFromFloat(100), decimal.NewFromFloat(102), decimal.NewFromFloat(102), decimal.NewFromFloat(95), decimal.NewFromFloat(-2), "STOP_LOSS", now.Add(-30*time.Minute), now.Add(-10*time.Minute), 0, 0, 3)
-	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "T_DRY", "DOGEUSDT", "SHORT", qtyOne, decimal.NewFromFloat(100), decimal.NewFromFloat(102), decimal.NewFromFloat(102), decimal.NewFromFloat(95), decimal.NewFromFloat(-2), "STOP_LOSS", now.Add(-25*time.Minute), now.Add(-8*time.Minute), 0, 0, 5)
-	_ = repo.LogTradeForMode(ctx, "LIVE", "T_MAJ_S", "ETHUSDT", "SHORT", qtyOne, decimal.NewFromFloat(100), decimal.NewFromFloat(103), decimal.NewFromFloat(103), decimal.NewFromFloat(95), decimal.NewFromFloat(-3), "STOP_LOSS", now.Add(-18*time.Minute), now.Add(-6*time.Minute), 0, 0, 6, "MAJOR_RSMOM_SHORT")
-	_ = repo.LogTradeForMode(ctx, "LIVE", "T_MAJ_L", "SOLUSDT", "LONG", qtyOne, decimal.NewFromFloat(100), decimal.NewFromFloat(97), decimal.NewFromFloat(97), decimal.NewFromFloat(105), decimal.NewFromFloat(-3), "STOP_LOSS", now.Add(-15*time.Minute), now.Add(-4*time.Minute), 0, 0, 7, "MAJOR_RSMOM_LONG")
-	_ = repo.LogTradeForMode(ctx, "LIVE", "T_CTA_S", "ETHUSDT", "SHORT", qtyOne, decimal.NewFromFloat(100), decimal.NewFromFloat(104), decimal.NewFromFloat(104), decimal.Zero, decimal.NewFromFloat(-4), "STOP_LOSS", now.Add(-12*time.Minute), now.Add(-2*time.Minute), 0, 0, 8, "CTA_4H_SHORT")
-	_ = repo.LogTradeForMode(ctx, "LIVE", "T4", "XRPUSDT", "SHORT", qtyOne, decimal.NewFromFloat(100), decimal.NewFromFloat(99), decimal.NewFromFloat(102), decimal.NewFromFloat(95), decimal.NewFromFloat(1), "PARTIAL_TAKE_PROFIT", now.Add(-20*time.Minute), now.Add(-5*time.Minute), 0, 0, 4)
+	_ = repo.LogTradeForMode(ctx, "LIVE", "T2", "ETHUSDT", "SHORT", qtyOne, decimal.NewFromFloat(100), decimal.NewFromFloat(102), decimal.NewFromFloat(102), decimal.NewFromFloat(95), decimal.NewFromFloat(-2), "STOP_LOSS", now.Add(-55*time.Minute), now.Add(-40*time.Minute), 0, 0, 2, "SLV3_TREND2H_S")
+	_ = repo.LogTradeForMode(ctx, "LIVE", "T3", "SOLUSDT", "LONG", qtyOne, decimal.NewFromFloat(100), decimal.NewFromFloat(98), decimal.NewFromFloat(98), decimal.NewFromFloat(105), decimal.NewFromFloat(-2), "STOP_LOSS", now.Add(-30*time.Minute), now.Add(-10*time.Minute), 0, 0, 3, "SLV2_CTA4H_L_100M")
+	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "T_DRY", "DOGEUSDT", "SHORT", qtyOne, decimal.NewFromFloat(100), decimal.NewFromFloat(102), decimal.NewFromFloat(102), decimal.NewFromFloat(95), decimal.NewFromFloat(-2), "STOP_LOSS", now.Add(-25*time.Minute), now.Add(-8*time.Minute), 0, 0, 5, "SLV3_TREND2H_S")
+	_ = repo.LogTradeForMode(ctx, "LIVE", "T_SLV3_2", "ETHUSDT", "SHORT", qtyOne, decimal.NewFromFloat(100), decimal.NewFromFloat(104), decimal.NewFromFloat(104), decimal.Zero, decimal.NewFromFloat(-4), "STOP_LOSS", now.Add(-12*time.Minute), now.Add(-2*time.Minute), 0, 0, 8, "SLV3_TREND2H_S")
+	_ = repo.LogTradeForMode(ctx, "LIVE", "T4", "XRPUSDT", "SHORT", qtyOne, decimal.NewFromFloat(100), decimal.NewFromFloat(99), decimal.NewFromFloat(102), decimal.NewFromFloat(95), decimal.NewFromFloat(1), "PARTIAL_TAKE_PROFIT", now.Add(-20*time.Minute), now.Add(-5*time.Minute), 0, 0, 4, "SLV3_TREND2H_S")
 
 	slLive, err := repo.GetRecentStopLossTimesForMode(ctx, "LIVE", now.Add(-60*time.Minute))
 	if err != nil {
 		t.Fatalf("GetRecentStopLossTimesForMode(LIVE) failed: %v", err)
 	}
-	if len(slLive) != 2 || !slLive[0].Equal(now.Add(-40*time.Minute)) || !slLive[1].Equal(now.Add(-10*time.Minute)) {
-		t.Fatalf("expected 2 Pod#1 LIVE STOP_LOSS timestamps ascending (-40m, -10m), got %v", slLive)
+	if len(slLive) != 3 || !slLive[0].Equal(now.Add(-40*time.Minute)) || !slLive[2].Equal(now.Add(-2*time.Minute)) {
+		t.Fatalf("expected 3 LIVE STOP_LOSS timestamps ascending, got %v", slLive)
 	}
-	pod1Exits, err := repo.GetRecentExitsByPodForMode(ctx, "LIVE", false, now.Add(-60*time.Minute))
-	if err != nil || !pod1Exits["ETHUSDT"].ClosedAt.Equal(now.Add(-40*time.Minute)) {
-		t.Fatalf("expected Pod#1 exit for ETHUSDT at -40m unaffected by MajorPod/CTAPod exits, got %+v err=%v", pod1Exits["ETHUSDT"], err)
+	slv2Exits, err := repo.GetRecentExitsByStrategyForMode(ctx, "LIVE", "SLV2_CTA4H_L_100M", now.Add(-60*time.Minute))
+	if err != nil || !slv2Exits["SOLUSDT"].ClosedAt.Equal(now.Add(-10*time.Minute)) || slv2Exits["SOLUSDT"].StrategyID != "SLV2_CTA4H_L_100M" {
+		t.Fatalf("expected SLV2 exit for SOLUSDT at -10m, got %+v err=%v", slv2Exits["SOLUSDT"], err)
 	}
-	majExits, err := repo.GetRecentExitsByPodForMode(ctx, "LIVE", true, now.Add(-60*time.Minute))
-	if err != nil || !majExits["ETHUSDT"].ClosedAt.Equal(now.Add(-6*time.Minute)) || majExits["ETHUSDT"].StrategyID != "MAJOR_RSMOM_SHORT" {
-		t.Fatalf("expected MajorPod exit for ETHUSDT at -6m, got %+v err=%v", majExits["ETHUSDT"], err)
+	if _, leaked := slv2Exits["ETHUSDT"]; leaked {
+		t.Fatalf("expected SLV3 ETHUSDT not in SLV2 exits, got %+v", slv2Exits)
 	}
-	ctaExits, err := repo.GetRecentCTAPodExitsForMode(ctx, "LIVE", now.Add(-60*time.Minute))
-	if err != nil || !ctaExits["ETHUSDT"].ClosedAt.Equal(now.Add(-2*time.Minute)) || ctaExits["ETHUSDT"].StrategyID != "CTA_4H_SHORT" {
-		t.Fatalf("expected CTA Pod exit for ETHUSDT at -2m, got %+v err=%v", ctaExits["ETHUSDT"], err)
+	slv3Exits, err := repo.GetRecentExitsByStrategyForMode(ctx, "LIVE", "SLV3_TREND2H_S", now.Add(-60*time.Minute))
+	if err != nil || !slv3Exits["ETHUSDT"].ClosedAt.Equal(now.Add(-2*time.Minute)) || slv3Exits["ETHUSDT"].StrategyID != "SLV3_TREND2H_S" {
+		t.Fatalf("expected SLV3 exit for ETHUSDT at -2m, got %+v err=%v", slv3Exits["ETHUSDT"], err)
 	}
-	if _, leaked := ctaExits["BTCUSDT"]; leaked {
-		t.Fatalf("expected Pod#1 BTCUSDT not in CTA Pod exits, got %+v", ctaExits)
-	}
-	if _, leaked := majExits["BTCUSDT"]; leaked {
-		t.Fatalf("expected Pod#1 BTCUSDT not in MajorPod exits, got %+v", majExits)
+	if _, leaked := slv3Exits["BTCUSDT"]; leaked {
+		t.Fatalf("expected BTCUSDT not in SLV3 exits, got %+v", slv3Exits)
 	}
 	slDry, err := repo.GetRecentStopLossTimesForMode(ctx, "DRY_RUN", now.Add(-60*time.Minute))
 	if err != nil || len(slDry) != 1 || !slDry[0].Equal(now.Add(-8*time.Minute)) {

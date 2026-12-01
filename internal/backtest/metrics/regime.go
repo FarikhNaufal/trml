@@ -91,7 +91,6 @@ func detectWindowRegime(window []model.Candle) string {
 	}
 	ema := indicator.CalculateEMA(window, emaPeriod)
 	atr := indicator.CalculateATR(window, 14)
-	vwap := indicator.CalculateSessionVWAP(window)
 	natrPct := (atr / lastClose) * 100.0
 
 	// High volatility chop or hugging EMA200 across recent bars.
@@ -119,7 +118,7 @@ func detectWindowRegime(window []model.Candle) string {
 		}
 	}
 
-	if lastClose > ema && (vwap <= 0 || lastClose >= vwap) {
+	if lastClose > ema {
 		return RegimeBTCBull
 	}
 	return RegimeBTCBear

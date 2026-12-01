@@ -6,7 +6,6 @@ import (
 	"math"
 	"runtime"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/shopspring/decimal"
@@ -84,30 +83,17 @@ func RunWalkForward(ctx context.Context, cfg WalkForwardConfig) (WalkForwardRepo
 
 	barDur := cfg.EvalCfg.CandleDuration
 	if barDur <= 0 {
-		barDur = 5 * time.Minute
+		barDur = 15 * time.Minute
 	}
 	warmupBars := cfg.ReplayCfg.WarmupBars
 	if warmupBars <= 0 {
 		warmupBars = 200
 	}
-	htfEMA := cfg.EvalCfg.HTFEMAPeriod
-	if cfg.EvalCfg.MajorPod.IsEnabled() && htfEMA < 200 {
-		htfEMA = 200
-	}
-	leadBars := strategy.CalcRequiredHistoryBars(
-		barDur, warmupBars, htfEMA, cfg.EvalCfg.MarketBreadthLowThreshold > 0,
-	)
-	warmupLead := time.Duration(leadBars) * barDur
-	if cfg.EvalCfg.MajorPod.IsEnabled() && warmupLead < 720*time.Hour {
-		warmupLead = 720 * time.Hour
-	}
-	if cfg.EvalCfg.CTAPod.IsEnabled() {
-		ctaLead := 240 * time.Hour
-		if strings.EqualFold(cfg.EvalCfg.CTAPod.Mode, "EMA_CROSS") {
-			ctaLead = 1000 * time.Hour
-		}
-		if warmupLead < ctaLead {
-			warmupLead = ctaLead
+	warmupLead := time.Duration(warmupBars) * barDur
+	if cfg.EvalCfg.SLV2.Enabled || cfg.EvalCfg.SLV3.Enabled {
+		duoLead := time.Duration(strategy.SLV2HistoryCap) * 4 * time.Hour
+		if warmupLead < duoLead {
+			warmupLead = duoLead
 		}
 	}
 
@@ -217,6 +203,7 @@ func RunWalkForward(ctx context.Context, cfg WalkForwardConfig) (WalkForwardRepo
 			aggAudit.Filled += ea.Filled
 			aggAudit.MarketFilled += ea.MarketFilled
 			aggAudit.TimedOut += ea.TimedOut
+			aggAudit.LimitVolRejected += ea.LimitVolRejected
 			aggAudit.Repegged += ea.Repegged
 			aggAudit.RepegAborted += ea.RepegAborted
 			aggAudit.UnsplittableTP1 += ea.UnsplittableTP1
@@ -226,9 +213,6 @@ func RunWalkForward(ctx context.Context, cfg WalkForwardConfig) (WalkForwardRepo
 			aggAudit.LiquidatedCount += ea.LiquidatedCount
 			aggAudit.SubBarExecCount += ea.SubBarExecCount
 			aggAudit.DelistForceClosed += ea.DelistForceClosed
-			aggAudit.OICoveredCount += ea.OICoveredCount
-			aggAudit.OIFallbackCount += ea.OIFallbackCount
-			aggAudit.OIMissingCount += ea.OIMissingCount
 		}
 
 		runtime.GC()
@@ -245,10 +229,6 @@ func RunWalkForward(ctx context.Context, cfg WalkForwardConfig) (WalkForwardRepo
 
 	var finalAudit *metrics.ExecutionAudit
 	if hasAggAudit {
-		totalOI := aggAudit.OICoveredCount + aggAudit.OIFallbackCount + aggAudit.OIMissingCount
-		if totalOI > 0 {
-			aggAudit.OICoveragePct = (float64(aggAudit.OICoveredCount) / float64(totalOI)) * 100.0
-		}
 		finalAudit = &aggAudit
 	}
 
@@ -256,7 +236,7 @@ func RunWalkForward(ctx context.Context, cfg WalkForwardConfig) (WalkForwardRepo
 		return stitchedCurve[i].Time.Before(stitchedCurve[j].Time)
 	})
 	stitchedSummary := metrics.CalculateMetricsV2(
-		stitchedTrades, stitchedCurve, initEq, cfg.CandleMap[cfg.BenchmarkSym], nil, finalAudit,
+		stitchedTrades, stitchedCurve, initEq, cfg.CandleMap[cfg.BenchmarkSym], finalAudit,
 	)
 	meanDegrad := sumDegrad / float64(len(folds))
 	medianDegrad, posFolds, posFoldPct := summarizeWalkForwardFolds(folds)
@@ -322,13 +302,9 @@ func runWindowedSlice(
 		SimExecutionStats: sim.Stats,
 		SubBarExecCount:   eng.Stats.SubBarExecCount,
 		DelistForceClosed: eng.Stats.DelistForceClosed,
-		OICoveredCount:    eng.Stats.OICoveredCount,
-		OIFallbackCount:   eng.Stats.OIFallbackCount,
-		OIMissingCount:    eng.Stats.OIMissingCount,
-		OICoveragePct:     eng.Stats.OICoveragePct,
 	}
 	summary := metrics.CalculateMetricsV2(
-		filteredTrades, filteredCurve, equity, winCandles[cfg.BenchmarkSym], nil, execAudit,
+		filteredTrades, filteredCurve, equity, winCandles[cfg.BenchmarkSym], execAudit,
 	)
 	return summary, filteredTrades, filteredCurve, nil
 }

@@ -108,14 +108,10 @@ func RunFrictionStressMatrix(ctx context.Context, cfg StressConfig) ([]StressSce
 			SimExecutionStats: sim.Stats,
 			SubBarExecCount:   eng.Stats.SubBarExecCount,
 			DelistForceClosed: eng.Stats.DelistForceClosed,
-			OICoveredCount:    eng.Stats.OICoveredCount,
-			OIFallbackCount:   eng.Stats.OIFallbackCount,
-			OIMissingCount:    eng.Stats.OIMissingCount,
-			OICoveragePct:     eng.Stats.OICoveragePct,
 		}
 		summary := metrics.CalculateMetricsV2(
 			sim.ClosedTrades, sim.EquityCurve, initEq,
-			cfg.CandleMap[bench], nil, execAudit,
+			cfg.CandleMap[bench], execAudit,
 		)
 		slipBps, _ := sim.Cfg.SlippageRate.Mul(decimal.NewFromFloat(10000)).Float64()
 

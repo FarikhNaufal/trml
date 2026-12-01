@@ -1534,7 +1534,7 @@ func TestSimBroker_StrategyExitProfilesAndFilteredSlots(t *testing.T) {
 		StaleLossExitDuration: 6 * time.Hour,
 		MaxHoldingDuration:    18 * time.Hour,
 		StrategyExitProfiles: map[string]protection.StrategyExitProfile{
-			"MAJOR_RSMOM_SHORT": {
+			"SLV2_CTA4H_L_100M": {
 				HasOverride:           true,
 				TrailingEnabled:       true,
 				TrailingActivateATR:   2.5,
@@ -1548,13 +1548,13 @@ func TestSimBroker_StrategyExitProfilesAndFilteredSlots(t *testing.T) {
 	b.SetExchangeFilter("ETHUSDT", f)
 
 	_, _ = b.SubmitLimitEntry(model.OrderIntent{
-		Symbol: "ALTUSDT", Side: model.SideShort, StrategyID: "VWAP_PULLBACK",
+		Symbol: "ALTUSDT", Side: model.SideShort, StrategyID: "DEFAULT_BASE",
 		Qty: decimal.NewFromFloat(1.0), LimitPrice: decimal.NewFromFloat(100.0),
 		SLPrice: decimal.NewFromFloat(120.0), TPPrice: decimal.NewFromFloat(70.0),
 		ATRAtEntry: decimal.NewFromFloat(2.0), CreatedAt: t0,
 	})
 	_, _ = b.SubmitLimitEntry(model.OrderIntent{
-		Symbol: "ETHUSDT", Side: model.SideShort, StrategyID: "MAJOR_RSMOM_SHORT",
+		Symbol: "ETHUSDT", Side: model.SideShort, StrategyID: "SLV2_CTA4H_L_100M",
 		Qty: decimal.NewFromFloat(1.0), LimitPrice: decimal.NewFromFloat(100.0),
 		SLPrice: decimal.NewFromFloat(120.0), TPPrice: decimal.NewFromFloat(70.0),
 		ATRAtEntry: decimal.NewFromFloat(2.0), CreatedAt: t0,
@@ -1566,10 +1566,10 @@ func TestSimBroker_StrategyExitProfilesAndFilteredSlots(t *testing.T) {
 			Open: 100.0, High: 100.5, Low: 99.5, Close: 100.0,
 		}, 1)
 	}
-	if nonMaj := b.GetActiveSlotCountByFilter(func(s string) bool { return s != "MAJOR_RSMOM_SHORT" }); nonMaj != 1 {
+	if nonMaj := b.GetActiveSlotCountByFilter(func(s string) bool { return s != "SLV2_CTA4H_L_100M" }); nonMaj != 1 {
 		t.Fatalf("expected 1 non-major slot, got %d", nonMaj)
 	}
-	if maj := b.GetActiveSlotCountByFilter(func(s string) bool { return s == "MAJOR_RSMOM_SHORT" }); maj != 1 {
+	if maj := b.GetActiveSlotCountByFilter(func(s string) bool { return s == "SLV2_CTA4H_L_100M" }); maj != 1 {
 		t.Fatalf("expected 1 major slot, got %d", maj)
 	}
 
@@ -1581,10 +1581,10 @@ func TestSimBroker_StrategyExitProfilesAndFilteredSlots(t *testing.T) {
 		}, 29)
 	}
 	if b.HasActiveOrderOrPosition("ALTUSDT") {
-		t.Fatalf("expected VWAP_PULLBACK ALTUSDT closed after 6h underwater stale-loss")
+		t.Fatalf("expected DEFAULT_BASE ALTUSDT closed after 6h underwater stale-loss")
 	}
 	if !b.HasActiveOrderOrPosition("ETHUSDT") {
-		t.Fatalf("expected MAJOR_RSMOM_SHORT ETHUSDT to ignore 6h stale-loss via per-strategy profile")
+		t.Fatalf("expected SLV2_CTA4H_L_100M ETHUSDT to ignore 6h stale-loss via per-strategy profile")
 	}
 
 	t49 := t0.Add(49 * time.Hour)
@@ -1607,7 +1607,7 @@ func TestSimBroker_ChandelierLossSideStopOutUsesStopLossReason(t *testing.T) {
 		TakerFeeRate:        decimal.NewFromFloat(0.0005),
 		MaxDailyDrawdownPct: -0.50,
 		StrategyExitProfiles: map[string]protection.StrategyExitProfile{
-			"CTA_4H_SHORT": {
+			"SLV3_TREND2H_S": {
 				HasOverride:         true,
 				TrailingEnabled:     true,
 				ChandelierTrailing:  true,
@@ -1628,7 +1628,7 @@ func TestSimBroker_ChandelierLossSideStopOutUsesStopLossReason(t *testing.T) {
 	ok, err := b.SubmitLimitEntry(model.OrderIntent{
 		ClientOrderID: "SIM_CTA_LOSS",
 		Symbol:        "XRPUSDT",
-		StrategyID:    "CTA_4H_SHORT",
+		StrategyID:    "SLV3_TREND2H_S",
 		Side:          model.SideShort,
 		Qty:           decimal.NewFromFloat(5.0),
 		LimitPrice:    decimal.NewFromFloat(100.0),
@@ -1663,7 +1663,7 @@ func TestSimBroker_ChandelierLossSideStopOutUsesStopLossReason(t *testing.T) {
 	ok, err = b.SubmitLimitEntry(model.OrderIntent{
 		ClientOrderID: "SIM_CTA_WIN",
 		Symbol:        "SOLUSDT",
-		StrategyID:    "CTA_4H_SHORT",
+		StrategyID:    "SLV3_TREND2H_S",
 		Side:          model.SideShort,
 		Qty:           decimal.NewFromFloat(5.0),
 		LimitPrice:    decimal.NewFromFloat(100.0),
@@ -1715,7 +1715,7 @@ func TestSimBroker_HonestLimitPenetrationAndVolumeThrough(t *testing.T) {
 
 	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	ok, err := b.SubmitLimitEntry(model.OrderIntent{
-		Symbol: "SOLUSDT", Side: model.SideLong, StrategyID: "VWAP_PULLBACK",
+		Symbol: "SOLUSDT", Side: model.SideLong, StrategyID: "DEFAULT_BASE",
 		Qty: decimal.NewFromFloat(10.0), LimitPrice: decimal.NewFromFloat(100.0),
 		SLPrice: decimal.NewFromFloat(95.0), TPPrice: decimal.NewFromFloat(110.0),
 		ATRAtEntry: decimal.NewFromFloat(1.0), CreatedAt: t0,
@@ -1771,7 +1771,7 @@ func TestSimBroker_ForceMarketAndDynamicSlippageLatency(t *testing.T) {
 
 	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	_, _ = b.SubmitLimitEntry(model.OrderIntent{
-		Symbol: "BTCUSDT", Side: model.SideLong, StrategyID: "VWAP_PULLBACK",
+		Symbol: "BTCUSDT", Side: model.SideLong, StrategyID: "DEFAULT_BASE",
 		Qty: decimal.NewFromFloat(1.0), LimitPrice: decimal.NewFromFloat(90.0),
 		SLPrice: decimal.NewFromFloat(95.0), TPPrice: decimal.NewFromFloat(120.0),
 		ATRAtEntry: decimal.NewFromFloat(2.0), CreatedAt: t0,

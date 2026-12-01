@@ -2,6 +2,7 @@ package strategy
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -13,20 +14,46 @@ import (
 	"trml/internal/model"
 )
 
-// CTAPod4hHistoryCap retains 600 completed 4h bars (100 days) so 4h EMA(200) converges cleanly (<0.04% seed residual).
-const CTAPod4hHistoryCap = 600
+const (
+	// SLV2HistoryCap retains 600 completed 4h bars (100 days) so 4h EMA200 converges cleanly.
+	SLV2HistoryCap = 600
+	// SLV3HistoryCap retains 600 completed 2h bars (50 days) so 2h EMA200 converges cleanly.
+	SLV3HistoryCap = 600
+)
 
-// CTA4hCandidate represents the causal 4h evaluation outcome for Pod #4 (4h CTA Trend Following).
-type CTA4hCandidate struct {
+// BTC4hRegime classifies BTC 4h macro trend state for SLV2's BEAR filter.
+type BTC4hRegime int8
+
+const (
+	BTCRegimeBear BTC4hRegime = -1
+	BTCRegimeChop BTC4hRegime = 0
+	BTCRegimeBull BTC4hRegime = 1
+)
+
+func (r BTC4hRegime) String() string {
+	switch r {
+	case BTCRegimeBull:
+		return "BULL"
+	case BTCRegimeBear:
+		return "BEAR"
+	default:
+		return "CHOP"
+	}
+}
+
+// DuoCandidate holds the deterministic causal signal output for SLV2 (4h Long) or SLV3 (2h Short).
+type DuoCandidate struct {
 	Symbol      string
 	Side        model.Side
 	StrategyID  string
 	Score       float64
-	Close4h     float64
-	ATR14_4h    float64
-	EMA12_4h    float64
-	EMA36_4h    float64
-	EMA200_4h   float64
+	Close       float64
+	ATR14       float64
+	EMAFast     float64
+	EMASlow     float64
+	EMATrend    float64
+	ER20        float64
+	Vol24hUSDT  float64
 	FundingRate float64
 	BarOpenUTC  time.Time
 	Approved    bool
@@ -34,14 +61,29 @@ type CTA4hCandidate struct {
 	SubReason   string
 }
 
-// Is4HourCloseTimestamp reports whether t corresponds to an exact UTC 4-hour boundary
-// (00:00, 04:00, 08:00, 12:00, 16:00, 20:00 UTC, including Binance ...59.999 bar close).
+func normalizeBoundaryTime(t time.Time) time.Time {
+	if !t.IsZero() && t.UnixMilli()%1000 == 999 {
+		return t.Add(time.Millisecond)
+	}
+	return t
+}
+
+// Is4HourCloseTimestamp reports whether t falls on an exact UTC 4h bar boundary.
 func Is4HourCloseTimestamp(t time.Time) bool {
 	if t.IsZero() {
 		return false
 	}
 	norm := normalizeBoundaryTime(t).UTC()
 	return norm.Hour()%4 == 0 && norm.Minute() == 0 && norm.Second() == 0
+}
+
+// Is2HourCloseTimestamp reports whether t falls on an exact UTC 2h bar boundary.
+func Is2HourCloseTimestamp(t time.Time) bool {
+	if t.IsZero() {
+		return false
+	}
+	norm := normalizeBoundaryTime(t).UTC()
+	return norm.Hour()%2 == 0 && norm.Minute() == 0 && norm.Second() == 0
 }
 
 type intervalResampleBucket struct {
@@ -236,15 +278,63 @@ func ResampleCompleted4HourlyStrict(candles []model.Candle, expectedSubStep time
 	return resampleCompletedIntervalStrict(candles, 4*time.Hour, expectedSubStep)
 }
 
-// MergeCompleted4HourlyCandle resamples recent sub-4h bars into completed UTC 4h candles and appends strictly newer bars onto existing, capped to maxBars.
+// MergeCompleted4HourlyCandle resamples recent sub-4h bars into completed UTC 4h candles capped to maxBars.
 func MergeCompleted4HourlyCandle(existing, recentSubCandles []model.Candle, expectedSubStep time.Duration, maxBars int) []model.Candle {
 	return mergeCompletedIntervalCandle(existing, recentSubCandles, 4*time.Hour, expectedSubStep, maxBars)
 }
 
-func evaluatePodPreGuards(
+// ResampleCompleted2HourlyStrict deterministically aggregates closed sub-2h candles into complete UTC 2h bars.
+func ResampleCompleted2HourlyStrict(candles []model.Candle, expectedSubStep time.Duration) []model.Candle {
+	return resampleCompletedIntervalStrict(candles, 2*time.Hour, expectedSubStep)
+}
+
+// MergeCompleted2HourlyCandle resamples recent sub-2h bars into completed UTC 2h candles capped to maxBars.
+func MergeCompleted2HourlyCandle(existing, recentSubCandles []model.Candle, expectedSubStep time.Duration, maxBars int) []model.Candle {
+	return mergeCompletedIntervalCandle(existing, recentSubCandles, 2*time.Hour, expectedSubStep, maxBars)
+}
+
+// ClassifyBTC4hRegime classifies BTC 4h regime (BULL / CHOP / BEAR) using EMA50, EMA200, and ER20 >= 0.25.
+func ClassifyBTC4hRegime(btc4h []model.Candle) (BTC4hRegime, bool) {
+	if len(btc4h) < 201 {
+		return BTCRegimeChop, false
+	}
+	e50, ok50 := indicator.CalculateEMASafe(btc4h, 50)
+	e200, ok200 := indicator.CalculateEMASafe(btc4h, 200)
+	er20, okER := indicator.CalculateEfficiencyRatio(btc4h, 20)
+	if !ok50 || !ok200 || !okER || !isFinitePositive(e50) || !isFinitePositive(e200) {
+		return BTCRegimeChop, false
+	}
+	lastClose := btc4h[len(btc4h)-1].Close
+	if !isFinitePositive(lastClose) {
+		return BTCRegimeChop, false
+	}
+	if lastClose > e200 && e50 > e200 && er20 >= 0.25 {
+		return BTCRegimeBull, true
+	}
+	if lastClose < e200 && e50 < e200 && er20 >= 0.25 {
+		return BTCRegimeBear, true
+	}
+	return BTCRegimeChop, true
+}
+
+func rollingQuoteVolumeUSDT(bars []model.Candle, windowBars int) float64 {
+	if len(bars) >= windowBars && windowBars > 0 {
+		sum := 0.0
+		for i := len(bars) - windowBars; i < len(bars); i++ {
+			if isFiniteFloat(bars[i].QuoteVolumeUSDT) && bars[i].QuoteVolumeUSDT > 0 {
+				sum += bars[i].QuoteVolumeUSDT
+			}
+		}
+		return sum
+	}
+	return 0
+}
+
+func evaluateDuoPreGuards(
 	snap model.MarketSnapshot,
 	hasActiveSymbol, isDailyBreached bool,
-	cooldownMinutes int,
+	listingTime time.Time,
+	minAgeDays, cooldownMinutes int,
 	cfg EvaluatorConfig,
 ) (ok bool, reason, subReason string) {
 	if isDailyBreached {
@@ -252,6 +342,9 @@ func evaluatePodPreGuards(
 	}
 	if hasActiveSymbol {
 		return false, "SYMBOL_ALREADY_ACTIVE", ""
+	}
+	if !IsSymbolMature(snap.Now, listingTime, minAgeDays) {
+		return false, "SYMBOL_IMMATURE_LISTING", fmt.Sprintf("LISTED_%s_MIN_%dD", listingTime.Format("2006-01-02"), minAgeDays)
 	}
 	if cooldownMinutes > 0 && !snap.LastExitTime.IsZero() {
 		cdDur := time.Duration(cooldownMinutes) * time.Minute
@@ -330,214 +423,213 @@ func calculateEMALastTwo(candles []model.Candle, period int) (prev, curr float64
 	return prev, ema, true
 }
 
-// EvaluateCTA4hCandidate evaluates a closed 4h bar on a top-liquid symbol for Pod #4 (4h CTA Trend Following).
-func EvaluateCTA4hCandidate(
+// EvaluateSLV2LongCandidate evaluates Sleeve 1 (SLV2_CTA4H_L_100M): 4h Long EMA12/36 cross above EMA200,
+// $100M+ 24h volume, 180d+ listing age, ER20 >= 0.20, non-BEAR BTC 4h regime, and SL <= 8% guard.
+func EvaluateSLV2LongCandidate(
 	snap model.MarketSnapshot,
 	candles4h []model.Candle,
-	hasActiveSymbol bool,
-	isDailyBreached bool,
+	btcRegime BTC4hRegime,
+	btcRegimeValid bool,
+	listingTime time.Time,
+	hasActiveSymbol, isDailyBreached bool,
 	cfg EvaluatorConfig,
-) CTA4hCandidate {
-	cand := CTA4hCandidate{
+) DuoCandidate {
+	slv := cfg.SLV2
+	cand := DuoCandidate{
 		Symbol:      snap.Symbol,
-		StrategyID:  StrategyIDCTA4hShort,
+		Side:        model.SideLong,
+		StrategyID:  StrategyIDSLV2CTA4hLong,
 		FundingRate: snap.FundingRate,
 	}
-	if !cfg.CTAPod.IsEnabled() {
-		cand.Reason = "CTA_POD_DISABLED"
+	if !slv.Enabled {
+		cand.Reason = "SLV2_DISABLED"
 		return cand
 	}
-	if ok, reason, sub := evaluatePodPreGuards(snap, hasActiveSymbol, isDailyBreached, cfg.CTAPod.CooldownMinutes, cfg); !ok {
-		cand.Reason = reason
+	if ok, r, sub := evaluateDuoPreGuards(snap, hasActiveSymbol, isDailyBreached, listingTime, cfg.MinListingAgeDays, slv.CooldownMinutes, cfg); !ok {
+		cand.Reason = r
 		cand.SubReason = sub
 		return cand
+	}
+
+	if slv.BlockBTC4hBear {
+		if !btcRegimeValid {
+			cand.Reason = "BTC_4H_REGIME_UNAVAILABLE"
+			return cand
+		}
+		if btcRegime == BTCRegimeBear {
+			cand.Reason = "BTC_4H_BEAR_BLOCKED"
+			return cand
+		}
 	}
 
 	sym4h := candles4h
 	if len(sym4h) == 0 {
 		sym4h = ResampleCompleted4HourlyStrict(snap.ClosedCandles, cfg.CandleDuration)
 	}
-
-	mode := strings.ToUpper(strings.TrimSpace(cfg.CTAPod.Mode))
-	if mode == "" {
-		mode = "DON20"
-	}
-	emaFast := cfg.CTAPod.EMAFast
-	if emaFast <= 0 {
-		emaFast = 12
-	}
-	emaSlow := cfg.CTAPod.EMASlow
-	if emaSlow <= 0 {
-		emaSlow = 36
-	}
-	emaTrend := cfg.CTAPod.EMATrend
-	if emaTrend <= 0 {
-		emaTrend = 200
-	}
-	donLB := cfg.CTAPod.DonchianLookback
-	if mode == "DON40" && donLB <= 0 {
-		donLB = 40
-	} else if donLB <= 0 {
-		donLB = 20
-	}
-
-	var minBars int
-	if mode == "EMA_CROSS" {
-		minBars = max(emaTrend+1, max(emaSlow+2, 42))
-	} else {
-		minBars = max(donLB+2, max(emaSlow+2, 42))
-	}
+	minBars := max(slv.EMATrend+1, max(slv.EMASlow+2, 42))
 	if len(sym4h) < minBars {
 		cand.Reason = "INSUFFICIENT_4H_HISTORY"
 		cand.SubReason = fmt.Sprintf("4H_BARS_%d_LT_%d", len(sym4h), minBars)
 		return cand
 	}
 
+	vol24 := rollingQuoteVolumeUSDT(sym4h, 6)
+	cand.Vol24hUSDT = vol24
+	if slv.MinVolume24hUSDT > 0 && vol24 < slv.MinVolume24hUSDT {
+		cand.Reason = "SLV2_LOW_24H_VOLUME"
+		cand.SubReason = fmt.Sprintf("VOL24_%.0f_LT_%.0f", vol24, slv.MinVolume24hUSDT)
+		return cand
+	}
+
+	er20, okER := indicator.CalculateEfficiencyRatio(sym4h, 20)
+	cand.ER20 = er20
+	if !okER || er20 < slv.MinER20 {
+		cand.Reason = "SLV2_LOW_ER20"
+		cand.SubReason = fmt.Sprintf("ER20_%.3f_LT_%.3f", er20, slv.MinER20)
+		return cand
+	}
+
 	last := len(sym4h) - 1
 	cand.BarOpenUTC = sym4h[last].OpenTime
-	cand.Close4h = sym4h[last].Close
+	cand.Close = sym4h[last].Close
 
-	atr4h, okATR := indicator.CalculateATRSafe(sym4h, 14)
-	if !okATR || !isFinitePositive(atr4h) {
+	atr14, okATR := indicator.CalculateATRSafe(sym4h, 14)
+	if !okATR || !isFinitePositive(atr14) {
 		cand.Reason = "INVALID_4H_ATR"
 		return cand
 	}
-	prevE12, e12, ok12 := calculateEMALastTwo(sym4h, emaFast)
-	prevE36, e36, ok36 := calculateEMALastTwo(sym4h, emaSlow)
-	if !ok12 || !ok36 {
+	prevF, currF, okF := calculateEMALastTwo(sym4h, slv.EMAFast)
+	prevS, currS, okS := calculateEMALastTwo(sym4h, slv.EMASlow)
+	e200, ok200 := indicator.CalculateEMASafe(sym4h, slv.EMATrend)
+	if !okF || !okS || !ok200 || !isFinitePositive(e200) {
 		cand.Reason = "INVALID_4H_EMA"
 		return cand
 	}
-	cand.ATR14_4h = atr4h
-	cand.EMA12_4h = e12
-	cand.EMA36_4h = e36
+	cand.ATR14 = atr14
+	cand.EMAFast = currF
+	cand.EMASlow = currS
+	cand.EMATrend = e200
 
-	checkFunding := func(isLong bool) (bool, string, string) {
-		if !isFiniteFloat(snap.FundingRate) {
-			return false, "INVALID_FUNDING_RATE", ""
-		}
-		if isLong && cfg.CTAPod.LongMaxFundingRate < 0.99 && snap.FundingRate > cfg.CTAPod.LongMaxFundingRate {
-			return false, "CTA_LONG_FUNDING_CAPPED", fmt.Sprintf("FR_%.5f_GT_%.5f", snap.FundingRate, cfg.CTAPod.LongMaxFundingRate)
-		}
-		if !isLong && cfg.CTAPod.ShortMinFundingRate > -0.99 && snap.FundingRate < cfg.CTAPod.ShortMinFundingRate {
-			return false, "CTA_SHORT_FUNDING_TOO_NEGATIVE", fmt.Sprintf("FR_%.5f_LT_%.5f", snap.FundingRate, cfg.CTAPod.ShortMinFundingRate)
-		}
-		return true, "", ""
+	if !(prevF <= prevS && currF > currS && cand.Close > e200) {
+		cand.Reason = "SLV2_NO_4H_EMA_CROSS"
+		return cand
 	}
-
-	c4 := sym4h[last].Close
-	if mode == "EMA_CROSS" {
-		e200, ok200 := indicator.CalculateEMASafe(sym4h, emaTrend)
-		if !ok200 || !isFinitePositive(e200) {
-			cand.Reason = "INVALID_4H_EMA200"
-			return cand
-		}
-		cand.EMA200_4h = e200
-
-		longCross := prevE12 <= prevE36 && e12 > e36 && c4 > e200
-		shortCross := prevE12 >= prevE36 && e12 < e36 && c4 < e200
-
-		if longCross {
-			cand.Side = model.SideLong
-			cand.StrategyID = StrategyIDCTA4hLong
-			if !cfg.CTAPod.LongEnabled {
-				cand.Reason = "CTA_LONG_DISABLED"
-				return cand
-			}
-			if okFR, r, sub := checkFunding(true); !okFR {
-				cand.Reason = r
-				cand.SubReason = sub
-				return cand
-			}
-			cand.Score = (e12 - e36) / atr4h
-			cand.Approved = true
-			cand.Reason = "SIGNAL_APPROVED"
-			cand.SubReason = fmt.Sprintf("4H_EMA_CROSS_LONG_SCORE_%.2f", cand.Score)
-			return cand
-		}
-		if shortCross {
-			cand.Side = model.SideShort
-			cand.StrategyID = StrategyIDCTA4hShort
-			if !cfg.CTAPod.ShortEnabled {
-				cand.Reason = "CTA_SHORT_DISABLED"
-				return cand
-			}
-			if okFR, r, sub := checkFunding(false); !okFR {
-				cand.Reason = r
-				cand.SubReason = sub
-				return cand
-			}
-			cand.Score = (e36 - e12) / atr4h
-			cand.Approved = true
-			cand.Reason = "SIGNAL_APPROVED"
-			cand.SubReason = fmt.Sprintf("4H_EMA_CROSS_SHORT_SCORE_%.2f", cand.Score)
-			return cand
-		}
-		cand.Reason = "CTA_NO_4H_EMA_CROSS"
+	if !isFiniteFloat(snap.FundingRate) {
+		cand.Reason = "INVALID_FUNDING_RATE"
+		return cand
+	}
+	if slv.MaxLongFundingRate < 0.99 && snap.FundingRate > slv.MaxLongFundingRate {
+		cand.Reason = "SLV2_LONG_FUNDING_CAPPED"
 		return cand
 	}
 
-	// Donchian mode ("DON20" | "DON40" | "DONCHIAN")
-	prevHH := sym4h[last-donLB].High
-	prevLL := sym4h[last-donLB].Low
-	for k := last - donLB + 1; k < last; k++ {
-		if sym4h[k].High > prevHH {
-			prevHH = sym4h[k].High
-		}
-		if sym4h[k].Low < prevLL {
-			prevLL = sym4h[k].Low
-		}
-	}
-	if !isFinitePositive(prevHH) || !isFinitePositive(prevLL) {
-		cand.Reason = "INVALID_4H_DONCHIAN"
-		return cand
-	}
-
-	if c4 > prevHH && e12 > e36 {
-		cand.Side = model.SideLong
-		cand.StrategyID = StrategyIDCTA4hLong
-		if !cfg.CTAPod.LongEnabled {
-			cand.Reason = "CTA_LONG_DISABLED"
-			return cand
-		}
-		if okFR, r, sub := checkFunding(true); !okFR {
-			cand.Reason = r
-			cand.SubReason = sub
-			return cand
-		}
-		cand.Score = (c4 - prevHH) / atr4h
-		cand.Approved = true
-		cand.Reason = "SIGNAL_APPROVED"
-		cand.SubReason = fmt.Sprintf("4H_DON%d_LONG_SCORE_%.2f", donLB, cand.Score)
-		return cand
-	}
-	if c4 < prevLL && e12 < e36 {
-		cand.Side = model.SideShort
-		cand.StrategyID = StrategyIDCTA4hShort
-		if !cfg.CTAPod.ShortEnabled {
-			cand.Reason = "CTA_SHORT_DISABLED"
-			return cand
-		}
-		if okFR, r, sub := checkFunding(false); !okFR {
-			cand.Reason = r
-			cand.SubReason = sub
-			return cand
-		}
-		cand.Score = (prevLL - c4) / atr4h
-		cand.Approved = true
-		cand.Reason = "SIGNAL_APPROVED"
-		cand.SubReason = fmt.Sprintf("4H_DON%d_SHORT_SCORE_%.2f", donLB, cand.Score)
-		return cand
-	}
-
-	cand.Reason = "CTA_NO_4H_DONCHIAN_BREAK"
+	rvol20 := indicator.CalculateVolumeRatio(sym4h, 20)
+	cand.Score = math.Log10(math.Max(1.0, vol24)) * math.Max(1.0, rvol20)
+	cand.Approved = true
+	cand.Reason = "SIGNAL_APPROVED"
+	cand.SubReason = fmt.Sprintf("4H_EMA_CROSS_LONG_SCORE_%.2f", cand.Score)
 	return cand
 }
 
-// BuildCTA4hOrderIntent builds a defensive OrderIntent for an approved Pod #4 candidate using 4h ATR,
-// portfolio DD throttling, optional disabled hard TP, and the standard leverage liquidation safety guard.
-func BuildCTA4hOrderIntent(
-	cand CTA4hCandidate,
+// EvaluateSLV3ShortCandidate evaluates Sleeve 2 (SLV3_TREND2H_S): 2h Short EMA12/36 cross below EMA200,
+// $25M+ 24h volume, 180d+ listing age, ER20 >= 0.25, no BTC block, Limit@Close TTL 4h, and SL <= 8% guard.
+func EvaluateSLV3ShortCandidate(
+	snap model.MarketSnapshot,
+	candles2h []model.Candle,
+	listingTime time.Time,
+	hasActiveSymbol, isDailyBreached bool,
+	cfg EvaluatorConfig,
+) DuoCandidate {
+	slv := cfg.SLV3
+	cand := DuoCandidate{
+		Symbol:      snap.Symbol,
+		Side:        model.SideShort,
+		StrategyID:  StrategyIDSLV3Trend2hShort,
+		FundingRate: snap.FundingRate,
+	}
+	if !slv.Enabled {
+		cand.Reason = "SLV3_DISABLED"
+		return cand
+	}
+	if ok, r, sub := evaluateDuoPreGuards(snap, hasActiveSymbol, isDailyBreached, listingTime, cfg.MinListingAgeDays, slv.CooldownMinutes, cfg); !ok {
+		cand.Reason = r
+		cand.SubReason = sub
+		return cand
+	}
+
+	sym2h := candles2h
+	if len(sym2h) == 0 {
+		sym2h = ResampleCompleted2HourlyStrict(snap.ClosedCandles, cfg.CandleDuration)
+	}
+	minBars := max(slv.EMATrend+1, max(slv.EMASlow+2, 42))
+	if len(sym2h) < minBars {
+		cand.Reason = "INSUFFICIENT_2H_HISTORY"
+		cand.SubReason = fmt.Sprintf("2H_BARS_%d_LT_%d", len(sym2h), minBars)
+		return cand
+	}
+
+	vol24 := rollingQuoteVolumeUSDT(sym2h, 12)
+	cand.Vol24hUSDT = vol24
+	if slv.MinVolume24hUSDT > 0 && vol24 < slv.MinVolume24hUSDT {
+		cand.Reason = "SLV3_LOW_24H_VOLUME"
+		cand.SubReason = fmt.Sprintf("VOL24_%.0f_LT_%.0f", vol24, slv.MinVolume24hUSDT)
+		return cand
+	}
+
+	er20, okER := indicator.CalculateEfficiencyRatio(sym2h, 20)
+	cand.ER20 = er20
+	if !okER || er20 < slv.MinER20 {
+		cand.Reason = "SLV3_LOW_ER20"
+		cand.SubReason = fmt.Sprintf("ER20_%.3f_LT_%.3f", er20, slv.MinER20)
+		return cand
+	}
+
+	last := len(sym2h) - 1
+	cand.BarOpenUTC = sym2h[last].OpenTime
+	cand.Close = sym2h[last].Close
+
+	atr14, okATR := indicator.CalculateATRSafe(sym2h, 14)
+	if !okATR || !isFinitePositive(atr14) {
+		cand.Reason = "INVALID_2H_ATR"
+		return cand
+	}
+	prevF, currF, okF := calculateEMALastTwo(sym2h, slv.EMAFast)
+	prevS, currS, okS := calculateEMALastTwo(sym2h, slv.EMASlow)
+	e200, ok200 := indicator.CalculateEMASafe(sym2h, slv.EMATrend)
+	if !okF || !okS || !ok200 || !isFinitePositive(e200) {
+		cand.Reason = "INVALID_2H_EMA"
+		return cand
+	}
+	cand.ATR14 = atr14
+	cand.EMAFast = currF
+	cand.EMASlow = currS
+	cand.EMATrend = e200
+
+	if !(prevF >= prevS && currF < currS && cand.Close < e200) {
+		cand.Reason = "SLV3_NO_2H_EMA_CROSS"
+		return cand
+	}
+	if !isFiniteFloat(snap.FundingRate) {
+		cand.Reason = "INVALID_FUNDING_RATE"
+		return cand
+	}
+	if slv.MinShortFundingRate > -0.99 && snap.FundingRate < slv.MinShortFundingRate {
+		cand.Reason = "SLV3_SHORT_FUNDING_TOO_NEGATIVE"
+		return cand
+	}
+
+	rvol20 := indicator.CalculateVolumeRatio(sym2h, 20)
+	cand.Score = math.Log10(math.Max(1.0, vol24)) * math.Max(1.0, rvol20)
+	cand.Approved = true
+	cand.Reason = "SIGNAL_APPROVED"
+	cand.SubReason = fmt.Sprintf("2H_EMA_CROSS_SHORT_SCORE_%.2f", cand.Score)
+	return cand
+}
+
+// BuildDuoOrderIntent constructs a friction-aware OrderIntent enforcing sleeve entry mode (Market for SLV2,
+// Limit@Close for SLV3), SL floor, MaxSLDistancePct <= 8%, and Chandelier effective ATR.
+func BuildDuoOrderIntent(
+	cand DuoCandidate,
 	snap model.MarketSnapshot,
 	effectiveEquity, availBal decimal.Decimal,
 	cfg EvaluatorConfig,
@@ -546,39 +638,47 @@ func BuildCTA4hOrderIntent(
 		return model.OrderIntent{}, false, cand.Reason
 	}
 
-	entryType := strings.ToUpper(strings.TrimSpace(cfg.CTAPod.EntryOrderType))
-	if entryType == "" {
-		entryType = "MARKET"
+	slv := cfg.SLV3
+	if IsSLV2Strategy(cand.StrategyID) {
+		slv = cfg.SLV2
 	}
-	isMarket := entryType == "MARKET"
+
+	entryType := strings.ToUpper(strings.TrimSpace(slv.EntryOrderType))
+	if entryType == "" {
+		if IsSLV2Strategy(cand.StrategyID) {
+			entryType = "MARKET"
+		} else {
+			entryType = "LIMIT"
+		}
+	}
 
 	var rawEntry float64
-	if cand.Side == model.SideLong {
-		if isMarket {
+	if entryType == "MARKET" {
+		if cand.Side == model.SideLong {
 			rawEntry = snap.BestAsk
 		} else {
 			rawEntry = snap.BestBid
 		}
 	} else {
-		if isMarket {
-			rawEntry = snap.BestBid
-		} else {
-			rawEntry = snap.BestAsk
+		rawEntry = cand.Close
+		if !isFinitePositive(rawEntry) {
+			if cand.Side == model.SideLong {
+				rawEntry = snap.BestBid
+			} else {
+				rawEntry = snap.BestAsk
+			}
 		}
 	}
 
-	riskPct := cfg.CTAPod.ShortRiskPct
-	if cand.Side == model.SideLong {
-		riskPct = cfg.CTAPod.LongRiskPct
-	}
-	riskPct = applyPortfolioDDThrottleAndCap(riskPct, snap, cfg)
-
-	slMult := cfg.CTAPod.SLATRMultiplier
+	riskPct := applyPortfolioDDThrottleAndCap(cfg.Sizing.RiskPerTradePct, snap, cfg)
+	slMult := slv.SLATRMultiplier
 	if slMult <= 0 {
-		slMult = 3.0
+		slMult = 2.8
 	}
-	tpMult := cfg.CTAPod.TPATRMultiplier
-	disableTP := tpMult <= 0
+	maxSL := slv.MaxSLDistancePct
+	if maxSL <= 0 {
+		maxSL = 0.08
+	}
 
 	sizingCfg := SizingConfig{
 		RiskPerTradePct:                riskPct,
@@ -586,61 +686,50 @@ func BuildCTA4hOrderIntent(
 		AvailableBalanceBufferFraction: cfg.Sizing.AvailableBalanceBufferFraction,
 		AccountLeverage:                cfg.Sizing.AccountLeverage,
 		SLMultiplier:                   slMult,
-		TPMultiplier:                   tpMult,
-		MinSLDistancePct:               cfg.CTAPod.MinSLDistancePct,
+		TPMultiplier:                   0,
+		MinSLDistancePct:               slv.MinSLDistancePct,
+		MaxSLDistancePct:               maxSL,
 		MakerFeeRate:                   cfg.Sizing.MakerFeeRate,
 		TakerFeeRate:                   cfg.Sizing.TakerFeeRate,
 		SlippageRate:                   cfg.Sizing.SlippageRate,
 		EntryOrderType:                 entryType,
-		DisablePartialTP:               true,
-		DisableTakeProfit:              disableTP,
+		DisableTakeProfit:              true,
 	}
 
-	intent, ok := BuildSafeDecimalOrderIntent(snap, effectiveEquity, availBal, cand.Side, rawEntry, cand.ATR14_4h, sizingCfg)
+	intent, ok := BuildSafeDecimalOrderIntent(snap, effectiveEquity, availBal, cand.Side, rawEntry, cand.ATR14, sizingCfg)
 	if !ok {
-		return model.OrderIntent{}, false, "SIZING_FAILED"
+		return model.OrderIntent{}, false, "SIZING_OR_SL_GUARD_FAILED"
 	}
 	intent.StrategyID = NormalizeStrategyID(cand.StrategyID)
 	intent.EntryOrderType = entryType
 	return intent, true, "SIGNAL_APPROVED"
 }
 
-// BuildCTAPodExitProfiles constructs per-strategy Chandelier exit overrides for Pod #4.
-func BuildCTAPodExitProfiles(cfg *config.Config) map[string]protection.StrategyExitProfile {
-	if cfg == nil || !cfg.CTAPod.IsEnabled() {
+// BuildDuoExitProfiles constructs per-sleeve Chandelier exit profiles for SLV2 (4h Long) & SLV3 (2h Short).
+func BuildDuoExitProfiles(cfg *config.Config) map[string]protection.StrategyExitProfile {
+	if cfg == nil || !cfg.Duo.IsEnabled() {
 		return nil
 	}
-	prof := protection.StrategyExitProfile{
-		HasOverride:            true,
-		PartialTPEnabled:       false,
-		Tier1BEEnabled:         false,
-		Tier2ProfitLockEnabled: false,
-		TrailingEnabled:        cfg.CTAPod.TrailingEnabled,
-		ChandelierTrailing:     cfg.CTAPod.ChandelierTrailing,
-		TrailingActivateATR:    cfg.CTAPod.TrailingActivateATR,
-		TrailingDistanceATR:    cfg.CTAPod.TrailingDistanceATR,
-		StaleLossExitDuration:  cfg.CTAPod.StaleLossDuration,
-		MaxHoldingDuration:     cfg.CTAPod.MaxHoldingDuration,
+	makeProfile := func(s config.DuoSleeveConfig) protection.StrategyExitProfile {
+		return protection.StrategyExitProfile{
+			HasOverride:            true,
+			PartialTPEnabled:       false,
+			Tier1BEEnabled:         false,
+			Tier2ProfitLockEnabled: false,
+			TrailingEnabled:        s.TrailingEnabled,
+			ChandelierTrailing:     s.ChandelierTrailing,
+			TrailingActivateATR:    s.TrailingActivateATR,
+			TrailingDistanceATR:    s.TrailingDistanceATR,
+			StaleLossExitDuration:  0,
+			MaxHoldingDuration:     s.MaxHoldingDuration,
+		}
 	}
-	return map[string]protection.StrategyExitProfile{
-		StrategyIDCTA4hShort: prof,
-		StrategyIDCTA4hLong:  prof,
+	out := make(map[string]protection.StrategyExitProfile, 2)
+	if cfg.Duo.SLV2.Enabled {
+		out[StrategyIDSLV2CTA4hLong] = makeProfile(cfg.Duo.SLV2)
 	}
-}
-
-// BuildAllPodExitProfiles merges per-strategy exit overrides across all enabled auxiliary pods (MajorPod + CTAPod).
-func BuildAllPodExitProfiles(cfg *config.Config) map[string]protection.StrategyExitProfile {
-	maj := BuildMajorPodExitProfiles(cfg)
-	cta := BuildCTAPodExitProfiles(cfg)
-	if len(maj) == 0 && len(cta) == 0 {
-		return nil
-	}
-	out := make(map[string]protection.StrategyExitProfile, len(maj)+len(cta))
-	for k, v := range maj {
-		out[k] = v
-	}
-	for k, v := range cta {
-		out[k] = v
+	if cfg.Duo.SLV3.Enabled {
+		out[StrategyIDSLV3Trend2hShort] = makeProfile(cfg.Duo.SLV3)
 	}
 	return out
 }

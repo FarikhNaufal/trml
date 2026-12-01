@@ -21,8 +21,8 @@ type SimBrokerConfig struct {
 	TakerFeeSet              bool            // true allows explicit 0 TakerFeeRate
 	SlippageSet              bool            // true allows explicit 0 SlippageRate
 	PenetrationTicksSet      bool            // true allows explicit 0 PenetrationTicks
-	CandleDuration           time.Duration   // bar duration fallback for LimitTimeoutBars (default 5m)
-	SLGapFillEnabled         bool            // default false (9815362: nominal SL, true: candle open gap fill)
+	CandleDuration           time.Duration   // bar duration fallback for LimitTimeoutBars (default 15m)
+	SLGapFillEnabled         bool            // false: nominal SL, true: candle open gap fill
 	SignalDelayBars          int             // delay bar sebelum limit entry aktif (default 1)
 	LimitTimeoutBars         int             // fallback batas bar bila LimitOrderTimeout <= 0 (default 1)
 	LimitOrderTimeout        time.Duration   // presisi detik timeout limit entry (misal 150s, selaras Live/DryRun)
@@ -49,7 +49,7 @@ type SimBrokerConfig struct {
 	TrailingEnabled          bool            // default true
 	TrailingActivateATR      float64         // default 1.10
 	TrailingDistanceATR      float64         // default 0.55
-	MaxHoldingDuration       time.Duration                             // default 4 hours (48 bars 5m)
+	MaxHoldingDuration       time.Duration                             // default 4 hours
 	StaleLossExitDuration    time.Duration                             // optional early exit for trades still underwater after duration
 	EquityModeCompounding    bool                                      // true: compounding, false: fixed start equity
 	StrategyExitProfiles     map[string]protection.StrategyExitProfile // optional per-StrategyID exit overrides

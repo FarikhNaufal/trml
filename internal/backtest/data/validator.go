@@ -81,33 +81,4 @@ func ValidateCandles(symbol string, candles []HistoricalCandle, expectedStep tim
 	return res
 }
 
-// ValidateCandlesWithOI audits OHLCV integrity and calculates historical point-in-time Open Interest coverage percentage.
-func ValidateCandlesWithOI(
-	symbol string,
-	candles []HistoricalCandle,
-	expectedStep time.Duration,
-	oiMgr *MetricsOIDownloader,
-	minOIInterval, maxOIInterval, maxOIStaleness time.Duration,
-) DataValidationResult {
-	res := ValidateCandles(symbol, candles, expectedStep)
-	if oiMgr == nil || len(candles) == 0 {
-		return res
-	}
-	covered := 0
-	for _, c := range candles {
-		evalTime := c.CloseTime
-		if evalTime.UnixMilli()%1000 == 999 {
-			evalTime = evalTime.Add(time.Millisecond)
-		}
-		if _, _, _, _, ok := oiMgr.LookupOpenInterestStrict(symbol, evalTime, minOIInterval, maxOIInterval, maxOIStaleness); ok {
-			covered++
-		}
-	}
-	res.OICoveragePct = (float64(covered) / float64(len(candles))) * 100.0
-	if res.OICoveragePct < 90.0 {
-		res.Warnings = append(res.Warnings, fmt.Sprintf("cakupan OI historis 5m hanya %.1f%% (< 90%%)", res.OICoveragePct))
-	}
-	return res
-}
-
 

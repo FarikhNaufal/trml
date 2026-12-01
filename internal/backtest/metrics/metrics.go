@@ -58,7 +58,6 @@ type BacktestSummary struct {
 	RegimeSegments     []SegmentStats      `json:"regime_segments,omitempty"`
 	TopSymbols         []SymbolAttribution `json:"top_symbols,omitempty"`
 	BottomSymbols      []SymbolAttribution `json:"bottom_symbols,omitempty"`
-	ScannerAudit       *ScannerAudit       `json:"scanner_audit,omitempty"`
 	ExecutionAudit     *ExecutionAudit     `json:"execution_audit,omitempty"`
 }
 
@@ -89,16 +88,15 @@ type AggregatedTrade struct {
 
 // CalculateMetrics mengagregasikan seluruh record trade mentah menjadi metrik performa statistik standar.
 func CalculateMetrics(rawTrades []simbroker.SimTradeRecord, initialEquity float64) BacktestSummary {
-	return CalculateMetricsV2(rawTrades, nil, initialEquity, nil, nil, nil)
+	return CalculateMetricsV2(rawTrades, nil, initialEquity, nil, nil)
 }
 
-// CalculateMetricsV2 builds full Backtest v2 risk-adjusted, MTM drawdown, regime-stratified, and scanner telemetry metrics.
+// CalculateMetricsV2 builds full Backtest v2 risk-adjusted, MTM drawdown, regime-stratified, and execution telemetry metrics.
 func CalculateMetricsV2(
 	rawTrades []simbroker.SimTradeRecord,
 	equityCurve []simbroker.EquityPoint,
 	initialEquity float64,
 	btcCandles []data.HistoricalCandle,
-	scanAudit *ScannerAudit,
 	execAudit *ExecutionAudit,
 ) BacktestSummary {
 	if len(rawTrades) == 0 {
@@ -107,7 +105,6 @@ func CalculateMetricsV2(
 			FinalEquity:      initialEquity,
 			SampleWarning:    true,
 			ExitDistribution: make(map[string]int),
-			ScannerAudit:     scanAudit,
 			ExecutionAudit:   execAudit,
 		}
 		applyEquityCurveMetrics(&out, equityCurve, initialEquity, nil)
@@ -121,7 +118,6 @@ func CalculateMetricsV2(
 		ExitDistribution: make(map[string]int),
 		SampleWarning:    len(trades) < 200,
 		Trades:           trades,
-		ScannerAudit:     scanAudit,
 		ExecutionAudit:   execAudit,
 	}
 
@@ -291,7 +287,7 @@ func aggregateSetupTrades(rawTrades []simbroker.SimTradeRecord) []AggregatedTrad
 			}
 			stratID := strings.TrimSpace(tr.StrategyID)
 			if stratID == "" {
-				stratID = "VWAP_PULLBACK"
+				stratID = "UNKNOWN"
 			}
 			agg = &AggregatedTrade{
 				SetupID:     tr.ID,

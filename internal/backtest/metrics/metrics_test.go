@@ -174,7 +174,7 @@ func TestCalculateMetricsV2_MTMDrawdownRegimeAndAttribution(t *testing.T) {
 		{Time: t0.Add(48 * time.Hour), RealizedEquity: 1019, EffectiveEquity: 1019, OpenPositions: 0},
 	}
 
-	summary := CalculateMetricsV2(raw, curve, 1000.0, btc, &ScannerAudit{CyclesRun: 10}, &ExecutionAudit{OICoveragePct: 95.5})
+	summary := CalculateMetricsV2(raw, curve, 1000.0, btc, &ExecutionAudit{SubBarExecCount: 42})
 	if summary.MTMMaxDrawdownUSDT < 79.9 || summary.MTMMaxDrawdownPct <= summary.MaxDrawdownPct {
 		t.Fatalf("expected MTM DD (%.2f USDT / %.2f%%) > Closed DD (%.2f%%)",
 			summary.MTMMaxDrawdownUSDT, summary.MTMMaxDrawdownPct, summary.MaxDrawdownPct)
@@ -232,7 +232,7 @@ func TestCalculateMetricsV2_FullWinWithoutTP1ChronologicalDDAndRuinCAGR(t *testi
 			FeeTotal: decimal.NewFromFloat(1), ExitReason: "STOP_LOSS",
 		},
 	}
-	s := CalculateMetricsV2(raw, nil, 100.0, nil, nil, nil)
+	s := CalculateMetricsV2(raw, nil, 100.0, nil, nil)
 	if s.FullWinsCount != 1 || s.PartialWinsCount != 0 {
 		t.Fatalf("expected FullWinsCount=1 PartialWinsCount=0 without TP1, got full=%d part=%d", s.FullWinsCount, s.PartialWinsCount)
 	}
@@ -249,7 +249,7 @@ func TestCalculateMetricsV2_FullWinWithoutTP1ChronologicalDDAndRuinCAGR(t *testi
 			ExitReason: "LIQUIDATION",
 		},
 	}
-	sr := CalculateMetricsV2(ruin, nil, 100.0, nil, nil, nil)
+	sr := CalculateMetricsV2(ruin, nil, 100.0, nil, nil)
 	if sr.CAGR != -100.0 {
 		t.Fatalf("expected CAGR -100.0 on ruin, got %.2f", sr.CAGR)
 	}

@@ -1,8 +1,6 @@
 package data
 
 import (
-	"archive/zip"
-	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -11,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -202,49 +199,6 @@ func TestUniverse_S3PaginationBlocklistTradFiAndInferDelisted(t *testing.T) {
 	}
 }
 
-func TestMetricsOI_StrictZeroLookaheadLookup(t *testing.T) {
-	tmpDir := t.TempDir()
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	w, _ := zw.Create("SOLUSDT-metrics-2026-10-01.csv")
-	_, _ = w.Write([]byte("create_time,symbol,sum_open_interest,sum_open_interest_value\n" +
-		"2026-10-01 09:55:00,SOLUSDT,1000.0,150000.0\n" +
-		"2026-10-01 10:00:00,SOLUSDT,1050.0,157500.0\n" +
-		"2026-10-01 10:05:00,SOLUSDT,2000.0,300000.0\n"))
-	_ = zw.Close()
-
-	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		if slices.Contains([]string{"/daily/metrics/SOLUSDT/SOLUSDT-metrics-2026-10-01.zip"}, r.URL.Path) {
-			_, _ = rw.Write(buf.Bytes())
-			return
-		}
-		http.NotFound(rw, r)
-	}))
-	defer srv.Close()
-
-	oiMgr := NewMetricsOIDownloader(tmpDir, nil, nil)
-	oiMgr.baseURL = srv.URL
-
-	from := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
-	to := time.Date(2026, 10, 1, 23, 59, 59, 0, time.UTC)
-	if err := oiMgr.LoadOpenInterestRange(context.Background(), []string{"SOLUSDT"}, from, to); err != nil {
-		t.Fatal(err)
-	}
-
-	// Query at 10:02:00 UTC -> must resolve 10:00:00 (1050) and prev 09:55:00 (1000), NEVER 10:05:00 (2000)!
-	simTime := time.Date(2026, 10, 1, 10, 2, 0, 0, time.UTC)
-	prevOI, currOI, _, currTime, ok := oiMgr.LookupOpenInterestStrict("SOLUSDT", simTime, 4*time.Minute, 10*time.Minute, 6*time.Minute)
-	if !ok || prevOI != 1000.0 || currOI != 1050.0 || !currTime.Equal(time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)) {
-		t.Fatalf("unexpected OI lookup: ok=%v prev=%.1f curr=%.1f time=%v", ok, prevOI, currOI, currTime)
-	}
-
-	// Stale at 10:20:00 (> 6m maxStaleness after 10:05) -> must return ok=false
-	_, _, _, _, staleOK := oiMgr.LookupOpenInterestStrict("SOLUSDT", time.Date(2026, 10, 1, 10, 20, 0, 0, time.UTC), 4*time.Minute, 10*time.Minute, 6*time.Minute)
-	if staleOK {
-		t.Fatalf("expected stale OI lookup rejected")
-	}
-}
-
 func TestFunding_NoPreHistoryLookaheadAndHalfOpenBoundary(t *testing.T) {
 	fm := NewFundingManager(t.TempDir())
 	t8 := time.Date(2026, 10, 1, 8, 0, 0, 0, time.UTC)
@@ -268,42 +222,6 @@ func TestFunding_NoPreHistoryLookaheadAndHalfOpenBoundary(t *testing.T) {
 	}
 }
 
-func TestValidateCandlesWithOI_CoverageAndWarning(t *testing.T) {
-	t0 := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
-	candles := make([]HistoricalCandle, 10)
-	pts := make([]OpenInterestPoint, 0, 5)
-	for i := range candles {
-		candles[i] = HistoricalCandle{
-			Symbol:    "SOLUSDT",
-			OpenTime:  t0.Add(time.Duration(i) * 5 * time.Minute),
-			CloseTime: t0.Add(time.Duration(i+1) * 5 * time.Minute),
-			Open:      100,
-			High:      101,
-			Low:       99,
-			Close:     100.5,
-			Volume:    100,
-		}
-		if i < 5 {
-			pts = append(pts, OpenInterestPoint{
-				Symbol:          "SOLUSDT",
-				Timestamp:       candles[i].CloseTime,
-				SumOpenInterest: 1000 + float64(i*10),
-			})
-		}
-	}
-	oiMgr := NewMetricsOIDownloader(t.TempDir(), nil, nil)
-	oiMgr.SetSeriesForTesting("SOLUSDT", pts)
-
-	rep := ValidateCandlesWithOI("SOLUSDT", candles, 5*time.Minute, oiMgr, 4*time.Minute, 7*time.Minute, 10*time.Minute)
-	// Candles 1,2,3,4,5 (at 5*5m..6*5m still within 10m staleness of point 4) covered; 0 misses PrevOI; trailing miss staleness.
-	if rep.OICoveragePct <= 0 || rep.OICoveragePct >= 90.0 {
-		t.Fatalf("expected partial OI coverage between 0 and 90%%, got %.2f%%", rep.OICoveragePct)
-	}
-	if len(rep.Warnings) == 0 {
-		t.Fatalf("expected low OI coverage warning")
-	}
-}
-
 func TestBacktestStore_SaveAndListRuns(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "backtest.db")
 	store, err := OpenBacktestStore(dbPath)
@@ -319,8 +237,8 @@ func TestBacktestStore_SaveAndListRuns(t *testing.T) {
 		Mode:          "run",
 		FromUTC:       "2026-10-01",
 		ToUTC:         "2026-10-31",
-		ExecTF:        "5m",
-		OIMode:        "auto",
+		ExecTF:        "15m",
+		OIMode:        "none",
 		UniverseMode:  "pit",
 		TotalTrades:   12,
 		WinRatePct:    58.33,
@@ -328,7 +246,6 @@ func TestBacktestStore_SaveAndListRuns(t *testing.T) {
 		ProfitFactor:  1.45,
 		MTMMaxDDPct:   4.2,
 		ExpectancyUSD: 3.54,
-		OICoveragePct: 95.0,
 	}
 	trades := []StoredRunTrade{
 		{Symbol: "BTCUSDT", Side: "LONG", EntryTimeMs: 1000, ExitTimeMs: 2000, EntryPrice: 50000, ExitPrice: 50500, Qty: 0.1, NetPnLUSDT: 42.5, FeeUSDT: 1.0, ExitReason: "TAKE_PROFIT"},
@@ -350,64 +267,6 @@ func TestBacktestStore_SaveAndListRuns(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].RunID != run.RunID || got[0].MTMMaxDDPct != 4.2 {
 		t.Fatalf("unexpected persisted runs: %+v", got)
-	}
-}
-
-func TestMetricsOI_NoPartialMonthCompactionAndTargetIntervalLookup(t *testing.T) {
-	tmpDir := t.TempDir()
-	// Serve only 2026-09-01; all other days return 404. Offline or incomplete month must NEVER compact 2026-09.bin!
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	w, _ := zw.Create("BTCUSDT-metrics-2026-09-01.csv")
-	_, _ = w.Write([]byte("create_time,symbol,sum_open_interest,sum_open_interest_value\n2026-09-01 00:00:00,BTCUSDT,1000.0,50000000.0\n"))
-	_ = zw.Close()
-
-	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "BTCUSDT-metrics-2026-09-01.zip") {
-			_, _ = rw.Write(buf.Bytes())
-			return
-		}
-		http.NotFound(rw, r)
-	}))
-	defer srv.Close()
-
-	oiMgr := NewMetricsOIDownloader(tmpDir, nil, nil)
-	oiMgr.baseURL = srv.URL
-
-	from := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
-	to := time.Date(2026, 9, 30, 23, 59, 59, 0, time.UTC)
-	pts, err := oiMgr.FetchOpenInterestRange(context.Background(), "BTCUSDT", from, to)
-	if err != nil || len(pts) != 1 {
-		t.Fatalf("expected 1 point from incomplete month fetch, got len=%d err=%v", len(pts), err)
-	}
-	binPath := filepath.Join(ResolveBacktestDirs(tmpDir).StoreDir, "BTCUSDT", "oi", "2026-09.bin")
-	if _, statErr := os.Stat(binPath); !os.IsNotExist(statErr) {
-		t.Fatalf("expected incomplete month NOT compacted to %s", binPath)
-	}
-
-	// Verify targetInterval-aware lookup selects 15m sample over 5m sample.
-	tBase := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
-	oiMgr.SetSeriesForTesting("ETHUSDT", []OpenInterestPoint{
-		{Symbol: "ETHUSDT", Timestamp: tBase, SumOpenInterest: 1000},
-		{Symbol: "ETHUSDT", Timestamp: tBase.Add(5 * time.Minute), SumOpenInterest: 1050},
-		{Symbol: "ETHUSDT", Timestamp: tBase.Add(10 * time.Minute), SumOpenInterest: 1100},
-		{Symbol: "ETHUSDT", Timestamp: tBase.Add(15 * time.Minute), SumOpenInterest: 1200},
-	})
-	prevOI, currOI, prevT, _, ok := oiMgr.LookupOpenInterestStrictWithTarget(
-		"ETHUSDT", tBase.Add(15*time.Minute), 15*time.Minute, 1*time.Minute, 30*time.Minute, 20*time.Minute,
-	)
-	if !ok || currOI != 1200 || prevOI != 1000 || !prevT.Equal(tBase) {
-		t.Fatalf("expected 15m-target lookup to select prev=1000 at %v, got prev=%.1f at %v (ok=%v)", tBase, prevOI, prevT, ok)
-	}
-
-	// Verify ValidateCandlesWithOI normalizes ...999ms CloseTime.
-	c999 := []HistoricalCandle{
-		{OpenTime: tBase, CloseTime: tBase.Add(5*time.Minute - time.Millisecond), Open: 100, High: 101, Low: 99, Close: 100, Volume: 10},
-		{OpenTime: tBase.Add(5 * time.Minute), CloseTime: tBase.Add(10*time.Minute - time.Millisecond), Open: 100, High: 101, Low: 99, Close: 100, Volume: 10},
-	}
-	rep := ValidateCandlesWithOI("ETHUSDT", c999, 5*time.Minute, oiMgr, 4*time.Minute, 7*time.Minute, 5*time.Minute)
-	if rep.OICoveragePct < 49.0 {
-		t.Fatalf("expected bar 2 (...59.999 normalized to +5m) to match OI timestamp cleanly, cov=%.1f%%", rep.OICoveragePct)
 	}
 }
 

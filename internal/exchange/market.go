@@ -34,6 +34,7 @@ func (c *Client) FetchExchangeInfo(ctx context.Context) (map[string]model.Exchan
 			Symbol       string `json:"symbol"`
 			ContractType string `json:"contractType"`
 			Status       string `json:"status"`
+			OnboardDate  int64  `json:"onboardDate"`
 			Filters      []struct {
 				FilterType  string `json:"filterType"`
 				TickSize    string `json:"tickSize"`
@@ -57,6 +58,9 @@ func (c *Client) FetchExchangeInfo(ctx context.Context) (map[string]model.Exchan
 		}
 
 		var ef model.ExchangeFilter
+		if s.OnboardDate > 0 {
+			ef.OnboardDate = time.UnixMilli(s.OnboardDate).UTC()
+		}
 		for _, f := range s.Filters {
 			switch f.FilterType {
 			case "PRICE_FILTER":

@@ -111,11 +111,10 @@ func TestReportV2_MarkdownSectionsAndCSVJSONExporters(t *testing.T) {
 			SessionSegments: []metrics.SegmentStats{},
 			SideSegments:    []metrics.SegmentStats{},
 			StrategySegments: []metrics.SegmentStats{
-				{Name: "LIQUIDITY_SWEEP_SHORT", TotalTrades: 50, Wins: 35, Losses: 15, WinRatePct: 70.0, TotalNetPnL: 15.0, AvgPnLUSDT: 0.3, ProfitFactor: 1.90, NetProfitFactor: 1.70},
+				{Name: "SLV2_CTA4H_L_100M", TotalTrades: 50, Wins: 35, Losses: 15, WinRatePct: 70.0, TotalNetPnL: 15.0, AvgPnLUSDT: 0.3, ProfitFactor: 1.90, NetProfitFactor: 1.70},
 			},
 		},
-		ExecutionAudit:     &metrics.ExecutionAudit{OICoveragePct: 92.3},
-		ScannerAudit:       &metrics.ScannerAudit{CyclesRun: 12, AvgSelectedCoins: 6.5},
+		ExecutionAudit: &metrics.ExecutionAudit{SubBarExecCount: 120},
 	}
 	meta := ReportMeta{
 		RunID:      "run-v2-test",

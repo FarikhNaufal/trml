@@ -141,24 +141,14 @@ function fmtShortTimeUTC(iso) {
 }
 
 const STRATEGY_META = {
-  VWAP_PULLBACK:         { short: 'VWAP',   name: 'VWAP Pullback & Orderflow Bounce', pod: 'CORE',  tf: '15m', tagCls: 'tag-strat-core' },
-  VOL_BREAKOUT:          { short: 'VOL_BO', name: 'Volatility Compression Breakout',  pod: 'CORE',  tf: '15m', tagCls: 'tag-strat-bo' },
-  REL_RESIDUAL:          { short: 'REL',    name: 'Relative Residual vs BTC',         pod: 'CORE',  tf: '15m', tagCls: 'tag-strat-core' },
-  LIQUIDITY_SWEEP_SHORT: { short: 'SWEEP',  name: '1-Bar Liquidity Sweep SHORT',      pod: 'CORE',  tf: '15m', tagCls: 'tag-strat-bo' },
-  LIQ_SWEEP:             { short: 'SWEEP',  name: '1-Bar Liquidity Sweep SHORT',      pod: 'CORE',  tf: '15m', tagCls: 'tag-strat-bo' },
-  EMA_PULLBACK:          { short: 'EMA',    name: 'Stacked EMA Continuation Pullback',pod: 'CORE',  tf: '15m', tagCls: 'tag-strat-core' },
-  VWAP_BREAKDOWN:        { short: 'BRK',    name: 'Failed Relief VWAP Breakdown',     pod: 'CORE',  tf: '15m', tagCls: 'tag-strat-bo' },
-  STRUCTURE_BREAK:       { short: 'STRUCT', name: 'Pivot Structure Breakdown',        pod: 'CORE',  tf: '15m', tagCls: 'tag-strat-bo' },
-  MAJOR_RSMOM_SHORT:     { short: 'MAJ_S',  name: 'Major 1h RS-Momentum SHORT',       pod: 'MAJOR', tf: '1h',  tagCls: 'tag-pod-maj' },
-  MAJOR_RSMOM_LONG:      { short: 'MAJ_L',  name: 'Major 1h RS-Momentum LONG',        pod: 'MAJOR', tf: '1h',  tagCls: 'tag-pod-maj' },
-  CTA_4H_SHORT:          { short: 'CTA_S',  name: 'CTA 4h Trend Following SHORT',     pod: 'CTA',   tf: '4h',  tagCls: 'tag-pod-cta' },
-  CTA_4H_LONG:           { short: 'CTA_L',  name: 'CTA 4h Trend Following LONG',      pod: 'CTA',   tf: '4h',  tagCls: 'tag-pod-cta' }
+  SLV2_CTA4H_L_100M: { short: 'SLV2_L', name: 'SLV2 CTA 4h Trend Following LONG ($100M+)', pod: 'SLV2', tf: '4h', tagCls: 'tag-strat-core' },
+  SLV3_TREND2H_S:    { short: 'SLV3_S', name: 'SLV3 2h Trend Following SHORT ($25M+)',     pod: 'SLV3', tf: '2h', tagCls: 'tag-pod-cta' }
 };
 
 function getStrategyMeta(raw) {
-  const key = String(raw || 'VWAP_PULLBACK').trim().toUpperCase();
+  const key = String(raw || 'UNKNOWN').trim().toUpperCase();
   if (STRATEGY_META[key]) return { id: key, ...STRATEGY_META[key] };
-  return { id: key, short: key.slice(0, 10), name: key, pod: 'CORE', tf: '15m', tagCls: 'tag-muted' };
+  return { id: key, short: key.slice(0, 10), name: key, pod: 'DUO', tf: '4h', tagCls: 'tag-muted' };
 }
 
 function fmtStrategyShort(raw) {
@@ -178,12 +168,12 @@ function fmtPriceOrDash(val) {
 }
 
 function renderPodTags(pods, primaryPod, showScanBadge) {
-  const list = Array.isArray(pods) && pods.length > 0 ? pods : [primaryPod || 'SCAN'];
+  const list = Array.isArray(pods) && pods.length > 0 ? pods : [primaryPod || 'DUO'];
   return list.map((rawPod) => {
-    const p = String(rawPod || 'SCAN').toUpperCase();
-    if (p === 'MAJOR') return '<span class="tui-tag tag-pod-maj">MAJ</span>';
-    if (p === 'CTA') return '<span class="tui-tag tag-pod-cta">CTA</span>';
-    return showScanBadge ? '<span class="tui-tag tag-pod-scan">SCAN</span>' : '';
+    const p = String(rawPod || 'DUO').toUpperCase();
+    if (p === 'SLV2') return '<span class="tui-tag tag-strat-core">SLV2</span>';
+    if (p === 'SLV3') return '<span class="tui-tag tag-pod-cta">SLV3</span>';
+    return showScanBadge ? '<span class="tui-tag tag-pod-scan">DUO</span>' : '';
   }).join('');
 }
 
@@ -516,31 +506,21 @@ function renderSummary(data) {
   }
   const sidePill = document.getElementById('pill-side');
   if (sidePill) {
-    const side = String(telem.allowed_side || 'AUTO').toUpperCase();
-    const majShort = Boolean(telem.major_short_enabled);
-    const majLong = Boolean(telem.major_long_enabled);
-    const ctaShort = Boolean(telem.cta_short_enabled);
-    const ctaLong = Boolean(telem.cta_long_enabled);
-    const ctaOn = ctaShort || ctaLong;
-    if (ctaOn) {
-      const hasShort = side === 'SHORT_ONLY' || side === 'AUTO' || majShort || ctaShort;
-      const hasLong = side === 'LONG_ONLY' || side === 'AUTO' || majLong || ctaLong;
-      const dirLabel = hasShort && hasLong ? 'S+L' : hasShort ? 'SHORT' : 'LONG';
-      const pods = 1 + (majShort ? 1 : 0) + (majLong ? 1 : 0) + 1;
-      sidePill.textContent = `SIDE: ${dirLabel} (${pods}-POD)`;
-      sidePill.className = `tui-pill ${dirLabel === 'S+L' ? 'pill-cyan' : dirLabel === 'SHORT' ? 'pill-red' : 'pill-green'}`;
-    } else if (majShort && majLong) {
-      sidePill.textContent = 'SIDE: S+L (3-POD)';
+    const slv2On = Boolean(telem.slv2_enabled);
+    const slv3On = Boolean(telem.slv3_enabled);
+    if (slv2On && slv3On) {
+      sidePill.textContent = 'SIDE: S+L (2-SLEEVE)';
       sidePill.className = 'tui-pill pill-cyan';
-    } else if (majLong && side === 'SHORT_ONLY') {
-      sidePill.textContent = 'SIDE: S+L (2-POD)';
-      sidePill.className = 'tui-pill pill-cyan';
-    } else if (majShort) {
-      sidePill.textContent = `SIDE: ${side === 'SHORT_ONLY' ? 'SHORT' : side} (2-POD)`;
-      sidePill.className = `tui-pill ${side === 'SHORT_ONLY' ? 'pill-red' : 'pill-cyan'}`;
+    } else if (slv3On) {
+      sidePill.textContent = 'SIDE: SHORT (SLV3)';
+      sidePill.className = 'tui-pill pill-red';
+    } else if (slv2On) {
+      sidePill.textContent = 'SIDE: LONG (SLV2)';
+      sidePill.className = 'tui-pill pill-green';
     } else {
+      const side = String(telem.allowed_side || 'D1_DUO_PURE').toUpperCase();
       sidePill.textContent = `SIDE: ${side}`;
-      sidePill.className = `tui-pill ${side === 'SHORT_ONLY' ? 'pill-red' : side === 'LONG_ONLY' ? 'pill-green' : 'pill-muted'}`;
+      sidePill.className = 'tui-pill pill-muted';
     }
   }
 
@@ -600,16 +580,16 @@ function renderSummary(data) {
 
   const podGroups = activePods.length > 0
     ? activePods.map((p) => {
-        const id = String(p.id || 'CORE').toUpperCase();
+        const id = String(p.id || 'DUO').toUpperCase();
         return {
           id,
-          short: id === 'MAJOR' ? 'M' : id === 'CTA' ? 'T' : 'C',
+          short: id === 'SLV2' ? 'S2' : id === 'SLV3' ? 'S3' : 'DUO',
           used: Math.max(0, Number(p.used_slots || 0)),
-          max: Math.max(0, Number(p.max_slots || 0)),
-          cls: id === 'MAJOR' ? 'seg-maj' : id === 'CTA' ? 'seg-cta' : 'seg-core',
+          max: Math.max(0, Number(p.max_slots || state.maxSlots)),
+          cls: id === 'SLV3' ? 'seg-cta' : 'seg-core',
         };
       })
-    : [{ id: 'CORE', short: 'C', used: state.activeSlotsCount, max: state.maxSlots, cls: 'seg-core' }];
+    : [{ id: 'DUO', short: 'DUO', used: state.activeSlotsCount, max: state.maxSlots, cls: 'seg-core' }];
 
   setText('val-slots', `${state.activeSlotsCount} / ${state.maxSlots}`);
   const slotMeterEl = document.getElementById('slot-seg-meter');
@@ -657,20 +637,19 @@ function renderSummary(data) {
   // DESK Panel 2: Equity Curve
   renderEquityCurve(Array.isArray(data.equity_curve) ? data.equity_curve : [], realizedEq);
 
-  // DESK Panel 3: Macro & Scanner Pulse
+  // DESK Panel 3: Macro & Universe Diagnostics
   const regBadge = document.getElementById('macro-regime-badge');
   const regime = String(telem.macro_regime || 'UNKNOWN').toUpperCase();
   if (regBadge) {
     regBadge.textContent = regime;
     regBadge.className = `tui-pill ${
-      regime === 'TREND_UP' ? 'pill-green' :
-      regime === 'TREND_DOWN' ? 'pill-red' :
-      regime === 'RANGE' ? 'pill-lavender' : 'pill-muted'
+      regime === 'BULL' ? 'pill-green' :
+      regime === 'BEAR' ? 'pill-red' :
+      regime === 'CHOP' ? 'pill-lavender' : 'pill-muted'
     }`;
   }
   const erVal = Number(telem.macro_er || 0);
-  const vrVal = Number(telem.macro_vol_ratio || 0);
-  setText('macro-er-vol', `${erVal.toFixed(2)} / ${vrVal.toFixed(2)}x`);
+  setText('macro-er-vol', `${erVal.toFixed(2)} ER`);
 
   const ret24 = Number(telem.macro_return_24h_pct || 0);
   const retEl = document.getElementById('macro-ret24');
@@ -679,57 +658,31 @@ function renderSummary(data) {
     retEl.className = `mono-val ${ret24 >= 0 ? 'c-green' : 'c-red'}`;
   }
 
-  const breadthPct = telem.market_breadth_valid ? Math.min(100, Math.max(0, Number(telem.market_breadth_pct || 0) * 100)) : 0;
-  setBar('bar-breadth', Math.round(breadthPct), breadthPct < 25 ? 'fill-amber' : 'fill-cyan');
-  setText('val-breadth', telem.market_breadth_valid ? `${breadthPct.toFixed(1)}%` : '--%');
+  const regimePct = regime === 'BULL' ? 100 : regime === 'CHOP' ? 50 : regime === 'BEAR' ? 15 : 0;
+  setBar('bar-breadth', regimePct, regime === 'BULL' ? 'fill-green' : regime === 'BEAR' ? 'fill-red' : 'fill-amber');
+  setText('val-breadth', regime);
 
-  const clusterEl = document.getElementById('macro-cluster');
-  if (clusterEl) {
-    if (telem.cluster_sl_paused) {
-      clusterEl.textContent = `PAUSED ${telem.cluster_sl_until_utc ? fmtShortTimeUTC(telem.cluster_sl_until_utc) : ''}`;
-      clusterEl.className = 'mono-val c-red';
+  const guardEl = document.getElementById('macro-cluster');
+  if (guardEl) {
+    if (telem.stoploss_guard_paused) {
+      guardEl.textContent = `PAUSED ${telem.stoploss_guard_until_utc ? fmtShortTimeUTC(telem.stoploss_guard_until_utc) : ''}`;
+      guardEl.className = 'mono-val c-red';
     } else {
-      clusterEl.textContent = 'CLEAR';
-      clusterEl.className = 'mono-val c-green';
+      guardEl.textContent = 'CLEAR';
+      guardEl.className = 'mono-val c-green';
     }
   }
 
   const podsEl = document.getElementById('macro-pods');
   if (podsEl) {
     if (activePods.length > 0) {
-      const totalPodCount = activePods.reduce((acc, p) => {
-        const id = String(p.id || '').toUpperCase();
-        const sideStr = String(p.side || '').toUpperCase();
-        return acc + (id === 'MAJOR' && sideStr === 'S+L' ? 2 : 1);
-      }, 0);
-      podsEl.textContent = `${totalPodCount} PODS · ${state.maxSlots} SLOTS`;
+      podsEl.textContent = `${activePods.length} SLEEVES · ${state.maxSlots} SLOTS`;
       podsEl.className = 'mono-val c-cyan';
     } else {
-      const majS = Boolean(telem.major_short_enabled);
-      const majL = Boolean(telem.major_long_enabled);
-      const ctaS = Boolean(telem.cta_short_enabled);
-      const ctaL = Boolean(telem.cta_long_enabled);
-      const coreSlots = Number(telem.core_max_slots || 6);
-      const parts = [`CORE(${coreSlots})`];
-      if (majS || majL) {
-        const majSlots = Number(telem.major_max_slots || 3);
-        const majCount = Number(telem.major_pod_count || 14);
-        const majDir = majS && majL ? 'S/L' : majL ? 'L' : 'S';
-        parts.push(`MAJ ${majDir}(${majSlots})·${majCount}M`);
-      }
-      if (ctaS || ctaL) {
-        const ctaSlots = Number(telem.cta_max_slots || 3);
-        const ctaCount = Number(telem.cta_pod_count || 30);
-        const ctaDir = ctaS && ctaL ? 'S/L' : ctaL ? 'L' : 'S';
-        parts.push(`CTA ${ctaDir}(${ctaSlots})·${ctaCount}C`);
-      }
-      if (parts.length > 1) {
-        podsEl.textContent = parts.join(' + ');
-        podsEl.className = 'mono-val c-cyan';
-      } else {
-        podsEl.textContent = `CORE ONLY (${state.maxSlots})`;
-        podsEl.className = 'mono-val';
-      }
+      const s2Cnt = Number(telem.slv2_count || 0);
+      const s3Cnt = Number(telem.slv3_count || 0);
+      podsEl.textContent = `SLV2(${s2Cnt}c) + SLV3(${s3Cnt}c) · ${state.maxSlots}S`;
+      podsEl.className = 'mono-val c-cyan';
     }
   }
 
@@ -737,12 +690,12 @@ function renderSummary(data) {
   if (podsListEl) {
     if (activePods.length > 0) {
       podsListEl.innerHTML = activePods.map((pod) => {
-        const pid = String(pod.id || 'CORE').toUpperCase();
-        const badgeCls = pid === 'MAJOR' ? 'tag-pod-maj' : pid === 'CTA' ? 'tag-pod-cta' : 'tag-pod-scan';
+        const pid = String(pod.id || 'DUO').toUpperCase();
+        const badgeCls = pid === 'SLV3' ? 'tag-pod-cta' : 'tag-strat-core';
         const strats = Array.isArray(pod.strategies) ? pod.strategies : [];
         const stratHtml = strats.map((s) => renderStrategyTag(s, false)).join('');
         const used = Number(pod.used_slots || 0);
-        const maxS = Number(pod.max_slots || 0);
+        const maxS = Number(pod.max_slots || state.maxSlots);
         const univ = Number(pod.universe || 0);
         return `<div class="macro-pod-row">
           <div class="macro-pod-head">
@@ -976,23 +929,23 @@ function renderScanDiagnostics(diag, fallbackAt) {
   }
 
   if (timeEl) timeEl.textContent = `${fmtShortTimeUTC(diag.scanned_at_utc || fallbackAt)} UTC`;
-  const errs = Number(diag.kline_fetch_failed || 0) + Number(diag.kline_invalid_or_gap || 0);
-  const sel = Number(diag.selected_count || 0);
+  const slv2Cnt = Number(diag.slv2_eligible || 0);
+  const slv3Cnt = Number(diag.slv3_eligible || 0);
 
-  setText('diag-pre', String(Number(diag.pre_filter_passed || 0)));
-  setText('diag-natr', String(Number(diag.natr_rejected || 0)));
-  setText('diag-side', String(Number(diag.side_rejected || 0)));
-  setText('diag-vwap', String(Number(diag.vwap_dist_rejected || 0)));
+  setText('diag-pre', String(Number(diag.total_perp_usdt || 0)));
+  setText('diag-natr', String(Number(diag.age_rejected || 0)));
+  setText('diag-side', String(Number(diag.vol_rejected || 0)));
+  setText('diag-vwap', String(Number(diag.spread_rejected || 0)));
 
   const errEl = document.getElementById('diag-err');
   if (errEl) {
-    errEl.textContent = String(errs);
-    errEl.className = `metric-v ${errs > 0 ? 'c-red' : 'c-green'}`;
+    errEl.textContent = String(slv2Cnt);
+    errEl.className = `metric-v ${slv2Cnt > 0 ? 'c-green' : 'tui-muted'}`;
   }
   const selEl = document.getElementById('diag-sel');
   if (selEl) {
-    selEl.textContent = String(sel);
-    selEl.className = `metric-v ${sel > 0 ? 'c-cyan' : 'tui-muted'}`;
+    selEl.textContent = String(slv3Cnt);
+    selEl.className = `metric-v ${slv3Cnt > 0 ? 'c-cyan' : 'tui-muted'}`;
   }
 }
 
@@ -1002,18 +955,16 @@ function renderWatchlistTable() {
   const filter = state.scannerFilter.trim().toUpperCase();
   const podFilter = String(state.scannerPodFilter || 'ALL').toUpperCase();
 
-  let scanCount = 0;
-  let majCount = 0;
-  let ctaCount = 0;
+  let slv2Count = 0;
+  let slv3Count = 0;
   for (const c of state.lastScannerCoins) {
-    const podUp = String(c.pod || 'SCAN').toUpperCase();
-    if (podUp === 'MAJOR') majCount += 1;
-    else if (podUp === 'CTA') ctaCount += 1;
-    else scanCount += 1;
+    const pods = Array.isArray(c.pods) && c.pods.length > 0 ? c.pods.map((p) => String(p).toUpperCase()) : [String(c.pod || '').toUpperCase()];
+    if (pods.includes('SLV2')) slv2Count += 1;
+    if (pods.includes('SLV3')) slv3Count += 1;
   }
 
   const list = state.lastScannerCoins.filter((c) => {
-    const primaryPod = String(c.pod || 'SCAN').toUpperCase();
+    const primaryPod = String(c.pod || 'DUO').toUpperCase();
     const pods = Array.isArray(c.pods) && c.pods.length > 0 ? c.pods.map((p) => String(p).toUpperCase()) : [primaryPod];
     if (podFilter !== 'ALL' && !pods.includes(podFilter)) {
       return false;
@@ -1025,52 +976,39 @@ function renderWatchlistTable() {
   });
 
   if (badge) {
-    if (majCount > 0 || ctaCount > 0) {
-      const suffix = [];
-      if (majCount > 0) suffix.push(`${majCount}M`);
-      if (ctaCount > 0) suffix.push(`${ctaCount}C`);
-      badge.textContent = `[${scanCount}+${suffix.join('+')}]`;
-    } else {
-      badge.textContent = `[${state.lastScannerCoins.length}]`;
-    }
+    badge.textContent = `[${state.lastScannerCoins.length} · S2:${slv2Count} S3:${slv3Count}]`;
   }
   if (!tbody) return;
 
   if (list.length === 0) {
     const emptyMsg = filter || podFilter !== 'ALL'
-      ? `No watched coins matching ${podFilter !== 'ALL' ? `pod=${escapeHtml(podFilter)}` : ''}${filter ? ` "${escapeHtml(filter)}"` : ''}.`
+      ? `No watched coins matching ${podFilter !== 'ALL' ? `sleeve=${escapeHtml(podFilter)}` : ''}${filter ? ` "${escapeHtml(filter)}"` : ''}.`
       : 'No watched coins on current scan.';
     tbody.innerHTML = `<tr><td colspan="7" class="tui-empty-cell">${emptyMsg}</td></tr>`;
     return;
   }
 
   tbody.innerHTML = list.map((c) => {
-    const dist = Number(c.dist_vwap_pct || 0);
-    const natr = Number(c.natr_pct || 0);
     const fund = Number(c.funding_rate || 0);
-    const pod = String(c.pod || 'SCAN').toUpperCase();
+    const pod = String(c.pod || 'SLV2').toUpperCase();
 
     const strats = Array.isArray(c.strategies) && c.strategies.length > 0
       ? c.strategies
-      : [pod === 'MAJOR' ? 'MAJOR_RSMOM_SHORT' : pod === 'CTA' ? 'CTA_4H_SHORT' : 'VWAP_PULLBACK'];
-    const tf = escapeHtml(c.timeframe || (pod === 'MAJOR' ? '1h' : pod === 'CTA' ? '4h' : '15m'));
-    const tfTip = escapeHtml(`Primary signal timeframe (${tf})`);
+      : [pod === 'SLV3' ? 'SLV3_TREND2H_S' : 'SLV2_CTA4H_L_100M'];
+    const tf = escapeHtml(c.timeframe || (pod === 'SLV3' ? '2h' : '4h'));
+    const tfTip = escapeHtml(`Signal timeframe (${tf})`);
     const stratHtml = `<div class="strat-chip-group">${strats.map((s) => renderStrategyTag(s, false)).join('')}<span class="strat-tf" title="${tfTip}">${tf}</span></div>`;
 
     let metricHtml = '<span class="tui-muted">--</span>';
     if (c.metric_value) {
       const toneCls = c.metric_tone === 'neg' ? 'c-red' : c.metric_tone === 'pos' ? 'c-green' : 'tui-muted';
       metricHtml = `<span class="metric-k-inline">${escapeHtml(c.metric_label || '')}</span> <span class="${toneCls}">${escapeHtml(c.metric_value)}</span>`;
-    } else if (pod === 'SCAN' && Number(c.session_vwap || 0) > 0) {
-      metricHtml = `<span class="metric-k-inline">VWAP</span> <span class="${dist < 0 ? 'c-red' : 'c-green'}">${fmtPct(dist, 2, true)}</span>`;
     }
 
     let volHtml = '<span class="tui-muted">--</span>';
     if (c.vol_label && c.vol_label !== '--') {
       const cls = c.vol_label.includes('--') ? 'tui-muted' : 'c-green';
       volHtml = `<span class="${cls}">${escapeHtml(c.vol_label)}</span>`;
-    } else if (pod === 'SCAN' && natr > 0) {
-      volHtml = `<span class="c-green">${fmtPct(natr, 2)}</span> <span class="tui-muted">· ${Number(c.rvol || 0).toFixed(2)}x</span>`;
     }
 
     return `<tr>
@@ -1161,24 +1099,15 @@ function renderSignalsTable(data) {
     const reason = s.reject_reason_code ? `${s.reject_reason_code}${s.reject_sub_reason ? ` (${s.reject_sub_reason})` : ''}` : 'SIGNAL_APPROVED';
     const meta = getStrategyMeta(s.strategy_id);
     const refVal = Number(s.session_vwap || 0);
-    const dzVal = Number(s.bar_delta_zscore || 0);
-    const rvolVal = Number(s.rvol || 0);
-    const impVal = Number(s.impulse_atr_mult || 0);
+    const erVal = Number(s.bar_delta_zscore || 0);
+    const volVal = Number(s.rvol || 0);
+    const scoreVal = Number(s.impulse_atr_mult || 0);
 
-    let refCell = fmtPriceOrDash(refVal);
-    let sigCell = dzVal.toFixed(2);
-    let actCell = `${rvolVal.toFixed(2)}x`;
-    if (meta.pod === 'CTA') {
-      refCell = refVal > 0 ? `<span class="metric-k-inline">E36</span> ${fmtPrice(refVal)}` : '<span class="tui-muted">--</span>';
-      sigCell = impVal !== 0 ? `<span class="metric-k-inline">SC</span> ${impVal.toFixed(2)}` : '<span class="tui-muted">--</span>';
-      actCell = '<span class="tui-muted">--</span>';
-    } else if (meta.pod === 'MAJOR') {
-      refCell = '<span class="tui-muted">--</span>';
-      sigCell = `<span class="metric-k-inline">ΔZ</span> ${dzVal.toFixed(2)}`;
-      actCell = impVal !== 0
-        ? `<span class="metric-k-inline">RS</span> <span class="${impVal < 0 ? 'c-red' : 'c-green'}">${fmtPct(impVal, 2, true)}</span>`
-        : '<span class="tui-muted">--</span>';
-    }
+    const refCell = refVal > 0 ? `<span class="metric-k-inline">E36</span> ${fmtPrice(refVal)}` : '<span class="tui-muted">--</span>';
+    const sigCell = erVal > 0
+      ? `<span class="metric-k-inline">ER</span> ${erVal.toFixed(2)}`
+      : (scoreVal !== 0 ? `<span class="metric-k-inline">SC</span> ${scoreVal.toFixed(2)}` : '<span class="tui-muted">--</span>');
+    const actCell = volVal > 0 ? `<span class="metric-k-inline">$${volVal.toFixed(0)}M</span>` : '<span class="tui-muted">--</span>';
 
     return `<tr data-signal-id="${escapeHtml(s.id)}">
       <td class="cell-time">${fmtUTC(s.candle_open_time_utc || s.created_at_utc)}</td>
@@ -1287,36 +1216,23 @@ function openSignalDialog(signalId) {
 
   const isAppr = String(sig.decision || '').toUpperCase().startsWith('APPROV');
   const meta = getStrategyMeta(sig.strategy_id);
-  const coreTF = String(state.lastSummaryData?.telemetry?.timeframe || meta.tf || '15m').toUpperCase();
-  const displayTF = meta.pod === 'CORE' ? coreTF.toLowerCase() : meta.tf;
+  const displayTF = meta.tf || '4h';
   const closeVal = Number(sig.close_price || 0);
   const atrVal = Number(sig.atr14 || 0);
   const atrPctStr = closeVal > 0 && atrVal > 0 ? ` (${((atrVal / closeVal) * 100).toFixed(2)}%)` : '';
+  const tfUpper = escapeHtml(displayTF.toUpperCase());
 
-  let stratRows = `
-      <div class="detail-kv"><span class="k">EMA200 (${escapeHtml(coreTF)})</span><span class="v">${fmtPriceOrDash(sig.ema200)}</span></div>
-      <div class="detail-kv"><span class="k">SESSION VWAP</span><span class="v">${fmtPriceOrDash(sig.session_vwap)}</span></div>
-      <div class="detail-kv"><span class="k">ATR14</span><span class="v">${fmtPriceOrDash(atrVal)}${escapeHtml(atrPctStr)}</span></div>
-      <div class="detail-kv"><span class="k">DELTA Z-SCORE</span><span class="v">${Number(sig.bar_delta_zscore || 0).toFixed(3)}</span></div>
-      <div class="detail-kv"><span class="k">RVOL / OI DELTA</span><span class="v">${Number(sig.rvol || 0).toFixed(2)}x / ${fmtPct(sig.oi_delta_pct || 0, 2, true)}</span></div>`;
-  if (meta.pod === 'CTA') {
-    stratRows = `
-      <div class="detail-kv"><span class="k">EMA200 (4H)</span><span class="v">${fmtPriceOrDash(sig.ema200)}</span></div>
-      <div class="detail-kv"><span class="k">EMA36 (4H)</span><span class="v">${fmtPriceOrDash(sig.session_vwap)}</span></div>
-      <div class="detail-kv"><span class="k">ATR14 (4H)</span><span class="v">${fmtPriceOrDash(atrVal)}${escapeHtml(atrPctStr)}</span></div>
-      <div class="detail-kv"><span class="k">EMA CROSS SCORE</span><span class="v">${Number(sig.impulse_atr_mult || 0).toFixed(3)} ATR</span></div>`;
-  } else if (meta.pod === 'MAJOR') {
-    stratRows = `
-      <div class="detail-kv"><span class="k">EMA200 (1H)</span><span class="v">${fmtPriceOrDash(sig.ema200)}</span></div>
-      <div class="detail-kv"><span class="k">ATR14 (1H)</span><span class="v">${fmtPriceOrDash(atrVal)}${escapeHtml(atrPctStr)}</span></div>
-      <div class="detail-kv"><span class="k">RS 24H VS BTC</span><span class="v">${fmtPct(sig.impulse_atr_mult || 0, 2, true)}</span></div>
-      <div class="detail-kv"><span class="k">DELTA Z (1H)</span><span class="v">${Number(sig.bar_delta_zscore || 0).toFixed(3)}</span></div>`;
-  }
+  const stratRows = `
+      <div class="detail-kv"><span class="k">EMA200 (${tfUpper})</span><span class="v">${fmtPriceOrDash(sig.ema200)}</span></div>
+      <div class="detail-kv"><span class="k">EMA36 (${tfUpper})</span><span class="v">${fmtPriceOrDash(sig.session_vwap)}</span></div>
+      <div class="detail-kv"><span class="k">ATR14 (${tfUpper})</span><span class="v">${fmtPriceOrDash(atrVal)}${escapeHtml(atrPctStr)}</span></div>
+      <div class="detail-kv"><span class="k">ER20 / SCORE</span><span class="v">${Number(sig.bar_delta_zscore || 0).toFixed(3)} / ${Number(sig.impulse_atr_mult || 0).toFixed(2)}</span></div>
+      <div class="detail-kv"><span class="k">VOL24H</span><span class="v">$${Number(sig.rvol || 0).toFixed(1)}M</span></div>`;
 
   bodyEl.innerHTML = `
     <div class="detail-kv-grid">
       <div class="detail-kv"><span class="k">CANDLE OPEN UTC</span><span class="v">${fmtUTC(sig.candle_open_time_utc || sig.created_at_utc)}</span></div>
-      <div class="detail-kv"><span class="k">POD / STRATEGY</span><span class="v">${escapeHtml(`${meta.pod} · ${displayTF} · ${meta.id}`)}</span></div>
+      <div class="detail-kv"><span class="k">SLEEVE / STRATEGY</span><span class="v">${escapeHtml(`${meta.pod} · ${displayTF} · ${meta.id}`)}</span></div>
       <div class="detail-kv"><span class="k">DECISION</span><span class="v ${isAppr ? 'c-green' : 'c-red'}">${escapeHtml(sig.decision)}</span></div>
       <div class="detail-kv"><span class="k">REASON</span><span class="v">${escapeHtml(sig.reject_reason_code || 'SIGNAL_APPROVED')}</span></div>
       <div class="detail-kv"><span class="k">CLOSE</span><span class="v">${fmtPriceOrDash(sig.close_price)}</span></div>

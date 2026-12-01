@@ -19,6 +19,7 @@ const exchangeInfoTTL = 24 * time.Hour
 // CatalogedExchangeInfo classifies Binance exchangeInfo symbols into active crypto perpetuals vs blocklisted non-perpetuals.
 type CatalogedExchangeInfo struct {
 	ActiveFilters map[string]model.ExchangeFilter
+	OnboardDates  map[string]time.Time
 	Blocklisted   map[string]bool
 	ContractTypes map[string]string
 }
@@ -77,15 +78,6 @@ func LoadExchangeFiltersCatalog(
 	return CatalogedExchangeInfo{}, reqErr
 }
 
-// LoadExchangeFiltersOffline memuat filter bursa resmi MURNI dari cache lokal tanpa menyentuh network.
-func LoadExchangeFiltersOffline(cacheDir string) (map[string]model.ExchangeFilter, error) {
-	cat, err := LoadExchangeFiltersCatalogOffline(cacheDir)
-	if err != nil {
-		return nil, err
-	}
-	return cat.ActiveFilters, nil
-}
-
 // LoadExchangeFiltersCatalogOffline reads exchange_info.json purely from local cache without network access.
 func LoadExchangeFiltersCatalogOffline(cacheDir string) (CatalogedExchangeInfo, error) {
 	dirs := ResolveBacktestDirs(cacheDir)
@@ -133,14 +125,6 @@ func DiscoverMarketSymbolsOffline(cacheDir string) ([]string, error) {
 	return cachedSyms, nil
 }
 
-func parseExchangeInfoJSON(raw []byte) (map[string]model.ExchangeFilter, error) {
-	cat, err := ParseExchangeInfoCatalog(raw)
-	if err != nil {
-		return nil, err
-	}
-	return cat.ActiveFilters, nil
-}
-
 // ParseExchangeInfoCatalog parses Binance exchangeInfo into active crypto perpetual filters and non-crypto blocklist.
 func ParseExchangeInfoCatalog(raw []byte) (CatalogedExchangeInfo, error) {
 	var res struct {
@@ -148,6 +132,7 @@ func ParseExchangeInfoCatalog(raw []byte) (CatalogedExchangeInfo, error) {
 			Symbol       string `json:"symbol"`
 			ContractType string `json:"contractType"`
 			Status       string `json:"status"`
+			OnboardDate  int64  `json:"onboardDate"`
 			Filters      []struct {
 				FilterType  string `json:"filterType"`
 				TickSize    string `json:"tickSize"`
@@ -166,6 +151,7 @@ func ParseExchangeInfoCatalog(raw []byte) (CatalogedExchangeInfo, error) {
 
 	out := CatalogedExchangeInfo{
 		ActiveFilters: make(map[string]model.ExchangeFilter, len(res.Symbols)),
+		OnboardDates:  make(map[string]time.Time, len(res.Symbols)),
 		Blocklisted:   make(map[string]bool),
 		ContractTypes: make(map[string]string, len(res.Symbols)),
 	}
@@ -182,6 +168,10 @@ func ParseExchangeInfoCatalog(raw []byte) (CatalogedExchangeInfo, error) {
 		}
 
 		var ef model.ExchangeFilter
+		if s.OnboardDate > 0 {
+			ef.OnboardDate = time.UnixMilli(s.OnboardDate).UTC()
+			out.OnboardDates[sym] = ef.OnboardDate
+		}
 		for _, f := range s.Filters {
 			switch f.FilterType {
 			case "PRICE_FILTER":

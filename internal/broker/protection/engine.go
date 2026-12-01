@@ -41,8 +41,8 @@ type ProtectionConfig struct {
 	SlippageRate             decimal.Decimal
 }
 
-// StrategyExitProfile overrides exit & protection rules for a specific StrategyID (e.g., 1h MajorPod / 4h CTAPod strategies)
-// without affecting the base QMAX strategy configuration.
+// StrategyExitProfile overrides exit & protection rules for a specific StrategyID (e.g., D1_DUO_PURE sleeves)
+// without affecting fallback protection configuration.
 type StrategyExitProfile struct {
 	HasOverride            bool
 	PartialTPEnabled       bool
