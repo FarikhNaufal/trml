@@ -380,3 +380,33 @@ func UpdatePeakAndDrawdownPct(peakEquity, effectiveEquity decimal.Decimal) (deci
 	return newPeak, ddF
 }
 
+// UTCWeekStartEpochDay returns the Monday 00:00 UTC epoch day index for the ISO week containing t.
+func UTCWeekStartEpochDay(t time.Time) int64 {
+	u := t.UTC()
+	epochDay := u.Unix() / 86400
+	offsetFromMonday := int64((int(u.Weekday()) + 6) % 7)
+	return epochDay - offsetFromMonday
+}
+
+// EvaluateWeeklyDrawdownBreach checks whether effective equity has breached the negative weekly drawdown limit
+// (e.g. -0.06 = -6%). A non-negative maxWeeklyDD disables the weekly loss guard cleanly.
+func EvaluateWeeklyDrawdownBreach(
+	alreadyTripped bool,
+	weekStartEquity, effectiveEquity decimal.Decimal,
+	maxWeeklyDD float64,
+) (breached bool, ddFrac float64) {
+	if maxWeeklyDD >= 0 {
+		return false, 0.0
+	}
+	if weekStartEquity.GreaterThan(decimal.Zero) {
+		ddFrac, _ = effectiveEquity.Sub(weekStartEquity).Div(weekStartEquity).Float64()
+	}
+	if alreadyTripped {
+		return true, ddFrac
+	}
+	if weekStartEquity.LessThanOrEqual(decimal.Zero) {
+		return false, 0.0
+	}
+	return ddFrac <= maxWeeklyDD, ddFrac
+}
+

@@ -713,3 +713,34 @@ func (c *Client) FetchAccountBalance(ctx context.Context) (walletBal, unrealized
 
 	return walletBal, unrealizedPnL, availBal, positions, nil
 }
+
+// CommissionRateResponse represents Binance USD-M Futures GET /fapi/v1/commissionRate output.
+type CommissionRateResponse struct {
+	Symbol              string          `json:"symbol"`
+	MakerCommissionRate decimal.Decimal `json:"makerCommissionRate"`
+	TakerCommissionRate decimal.Decimal `json:"takerCommissionRate"`
+}
+
+// GetCommissionRate fetches the authenticated account's maker/taker commission rates via GET /fapi/v1/commissionRate.
+func (c *Client) GetCommissionRate(ctx context.Context, symbol string) (CommissionRateResponse, error) {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	if sym == "" {
+		sym = "BTCUSDT"
+	}
+	params := url.Values{}
+	params.Set("symbol", sym)
+
+	respBytes, err := c.DoRequest(ctx, http.MethodGet, "/fapi/v1/commissionRate", params, true)
+	if err != nil {
+		return CommissionRateResponse{}, fmt.Errorf("get commission rate: %w", err)
+	}
+
+	var resp CommissionRateResponse
+	if err := sonic.Unmarshal(respBytes, &resp); err != nil {
+		return CommissionRateResponse{}, fmt.Errorf("get commission rate decode: %w", err)
+	}
+	if resp.Symbol == "" {
+		resp.Symbol = sym
+	}
+	return resp, nil
+}

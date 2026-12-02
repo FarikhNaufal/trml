@@ -142,8 +142,9 @@ function fmtShortTimeUTC(iso) {
 }
 
 const STRATEGY_META = {
-  SLV2_CTA4H_L_100M: { short: 'SLV2_L', name: 'SLV2 CTA 4h Trend Following LONG ($100M+)', pod: 'SLV2', tf: '4h', tagCls: 'tag-strat-core' },
-  SLV3_TREND2H_S:    { short: 'SLV3_S', name: 'SLV3 2h Trend Following SHORT ($25M+)',     pod: 'SLV3', tf: '2h', tagCls: 'tag-pod-cta' }
+  SLV2_CTA4H_L_100M: { short: 'SLV2_L', name: 'SLV2 CTA 4h Trend Following LONG ($100M+)',      pod: 'SLV2', tf: '4h', tagCls: 'tag-strat-core' },
+  SLV3_TREND2H_S:    { short: 'SLV3_S', name: 'SLV3 2h Trend Following SHORT ($25M+)',          pod: 'SLV3', tf: '2h', tagCls: 'tag-pod-cta' },
+  SLV4_CARRY4H_L:    { short: 'SLV4_L', name: 'SLV4 4h Negative-Carry Squeeze LONG ($25M+)',    pod: 'SLV4', tf: '4h', tagCls: 'tag-strat-core' }
 };
 
 function getStrategyMeta(raw) {
@@ -516,14 +517,16 @@ function renderSummary(data) {
   if (sidePill) {
     const slv2On = Boolean(telem.slv2_enabled);
     const slv3On = Boolean(telem.slv3_enabled);
-    if (slv2On && slv3On) {
-      sidePill.textContent = 'SIDE: S+L (2-SLEEVE)';
+    const slv4On = Boolean(telem.slv4_enabled);
+    const activeCount = Number(slv2On) + Number(slv3On) + Number(slv4On);
+    if ((slv2On || slv4On) && slv3On) {
+      sidePill.textContent = `SIDE: S+L (${activeCount}-SLEEVE)`;
       sidePill.className = 'tui-pill pill-cyan';
     } else if (slv3On) {
       sidePill.textContent = 'SIDE: SHORT (SLV3)';
       sidePill.className = 'tui-pill pill-red';
-    } else if (slv2On) {
-      sidePill.textContent = 'SIDE: LONG (SLV2)';
+    } else if (slv2On || slv4On) {
+      sidePill.textContent = slv2On && slv4On ? 'SIDE: LONG (SLV2+4)' : (slv4On ? 'SIDE: LONG (SLV4)' : 'SIDE: LONG (SLV2)');
       sidePill.className = 'tui-pill pill-green';
     } else {
       const side = String(telem.allowed_side || 'D1_DUO_PURE').toUpperCase();
@@ -588,11 +591,13 @@ function renderSummary(data) {
 
   let slv2Used = 0;
   let slv3Used = 0;
+  let slv4Used = 0;
   activePods.forEach((p) => {
     const id = String(p.id || '').toUpperCase();
     const u = Math.max(0, Number(p.used_slots || 0));
     if (id === 'SLV2') slv2Used += u;
     else if (id === 'SLV3') slv3Used += u;
+    else if (id === 'SLV4') slv4Used += u;
   });
 
   setText('val-slots', `${state.activeSlotsCount} / ${state.maxSlots}`);
@@ -601,17 +606,23 @@ function renderSummary(data) {
     const totalPool = Math.max(1, state.maxSlots);
     const usedClasses = [];
     for (let i = 0; i < slv2Used; i++) usedClasses.push('is-used seg-core');
+    for (let i = 0; i < slv4Used; i++) usedClasses.push('is-used seg-core');
     for (let i = 0; i < slv3Used; i++) usedClasses.push('is-used seg-cta');
     while (usedClasses.length < state.activeSlotsCount) usedClasses.push('is-used seg-core');
 
-    let segHtml = `<div class="slot-seg-group" style="flex:${totalPool}" title="${escapeHtml(`SHARED POOL: ${state.activeSlotsCount}/${totalPool} (S2:${slv2Used} · S3:${slv3Used})`)}">`;
+    const tipParts = [`S2:${slv2Used}`, `S3:${slv3Used}`];
+    if (telem.slv4_enabled || slv4Used > 0) tipParts.push(`S4:${slv4Used}`);
+    let segHtml = `<div class="slot-seg-group" style="flex:${totalPool}" title="${escapeHtml(`SHARED POOL: ${state.activeSlotsCount}/${totalPool} (${tipParts.join(' · ')})`)}">`;
     for (let i = 0; i < totalPool; i++) {
       segHtml += `<span class="slot-seg ${usedClasses[i] || ''}"></span>`;
     }
     segHtml += '</div>';
     slotMeterEl.innerHTML = segHtml;
   }
-  setText('val-slots-pods', `S2:${slv2Used} · S3:${slv3Used} / ${state.maxSlots} MAX`);
+  const slotSummary = (telem.slv4_enabled || slv4Used > 0)
+    ? `S2:${slv2Used} · S3:${slv3Used} · S4:${slv4Used} / ${state.maxSlots} MAX`
+    : `S2:${slv2Used} · S3:${slv3Used} / ${state.maxSlots} MAX`;
+  setText('val-slots-pods', slotSummary);
 
   const absMaxDd = Math.abs(maxDdPct);
   const ddAbs = Math.abs(ddPct);
@@ -963,10 +974,12 @@ function renderWatchlistTable() {
 
   let slv2Count = 0;
   let slv3Count = 0;
+  let slv4Count = 0;
   for (const c of state.lastScannerCoins) {
     const pods = Array.isArray(c.pods) && c.pods.length > 0 ? c.pods.map((p) => String(p).toUpperCase()) : [String(c.pod || '').toUpperCase()];
     if (pods.includes('SLV2')) slv2Count += 1;
     if (pods.includes('SLV3')) slv3Count += 1;
+    if (pods.includes('SLV4')) slv4Count += 1;
   }
 
   const list = state.lastScannerCoins.filter((c) => {
@@ -982,7 +995,9 @@ function renderWatchlistTable() {
   });
 
   if (badge) {
-    badge.textContent = `[${state.lastScannerCoins.length} · S2:${slv2Count} S3:${slv3Count}]`;
+    badge.textContent = slv4Count > 0
+      ? `[${state.lastScannerCoins.length} · S2:${slv2Count} S3:${slv3Count} S4:${slv4Count}]`
+      : `[${state.lastScannerCoins.length} · S2:${slv2Count} S3:${slv3Count}]`;
   }
   if (!tbody) return;
 

@@ -54,6 +54,7 @@ type VirtualOpenPosition struct {
 type DryRunConfig struct {
 	MaxSlots                 int
 	MaxDailyDrawdownPct      float64
+	MaxWeeklyDrawdownPct     float64
 	AccountLeverage          float64
 	BreakEvenTriggerATR      float64
 	Tier1BEEnabled           bool
@@ -130,9 +131,12 @@ type DryRunBroker struct {
 	Cfg                          DryRunConfig
 	SessionDayEpochUTC           int64
 	SessionStartEquity           decimal.Decimal
+	WeekStartEpochDayUTC         int64
+	WeekStartEquityUSDT          decimal.Decimal
 	RealizedEquityUSDT           decimal.Decimal
 	PeakEffectiveEquityUSDT      decimal.Decimal
 	CircuitBreakerTripped        bool
+	WeeklyBreakerTripped         bool
 	PendingOrders                map[string]*VirtualPendingOrder
 	OpenPositions                map[string]*VirtualOpenPosition
 	OnTradeClosedFn              func(rec TradeClosedRecord)
@@ -289,6 +293,7 @@ func NewDryRunBroker(initialEquity decimal.Decimal, cfg DryRunConfig) *DryRunBro
 	broker := &DryRunBroker{
 		Cfg:                     cfg,
 		SessionStartEquity:      initialEquity,
+		WeekStartEquityUSDT:     initialEquity,
 		RealizedEquityUSDT:      initialEquity,
 		PeakEffectiveEquityUSDT: initialEquity,
 		PendingOrders:           make(map[string]*VirtualPendingOrder),
@@ -340,6 +345,9 @@ func (d *DryRunBroker) SubmitLimitEntry(intent model.OrderIntent) (bool, error) 
 
 	if d.isDailyDrawdownBreachedLocked() {
 		return false, fmt.Errorf("daily circuit breaker active")
+	}
+	if d.isWeeklyDrawdownBreachedLocked() {
+		return false, fmt.Errorf("weekly circuit breaker active")
 	}
 	if _, exists := d.OpenPositions[intent.Symbol]; exists {
 		return false, fmt.Errorf("position already open for symbol %s", intent.Symbol)
@@ -449,6 +457,19 @@ func (d *DryRunBroker) isDailyDrawdownBreachedLocked() bool {
 	return false
 }
 
+func (d *DryRunBroker) isWeeklyDrawdownBreachedLocked() bool {
+	breached, _ := protection.EvaluateWeeklyDrawdownBreach(
+		d.WeeklyBreakerTripped,
+		d.WeekStartEquityUSDT,
+		d.calculateEffectiveEquityLocked(),
+		d.Cfg.MaxWeeklyDrawdownPct,
+	)
+	if breached {
+		d.WeeklyBreakerTripped = true
+	}
+	return breached
+}
+
 func (d *DryRunBroker) cancelAllPendingOrdersLocked(reason string) {
 	for sym, ord := range d.PendingOrders {
 		slog.Warn("dryrun: canceling pending limit order",
@@ -543,8 +564,14 @@ func (d *DryRunBroker) OnRealtimeTick(
 		d.SessionStartEquity = d.calculateEffectiveEquityLocked()
 		d.CircuitBreakerTripped = false
 	}
+	weekStartDay := protection.UTCWeekStartEpochDay(now)
+	if weekStartDay != d.WeekStartEpochDayUTC || d.WeekStartEquityUSDT.LessThanOrEqual(decimal.Zero) {
+		d.WeekStartEpochDayUTC = weekStartDay
+		d.WeekStartEquityUSDT = d.calculateEffectiveEquityLocked()
+		d.WeeklyBreakerTripped = false
+	}
 
-	if d.isDailyDrawdownBreachedLocked() && len(d.PendingOrders) > 0 {
+	if (d.isDailyDrawdownBreachedLocked() || d.isWeeklyDrawdownBreachedLocked()) && len(d.PendingOrders) > 0 {
 		d.cancelAllPendingOrdersLocked("CIRCUIT_BREAKER_BREACHED")
 	}
 
@@ -1204,7 +1231,39 @@ func (d *DryRunBroker) GetDrawdownFromPeakPct() float64 {
 func (d *DryRunBroker) IsCircuitBreakerTripped() bool {
 	d.Mu.Lock()
 	defer d.Mu.Unlock()
-	return d.isDailyDrawdownBreachedLocked()
+	return d.isDailyDrawdownBreachedLocked() || d.isWeeklyDrawdownBreachedLocked()
+}
+
+// GetWeeklyTotalDrawdownPct returns current equity return fraction vs Monday 00:00 UTC baseline.
+func (d *DryRunBroker) GetWeeklyTotalDrawdownPct() float64 {
+	d.Mu.Lock()
+	defer d.Mu.Unlock()
+	if d.WeekStartEquityUSDT.LessThanOrEqual(decimal.Zero) {
+		return 0.0
+	}
+	_, ddFrac := protection.EvaluateWeeklyDrawdownBreach(false, d.WeekStartEquityUSDT, d.calculateEffectiveEquityLocked(), -1.0)
+	return ddFrac
+}
+
+// GetActiveSideSlotCount counts unique active symbols (open positions + non-overlapping pending orders) on `side`.
+func (d *DryRunBroker) GetActiveSideSlotCount(side model.Side) int {
+	d.Mu.Lock()
+	defer d.Mu.Unlock()
+	activeSymbols := make(map[string]struct{})
+	for sym, pos := range d.OpenPositions {
+		if pos != nil && pos.Side == side {
+			activeSymbols[sym] = struct{}{}
+		}
+	}
+	for sym, ord := range d.PendingOrders {
+		if _, hasOpen := d.OpenPositions[sym]; hasOpen {
+			continue
+		}
+		if ord != nil && ord.Intent.Side == side {
+			activeSymbols[sym] = struct{}{}
+		}
+	}
+	return len(activeSymbols)
 }
 
 func (d *DryRunBroker) GetActiveSlotCount() int {
@@ -1261,7 +1320,7 @@ func (d *DryRunBroker) CheckTimeouts(now time.Time) {
 		}
 	}()
 
-	if d.isDailyDrawdownBreachedLocked() && len(d.PendingOrders) > 0 {
+	if (d.isDailyDrawdownBreachedLocked() || d.isWeeklyDrawdownBreachedLocked()) && len(d.PendingOrders) > 0 {
 		d.cancelAllPendingOrdersLocked("CIRCUIT_BREAKER_BREACHED")
 	}
 

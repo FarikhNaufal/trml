@@ -43,6 +43,8 @@ type DuoSleeveConfig struct {
 	EntryOrderType      string
 	MaxLongFundingRate  float64
 	MinShortFundingRate float64
+	HighLookback        int
+	MinRVOL20           float64
 }
 
 // StoplossGuardConfig mirrors Freqtrade's StoplossGuard protection (paused when TradeLimit <= 0).
@@ -52,17 +54,18 @@ type StoplossGuardConfig struct {
 	StopDuration time.Duration
 }
 
-// DuoStrategyConfig holds all parameters for the D1_DUO_PURE two-sleeve trend portfolio.
+// DuoStrategyConfig holds all parameters for the D1_DUO_PURE trend + carry sleeve portfolio.
 type DuoStrategyConfig struct {
 	SLV2              DuoSleeveConfig
 	SLV3              DuoSleeveConfig
+	SLV4              DuoSleeveConfig
 	MinListingAgeDays int
 	StoplossGuard     StoplossGuardConfig
 }
 
 // IsEnabled reports whether at least one Duo sleeve is enabled.
 func (d DuoStrategyConfig) IsEnabled() bool {
-	return d.SLV2.Enabled || d.SLV3.Enabled
+	return d.SLV2.Enabled || d.SLV3.Enabled || d.SLV4.Enabled
 }
 
 // Config holds validated runtime, risk, exchange, protection, WebTUI, and D1_DUO_PURE settings.
@@ -94,7 +97,9 @@ type Config struct {
 	InitialEquity               decimal.Decimal
 	RiskPerTradePct             decimal.Decimal
 	MaxDailyDrawdown            float64
+	MaxWeeklyDrawdown           float64
 	MaxSlots                    int
+	MaxDirectionalSlots         int
 	MaxSlotMarginFrac           decimal.Decimal
 	MaxMarginAvailFrac          decimal.Decimal
 	Leverage                    float64
@@ -262,10 +267,25 @@ func LoadConfigFile(envPath string) (*Config, error) {
 		slog.Warn("clamping excessive MAX_DAILY_DRAWDOWN_PCT in live mode to -10%", "configured", maxDD)
 		maxDD = -0.10
 	}
+	maxWeeklyDD, err := parseFloatEnvStrict("MAX_WEEKLY_DRAWDOWN_PCT", 0.0)
+	if err != nil {
+		return nil, err
+	}
+	if maxWeeklyDD > 0 || maxWeeklyDD < -1.0 {
+		return nil, fmt.Errorf("config: MAX_WEEKLY_DRAWDOWN_PCT must be between [-1.0, 0]")
+	}
+	if !dryRun && maxWeeklyDD < -0.25 {
+		slog.Warn("clamping excessive MAX_WEEKLY_DRAWDOWN_PCT in live mode to -25%", "configured", maxWeeklyDD)
+		maxWeeklyDD = -0.25
+	}
 
 	maxSlots, err := parseIntEnvStrictWithAlias("MAX_SLOTS", "MAX_CONCURRENT_SLOTS", 6)
 	if err != nil || maxSlots < 1 || maxSlots > 20 {
 		return nil, fmt.Errorf("config: MAX_SLOTS must be between 1 and 20")
+	}
+	maxDirSlots, err := parseIntEnvStrict("MAX_DIRECTIONAL_SLOTS", 0)
+	if err != nil || maxDirSlots < 0 || maxDirSlots > maxSlots {
+		return nil, fmt.Errorf("config: MAX_DIRECTIONAL_SLOTS must be between 0 and MAX_SLOTS")
 	}
 	maxSlotMargin, err := parseDecimalEnv("MAX_SLOT_MARGIN_FRACTION", "0.30")
 	if err != nil || maxSlotMargin.LessThanOrEqual(decimal.Zero) || maxSlotMargin.GreaterThan(decimal.NewFromFloat(1.0)) {
@@ -466,7 +486,9 @@ func LoadConfigFile(envPath string) (*Config, error) {
 		InitialEquity:               initEq,
 		RiskPerTradePct:             riskPct,
 		MaxDailyDrawdown:            maxDD,
+		MaxWeeklyDrawdown:           maxWeeklyDD,
 		MaxSlots:                    maxSlots,
+		MaxDirectionalSlots:         maxDirSlots,
 		MaxSlotMarginFrac:           maxSlotMargin,
 		MaxMarginAvailFrac:          maxAvailMargin,
 		Leverage:                    leverage,
@@ -582,9 +604,39 @@ func loadDuoConfig(defaultTrailingEnabled, defaultChandelier bool, defaultTrailA
 		return DuoStrategyConfig{}, err
 	}
 
+	slv4, err := parseSleeveEnv("SLV4", DuoSleeveConfig{
+		Enabled:             false,
+		TopN:                250,
+		MinVolume24hUSDT:    25_000_000,
+		MinER20:             0.0,
+		EMAFast:             12,
+		EMASlow:             36,
+		EMATrend:            50,
+		BlockBTC4hBear:      false,
+		SLATRMultiplier:     2.5,
+		MinSLDistancePct:    decimal.NewFromFloat(0.018),
+		MaxSLDistancePct:    0.08,
+		TrailingEnabled:     defaultTrailingEnabled,
+		ChandelierTrailing:  defaultChandelier,
+		TrailingActivateATR: defaultTrailActivateATR,
+		TrailingDistanceATR: 2.8,
+		MaxHoldingDuration:  96 * time.Hour,
+		LimitTTL:            0,
+		CooldownMinutes:     480,
+		EntryOrderType:      "MARKET",
+		MaxLongFundingRate:  -0.0001,
+		MinShortFundingRate: -0.99,
+		HighLookback:        20,
+		MinRVOL20:           1.2,
+	})
+	if err != nil {
+		return DuoStrategyConfig{}, err
+	}
+
 	return DuoStrategyConfig{
 		SLV2:              slv2,
 		SLV3:              slv3,
+		SLV4:              slv4,
 		MinListingAgeDays: minAge,
 		StoplossGuard: StoplossGuardConfig{
 			TradeLimit:   slGuardLimit,
@@ -660,6 +712,12 @@ func parseSleeveEnv(prefix string, def DuoSleeveConfig) (DuoSleeveConfig, error)
 	}
 	if out.MinShortFundingRate, err = parseFloatEnvStrict(prefix+"_SHORT_MIN_FUNDING_RATE", def.MinShortFundingRate); err != nil {
 		return out, err
+	}
+	if out.HighLookback, err = parseIntEnvStrict(prefix+"_HIGH_LOOKBACK", def.HighLookback); err != nil || out.HighLookback < 0 {
+		return out, fmt.Errorf("config: invalid %s_HIGH_LOOKBACK", prefix)
+	}
+	if out.MinRVOL20, err = parseFloatEnvStrict(prefix+"_MIN_RVOL20", def.MinRVOL20); err != nil || out.MinRVOL20 < 0 {
+		return out, fmt.Errorf("config: invalid %s_MIN_RVOL20", prefix)
 	}
 	return out, nil
 }

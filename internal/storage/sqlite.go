@@ -39,6 +39,16 @@ CREATE TABLE IF NOT EXISTS account_daily_state_by_mode (
     PRIMARY KEY (mode, epoch_day_utc)
 );
 
+CREATE TABLE IF NOT EXISTS account_weekly_state_by_mode (
+    mode                 TEXT NOT NULL,
+    week_start_epoch_day INTEGER NOT NULL,
+    week_start_equity    TEXT NOT NULL,
+    realized_equity      TEXT NOT NULL,
+    weekly_breaker_hit   INTEGER NOT NULL DEFAULT 0,
+    updated_at_utc       TEXT NOT NULL,
+    PRIMARY KEY (mode, week_start_epoch_day)
+);
+
 CREATE TABLE IF NOT EXISTS trade_ledger (
     client_order_id      TEXT PRIMARY KEY,
     mode                 TEXT NOT NULL DEFAULT '',

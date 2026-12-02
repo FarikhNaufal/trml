@@ -1875,6 +1875,60 @@ func TestSimBroker_IntentLimitTTL_ChandelierWiring_AndDelistSettledGuard(t *test
 	if b.Stats.DelistSettled != 0 {
 		t.Fatalf("expected DelistSettled=0 for non-delist reason, got %d", b.Stats.DelistSettled)
 	}
+
+	// Weekly Loss Guard: trips at <= -6% and resets next Monday 00:00 UTC; side slot counts match
+	wb := NewSimBroker(SimBrokerConfig{
+		InitialEquityUSDT:    decimal.NewFromFloat(200.0),
+		MaxSlots:             6,
+		MaxDailyDrawdownPct:  -0.25,
+		MaxWeeklyDrawdownPct: -0.06,
+		AccountLeverage:      8.0,
+		MakerFeeRate:         decimal.Zero,
+		TakerFeeRate:         decimal.Zero,
+		SlippageRate:         decimal.Zero,
+		MakerFeeSet:          true,
+		TakerFeeSet:          true,
+		SlippageSet:          true,
+	})
+	mon := time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC)
+	wb.SubmitLimitEntry(model.OrderIntent{
+		Symbol: "ETHUSDT", Side: model.SideLong, StrategyID: "SLV4_CARRY4H_L",
+		Qty: decimal.NewFromFloat(1.0), LimitPrice: decimal.NewFromFloat(100.0),
+		EntryOrderType: "MARKET", SLPrice: decimal.NewFromFloat(80.0), TPPrice: decimal.Zero,
+		ATRAtEntry: decimal.NewFromFloat(2.0), CreatedAt: mon,
+	})
+	if wb.GetActiveSideSlotCount(model.SideLong) != 1 || wb.GetActiveSideSlotCount(model.SideShort) != 0 {
+		t.Fatalf("expected 1 LONG / 0 SHORT slot, got L=%d S=%d", wb.GetActiveSideSlotCount(model.SideLong), wb.GetActiveSideSlotCount(model.SideShort))
+	}
+	wb.ProcessCandle(data.HistoricalCandle{
+		Symbol: "ETHUSDT", OpenTime: mon, CloseTime: mon.Add(15 * time.Minute),
+		Open: 100.0, High: 101.0, Low: 99.0, Close: 100.0, QuoteVolume: 500000,
+	}, 0)
+	// Trigger SL at 80 (-$20 = -10% <= -6%)
+	wb.ProcessCandle(data.HistoricalCandle{
+		Symbol: "ETHUSDT", OpenTime: mon.Add(15 * time.Minute), CloseTime: mon.Add(30 * time.Minute),
+		Open: 100.0, High: 100.0, Low: 79.0, Close: 80.0, QuoteVolume: 500000,
+	}, 1)
+	if !wb.IsCircuitBreakerTripped() {
+		t.Fatalf("expected weekly loss guard tripped after -10%% loss")
+	}
+	// Tuesday stays tripped; next Monday 00:00 UTC resets cleanly
+	tue := mon.Add(24 * time.Hour)
+	wb.ProcessCandle(data.HistoricalCandle{
+		Symbol: "BTCUSDT", OpenTime: tue, CloseTime: tue.Add(15 * time.Minute),
+		Open: 100.0, High: 101.0, Low: 99.0, Close: 100.0, QuoteVolume: 500000,
+	}, 2)
+	if !wb.IsCircuitBreakerTripped() {
+		t.Fatalf("expected weekly loss guard to remain tripped on Tuesday")
+	}
+	nextMon := mon.AddDate(0, 0, 7)
+	wb.ProcessCandle(data.HistoricalCandle{
+		Symbol: "BTCUSDT", OpenTime: nextMon, CloseTime: nextMon.Add(15 * time.Minute),
+		Open: 100.0, High: 101.0, Low: 99.0, Close: 100.0, QuoteVolume: 500000,
+	}, 3)
+	if wb.IsCircuitBreakerTripped() {
+		t.Fatalf("expected weekly loss guard to reset next Monday 00:00 UTC")
+	}
 }
 
 

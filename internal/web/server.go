@@ -57,6 +57,8 @@ type TelemetryDTO struct {
 	SLV2Count             int            `json:"slv2_count"`
 	SLV3Enabled           bool           `json:"slv3_enabled"`
 	SLV3Count             int            `json:"slv3_count"`
+	SLV4Enabled           bool           `json:"slv4_enabled"`
+	SLV4Count             int            `json:"slv4_count"`
 	ActivePods            []ActivePodDTO `json:"active_pods,omitempty"`
 }
 
@@ -68,6 +70,7 @@ type ScanDiagnosticsDTO struct {
 	AgeRejected    int    `json:"age_rejected"`
 	SLV2Eligible   int    `json:"slv2_eligible"`
 	SLV3Eligible   int    `json:"slv3_eligible"`
+	SLV4Eligible   int    `json:"slv4_eligible"`
 	SelectedCount  int    `json:"selected_count"`
 	ScannedAtUTC   string `json:"scanned_at_utc"`
 }

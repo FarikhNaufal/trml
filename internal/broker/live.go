@@ -18,6 +18,7 @@ import (
 type LiveBrokerConfig struct {
 	MaxSlots                 int
 	MaxDailyDrawdownPct      float64
+	MaxWeeklyDrawdownPct     float64
 	AccountLeverage          float64
 	MaxAccountStaleness      time.Duration
 	LimitOrderTimeout        time.Duration
@@ -90,14 +91,17 @@ type AlgoOrderVerifyResult struct {
 type BinanceLiveBroker struct {
 	Mu                     sync.Mutex
 	Cfg                    LiveBrokerConfig
-	SessionStartEpochDay   int64
-	SessionStartEquityUSDT decimal.Decimal
+	SessionStartEpochDay    int64
+	SessionStartEquityUSDT  decimal.Decimal
+	WeekStartEpochDayUTC    int64
+	WeekStartEquityUSDT     decimal.Decimal
 	WalletBalanceUSDT       decimal.Decimal
 	UnrealizedPnLUSDT       decimal.Decimal
 	AvailableBalanceUSDT    decimal.Decimal
 	PeakEffectiveEquityUSDT decimal.Decimal
 	LastAccountUpdateTime   time.Time
-	CircuitBreakerTripped  bool
+	CircuitBreakerTripped   bool
+	WeeklyBreakerTripped    bool
 
 	OrdersByClient      map[string]*model.LiveOrderRecord
 	OrdersByExchangeID  map[int64]*model.LiveOrderRecord
@@ -664,6 +668,9 @@ func (b *BinanceLiveBroker) ReserveEntryIntent(intent model.OrderIntent) (bool, 
 
 	if b.CircuitBreakerTripped || b.isDailyDrawdownBreachedLocked() {
 		return false, fmt.Errorf("daily circuit breaker tripped")
+	}
+	if b.WeeklyBreakerTripped || b.isWeeklyDrawdownBreachedLocked() {
+		return false, fmt.Errorf("weekly circuit breaker tripped")
 	}
 
 	if b.LastAccountUpdateTime.IsZero() || time.Since(b.LastAccountUpdateTime) > b.Cfg.MaxAccountStaleness {
@@ -1627,16 +1634,34 @@ func (b *BinanceLiveBroker) HandleAccountUpdateEvent(evt model.AccountUpdateEven
 		b.SessionStartEquityUSDT = effectiveEquity
 		b.CircuitBreakerTripped = false
 	}
+	if !evt.EventTime.IsZero() {
+		weekDay := protection.UTCWeekStartEpochDay(evt.EventTime)
+		if b.WeekStartEpochDayUTC != weekDay || b.WeekStartEquityUSDT.LessThanOrEqual(decimal.Zero) {
+			b.WeekStartEpochDayUTC = weekDay
+			b.WeekStartEquityUSDT = effectiveEquity
+			b.WeeklyBreakerTripped = false
+		}
+	} else if b.WeekStartEquityUSDT.LessThanOrEqual(decimal.Zero) && effectiveEquity.GreaterThan(decimal.Zero) {
+		b.WeekStartEpochDayUTC = protection.UTCWeekStartEpochDay(time.Now().UTC())
+		b.WeekStartEquityUSDT = effectiveEquity
+	}
 
+	trippedNow := false
 	if b.SessionStartEquityUSDT.GreaterThan(decimal.Zero) {
 		ddDec := effectiveEquity.Sub(b.SessionStartEquityUSDT).Div(b.SessionStartEquityUSDT)
 		ddFloat, _ := ddDec.Float64()
 		if ddFloat <= b.Cfg.MaxDailyDrawdownPct {
 			b.CircuitBreakerTripped = true
-			for _, ord := range b.OrdersByClient {
-				if ord != nil && ord.IsEntry && (ord.Status == model.StatusNew || ord.Status == model.StatusPendingNew || ord.Status == model.StatusPartiallyFilled) {
-					ordersToCancel = append(ordersToCancel, *ord)
-				}
+			trippedNow = true
+		}
+	}
+	if b.isWeeklyDrawdownBreachedLocked() {
+		trippedNow = true
+	}
+	if trippedNow {
+		for _, ord := range b.OrdersByClient {
+			if ord != nil && ord.IsEntry && (ord.Status == model.StatusNew || ord.Status == model.StatusPendingNew || ord.Status == model.StatusPartiallyFilled) {
+				ordersToCancel = append(ordersToCancel, *ord)
 			}
 		}
 	}
@@ -3460,6 +3485,20 @@ func (b *BinanceLiveBroker) isDailyDrawdownBreachedLocked() bool {
 	return false
 }
 
+func (b *BinanceLiveBroker) isWeeklyDrawdownBreachedLocked() bool {
+	effectiveEquity := b.WalletBalanceUSDT.Add(b.UnrealizedPnLUSDT)
+	breached, _ := protection.EvaluateWeeklyDrawdownBreach(
+		b.WeeklyBreakerTripped,
+		b.WeekStartEquityUSDT,
+		effectiveEquity,
+		b.Cfg.MaxWeeklyDrawdownPct,
+	)
+	if breached {
+		b.WeeklyBreakerTripped = true
+	}
+	return breached
+}
+
 // recordTP1PartialChunk mencatat fill parsial berulang dari resting Limit Maker TP1
 // agar ActivePositions dan delta qty tetap sinkron sebelum StatusFilled final tiba.
 func (b *BinanceLiveBroker) recordTP1PartialChunk(symbol, clientOrderID string, cumFilledQty, avgPrice decimal.Decimal) {
@@ -4631,7 +4670,19 @@ func (b *BinanceLiveBroker) GetDrawdownFromPeakPct() float64 {
 func (b *BinanceLiveBroker) IsCircuitBreakerTripped() bool {
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
-	return b.isDailyDrawdownBreachedLocked()
+	return b.isDailyDrawdownBreachedLocked() || b.isWeeklyDrawdownBreachedLocked()
+}
+
+// GetWeeklyTotalDrawdownPct returns current live equity return fraction vs Monday 00:00 UTC baseline.
+func (b *BinanceLiveBroker) GetWeeklyTotalDrawdownPct() float64 {
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	if b.WeekStartEquityUSDT.LessThanOrEqual(decimal.Zero) {
+		return 0.0
+	}
+	effEq := b.WalletBalanceUSDT.Add(b.UnrealizedPnLUSDT)
+	_, ddFrac := protection.EvaluateWeeklyDrawdownBreach(false, b.WeekStartEquityUSDT, effEq, -1.0)
+	return ddFrac
 }
 
 func (b *BinanceLiveBroker) GetActiveSlotCount() int {
@@ -4823,6 +4874,43 @@ func (b *BinanceLiveBroker) GetActiveSlotCountByFilter(match func(strategyID str
 				continue
 			}
 			if match(normalizeBrokerStrategyID(ord.StrategyID)) {
+				activeSymbols[ord.Symbol] = struct{}{}
+			}
+		}
+	}
+	return len(activeSymbols)
+}
+
+// GetActiveSideSlotCount counts unique active symbols (open positions + non-overlapping pending entry orders) on `side`.
+func (b *BinanceLiveBroker) GetActiveSideSlotCount(side model.Side) int {
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+
+	activeSymbols := make(map[string]struct{})
+	for sym, posQty := range b.ActivePositions {
+		if !posQty.GreaterThan(decimal.Zero) {
+			continue
+		}
+		posSide := b.PositionSides[sym]
+		if posSide == "" && b.Protections[sym] != nil {
+			posSide = b.Protections[sym].Side
+		}
+		if posSide == side {
+			activeSymbols[sym] = struct{}{}
+		}
+	}
+	for _, ord := range b.OrdersByClient {
+		if ord == nil || !ord.IsEntry {
+			continue
+		}
+		if ord.Status == model.StatusNew || ord.Status == model.StatusPendingNew || ord.Status == model.StatusPartiallyFilled {
+			if _, hasPos := activeSymbols[ord.Symbol]; hasPos {
+				continue
+			}
+			if posQty := b.ActivePositions[ord.Symbol]; posQty.GreaterThan(decimal.Zero) {
+				continue
+			}
+			if ord.Side == side {
 				activeSymbols[ord.Symbol] = struct{}{}
 			}
 		}

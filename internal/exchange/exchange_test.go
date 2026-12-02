@@ -119,6 +119,12 @@ func TestMarketDataEndpoints(t *testing.T) {
 					"positionSide": "BOTH"
 				}
 			]`))
+		case "/fapi/v1/commissionRate":
+			if r.URL.Query().Get("symbol") != "BTCUSDT" || r.URL.Query().Get("signature") == "" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{"symbol":"BTCUSDT","makerCommissionRate":"0.0002","takerCommissionRate":"0.0005"}`))
 		case "/fapi/v1/openOrders":
 			_, _ = w.Write([]byte(`[
 				{
@@ -275,6 +281,15 @@ func TestMarketDataEndpoints(t *testing.T) {
 	}
 	if p, ok := pos["BTCUSDT"]; !ok || p.Side != model.SideLong || !p.Qty.Equal(decimal.RequireFromString("0.100")) {
 		t.Errorf("unexpected position map: %+v", pos)
+	}
+
+	// 11. GetCommissionRate preflight
+	comm, err := client.GetCommissionRate(ctx, "BTCUSDT")
+	if err != nil {
+		t.Fatalf("get commission rate failed: %v", err)
+	}
+	if comm.Symbol != "BTCUSDT" || !comm.MakerCommissionRate.Equal(decimal.RequireFromString("0.0002")) || !comm.TakerCommissionRate.Equal(decimal.RequireFromString("0.0005")) {
+		t.Errorf("unexpected commission rate response: %+v", comm)
 	}
 }
 

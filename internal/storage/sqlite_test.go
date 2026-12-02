@@ -616,6 +616,23 @@ func TestGetPeakEquityForMode_And_GetRecentStopLossTimes(t *testing.T) {
 	if err != nil || len(slDry) != 1 || !slDry[0].Equal(now.Add(-8*time.Minute)) {
 		t.Fatalf("expected 1 DRY_RUN STOP_LOSS (-8m), got %v err=%v", slDry, err)
 	}
+
+	// Weekly state persistence & sticky breaker per mode
+	weekStart := int64(20737)
+	if err := repo.SaveWeeklyStateForMode(ctx, "LIVE", weekStart, decimal.NewFromFloat(200.0), decimal.NewFromFloat(186.0), true); err != nil {
+		t.Fatalf("SaveWeeklyStateForMode failed: %v", err)
+	}
+	if err := repo.SaveWeeklyStateForMode(ctx, "LIVE", weekStart, decimal.NewFromFloat(250.0), decimal.NewFromFloat(190.0), false); err != nil {
+		t.Fatalf("SaveWeeklyStateForMode update failed: %v", err)
+	}
+	wStart, wReal, wTripped, wFound, err := repo.GetWeeklyStateForMode(ctx, "LIVE", weekStart)
+	if err != nil || !wFound || !wTripped || !wStart.Equal(decimal.NewFromFloat(200.0)) || !wReal.Equal(decimal.NewFromFloat(190.0)) {
+		t.Fatalf("unexpected weekly state: start=%s real=%s tripped=%v found=%v err=%v", wStart, wReal, wTripped, wFound, err)
+	}
+	earliest, okEarliest, err := repo.GetEarliestDailyStartEquitySinceForMode(ctx, "DRY_RUN", 20740)
+	if err != nil || !okEarliest || !earliest.Equal(decimal.NewFromFloat(100.0)) {
+		t.Fatalf("expected earliest DRY_RUN daily start=100, got %s found=%v err=%v", earliest, okEarliest, err)
+	}
 }
 
 func TestSQLiteTimestampFixedWidthOrdering_ModeExits_AndLiveOpenedAtUpdate(t *testing.T) {

@@ -3,7 +3,37 @@ package strategy
 import (
 	"sync"
 	"time"
+
+	"github.com/shopspring/decimal"
+	"trml/internal/broker/protection"
+	"trml/internal/model"
 )
+
+// UTCWeekStartEpochDay delegates to protection.UTCWeekStartEpochDay as SSOT.
+func UTCWeekStartEpochDay(t time.Time) int64 {
+	return protection.UTCWeekStartEpochDay(t)
+}
+
+// EvaluateWeeklyDrawdownBreach delegates to protection.EvaluateWeeklyDrawdownBreach as SSOT.
+func EvaluateWeeklyDrawdownBreach(alreadyTripped bool, weekStartEquity, effectiveEquity decimal.Decimal, maxWeeklyDD float64) (bool, float64) {
+	return protection.EvaluateWeeklyDrawdownBreach(alreadyTripped, weekStartEquity, effectiveEquity, maxWeeklyDD)
+}
+
+// IsDirectionalSlotCapReached reports whether adding a position on `side` would exceed `maxDirSlots`.
+// Setting maxDirSlots <= 0 disables the directional cap.
+func IsDirectionalSlotCapReached(side model.Side, activeLong, activeShort, maxDirSlots int) bool {
+	if maxDirSlots <= 0 {
+		return false
+	}
+	switch side {
+	case model.SideLong:
+		return activeLong >= maxDirSlots
+	case model.SideShort:
+		return activeShort >= maxDirSlots
+	default:
+		return false
+	}
+}
 
 // IsSymbolMature verifies that a symbol has traded for at least minAgeDays before `now`.
 // When onboardTime is zero (unknown), returns true so unit tests/mocked feeds without metadata still run.

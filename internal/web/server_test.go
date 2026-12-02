@@ -1075,8 +1075,8 @@ func TestServer_SummaryTelemetryAndImmutableVendorAssets(t *testing.T) {
 	if !strings.Contains(jsStr, "localStorage.getItem('trml_pin')") || !strings.Contains(jsStr, "localStorage.setItem('trml_pin', pin)") {
 		t.Fatalf("expected persistent localStorage PIN storage in /app.js")
 	}
-	if !strings.Contains(jsStr, "SLV2_CTA4H_L_100M") || !strings.Contains(jsStr, "SLV3_TREND2H_S") || !strings.Contains(jsStr, "SIDE: S+L (2-SLEEVE)") {
-		t.Fatalf("expected D1_DUO_PURE sleeve definitions and 2-SLEEVE pill formatting in /app.js")
+	if !strings.Contains(jsStr, "SLV2_CTA4H_L_100M") || !strings.Contains(jsStr, "SLV3_TREND2H_S") || !strings.Contains(jsStr, "SLV4_CARRY4H_L") || !strings.Contains(jsStr, "-SLEEVE)") {
+		t.Fatalf("expected D1_DUO + SLV4 sleeve definitions and -SLEEVE pill formatting in /app.js")
 	}
 	if !strings.Contains(jsStr, "TRAIL") || !strings.Contains(jsStr, "[TRAIL+]") || !strings.Contains(jsStr, "sl-trl-hint") {
 		t.Fatalf("expected TRAIL/[TRAIL+]/sl-trl-hint SL indicators in /app.js")

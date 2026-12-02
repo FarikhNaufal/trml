@@ -7456,3 +7456,63 @@ func TestBrokers_LimitTTLAndZeroTPAndChandelierWiring(t *testing.T) {
 		t.Fatalf("expected TPStatus=Acked when restoring TPPrice=0 position, got %+v", restoredProt)
 	}
 }
+
+func TestDryRunAndLiveWeeklyBreakerAndSideSlotCounts(t *testing.T) {
+	dry := NewDryRunBroker(decimal.NewFromFloat(200.0), DryRunConfig{
+		MaxSlots:             6,
+		MaxDailyDrawdownPct:  -0.25,
+		MaxWeeklyDrawdownPct: -0.06,
+		AccountLeverage:      8.0,
+		LimitOrderTimeout:    4 * time.Hour,
+		MaxHoldingDuration:   96 * time.Hour,
+		MaxMarkStaleness:     15 * time.Second,
+		EntryOrderType:       "MARKET",
+	})
+	defer dry.Close()
+
+	mon := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
+	ok, err := dry.SubmitLimitEntry(model.OrderIntent{
+		Symbol: "ENAUSDT", Side: model.SideLong, StrategyID: "SLV4_CARRY4H_L",
+		Qty: decimal.NewFromFloat(10), LimitPrice: decimal.NewFromFloat(1.0),
+		SLPrice: decimal.NewFromFloat(0.9), CreatedAt: mon, EntryOrderType: "LIMIT",
+	})
+	if err != nil || !ok {
+		t.Fatalf("dry SubmitLimitEntry failed: ok=%v err=%v", ok, err)
+	}
+	if dry.GetActiveSideSlotCount(model.SideLong) != 1 || dry.GetActiveSideSlotCount(model.SideShort) != 0 {
+		t.Fatalf("expected dry 1 LONG / 0 SHORT slot, got L=%d S=%d", dry.GetActiveSideSlotCount(model.SideLong), dry.GetActiveSideSlotCount(model.SideShort))
+	}
+
+	dry.Mu.Lock()
+	dry.WeekStartEpochDayUTC = protection.UTCWeekStartEpochDay(mon)
+	dry.WeekStartEquityUSDT = decimal.NewFromFloat(200.0)
+	dry.RealizedEquityUSDT = decimal.NewFromFloat(185.0) // -7.5% <= -6%
+	dry.Mu.Unlock()
+	if !dry.IsCircuitBreakerTripped() {
+		t.Fatalf("expected dryrun weekly loss guard tripped at -7.5%%")
+	}
+
+	// Verify live broker weekly breaker + side slot count
+	live := NewBinanceLiveBroker(LiveBrokerConfig{
+		MaxSlots:             6,
+		MaxDailyDrawdownPct:  -0.25,
+		MaxWeeklyDrawdownPct: -0.06,
+		AccountLeverage:      8.0,
+		MaxAccountStaleness:  time.Minute,
+	})
+	defer live.Close()
+	live.HandleAccountUpdate(decimal.NewFromFloat(200.0), decimal.Zero, decimal.NewFromFloat(200.0), nil, mon)
+	if live.IsCircuitBreakerTripped() {
+		t.Fatalf("unexpected weekly breaker trip at start equity")
+	}
+	live.HandleAccountUpdate(decimal.NewFromFloat(186.0), decimal.Zero, decimal.NewFromFloat(186.0), nil, mon.Add(24*time.Hour))
+	if !live.IsCircuitBreakerTripped() {
+		t.Fatalf("expected live weekly breaker tripped at -7%%")
+	}
+	// Next Monday 00:00 UTC resets weekly breaker cleanly
+	nextMon := mon.AddDate(0, 0, 7)
+	live.HandleAccountUpdate(decimal.NewFromFloat(186.0), decimal.Zero, decimal.NewFromFloat(186.0), nil, nextMon)
+	if live.IsCircuitBreakerTripped() {
+		t.Fatalf("expected live weekly breaker reset on next Monday UTC")
+	}
+}

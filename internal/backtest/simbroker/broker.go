@@ -68,14 +68,17 @@ func (s *SimBroker) effectiveSlippageRate(c data.HistoricalCandle, includeLatenc
 }
 
 type SimBroker struct {
-	Mu                    sync.Mutex
-	Cfg                   SimBrokerConfig
+	Mu                      sync.Mutex
+	Cfg                     SimBrokerConfig
 	SessionDayEpochUTC      int64
 	SessionStartEquity      decimal.Decimal
+	WeekStartEpochDayUTC    int64
+	WeekStartEquityUSDT     decimal.Decimal
 	RealizedEquityUSDT      decimal.Decimal
 	PeakEffectiveEquityUSDT decimal.Decimal
 	CircuitBreakerTripped   bool
-	CurrentSimTime        time.Time
+	WeeklyBreakerTripped    bool
+	CurrentSimTime          time.Time
 
 	PendingOrders   map[string]*SimPendingOrder // symbol -> pending
 	OpenPositions   map[string]*SimPosition     // symbol -> open
@@ -196,6 +199,9 @@ func (s *SimBroker) SubmitLimitEntry(intent model.OrderIntent) (bool, error) {
 	if s.CircuitBreakerTripped || s.isDailyDrawdownBreachedLocked() {
 		return false, fmt.Errorf("daily circuit breaker active")
 	}
+	if s.WeeklyBreakerTripped || s.isWeeklyDrawdownBreachedLocked() {
+		return false, fmt.Errorf("weekly circuit breaker active")
+	}
 	if s.calculateRealEffectiveEquityLocked().LessThanOrEqual(decimal.Zero) {
 		return false, fmt.Errorf("account equity depleted")
 	}
@@ -251,16 +257,22 @@ func (s *SimBroker) ProcessCandle(c data.HistoricalCandle, barIndex int64) {
 	evalCloseTime := normalizeCloseTime(c.CloseTime)
 	s.CurrentSimTime = evalCloseTime
 
-	// 1. Rollover harian sirkuit breaker (00:00 UTC)
+	// 1. Rollover harian sirkuit breaker (00:00 UTC) & mingguan (Senin 00:00 UTC)
 	epochDay := c.OpenTime.UTC().Unix() / 86400
 	if s.SessionDayEpochUTC != epochDay || s.SessionStartEquity.LessThanOrEqual(decimal.Zero) {
 		s.SessionDayEpochUTC = epochDay
 		s.SessionStartEquity = s.calculateRealEffectiveEquityLocked()
 		s.CircuitBreakerTripped = false
 	}
+	weekStartDay := protection.UTCWeekStartEpochDay(c.OpenTime)
+	if s.WeekStartEpochDayUTC != weekStartDay || s.WeekStartEquityUSDT.LessThanOrEqual(decimal.Zero) {
+		s.WeekStartEpochDayUTC = weekStartDay
+		s.WeekStartEquityUSDT = s.calculateRealEffectiveEquityLocked()
+		s.WeeklyBreakerTripped = false
+	}
 
-	// Periksa apakah sirkuit breaker harian breached
-	if s.isDailyDrawdownBreachedLocked() {
+	// Periksa apakah sirkuit breaker harian/mingguan breached
+	if s.isDailyDrawdownBreachedLocked() || s.isWeeklyDrawdownBreachedLocked() {
 		// Batalkan seluruh pending entry yang belum terisi
 		s.PendingOrders = make(map[string]*SimPendingOrder)
 	}
@@ -790,6 +802,19 @@ func (s *SimBroker) isDailyDrawdownBreachedLocked() bool {
 	return false
 }
 
+func (s *SimBroker) isWeeklyDrawdownBreachedLocked() bool {
+	breached, _ := protection.EvaluateWeeklyDrawdownBreach(
+		s.WeeklyBreakerTripped,
+		s.WeekStartEquityUSDT,
+		s.calculateRealEffectiveEquityLocked(),
+		s.Cfg.MaxWeeklyDrawdownPct,
+	)
+	if breached {
+		s.WeeklyBreakerTripped = true
+	}
+	return breached
+}
+
 // ExecutionBroker Interface Implementation:
 func (s *SimBroker) GetEffectiveTotalEquityUSDT() decimal.Decimal {
 	s.Mu.Lock()
@@ -842,7 +867,39 @@ func (s *SimBroker) GetDailyTotalDrawdownPct() float64 {
 func (s *SimBroker) IsCircuitBreakerTripped() bool {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
-	return s.isDailyDrawdownBreachedLocked()
+	return s.isDailyDrawdownBreachedLocked() || s.isWeeklyDrawdownBreachedLocked()
+}
+
+// GetWeeklyTotalDrawdownPct returns current equity return fraction vs Monday 00:00 UTC baseline.
+func (s *SimBroker) GetWeeklyTotalDrawdownPct() float64 {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	if s.WeekStartEquityUSDT.LessThanOrEqual(decimal.Zero) {
+		return 0.0
+	}
+	_, ddFrac := protection.EvaluateWeeklyDrawdownBreach(false, s.WeekStartEquityUSDT, s.calculateRealEffectiveEquityLocked(), -1.0)
+	return ddFrac
+}
+
+// GetActiveSideSlotCount counts unique active symbols (open positions + non-overlapping pending orders) on `side`.
+func (s *SimBroker) GetActiveSideSlotCount(side model.Side) int {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	symbols := make(map[string]struct{})
+	for sym, pos := range s.OpenPositions {
+		if pos != nil && pos.Side == side {
+			symbols[sym] = struct{}{}
+		}
+	}
+	for sym, ord := range s.PendingOrders {
+		if _, hasOpen := s.OpenPositions[sym]; hasOpen {
+			continue
+		}
+		if ord != nil && ord.Intent.Side == side {
+			symbols[sym] = struct{}{}
+		}
+	}
+	return len(symbols)
 }
 
 func (s *SimBroker) GetActiveSlotCount() int {

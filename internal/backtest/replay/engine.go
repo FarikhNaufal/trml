@@ -49,6 +49,7 @@ type ReplayEngine struct {
 	fundingMgr    *data.FundingManager
 	lastSLV2Exits map[string]lastExitInfo
 	lastSLV3Exits map[string]lastExitInfo
+	lastSLV4Exits map[string]lastExitInfo
 	slGuard       *strategy.StoplossGuard
 
 	// Signal observability
@@ -88,6 +89,7 @@ func NewReplayEngine(
 		fundingMgr:    cfg.FundingMgr,
 		lastSLV2Exits: make(map[string]lastExitInfo),
 		lastSLV3Exits: make(map[string]lastExitInfo),
+		lastSLV4Exits: make(map[string]lastExitInfo),
 		slGuard:       strategy.NewStoplossGuard(evaluatorCfg.StoplossGuard),
 		RejectReasons: make(map[string]int64),
 	}
@@ -363,6 +365,8 @@ func (r *ReplayEngine) syncLastExits(fromIdx int) int {
 			r.lastSLV2Exits[tr.Symbol] = info
 		} else if strategy.IsSLV3Strategy(tr.StrategyID) {
 			r.lastSLV3Exits[tr.Symbol] = info
+		} else if strategy.IsSLV4Strategy(tr.StrategyID) {
+			r.lastSLV4Exits[tr.Symbol] = info
 		}
 		if tr.ExitReason == "STOP_LOSS" && r.slGuard != nil {
 			r.slGuard.RecordStopLoss(tr.ExitTime)
@@ -467,16 +471,19 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 
 	var btcRegime strategy.BTC4hRegime
 	var btcRegimeValid bool
-	if is4hClose && r.evaluatorCfg.SLV2.Enabled {
+	if is4hClose && (r.evaluatorCfg.SLV2.Enabled || r.evaluatorCfg.SLV4.Enabled) {
 		btcRegime, btcRegimeValid = strategy.ClassifyBTC4hRegime(cta4hCandles[r.cfg.BenchmarkSym])
 	}
 
-	var slv2Excluded, slv3Excluded map[string]bool
+	var slv2Excluded, slv3Excluded, slv4Excluded map[string]bool
 	if is4hClose && r.evaluatorCfg.SLV2.Enabled && r.evaluatorCfg.SLV2.TopN > 0 {
 		slv2Excluded = r.selectTopNExcludedSymbols(sortedSymbols, closedAtSimTime, cta4hCandles, simClose, 6, r.evaluatorCfg.SLV2)
 	}
 	if is2hClose && r.evaluatorCfg.SLV3.Enabled && r.evaluatorCfg.SLV3.TopN > 0 {
 		slv3Excluded = r.selectTopNExcludedSymbols(sortedSymbols, closedAtSimTime, trend2hCandles, simClose, 12, r.evaluatorCfg.SLV3)
+	}
+	if is4hClose && r.evaluatorCfg.SLV4.Enabled && r.evaluatorCfg.SLV4.TopN > 0 {
+		slv4Excluded = r.selectTopNExcludedSymbols(sortedSymbols, closedAtSimTime, cta4hCandles, simClose, 6, r.evaluatorCfg.SLV4)
 	}
 
 	var approved []duoApprovedItem
@@ -563,6 +570,46 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 				}
 			}
 		}
+
+		// Evaluate Sleeve 3: 4h Carry Long
+		if is4hClose && r.evaluatorCfg.SLV4.Enabled {
+			sym4h := cta4hCandles[sym]
+			if len(sym4h) > 0 {
+				h4Close := effectiveEvalTime(sym4h[len(sym4h)-1].CloseTime)
+				if h4Close.IsZero() {
+					h4Close = sym4h[len(sym4h)-1].OpenTime.Add(4 * time.Hour)
+				}
+				if !h4Close.Before(simClose) {
+					if slv4Excluded[sym] {
+						r.RejectReasons["UNIVERSE_TOPN_EXCLUDED"]++
+					} else {
+						exitInfo := r.lastSLV4Exits[sym]
+						if r.cfg.UnconstrainedMode {
+							exitInfo = lastExitInfo{}
+						}
+						frStrict := fundingRate
+						frFresh := r.fundingMgr == nil
+						if r.fundingMgr != nil {
+							frStrict, frFresh = r.fundingMgr.GetFundingRateStrict(sym, simTime, 10*time.Hour)
+						}
+						if snap, okSnap := BuildSymbolSnapshot(sym, simTime, cList, r.filters[sym], exitInfo, r.cfg.SpreadPct, frStrict, r.evaluatorCfg); okSnap {
+							if !frFresh {
+								snap.FundingUpdatedAt = time.Time{}
+							}
+							snap.PortfolioDrawdownPct = portDD
+							r.TotalSignalsEvaluated++
+							cand := strategy.EvaluateSLV4Carry4hLongCandidate(snap, sym4h, btcRegime, btcRegimeValid, listTime, hasActive, isDailyBreached, r.evaluatorCfg)
+							if cand.Approved {
+								approved = append(approved, duoApprovedItem{cand: cand, snap: snap})
+							} else {
+								r.SignalsRejected++
+								r.RejectReasons[cand.Reason]++
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 
 	if len(approved) == 0 {
@@ -583,10 +630,14 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 		maxSlots = 6
 	}
 	activeSlots := r.broker.GetActiveSlotCount()
+	activeLongSlots := r.broker.GetActiveSideSlotCount(model.SideLong)
+	activeShortSlots := r.broker.GetActiveSideSlotCount(model.SideShort)
 	totEq := r.broker.GetEffectiveTotalEquityUSDT()
 	availBal := r.broker.GetAvailableBalanceUSDT()
 	if r.cfg.UnconstrainedMode {
 		activeSlots = 0
+		activeLongSlots = 0
+		activeShortSlots = 0
 		availBal = decimal.NewFromFloat(1_000_000.0)
 	}
 
@@ -594,6 +645,11 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 		if !r.cfg.UnconstrainedMode && activeSlots >= maxSlots {
 			r.SignalsRejected++
 			r.RejectReasons["MAX_SLOTS_REACHED"]++
+			continue
+		}
+		if !r.cfg.UnconstrainedMode && strategy.IsDirectionalSlotCapReached(item.cand.Side, activeLongSlots, activeShortSlots, r.evaluatorCfg.MaxDirectionalSlots) {
+			r.SignalsRejected++
+			r.RejectReasons["MAX_DIRECTIONAL_SLOTS_REACHED"]++
 			continue
 		}
 		if !r.cfg.UnconstrainedMode && r.broker.HasActiveOrderOrPosition(item.cand.Symbol) {
@@ -611,6 +667,8 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 			r.SignalsApproved++
 			if !r.cfg.UnconstrainedMode {
 				activeSlots = r.broker.GetActiveSlotCount()
+				activeLongSlots = r.broker.GetActiveSideSlotCount(model.SideLong)
+				activeShortSlots = r.broker.GetActiveSideSlotCount(model.SideShort)
 				if r.cfg.DeductPendingMargin {
 					availBal = r.broker.GetAvailableBalanceUSDT()
 				}

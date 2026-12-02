@@ -81,6 +81,9 @@ type Repository interface {
 	SaveDailyStateForMode(ctx context.Context, mode string, epochDay int64, sessionStartEquity, realizedEquity decimal.Decimal, breakerTripped bool) error
 	GetDailyStateForMode(ctx context.Context, mode string, epochDay int64) (sessionStartEquity, realizedEquity decimal.Decimal, breakerTripped bool, found bool, err error)
 	GetLatestDailyStateForMode(ctx context.Context, mode string) (sessionStartEquity, realizedEquity decimal.Decimal, breakerTripped bool, epochDay int64, found bool, err error)
+	SaveWeeklyStateForMode(ctx context.Context, mode string, weekStartEpochDay int64, weekStartEquity, realizedEquity decimal.Decimal, breakerTripped bool) error
+	GetWeeklyStateForMode(ctx context.Context, mode string, weekStartEpochDay int64) (weekStartEquity, realizedEquity decimal.Decimal, breakerTripped bool, found bool, err error)
+	GetEarliestDailyStartEquitySinceForMode(ctx context.Context, mode string, minEpochDay int64) (sessionStartEquity decimal.Decimal, found bool, err error)
 	LogTrade(ctx context.Context, clientOrderID, symbol, side string, qty, entryPrice, exitPrice, slPrice, tpPrice, netPnL decimal.Decimal, exitReason string, openedAt, closedAt time.Time, mae, mfe float64, signalAuditID int64, strategyID ...string) error
 	LogTradeForMode(ctx context.Context, mode, clientOrderID, symbol, side string, qty, entryPrice, exitPrice, slPrice, tpPrice, netPnL decimal.Decimal, exitReason string, openedAt, closedAt time.Time, mae, mfe float64, signalAuditID int64, strategyID ...string) error
 	LogSignalAudit(ctx context.Context, candleOpenTime time.Time, symbol, side string, closePrice, ema200, sessionVwap, atr14, barDeltaZScore, oiDeltaPct, fundingRate, spreadPct, rvol, impulseATRMult, limitPrice, slPrice, tpPrice float64, decision, rejectReason, rejectSubReason string, strategyID ...string) (int64, error)
@@ -301,6 +304,101 @@ func (r *SQLiteRepository) GetDailyStateForMode(
 		return decimal.Zero, decimal.Zero, false, false, fmt.Errorf("storage: corrupt realized equity: %w", err)
 	}
 	return startDec, realDec, breakerInt == 1, true, nil
+}
+
+func (r *SQLiteRepository) SaveWeeklyStateForMode(
+	ctx context.Context,
+	mode string,
+	weekStartEpochDay int64,
+	weekStartEquity, realizedEquity decimal.Decimal,
+	breakerTripped bool,
+) error {
+	normMode := normalizeDailyStateMode(mode)
+	query := `
+	INSERT INTO account_weekly_state_by_mode (
+		mode, week_start_epoch_day, week_start_equity, realized_equity, weekly_breaker_hit, updated_at_utc
+	) VALUES (?, ?, ?, ?, ?, ?)
+	ON CONFLICT(mode, week_start_epoch_day) DO UPDATE SET
+		realized_equity = excluded.realized_equity,
+		weekly_breaker_hit = MAX(account_weekly_state_by_mode.weekly_breaker_hit, excluded.weekly_breaker_hit),
+		updated_at_utc = excluded.updated_at_utc;
+	`
+	breakerInt := 0
+	if breakerTripped {
+		breakerInt = 1
+	}
+	if _, err := r.db.conn.ExecContext(
+		ctx,
+		query,
+		normMode,
+		weekStartEpochDay,
+		weekStartEquity.String(),
+		realizedEquity.String(),
+		breakerInt,
+		time.Now().UTC().Format(time.RFC3339Nano),
+	); err != nil {
+		return fmt.Errorf("storage: failed to save weekly state for mode %s: %w", normMode, err)
+	}
+	return nil
+}
+
+func (r *SQLiteRepository) GetWeeklyStateForMode(
+	ctx context.Context,
+	mode string,
+	weekStartEpochDay int64,
+) (weekStartEquity, realizedEquity decimal.Decimal, breakerTripped bool, found bool, err error) {
+	normMode := normalizeDailyStateMode(mode)
+	query := `
+	SELECT week_start_equity, realized_equity, weekly_breaker_hit
+	FROM account_weekly_state_by_mode
+	WHERE mode = ? AND week_start_epoch_day = ?;
+	`
+	row := r.db.conn.QueryRowContext(ctx, query, normMode, weekStartEpochDay)
+
+	var startStr, realStr string
+	var breakerInt int
+	if err := row.Scan(&startStr, &realStr, &breakerInt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return decimal.Zero, decimal.Zero, false, false, nil
+		}
+		return decimal.Zero, decimal.Zero, false, false, fmt.Errorf("storage: failed to query weekly state for mode %s: %w", normMode, err)
+	}
+	startDec, err := decimal.NewFromString(startStr)
+	if err != nil {
+		return decimal.Zero, decimal.Zero, false, false, fmt.Errorf("storage: corrupt weekly start equity: %w", err)
+	}
+	realDec, err := decimal.NewFromString(realStr)
+	if err != nil {
+		return decimal.Zero, decimal.Zero, false, false, fmt.Errorf("storage: corrupt weekly realized equity: %w", err)
+	}
+	return startDec, realDec, breakerInt == 1, true, nil
+}
+
+func (r *SQLiteRepository) GetEarliestDailyStartEquitySinceForMode(
+	ctx context.Context,
+	mode string,
+	minEpochDay int64,
+) (sessionStartEquity decimal.Decimal, found bool, err error) {
+	normMode := normalizeDailyStateMode(mode)
+	query := `
+	SELECT session_start_equity
+	FROM account_daily_state_by_mode
+	WHERE mode = ? AND epoch_day_utc >= ?
+	ORDER BY epoch_day_utc ASC
+	LIMIT 1;
+	`
+	var startStr string
+	if err := r.db.conn.QueryRowContext(ctx, query, normMode, minEpochDay).Scan(&startStr); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return decimal.Zero, false, nil
+		}
+		return decimal.Zero, false, fmt.Errorf("storage: failed earliest daily state for mode %s: %w", normMode, err)
+	}
+	startDec, err := decimal.NewFromString(startStr)
+	if err != nil {
+		return decimal.Zero, false, fmt.Errorf("storage: corrupt earliest daily equity: %w", err)
+	}
+	return startDec, true, nil
 }
 
 func (r *SQLiteRepository) GetLatestDailyStateForMode(

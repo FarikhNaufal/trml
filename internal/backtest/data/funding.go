@@ -119,6 +119,25 @@ func (fm *FundingManager) GetFundingRate(symbol string, simTime time.Time) float
 	return list[idx-1].FundingRate
 }
 
+// GetFundingRateStrict returns the latest settled funding rate within maxAge before simTime.
+func (fm *FundingManager) GetFundingRateStrict(symbol string, simTime time.Time, maxAge time.Duration) (float64, bool) {
+	list, ok := fm.rates[symbol]
+	if !ok || len(list) == 0 {
+		return 0, false
+	}
+	idx := sort.Search(len(list), func(i int) bool {
+		return list[i].FundingTime.After(simTime)
+	})
+	if idx == 0 {
+		return 0, false
+	}
+	pt := list[idx-1]
+	if maxAge > 0 && simTime.Sub(pt.FundingTime) > maxAge {
+		return 0, false
+	}
+	return pt.FundingRate, true
+}
+
 // CheckSettlement memeriksa apakah pada bar candlestick [openTime, closeTime] terjadi settlement pendanaan bursa.
 // Menghindari double-settlement ketika closeTime tepat jatuh pada detik pembukaan bar berikutnya.
 func (fm *FundingManager) CheckSettlement(symbol string, openTime, closeTime time.Time) (float64, bool) {

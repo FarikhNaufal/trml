@@ -337,3 +337,68 @@ func TestDuoRecursiveWarmupStability(t *testing.T) {
 		t.Fatalf("recursive warmup drift too high with 600-bar cap: rel12=%.6f rel36=%.6f", rel12, rel36)
 	}
 }
+
+func TestEvaluateSLV4Carry4hLongAndPortfolioProtections(t *testing.T) {
+	cfg := makeDuoEvalConfig()
+	cfg.SLV4.Enabled = true
+	now := time.Date(2026, 11, 4, 8, 0, 0, 0, time.UTC) // Wednesday
+	matureList := now.AddDate(0, 0, -220)
+
+	// Build 70 uptrending 4h bars capped near 100, with final bar breaking above 102 on RVOL >= 1.2
+	bars := make([]model.Candle, 70)
+	for i := range bars {
+		openT := now.Add(-time.Duration(len(bars)-i) * 4 * time.Hour)
+		closeP := 95.0 + 0.1*float64(i)
+		highP := closeP + 0.4
+		volUSDT := 6_000_000.0
+		if i == len(bars)-1 {
+			closeP = 108.0
+			highP = 108.5
+			volUSDT = 12_000_000.0 // RVOL20 ~= 2.0
+		}
+		bars[i] = model.Candle{
+			OpenTime:        openT,
+			CloseTime:       openT.Add(4 * time.Hour),
+			Open:            closeP - 0.5,
+			High:            highP,
+			Low:             closeP - 1.0,
+			Close:           closeP,
+			QuoteVolumeUSDT: volUSDT,
+		}
+	}
+
+	snap := makeReadySnap("ENAUSDT", now, 108.0)
+	snap.FundingRate = -0.00025
+
+	cand := EvaluateSLV4Carry4hLongCandidate(snap, bars, BTCRegimeChop, true, matureList, false, false, cfg)
+	if !cand.Approved || cand.StrategyID != StrategyIDSLV4Carry4hLong || cand.Side != model.SideLong || cand.Score <= 0 {
+		t.Fatalf("expected SLV4 Carry Long approved, got %+v", cand)
+	}
+
+	// Positive funding must reject cleanly
+	snapPosFund := snap
+	snapPosFund.FundingRate = 0.0001
+	rej := EvaluateSLV4Carry4hLongCandidate(snapPosFund, bars, BTCRegimeChop, true, matureList, false, false, cfg)
+	if rej.Approved || rej.Reason != "SLV4_FUNDING_NOT_NEGATIVE_ENOUGH" {
+		t.Fatalf("expected SLV4_FUNDING_NOT_NEGATIVE_ENOUGH, got %+v", rej)
+	}
+
+	// ISO Week Monday 00:00 UTC rollover alignment
+	mon := time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC)
+	sun := time.Date(2026, 11, 8, 23, 59, 0, 0, time.UTC)
+	nextMon := time.Date(2026, 11, 9, 0, 0, 0, 0, time.UTC)
+	if UTCWeekStartEpochDay(now) != UTCWeekStartEpochDay(mon) || UTCWeekStartEpochDay(sun) != UTCWeekStartEpochDay(mon) {
+		t.Fatalf("expected Wed and Sun to share Monday week epoch day")
+	}
+	if UTCWeekStartEpochDay(nextMon) != UTCWeekStartEpochDay(mon)+7 {
+		t.Fatalf("expected next Monday to advance week epoch day by +7")
+	}
+
+	// Weekly drawdown & Directional cap helpers
+	if breached, _ := EvaluateWeeklyDrawdownBreach(false, decimal.NewFromFloat(200), decimal.NewFromFloat(187), -0.06); !breached {
+		t.Fatalf("expected -6.5%% weekly drawdown to trip -6%% guard")
+	}
+	if !IsDirectionalSlotCapReached(model.SideLong, 4, 1, 4) || IsDirectionalSlotCapReached(model.SideShort, 4, 1, 4) {
+		t.Fatalf("unexpected directional slot cap behavior")
+	}
+}

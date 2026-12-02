@@ -394,7 +394,7 @@ func (r *WebReader) GetTradeByClientOrderID(ctx context.Context, clientOrderID s
 	return &it, nil
 }
 
-const activeStrategyAllowlistClause = "COALESCE(NULLIF(strategy_id, ''), 'UNKNOWN') IN ('SLV2_CTA4H_L_100M', 'SLV3_TREND2H_S', 'UNKNOWN')"
+const activeStrategyAllowlistClause = "COALESCE(NULLIF(strategy_id, ''), 'UNKNOWN') IN ('SLV2_CTA4H_L_100M', 'SLV3_TREND2H_S', 'SLV4_CARRY4H_L', 'UNKNOWN')"
 
 func (r *WebReader) GetSignalsPaginated(ctx context.Context, page, limit int, decisionFilter, symbolFilter string, strategyFilter ...string) ([]SignalItem, int, error) {
 	if r == nil || r.db == nil {

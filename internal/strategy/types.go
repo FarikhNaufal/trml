@@ -14,6 +14,8 @@ const (
 	StrategyIDSLV2CTA4hLong = "SLV2_CTA4H_L_100M"
 	// StrategyIDSLV3Trend2hShort identifies Sleeve 2: 2h Short Trend Following on $25M+ liquid pairs.
 	StrategyIDSLV3Trend2hShort = "SLV3_TREND2H_S"
+	// StrategyIDSLV4Carry4hLong identifies Sleeve 3: 4h Long Negative-Carry Short-Squeeze Breakout.
+	StrategyIDSLV4Carry4hLong = "SLV4_CARRY4H_L"
 	// StrategyIDUnknown is used when historical/orphan records lack a recorded strategy identifier.
 	StrategyIDUnknown = "UNKNOWN"
 )
@@ -28,9 +30,14 @@ func IsSLV3Strategy(id string) bool {
 	return strings.ToUpper(strings.TrimSpace(id)) == StrategyIDSLV3Trend2hShort
 }
 
-// IsDuoStrategy reports whether id belongs to either D1_DUO_PURE sleeve.
+// IsSLV4Strategy reports whether id belongs to Sleeve 3 (4h Carry Long).
+func IsSLV4Strategy(id string) bool {
+	return strings.ToUpper(strings.TrimSpace(id)) == StrategyIDSLV4Carry4hLong
+}
+
+// IsDuoStrategy reports whether id belongs to any active D1_DUO / SLV4 sleeve.
 func IsDuoStrategy(id string) bool {
-	return IsSLV2Strategy(id) || IsSLV3Strategy(id)
+	return IsSLV2Strategy(id) || IsSLV3Strategy(id) || IsSLV4Strategy(id)
 }
 
 // NormalizeStrategyID canonicalizes empty strategy identifiers without attributing to deleted legacy strategies.
@@ -65,6 +72,8 @@ type DuoSleeveConfig struct {
 	EntryOrderType      string
 	MaxLongFundingRate  float64
 	MinShortFundingRate float64
+	HighLookback        int
+	MinRVOL20           float64
 }
 
 // StoplossGuardConfig mirrors Freqtrade StoplossGuard rolling lock parameters.
@@ -82,7 +91,9 @@ type EvaluatorConfig struct {
 	MaxDataStaleness            time.Duration
 	MaxSpreadPct                float64
 	MaxSlots                    int
+	MaxDirectionalSlots         int
 	MaxDailyDrawdownPct         float64
+	MaxWeeklyDrawdownPct        float64
 	DDThrottleThresholdPct      float64
 	DDThrottleRiskMult          float64
 	DDThrottleTier2ThresholdPct float64
@@ -91,6 +102,7 @@ type EvaluatorConfig struct {
 	MinListingAgeDays           int
 	SLV2                        DuoSleeveConfig
 	SLV3                        DuoSleeveConfig
+	SLV4                        DuoSleeveConfig
 	StoplossGuard               StoplossGuardConfig
 	Sizing                      SizingConfig
 }
@@ -120,6 +132,8 @@ func FromAppConfig(cfg config.Config) EvaluatorConfig {
 			EntryOrderType:      s.EntryOrderType,
 			MaxLongFundingRate:  s.MaxLongFundingRate,
 			MinShortFundingRate: s.MinShortFundingRate,
+			HighLookback:        s.HighLookback,
+			MinRVOL20:           s.MinRVOL20,
 		}
 	}
 
@@ -130,7 +144,9 @@ func FromAppConfig(cfg config.Config) EvaluatorConfig {
 		MaxDataStaleness:            cfg.MaxDataStaleness,
 		MaxSpreadPct:                cfg.MaxSpreadPct,
 		MaxSlots:                    cfg.MaxSlots,
+		MaxDirectionalSlots:         cfg.MaxDirectionalSlots,
 		MaxDailyDrawdownPct:         cfg.MaxDailyDrawdown,
+		MaxWeeklyDrawdownPct:        cfg.MaxWeeklyDrawdown,
 		DDThrottleThresholdPct:      cfg.DDThrottleThresholdPct,
 		DDThrottleRiskMult:          cfg.DDThrottleRiskMult,
 		DDThrottleTier2ThresholdPct: cfg.DDThrottleTier2ThresholdPct,
@@ -139,6 +155,7 @@ func FromAppConfig(cfg config.Config) EvaluatorConfig {
 		MinListingAgeDays:           cfg.Duo.MinListingAgeDays,
 		SLV2:                        mapSleeve(cfg.Duo.SLV2),
 		SLV3:                        mapSleeve(cfg.Duo.SLV3),
+		SLV4:                        mapSleeve(cfg.Duo.SLV4),
 		StoplossGuard: StoplossGuardConfig{
 			TradeLimit:   cfg.Duo.StoplossGuard.TradeLimit,
 			Lookback:     cfg.Duo.StoplossGuard.Lookback,

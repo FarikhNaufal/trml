@@ -553,3 +553,40 @@ func TestBotEngine_IgnoreOrphanAndFailClosedLiveVerification(t *testing.T) {
 		t.Fatalf("expected ORPHAN_POSITION_POLICY=IGNORE not to adopt DOGEUSDT into liveBroker")
 	}
 }
+
+type mockCommissionClient struct {
+	resp exchange.CommissionRateResponse
+	err  error
+}
+
+func (m mockCommissionClient) GetCommissionRate(_ context.Context, _ string) (exchange.CommissionRateResponse, error) {
+	return m.resp, m.err
+}
+
+func TestCheckExchangeCommissionPreflight(t *testing.T) {
+	cfg := &config.Config{
+		MakerFeeRate: decimal.RequireFromString("0.0002"),
+		TakerFeeRate: decimal.RequireFromString("0.0005"),
+	}
+	matched, _, err := checkExchangeCommissionPreflight(context.Background(), mockCommissionClient{
+		resp: exchange.CommissionRateResponse{
+			Symbol:              "BTCUSDT",
+			MakerCommissionRate: decimal.RequireFromString("0.0002"),
+			TakerCommissionRate: decimal.RequireFromString("0.0005"),
+		},
+	}, cfg, "BTCUSDT")
+	if err != nil || !matched {
+		t.Fatalf("expected exact VIP0 commission match, got matched=%v err=%v", matched, err)
+	}
+
+	matchedDiff, _, errDiff := checkExchangeCommissionPreflight(context.Background(), mockCommissionClient{
+		resp: exchange.CommissionRateResponse{
+			Symbol:              "BTCUSDT",
+			MakerCommissionRate: decimal.RequireFromString("0.00018"),
+			TakerCommissionRate: decimal.RequireFromString("0.00045"),
+		},
+	}, cfg, "BTCUSDT")
+	if errDiff != nil || matchedDiff {
+		t.Fatalf("expected commission mismatch flagged without error, got matched=%v err=%v", matchedDiff, errDiff)
+	}
+}

@@ -186,9 +186,16 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 	}
 
 	httpClient := data.NewBacktestHTTPClient(data.BacktestHTTPConfig{AllowRESTFallback: opts.AllowRESTFallback})
+	minFloorVol := univCfg.SLV3MinVol24h
+	if !univCfg.SLV3Enabled && univCfg.SLV4Enabled {
+		minFloorVol = univCfg.SLV4MinVol24h
+	}
+	if !univCfg.SLV3Enabled && !univCfg.SLV4Enabled && univCfg.SLV2Enabled {
+		minFloorVol = univCfg.SLV2MinVol24h
+	}
 	symbols, cat, univRes := ResolveDatasetSymbols(
 		ctx, opts.SymbolsCSV, opts.UniverseMode, opts.DynamicUniverse,
-		opts.Offline, opts.CacheDir, univCfg.SLV3MinVol24h, httpClient, store,
+		opts.Offline, opts.CacheDir, minFloorVol, httpClient, store,
 	)
 
 	dl := data.NewDownloader(opts.CacheDir)
@@ -499,13 +506,18 @@ func BuildEngineConfigs(ds *LoadedDataset, opts RunOptions) (strategy.EvaluatorC
 		brokerCfg.ForceMarketEntry = true
 		evalCfg.SLV2.EntryOrderType = "MARKET"
 		evalCfg.SLV3.EntryOrderType = "MARKET"
+		evalCfg.SLV4.EntryOrderType = "MARKET"
 	}
 	if opts.Unconstrained {
 		brokerCfg.MaxSlots = 1000
 		brokerCfg.MaxDailyDrawdownPct = -1.0
+		brokerCfg.MaxWeeklyDrawdownPct = 0.0
 		evalCfg.MaxSlots = 1000
+		evalCfg.MaxDirectionalSlots = 0
+		evalCfg.MaxWeeklyDrawdownPct = 0.0
 		evalCfg.SLV2.CooldownMinutes = 0
 		evalCfg.SLV3.CooldownMinutes = 0
+		evalCfg.SLV4.CooldownMinutes = 0
 		evalCfg.StoplossGuard.TradeLimit = 0
 	}
 
@@ -650,13 +662,17 @@ func persistRunResult(
 	folds []data.WalkForwardFoldRecord,
 ) error {
 	maxSlots := 0
+	maxDirSlots := 0
 	slv2Enabled := false
 	slv3Enabled := false
+	slv4Enabled := false
 	minAgeDays := 0
 	if ds.AppCfg != nil {
 		maxSlots = ds.AppCfg.MaxSlots
+		maxDirSlots = ds.AppCfg.MaxDirectionalSlots
 		slv2Enabled = ds.AppCfg.Duo.SLV2.Enabled
 		slv3Enabled = ds.AppCfg.Duo.SLV3.Enabled
+		slv4Enabled = ds.AppCfg.Duo.SLV4.Enabled
 		minAgeDays = ds.AppCfg.Duo.MinListingAgeDays
 	}
 	cfgBytes, _ := json.Marshal(map[string]any{
@@ -667,8 +683,10 @@ func persistRunResult(
 		"compounding":           compounding,
 		"symbols_cnt":           len(ds.Symbols),
 		"max_slots":             maxSlots,
+		"max_directional_slots": maxDirSlots,
 		"slv2_enabled":          slv2Enabled,
 		"slv3_enabled":          slv3Enabled,
+		"slv4_enabled":          slv4Enabled,
 		"min_listing_age_days":  minAgeDays,
 		"sl_gap_fill":           slGapFill,
 		"deduct_pending_margin": deductPendingMargin,
@@ -836,7 +854,7 @@ func computePreFromWarmupLead(appCfg *config.Config, candleDur time.Duration) ti
 	if barLead := time.Duration(200) * candleDur; barLead > minLead {
 		minLead = barLead
 	}
-	if appCfg != nil && appCfg.Duo.SLV2.Enabled && minLead < 100*24*time.Hour {
+	if appCfg != nil && (appCfg.Duo.SLV2.Enabled || appCfg.Duo.SLV4.Enabled) && minLead < 100*24*time.Hour {
 		minLead = 100 * 24 * time.Hour
 	} else if appCfg != nil && appCfg.Duo.SLV3.Enabled && minLead < 50*24*time.Hour {
 		minLead = 50 * 24 * time.Hour
@@ -1173,6 +1191,7 @@ func BuildSimBrokerConfigFromAppConfig(cfg *config.Config, equity float64) simbr
 		InitialEquityUSDT:       eqDec,
 		MaxSlots:                cfg.MaxSlots,
 		MaxDailyDrawdownPct:     maxDD,
+		MaxWeeklyDrawdownPct:    cfg.MaxWeeklyDrawdown,
 		AccountLeverage:         cfg.Leverage,
 		EntryOrderType:          entryOrderType,
 		MakerFeeRate:            cfg.MakerFeeRate,

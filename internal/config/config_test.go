@@ -200,4 +200,43 @@ func TestConfig_LegacyAliasesDDThrottleFractionAndLimitTTL(t *testing.T) {
 	if _, err := LoadConfigFile(""); err == nil {
 		t.Errorf("expected percentage-scale DD_THROTTLE_THRESHOLD_PCT=5.0 (>=0.90) to be rejected")
 	}
+	_ = os.Unsetenv("DD_THROTTLE_THRESHOLD_PCT")
+}
+
+func TestSLV4AndPortfolioProtectionConfig(t *testing.T) {
+	t.Setenv("DRY_RUN_MODE", "true")
+	cfgDef, err := LoadConfigFile("")
+	if err != nil {
+		t.Fatalf("unexpected default load error: %v", err)
+	}
+	if cfgDef.Duo.SLV4.Enabled || cfgDef.MaxDirectionalSlots != 0 || cfgDef.MaxWeeklyDrawdown != 0 {
+		t.Fatalf("expected Gate 0 defaults (SLV4=false, MaxDir=0, MaxWeeklyDD=0), got slv4=%v dir=%d weekly=%f",
+			cfgDef.Duo.SLV4.Enabled, cfgDef.MaxDirectionalSlots, cfgDef.MaxWeeklyDrawdown)
+	}
+	if cfgDef.Duo.SLV4.MaxLongFundingRate != -0.0001 || cfgDef.Duo.SLV4.HighLookback != 20 || cfgDef.Duo.SLV4.MinRVOL20 != 1.2 {
+		t.Fatalf("unexpected SLV4 defaults: %+v", cfgDef.Duo.SLV4)
+	}
+
+	t.Setenv("SLV4_ENABLED", "true")
+	t.Setenv("MAX_DIRECTIONAL_SLOTS", "4")
+	t.Setenv("MAX_WEEKLY_DRAWDOWN_PCT", "-0.06")
+	cfgOn, err := LoadConfigFile("")
+	if err != nil {
+		t.Fatalf("unexpected override load error: %v", err)
+	}
+	if !cfgOn.Duo.SLV4.Enabled || cfgOn.MaxDirectionalSlots != 4 || cfgOn.MaxWeeklyDrawdown != -0.06 {
+		t.Fatalf("unexpected overrides: slv4=%v dir=%d weekly=%f",
+			cfgOn.Duo.SLV4.Enabled, cfgOn.MaxDirectionalSlots, cfgOn.MaxWeeklyDrawdown)
+	}
+
+	t.Setenv("MAX_WEEKLY_DRAWDOWN_PCT", "0.05")
+	if _, err := LoadConfigFile(""); err == nil {
+		t.Fatalf("expected positive MAX_WEEKLY_DRAWDOWN_PCT to be rejected")
+	}
+	_ = os.Unsetenv("MAX_WEEKLY_DRAWDOWN_PCT")
+
+	t.Setenv("MAX_DIRECTIONAL_SLOTS", "99")
+	if _, err := LoadConfigFile(""); err == nil {
+		t.Fatalf("expected MAX_DIRECTIONAL_SLOTS > MAX_SLOTS to be rejected")
+	}
 }

@@ -630,7 +630,121 @@ func EvaluateSLV3ShortCandidate(
 	return cand
 }
 
-// BuildDuoOrderIntent constructs a friction-aware OrderIntent enforcing sleeve entry mode (Market for SLV2,
+// EvaluateSLV4Carry4hLongCandidate evaluates Sleeve 3 (SLV4_CARRY4H_L):
+// 4h Negative-Carry Short-Squeeze Breakout: Close > EMA50, Close > High(N prev bars), RVOL20 >= 1.2,
+// negative funding carry (FundingRate <= MaxLongFundingRate, e.g. -0.0001), Age >= 180d, Vol24h >= $25M.
+func EvaluateSLV4Carry4hLongCandidate(
+	snap model.MarketSnapshot,
+	candles4h []model.Candle,
+	btcRegime BTC4hRegime,
+	btcRegimeValid bool,
+	listingTime time.Time,
+	hasActiveSymbol, isDailyBreached bool,
+	cfg EvaluatorConfig,
+) DuoCandidate {
+	slv := cfg.SLV4
+	cand := DuoCandidate{
+		Symbol:      snap.Symbol,
+		Side:        model.SideLong,
+		StrategyID:  StrategyIDSLV4Carry4hLong,
+		FundingRate: snap.FundingRate,
+	}
+	if !slv.Enabled {
+		cand.Reason = "SLV4_DISABLED"
+		return cand
+	}
+	if ok, r, sub := evaluateDuoPreGuards(snap, hasActiveSymbol, isDailyBreached, listingTime, cfg.MinListingAgeDays, slv.CooldownMinutes, cfg); !ok {
+		cand.Reason = r
+		cand.SubReason = sub
+		return cand
+	}
+	if slv.BlockBTC4hBear {
+		if !btcRegimeValid {
+			cand.Reason = "BTC_4H_REGIME_UNAVAILABLE"
+			return cand
+		}
+		if btcRegime == BTCRegimeBear {
+			cand.Reason = "BTC_4H_BEAR_BLOCKED"
+			return cand
+		}
+	}
+
+	sym4h := candles4h
+	if len(sym4h) == 0 {
+		sym4h = ResampleCompleted4HourlyStrict(snap.ClosedCandles, cfg.CandleDuration)
+	}
+	hiLook := slv.HighLookback
+	if hiLook <= 0 {
+		hiLook = 20
+	}
+	minBars := max(slv.EMATrend+1, max(hiLook+2, 42))
+	if len(sym4h) < minBars {
+		cand.Reason = "INSUFFICIENT_4H_HISTORY"
+		cand.SubReason = fmt.Sprintf("4H_BARS_%d_LT_%d", len(sym4h), minBars)
+		return cand
+	}
+
+	vol24 := RollingQuoteVolumeUSDT(sym4h, 6)
+	cand.Vol24hUSDT = vol24
+	if slv.MinVolume24hUSDT > 0 && vol24 < slv.MinVolume24hUSDT {
+		cand.Reason = "SLV4_LOW_24H_VOLUME"
+		return cand
+	}
+
+	rvol20 := indicator.CalculateVolumeRatio(sym4h, 20)
+	if slv.MinRVOL20 > 0 && rvol20 < slv.MinRVOL20 {
+		cand.Reason = "SLV4_LOW_RVOL20"
+		return cand
+	}
+
+	last := len(sym4h) - 1
+	cand.BarOpenUTC = sym4h[last].OpenTime
+	cand.Close = sym4h[last].Close
+
+	atr14, okATR := indicator.CalculateATRSafe(sym4h, 14)
+	if !okATR || !isFinitePositive(atr14) {
+		cand.Reason = "INVALID_4H_ATR"
+		return cand
+	}
+	eTrend, okTrend := indicator.CalculateEMASafe(sym4h, slv.EMATrend)
+	if !okTrend || !isFinitePositive(eTrend) {
+		cand.Reason = "INVALID_4H_EMA"
+		return cand
+	}
+	cand.ATR14 = atr14
+	cand.EMATrend = eTrend
+
+	if cand.Close <= eTrend {
+		cand.Reason = "SLV4_BELOW_EMA_TREND"
+		return cand
+	}
+	prevHi := 0.0
+	for k := last - hiLook; k < last; k++ {
+		if sym4h[k].High > prevHi {
+			prevHi = sym4h[k].High
+		}
+	}
+	if prevHi <= 0 || cand.Close <= prevHi {
+		cand.Reason = "SLV4_NO_HIGH_BREAK"
+		return cand
+	}
+	if !isFiniteFloat(snap.FundingRate) {
+		cand.Reason = "INVALID_FUNDING_RATE"
+		return cand
+	}
+	if snap.FundingRate > slv.MaxLongFundingRate {
+		cand.Reason = "SLV4_FUNDING_NOT_NEGATIVE_ENOUGH"
+		return cand
+	}
+
+	cand.Score = (-snap.FundingRate * 10000.0) * math.Max(1.0, rvol20)
+	cand.Approved = true
+	cand.Reason = "SIGNAL_APPROVED"
+	cand.SubReason = fmt.Sprintf("4H_CARRY_SQUEEZE_FR_%.5f_SCORE_%.2f", snap.FundingRate, cand.Score)
+	return cand
+}
+
+// BuildDuoOrderIntent constructs a friction-aware OrderIntent enforcing sleeve entry mode (Market for SLV2/SLV4,
 // Limit@Close for SLV3), SL floor, MaxSLDistancePct <= 8%, and Chandelier effective ATR.
 func BuildDuoOrderIntent(
 	cand DuoCandidate,
@@ -645,11 +759,13 @@ func BuildDuoOrderIntent(
 	slv := cfg.SLV3
 	if IsSLV2Strategy(cand.StrategyID) {
 		slv = cfg.SLV2
+	} else if IsSLV4Strategy(cand.StrategyID) {
+		slv = cfg.SLV4
 	}
 
 	entryType := strings.ToUpper(strings.TrimSpace(slv.EntryOrderType))
 	if entryType == "" {
-		if IsSLV2Strategy(cand.StrategyID) {
+		if IsSLV2Strategy(cand.StrategyID) || IsSLV4Strategy(cand.StrategyID) {
 			entryType = "MARKET"
 		} else {
 			entryType = "LIMIT"
@@ -735,8 +851,12 @@ func BuildDuoExitProfiles(cfg *config.Config) map[string]protection.StrategyExit
 			MaxHoldingDuration:     s.MaxHoldingDuration,
 		}
 	}
-	return map[string]protection.StrategyExitProfile{
+	out := map[string]protection.StrategyExitProfile{
 		StrategyIDSLV2CTA4hLong:  makeProfile(cfg.Duo.SLV2),
 		StrategyIDSLV3Trend2hShort: makeProfile(cfg.Duo.SLV3),
 	}
+	if cfg.Duo.SLV4.Enabled {
+		out[StrategyIDSLV4Carry4hLong] = makeProfile(cfg.Duo.SLV4)
+	}
+	return out
 }

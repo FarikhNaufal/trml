@@ -14,7 +14,7 @@ const (
 	BenchmarkSymbol = "BTCUSDT"
 )
 
-// UniverseConfig controls liquid perpetual universe selection for D1_DUO_PURE.
+// UniverseConfig controls liquid perpetual universe selection for D1_DUO / SLV4 sleeves.
 type UniverseConfig struct {
 	MaxSpreadPct      float64
 	MinListingAgeDays int
@@ -24,9 +24,12 @@ type UniverseConfig struct {
 	SLV3Enabled       bool
 	SLV3MinVol24h     float64
 	SLV3TopN          int
+	SLV4Enabled       bool
+	SLV4MinVol24h     float64
+	SLV4TopN          int
 }
 
-// FromAppConfig builds a lean D1_DUO_PURE UniverseConfig from App Config.
+// FromAppConfig builds a lean D1_DUO / SLV4 UniverseConfig from App Config.
 func FromAppConfig(cfg *config.Config) UniverseConfig {
 	if cfg == nil {
 		return UniverseConfig{
@@ -38,6 +41,9 @@ func FromAppConfig(cfg *config.Config) UniverseConfig {
 			SLV3Enabled:       true,
 			SLV3MinVol24h:     25_000_000,
 			SLV3TopN:          250,
+			SLV4Enabled:       false,
+			SLV4MinVol24h:     25_000_000,
+			SLV4TopN:          250,
 		}
 	}
 	return UniverseConfig{
@@ -49,10 +55,13 @@ func FromAppConfig(cfg *config.Config) UniverseConfig {
 		SLV3Enabled:       cfg.Duo.SLV3.Enabled,
 		SLV3MinVol24h:     cfg.Duo.SLV3.MinVolume24hUSDT,
 		SLV3TopN:          cfg.Duo.SLV3.TopN,
+		SLV4Enabled:       cfg.Duo.SLV4.Enabled,
+		SLV4MinVol24h:     cfg.Duo.SLV4.MinVolume24hUSDT,
+		SLV4TopN:          cfg.Duo.SLV4.TopN,
 	}
 }
 
-// LiquidSymbol describes one active USDT-M perpetual symbol eligible for D1_DUO_PURE sleeves.
+// LiquidSymbol describes one active USDT-M perpetual symbol eligible for D1_DUO / SLV4 sleeves.
 type LiquidSymbol struct {
 	Symbol        string
 	Volume24hUSDT float64
@@ -62,25 +71,28 @@ type LiquidSymbol struct {
 	OnboardDate   time.Time
 	EligibleSLV2  bool // 4h Long ($100M+ liquid)
 	EligibleSLV3  bool // 2h Short ($25M+ liquid)
+	EligibleSLV4  bool // 4h Carry Long ($25M+ liquid)
 }
 
 // UniverseDiagnostics records transparent rejection counts from a universe scan.
 type UniverseDiagnostics struct {
-	TotalPerpUSDT   int `json:"total_perp_usdt"`
-	VolRejected     int `json:"vol_rejected"`
-	SpreadRejected  int `json:"spread_rejected"`
-	AgeRejected     int `json:"age_rejected"`
-	SLV2Eligible    int `json:"slv2_eligible"`
-	SLV3Eligible    int `json:"slv3_eligible"`
-	BookMissing     int `json:"book_missing"`
-	SelectedCount   int `json:"selected_count"`
+	TotalPerpUSDT  int `json:"total_perp_usdt"`
+	VolRejected    int `json:"vol_rejected"`
+	SpreadRejected int `json:"spread_rejected"`
+	AgeRejected    int `json:"age_rejected"`
+	SLV2Eligible   int `json:"slv2_eligible"`
+	SLV3Eligible   int `json:"slv3_eligible"`
+	SLV4Eligible   int `json:"slv4_eligible"`
+	BookMissing    int `json:"book_missing"`
+	SelectedCount  int `json:"selected_count"`
 }
 
-// UniverseScanResult holds ranked universe slices for SLV2 (4h Long) and SLV3 (2h Short).
+// UniverseScanResult holds ranked universe slices for SLV2 (4h Long), SLV3 (2h Short), and SLV4 (4h Carry Long).
 type UniverseScanResult struct {
 	Symbols      []LiquidSymbol
 	SLV2Symbols  []string
 	SLV3Symbols  []string
+	SLV4Symbols  []string
 	AllMonitored []string
 	Diagnostics  UniverseDiagnostics
 	ScannedAtUTC time.Time
@@ -96,12 +108,21 @@ func SelectLiquidUniverse(
 	cfg UniverseConfig,
 ) UniverseScanResult {
 	res := UniverseScanResult{ScannedAtUTC: now.UTC()}
-	minFloorVol := cfg.SLV3MinVol24h
-	if !cfg.SLV3Enabled && cfg.SLV2Enabled {
-		minFloorVol = cfg.SLV2MinVol24h
+	minFloorVol := -1.0
+	for _, pair := range []struct {
+		enabled bool
+		minVol  float64
+	}{
+		{cfg.SLV2Enabled, cfg.SLV2MinVol24h},
+		{cfg.SLV3Enabled, cfg.SLV3MinVol24h},
+		{cfg.SLV4Enabled, cfg.SLV4MinVol24h},
+	} {
+		if pair.enabled && (minFloorVol < 0 || pair.minVol < minFloorVol) {
+			minFloorVol = pair.minVol
+		}
 	}
-	if cfg.SLV2Enabled && cfg.SLV3Enabled && cfg.SLV2MinVol24h < minFloorVol {
-		minFloorVol = cfg.SLV2MinVol24h
+	if minFloorVol < 0 {
+		minFloorVol = cfg.SLV3MinVol24h
 	}
 
 	var candidates []LiquidSymbol
@@ -138,7 +159,8 @@ func SelectLiquidUniverse(
 
 		eligSLV2 := cfg.SLV2Enabled && v >= cfg.SLV2MinVol24h
 		eligSLV3 := cfg.SLV3Enabled && v >= cfg.SLV3MinVol24h
-		if !eligSLV2 && !eligSLV3 {
+		eligSLV4 := cfg.SLV4Enabled && v >= cfg.SLV4MinVol24h
+		if !eligSLV2 && !eligSLV3 && !eligSLV4 {
 			res.Diagnostics.VolRejected++
 			continue
 		}
@@ -152,6 +174,7 @@ func SelectLiquidUniverse(
 			OnboardDate:   ef.OnboardDate,
 			EligibleSLV2:  eligSLV2,
 			EligibleSLV3:  eligSLV3,
+			EligibleSLV4:  eligSLV4,
 		})
 	}
 
@@ -177,13 +200,20 @@ func SelectLiquidUniverse(
 		} else {
 			c.EligibleSLV3 = false
 		}
-		if c.EligibleSLV2 || c.EligibleSLV3 {
+		if c.EligibleSLV4 && (cfg.SLV4TopN <= 0 || len(res.SLV4Symbols) < cfg.SLV4TopN) {
+			res.SLV4Symbols = append(res.SLV4Symbols, c.Symbol)
+			seenMonitored[c.Symbol] = true
+		} else {
+			c.EligibleSLV4 = false
+		}
+		if c.EligibleSLV2 || c.EligibleSLV3 || c.EligibleSLV4 {
 			res.Symbols = append(res.Symbols, *c)
 		}
 	}
 
 	res.Diagnostics.SLV2Eligible = len(res.SLV2Symbols)
 	res.Diagnostics.SLV3Eligible = len(res.SLV3Symbols)
+	res.Diagnostics.SLV4Eligible = len(res.SLV4Symbols)
 	res.AllMonitored = make([]string, 0, len(seenMonitored))
 	for _, c := range res.Symbols {
 		res.AllMonitored = append(res.AllMonitored, c.Symbol)

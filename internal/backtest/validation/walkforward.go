@@ -90,7 +90,7 @@ func RunWalkForward(ctx context.Context, cfg WalkForwardConfig) (WalkForwardRepo
 		warmupBars = 200
 	}
 	warmupLead := time.Duration(warmupBars) * barDur
-	if cfg.EvalCfg.SLV2.Enabled || cfg.EvalCfg.SLV3.Enabled {
+	if cfg.EvalCfg.SLV2.Enabled || cfg.EvalCfg.SLV3.Enabled || cfg.EvalCfg.SLV4.Enabled {
 		duoLead := time.Duration(strategy.SLV2HistoryCap) * 4 * time.Hour
 		if warmupLead < duoLead {
 			warmupLead = duoLead
