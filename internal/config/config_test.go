@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -141,6 +142,15 @@ func TestParseTimeframeToDuration(t *testing.T) {
 }
 
 func TestLoadBacktestEnvFile(t *testing.T) {
+	savedEnv := os.Environ()
+	t.Cleanup(func() {
+		os.Clearenv()
+		for _, kv := range savedEnv {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				_ = os.Setenv(k, v)
+			}
+		}
+	})
 	backtestEnv := filepath.Join("..", "..", "backtest.env")
 	cfg, err := LoadConfigFile(backtestEnv)
 	if err != nil {
@@ -149,8 +159,12 @@ func TestLoadBacktestEnvFile(t *testing.T) {
 	if cfg.MaxSlots != 6 || cfg.MaxDailyDrawdown != -0.03 {
 		t.Errorf("expected D1_DUO_PURE slots=6 & breaker=-0.03, got slots=%d dd=%f", cfg.MaxSlots, cfg.MaxDailyDrawdown)
 	}
-	if !cfg.Duo.SLV2.Enabled || !cfg.Duo.SLV3.Enabled {
-		t.Errorf("expected both SLV2 and SLV3 enabled in backtest.env")
+	if !cfg.Duo.SLV2.Enabled || !cfg.Duo.SLV3.Enabled || !cfg.Duo.SLV4.Enabled {
+		t.Errorf("expected SLV2, SLV3, and SLV4 enabled in backtest.env")
+	}
+	if cfg.MaxDirectionalSlots != 5 || cfg.MaxWeeklyDrawdown != -0.10 {
+		t.Errorf("expected MaxDirectionalSlots=5 and MaxWeeklyDrawdown=-0.10 in backtest.env, got dir=%d weekly=%f",
+			cfg.MaxDirectionalSlots, cfg.MaxWeeklyDrawdown)
 	}
 }
 
