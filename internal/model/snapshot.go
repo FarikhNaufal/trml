@@ -349,9 +349,10 @@ type MarketSnapshot struct {
 	BestAsk             float64
 	BookUpdatedAt       time.Time
 	MarkPrice           float64
-	MarkPriceUpdatedAt  time.Time
-	FundingRate         float64
-	FundingUpdatedAt    time.Time
+	MarkPriceUpdatedAt   time.Time
+	FundingRate          float64
+	FundingIntervalHours float64
+	FundingUpdatedAt     time.Time
 	PrevOpenInterest    float64
 	CurrOpenInterest    float64
 	PrevOIUpdatedAt     time.Time

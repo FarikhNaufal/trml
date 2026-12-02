@@ -213,11 +213,11 @@ func renderRegimeAndSegmentationSection(sb *strings.Builder, summary metrics.Bac
 }
 
 func renderSegmentTable(sb *strings.Builder, colTitle string, segs []metrics.SegmentStats) {
-	fmt.Fprintf(sb, "| %s | Total Trade | Win / Loss | Win Rate | Net PnL (USDT) | Avg PnL | Net PF (Gross) |\n", colTitle)
-	sb.WriteString("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n")
+	fmt.Fprintf(sb, "| %s | Total Trade | Win / Loss | Win Rate | Net PnL (USDT) | Avg PnL | Net PF (Gross) | Total R (R/Slot-Day) |\n", colTitle)
+	sb.WriteString("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n")
 	for _, seg := range segs {
-		fmt.Fprintf(sb, "| `%s` | %d | %d W / %d L | %.1f%% | `%s` | `%s` | %.2f (%.2f) |\n",
-			seg.Name, seg.TotalTrades, seg.Wins, seg.Losses, seg.WinRatePct, formatSignedUSD(seg.TotalNetPnL), formatSignedUSD(seg.AvgPnLUSDT), seg.NetProfitFactor, seg.ProfitFactor)
+		fmt.Fprintf(sb, "| `%s` | %d | %d W / %d L | %.1f%% | `%s` | `%s` | %.2f (%.2f) | %+.2fR (%.3f) |\n",
+			seg.Name, seg.TotalTrades, seg.Wins, seg.Losses, seg.WinRatePct, formatSignedUSD(seg.TotalNetPnL), formatSignedUSD(seg.AvgPnLUSDT), seg.NetProfitFactor, seg.ProfitFactor, seg.TotalR, seg.NetRPerSlotDay)
 	}
 	sb.WriteString("\n")
 }

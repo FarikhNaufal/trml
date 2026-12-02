@@ -111,7 +111,7 @@ func TestReportV2_MarkdownSectionsAndCSVJSONExporters(t *testing.T) {
 			SessionSegments: []metrics.SegmentStats{},
 			SideSegments:    []metrics.SegmentStats{},
 			StrategySegments: []metrics.SegmentStats{
-				{Name: "SLV2_CTA4H_L_100M", TotalTrades: 50, Wins: 35, Losses: 15, WinRatePct: 70.0, TotalNetPnL: 15.0, AvgPnLUSDT: 0.3, ProfitFactor: 1.90, NetProfitFactor: 1.70},
+				{Name: "SLV2_CTA4H_L_100M", TotalTrades: 50, Wins: 35, Losses: 15, WinRatePct: 70.0, TotalNetPnL: 15.0, AvgPnLUSDT: 0.3, TotalR: 5.0, OccupiedSlotDays: 25.0, NetRPerSlotDay: 0.2, ProfitFactor: 1.90, NetProfitFactor: 1.70},
 			},
 		},
 		ExecutionAudit: &metrics.ExecutionAudit{SubBarExecCount: 120},
@@ -132,7 +132,7 @@ func TestReportV2_MarkdownSectionsAndCSVJSONExporters(t *testing.T) {
 		},
 	}
 	md := GenerateMarkdownReport(summary, meta, map[string]int64{"LOW_OI_DELTA": 10})
-	for _, want := range []string{"MTM Max Drawdown", "Monte Carlo p95 / p99 DD", "Walk-Forward Validation", "Friction & Slippage Stress Matrix", "Audit Mikrostruktur Eksekusi", "Net PF (Gross)", "1.70 (1.90)", "1.25 (1.40)"} {
+	for _, want := range []string{"MTM Max Drawdown", "Monte Carlo p95 / p99 DD", "Walk-Forward Validation", "Friction & Slippage Stress Matrix", "Audit Mikrostruktur Eksekusi", "Net PF (Gross)", "Total R (R/Slot-Day)", "1.70 (1.90)", "1.25 (1.40)", "+5.00R (0.200)"} {
 		if !strings.Contains(md, want) {
 			t.Fatalf("expected %q in v2 markdown report", want)
 		}

@@ -632,7 +632,18 @@ func EvaluateSLV3ShortCandidate(
 
 // EvaluateSLV4Carry4hLongCandidate evaluates Sleeve 3 (SLV4_CARRY4H_L):
 // 4h Negative-Carry Short-Squeeze Breakout: Close > EMA50, Close > High(N prev bars), RVOL20 >= 1.2,
-// negative funding carry (FundingRate <= MaxLongFundingRate, e.g. -0.0001), Age >= 180d, Vol24h >= $25M.
+// NormalizeFundingRateTo8h scales a per-settlement funding rate to an 8-hour equivalent.
+// When intervalHours is unset (<= 0), the standard 8-hour settlement interval is assumed.
+func NormalizeFundingRateTo8h(fundingRate, intervalHours float64) float64 {
+	if intervalHours <= 0 || intervalHours == 8.0 {
+		return fundingRate
+	}
+	return fundingRate * (8.0 / intervalHours)
+}
+
+// EvaluateSLV4Carry4hLongCandidate evaluates Pod 4 (4h Trend Breakout + Negative Funding Squeeze Long):
+// 4h Close > 4h EMA_50, 4h Close > Max(High[-20:-1]), RVOL_20 >= 1.20, Volume24h >= $25M,
+// 8h-equivalent funding carry (NormalizeFundingRateTo8h <= MaxLongFundingRate, e.g. -0.0001), Age >= 180d.
 func EvaluateSLV4Carry4hLongCandidate(
 	snap model.MarketSnapshot,
 	candles4h []model.Candle,
@@ -643,11 +654,12 @@ func EvaluateSLV4Carry4hLongCandidate(
 	cfg EvaluatorConfig,
 ) DuoCandidate {
 	slv := cfg.SLV4
+	fr8h := NormalizeFundingRateTo8h(snap.FundingRate, snap.FundingIntervalHours)
 	cand := DuoCandidate{
 		Symbol:      snap.Symbol,
 		Side:        model.SideLong,
 		StrategyID:  StrategyIDSLV4Carry4hLong,
-		FundingRate: snap.FundingRate,
+		FundingRate: fr8h,
 	}
 	if !slv.Enabled {
 		cand.Reason = "SLV4_DISABLED"
@@ -728,19 +740,19 @@ func EvaluateSLV4Carry4hLongCandidate(
 		cand.Reason = "SLV4_NO_HIGH_BREAK"
 		return cand
 	}
-	if !isFiniteFloat(snap.FundingRate) {
+	if !isFiniteFloat(fr8h) {
 		cand.Reason = "INVALID_FUNDING_RATE"
 		return cand
 	}
-	if snap.FundingRate > slv.MaxLongFundingRate {
+	if fr8h > slv.MaxLongFundingRate {
 		cand.Reason = "SLV4_FUNDING_NOT_NEGATIVE_ENOUGH"
 		return cand
 	}
 
-	cand.Score = (-snap.FundingRate * 10000.0) * math.Max(1.0, rvol20)
+	cand.Score = (-fr8h * 10000.0) * math.Max(1.0, rvol20)
 	cand.Approved = true
 	cand.Reason = "SIGNAL_APPROVED"
-	cand.SubReason = fmt.Sprintf("4H_CARRY_SQUEEZE_FR_%.5f_SCORE_%.2f", snap.FundingRate, cand.Score)
+	cand.SubReason = fmt.Sprintf("4H_CARRY_SQUEEZE_FR8H_%.5f_SCORE_%.2f", fr8h, cand.Score)
 	return cand
 }
 
@@ -831,8 +843,8 @@ func BuildDuoOrderIntent(
 	return intent, true, "SIGNAL_APPROVED"
 }
 
-// BuildDuoExitProfiles constructs per-sleeve Chandelier exit profiles for BOTH SLV2 & SLV3 regardless of Enabled,
-// so pausing new entries on a sleeve preserves Chandelier protection on existing open positions across restarts.
+// BuildDuoExitProfiles constructs per-sleeve Chandelier exit profiles for ALL sleeves (SLV2, SLV3, SLV4) regardless of Enabled,
+// so pausing new entries on a sleeve preserves Chandelier protection and MaxHoldingDuration on existing open positions across restarts.
 func BuildDuoExitProfiles(cfg *config.Config) map[string]protection.StrategyExitProfile {
 	if cfg == nil {
 		return nil
@@ -851,12 +863,9 @@ func BuildDuoExitProfiles(cfg *config.Config) map[string]protection.StrategyExit
 			MaxHoldingDuration:     s.MaxHoldingDuration,
 		}
 	}
-	out := map[string]protection.StrategyExitProfile{
-		StrategyIDSLV2CTA4hLong:  makeProfile(cfg.Duo.SLV2),
+	return map[string]protection.StrategyExitProfile{
+		StrategyIDSLV2CTA4hLong:   makeProfile(cfg.Duo.SLV2),
 		StrategyIDSLV3Trend2hShort: makeProfile(cfg.Duo.SLV3),
+		StrategyIDSLV4Carry4hLong:  makeProfile(cfg.Duo.SLV4),
 	}
-	if cfg.Duo.SLV4.Enabled {
-		out[StrategyIDSLV4Carry4hLong] = makeProfile(cfg.Duo.SLV4)
-	}
-	return out
 }

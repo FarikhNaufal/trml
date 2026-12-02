@@ -912,3 +912,28 @@ func TestFetchPremiumIndexMap_ParsesQuotesAndSkipsInvalid(t *testing.T) {
 		t.Fatalf("unexpected ETHUSDT quote: %+v", eth)
 	}
 }
+
+func TestFetchFundingIntervals_ParsesIntervalsAndSkipsInvalid(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/fapi/v1/fundingInfo" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"symbol":"solusdt","fundingIntervalHours":4},
+			{"symbol":"dogeusdt","fundingIntervalHours":1},
+			{"symbol":"BADUSDT","fundingIntervalHours":0}
+		]`))
+	}))
+	defer ts.Close()
+
+	client := NewClient(ts.URL, "", "")
+	intervals, err := client.FetchFundingIntervals(context.Background())
+	if err != nil {
+		t.Fatalf("FetchFundingIntervals failed: %v", err)
+	}
+	if len(intervals) != 2 || intervals["SOLUSDT"] != 4 || intervals["DOGEUSDT"] != 1 {
+		t.Fatalf("unexpected intervals: %+v", intervals)
+	}
+}

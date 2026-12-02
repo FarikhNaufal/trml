@@ -247,11 +247,16 @@ func TestBuildDuoExitProfiles_AndStoplossGuard(t *testing.T) {
 		t.Fatalf("LoadConfigFile: %v", err)
 	}
 	profiles := BuildDuoExitProfiles(appCfg)
-	if len(profiles) != 2 {
-		t.Fatalf("expected 2 Duo exit profiles, got %d", len(profiles))
+	if len(profiles) != 3 {
+		t.Fatalf("expected 3 Duo/Carry exit profiles, got %d", len(profiles))
 	}
-	if !profiles[StrategyIDSLV2CTA4hLong].ChandelierTrailing || !profiles[StrategyIDSLV3Trend2hShort].ChandelierTrailing {
-		t.Fatalf("expected ChandelierTrailing=true on both Duo sleeves")
+	if !profiles[StrategyIDSLV2CTA4hLong].ChandelierTrailing ||
+		!profiles[StrategyIDSLV3Trend2hShort].ChandelierTrailing ||
+		!profiles[StrategyIDSLV4Carry4hLong].ChandelierTrailing {
+		t.Fatalf("expected ChandelierTrailing=true on all 3 sleeves")
+	}
+	if profiles[StrategyIDSLV4Carry4hLong].MaxHoldingDuration != 96*time.Hour {
+		t.Fatalf("expected SLV4 MaxHoldingDuration=96h, got %v", profiles[StrategyIDSLV4Carry4hLong].MaxHoldingDuration)
 	}
 
 	guard := NewStoplossGuard(StoplossGuardConfig{
@@ -281,10 +286,13 @@ func TestBuildDuoExitProfiles_AndStoplossGuard(t *testing.T) {
 		t.Fatalf("expected out-of-order StoplossGuard trigger until +12h14m, got paused=%v until=%v", p, until)
 	}
 
-	// BuildDuoExitProfiles must still emit both sleeves even when SLV2_ENABLED=false (to protect existing positions)
+	// BuildDuoExitProfiles must retain ALL sleeves even when SLV2_ENABLED=false or SLV4_ENABLED=false (to protect existing open positions across restarts)
 	appCfg.Duo.SLV2.Enabled = false
-	if prof := BuildDuoExitProfiles(appCfg); len(prof) != 2 {
-		t.Fatalf("expected both Duo exit profiles retained when SLV2 disabled, got %d", len(prof))
+	appCfg.Duo.SLV4.Enabled = false
+	profDisabled := BuildDuoExitProfiles(appCfg)
+	if len(profDisabled) != 3 || profDisabled[StrategyIDSLV4Carry4hLong].MaxHoldingDuration != 96*time.Hour {
+		t.Fatalf("expected all 3 sleeve exit profiles retained when SLV2/SLV4 disabled, got len=%d slv4=%+v",
+			len(profDisabled), profDisabled[StrategyIDSLV4Carry4hLong])
 	}
 }
 
@@ -381,6 +389,18 @@ func TestEvaluateSLV4Carry4hLongAndPortfolioProtections(t *testing.T) {
 	rej := EvaluateSLV4Carry4hLongCandidate(snapPosFund, bars, BTCRegimeChop, true, matureList, false, false, cfg)
 	if rej.Approved || rej.Reason != "SLV4_FUNDING_NOT_NEGATIVE_ENOUGH" {
 		t.Fatalf("expected SLV4_FUNDING_NOT_NEGATIVE_ENOUGH, got %+v", rej)
+	}
+
+	// 8H Funding Interval Normalization: -0.00005 at 1h interval equals -0.00040 per 8h and approves with 4x carry score vs -0.0001 at 8h
+	snap1h := snap
+	snap1h.FundingRate = -0.00005
+	snap1h.FundingIntervalHours = 1.0
+	cand1h := EvaluateSLV4Carry4hLongCandidate(snap1h, bars, BTCRegimeChop, true, matureList, false, false, cfg)
+	if !cand1h.Approved || math.Abs(cand1h.FundingRate-(-0.00040)) > 1e-9 {
+		t.Fatalf("expected 1h funding normalized to -0.00040 8h-equiv, got %+v", cand1h)
+	}
+	if NormalizeFundingRateTo8h(-0.0002, 4.0) != -0.0004 || NormalizeFundingRateTo8h(-0.0002, 0) != -0.0002 {
+		t.Fatalf("unexpected NormalizeFundingRateTo8h result")
 	}
 
 	// ISO Week Monday 00:00 UTC rollover alignment

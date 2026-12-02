@@ -590,3 +590,56 @@ func TestCheckExchangeCommissionPreflight(t *testing.T) {
 		t.Fatalf("expected commission mismatch flagged without error, got matched=%v err=%v", matchedDiff, errDiff)
 	}
 }
+
+type mockPosRiskClient struct {
+	risks []exchange.PositionRiskResponse
+}
+
+func (m mockPosRiskClient) GetPositionRisk(_ context.Context, _ string) ([]exchange.PositionRiskResponse, error) {
+	return m.risks, nil
+}
+
+func TestAuditLiveLiquidationMargins(t *testing.T) {
+	live := broker.NewBinanceLiveBroker(broker.LiveBrokerConfig{
+		MaxSlots:            6,
+		MaxDailyDrawdownPct: -0.03,
+		AccountLeverage:     8.0,
+	})
+	defer live.Close()
+	live.RestoreOpenPosition(&broker.LiveOpenPosition{
+		Symbol: "BTCUSDT", Side: model.SideLong, StrategyID: "SLV2_CTA4H_L_100M",
+		Qty: decimal.NewFromFloat(0.01), ProtectedQty: decimal.NewFromFloat(0.01),
+		EntryPrice: decimal.NewFromFloat(100000), SLPrice: decimal.NewFromFloat(95000), InitialSLPrice: decimal.NewFromFloat(95000),
+		ATRAtEntry: decimal.NewFromFloat(1500),
+	})
+	// Safe: SL 95000 > Liq 88000
+	if viol := auditLiveLiquidationMargins(context.Background(), mockPosRiskClient{
+		risks: []exchange.PositionRiskResponse{{Symbol: "BTCUSDT", LiquidationPrice: decimal.NewFromFloat(88000)}},
+	}, live); viol != 0 {
+		t.Fatalf("expected 0 liquidation violations, got %d", viol)
+	}
+	// Unsafe: SL 95000 < Liq 96000
+	if viol := auditLiveLiquidationMargins(context.Background(), mockPosRiskClient{
+		risks: []exchange.PositionRiskResponse{{Symbol: "BTCUSDT", LiquidationPrice: decimal.NewFromFloat(96000)}},
+	}, live); viol != 1 {
+		t.Fatalf("expected 1 liquidation violation, got %d", viol)
+	}
+}
+
+func TestBotEngine_FundingIntervalHoursLookup(t *testing.T) {
+	eng := &BotEngine{
+		fundingIntervals: map[string]float64{
+			"SOLUSDT":  4.0,
+			"DOGEUSDT": 1.0,
+		},
+	}
+	if got := eng.getFundingIntervalHours("SOLUSDT"); got != 4.0 {
+		t.Fatalf("expected 4h interval for SOLUSDT, got %v", got)
+	}
+	if got := eng.getFundingIntervalHours("DOGEUSDT"); got != 1.0 {
+		t.Fatalf("expected 1h interval for DOGEUSDT, got %v", got)
+	}
+	if got := eng.getFundingIntervalHours("BTCUSDT"); got != 8.0 {
+		t.Fatalf("expected default 8h interval for BTCUSDT, got %v", got)
+	}
+}

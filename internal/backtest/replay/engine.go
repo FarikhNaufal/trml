@@ -178,7 +178,7 @@ func (r *ReplayEngine) Run(ctx context.Context) error {
 			}
 		}
 
-		if is4hClose && r.evaluatorCfg.SLV2.Enabled {
+		if is4hClose && (r.evaluatorCfg.SLV2.Enabled || r.evaluatorCfg.SLV4.Enabled) {
 			for _, sym := range sortedSymbols {
 				if !closedAtSimTime[sym] {
 					continue
@@ -588,11 +588,13 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 							exitInfo = lastExitInfo{}
 						}
 						frStrict := fundingRate
+						frIntervalHours := 8.0
 						frFresh := r.fundingMgr == nil
 						if r.fundingMgr != nil {
-							frStrict, frFresh = r.fundingMgr.GetFundingRateStrict(sym, simTime, 10*time.Hour)
+							frStrict, frIntervalHours, frFresh = r.fundingMgr.GetFundingRateStrictWithInterval(sym, simTime, 10*time.Hour)
 						}
 						if snap, okSnap := BuildSymbolSnapshot(sym, simTime, cList, r.filters[sym], exitInfo, r.cfg.SpreadPct, frStrict, r.evaluatorCfg); okSnap {
+							snap.FundingIntervalHours = frIntervalHours
 							if !frFresh {
 								snap.FundingUpdatedAt = time.Time{}
 							}

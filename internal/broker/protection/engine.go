@@ -410,3 +410,23 @@ func EvaluateWeeklyDrawdownBreach(
 	return ddFrac <= maxWeeklyDD, ddFrac
 }
 
+// IsStopLossInsideLiquidation checks whether the protective SL price triggers strictly before the exchange liquidation price.
+// Returns (true, 0) when liqPrice <= 0 or slPrice <= 0; otherwise returns positive bufferPct if safe or negative/zero if unsafe.
+func IsStopLossInsideLiquidation(side model.Side, slPrice, liqPrice decimal.Decimal) (safe bool, bufferPct float64) {
+	if liqPrice.LessThanOrEqual(decimal.Zero) || slPrice.LessThanOrEqual(decimal.Zero) {
+		return true, 0.0
+	}
+	switch side {
+	case model.SideLong:
+		bufDec := slPrice.Sub(liqPrice).Div(slPrice)
+		bufferPct, _ = bufDec.Float64()
+		return slPrice.GreaterThan(liqPrice), bufferPct
+	case model.SideShort:
+		bufDec := liqPrice.Sub(slPrice).Div(slPrice)
+		bufferPct, _ = bufDec.Float64()
+		return slPrice.LessThan(liqPrice), bufferPct
+	default:
+		return true, 0.0
+	}
+}
+

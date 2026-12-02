@@ -7,20 +7,23 @@ import (
 )
 
 type SegmentStats struct {
-	Name            string  `json:"name"`
-	TotalTrades     int     `json:"total_trades"`
-	Wins            int     `json:"wins"`
-	Losses          int     `json:"losses"`
-	BreakEven       int     `json:"break_even"`
-	WinRatePct      float64 `json:"win_rate_pct"`
-	TotalNetPnL     float64 `json:"total_net_pnl"`
-	AvgPnLUSDT      float64 `json:"avg_pnl_usdt"`
-	GrossProfit     float64 `json:"gross_profit"`
-	GrossLoss       float64 `json:"gross_loss"`
-	ProfitFactor    float64 `json:"profit_factor"`
-	NetProfit       float64 `json:"net_profit"`
-	NetLoss         float64 `json:"net_loss"`
-	NetProfitFactor float64 `json:"net_profit_factor"`
+	Name             string  `json:"name"`
+	TotalTrades      int     `json:"total_trades"`
+	Wins             int     `json:"wins"`
+	Losses           int     `json:"losses"`
+	BreakEven        int     `json:"break_even"`
+	WinRatePct       float64 `json:"win_rate_pct"`
+	TotalNetPnL      float64 `json:"total_net_pnl"`
+	AvgPnLUSDT       float64 `json:"avg_pnl_usdt"`
+	TotalR           float64 `json:"total_r"`
+	OccupiedSlotDays float64 `json:"occupied_slot_days"`
+	NetRPerSlotDay   float64 `json:"net_r_per_slot_day"`
+	GrossProfit      float64 `json:"gross_profit"`
+	GrossLoss        float64 `json:"gross_loss"`
+	ProfitFactor     float64 `json:"profit_factor"`
+	NetProfit        float64 `json:"net_profit"`
+	NetLoss          float64 `json:"net_loss"`
+	NetProfitFactor  float64 `json:"net_profit_factor"`
 }
 
 // SymbolAttribution summarizes net profit/loss contribution by trading pair.
@@ -234,6 +237,10 @@ func newSegment(name string) *segmentAccumulator {
 func (s *segmentAccumulator) addTrade(t AggregatedTrade) {
 	s.stat.TotalTrades++
 	s.stat.TotalNetPnL += t.NetPnL
+	s.stat.TotalR += t.RMultiple
+	if !t.EntryTime.IsZero() && t.ExitTime.After(t.EntryTime) {
+		s.stat.OccupiedSlotDays += t.ExitTime.Sub(t.EntryTime).Hours() / 24.0
+	}
 	if t.GrossPnL > 0 {
 		s.stat.GrossProfit += t.GrossPnL
 	} else {
@@ -257,6 +264,9 @@ func (s *segmentAccumulator) finalize() SegmentStats {
 	if s.stat.TotalTrades > 0 {
 		s.stat.WinRatePct = (float64(s.stat.Wins) / float64(s.stat.TotalTrades)) * 100.0
 		s.stat.AvgPnLUSDT = s.stat.TotalNetPnL / float64(s.stat.TotalTrades)
+	}
+	if s.stat.OccupiedSlotDays > 0 {
+		s.stat.NetRPerSlotDay = s.stat.TotalR / s.stat.OccupiedSlotDays
 	}
 	if s.stat.GrossLoss > 0 {
 		s.stat.ProfitFactor = s.stat.GrossProfit / s.stat.GrossLoss

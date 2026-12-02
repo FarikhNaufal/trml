@@ -370,3 +370,22 @@ func TestEvaluatePositionProtection_ChandelierTrailing(t *testing.T) {
 	}
 }
 
+func TestIsStopLossInsideLiquidation(t *testing.T) {
+	safeL, bufL := IsStopLossInsideLiquidation(model.SideLong, decimal.NewFromFloat(95.0), decimal.NewFromFloat(89.0))
+	if !safeL || bufL <= 0.05 {
+		t.Fatalf("expected safe LONG SL above liqPrice, got safe=%v buf=%.4f", safeL, bufL)
+	}
+	unsafeL, bufUnsafeL := IsStopLossInsideLiquidation(model.SideLong, decimal.NewFromFloat(88.0), decimal.NewFromFloat(90.0))
+	if unsafeL || bufUnsafeL >= 0 {
+		t.Fatalf("expected unsafe LONG SL below liqPrice, got safe=%v buf=%.4f", unsafeL, bufUnsafeL)
+	}
+	safeS, bufS := IsStopLossInsideLiquidation(model.SideShort, decimal.NewFromFloat(105.0), decimal.NewFromFloat(112.0))
+	if !safeS || bufS <= 0.05 {
+		t.Fatalf("expected safe SHORT SL below liqPrice, got safe=%v buf=%.4f", safeS, bufS)
+	}
+	unsafeS, _ := IsStopLossInsideLiquidation(model.SideShort, decimal.NewFromFloat(115.0), decimal.NewFromFloat(112.0))
+	if unsafeS {
+		t.Fatalf("expected unsafe SHORT SL above liqPrice")
+	}
+}
+

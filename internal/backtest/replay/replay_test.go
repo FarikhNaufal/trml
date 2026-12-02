@@ -368,4 +368,38 @@ func TestReplayEngine_TopNUniverseCap(t *testing.T) {
 	if eng.RejectReasons["UNIVERSE_TOPN_EXCLUDED"] == 0 {
 		t.Fatalf("expected UNIVERSE_TOPN_EXCLUDED rejections, got %+v", eng.RejectReasons)
 	}
+
+	// Standalone SLV4 (with SLV2=false, SLV3=false) must still resample 4h candles and evaluate
+	evalOnly4 := evalCfg
+	evalOnly4.SLV2.Enabled = false
+	evalOnly4.SLV3.Enabled = false
+	evalOnly4.SLV4.Enabled = true
+	evalOnly4.SLV4.TopN = 0
+	evalOnly4.SLV4.MinVolume24hUSDT = 0
+	evalOnly4.SLV4.MinRVOL20 = 0
+	evalOnly4.SLV4.MaxLongFundingRate = 0.99
+	sim4 := simbroker.NewSimBroker(simbroker.SimBrokerConfig{
+		InitialEquityUSDT:    decimal.NewFromFloat(1000.0),
+		CandleDuration:       15 * time.Minute,
+		MaxSlots:             6,
+		AccountLeverage:      8.0,
+		LimitOrderTimeout:    4 * time.Hour,
+		MaxDailyDrawdownPct:  -0.03,
+		StrategyExitProfiles: strategy.BuildDuoExitProfiles(appCfg),
+	})
+	eng4 := NewReplayEngine(ReplayConfig{
+		WarmupBars:               210 * 16,
+		SettleOpenPositionsAtEnd: true,
+		ListingTimes:             map[string]time.Time{"ZHIGHUSDT": matureDate},
+	}, evalOnly4, sim4, map[string][]data.HistoricalCandle{
+		"BTCUSDT": btcBars, "ZHIGHUSDT": zHighBars,
+	}, map[string]model.ExchangeFilter{
+		"BTCUSDT": f, "ZHIGHUSDT": f,
+	})
+	if err := eng4.Run(context.Background()); err != nil {
+		t.Fatalf("standalone SLV4 replay run failed: %v", err)
+	}
+	if eng4.TotalSignalsEvaluated == 0 {
+		t.Fatalf("expected standalone SLV4 to resample 4h candles and evaluate signals, got TotalSignalsEvaluated=0")
+	}
 }

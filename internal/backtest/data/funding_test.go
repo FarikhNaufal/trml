@@ -55,6 +55,17 @@ func TestFundingManager_LookupAndSettlement(t *testing.T) {
 	if settled2 {
 		t.Fatalf("did not expect settlement at 08:05 candle")
 	}
+
+	// Test 6: GetFundingRateStrictWithInterval infers 1h/4h/8h intervals
+	t1 := time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC)
+	fm.SetRatesForTesting("FASTUSDT", []HistoricalFundingRate{
+		{FundingTime: t1, FundingRate: -0.00005, IntervalHours: 1},
+		{FundingTime: t1.Add(time.Hour), FundingRate: -0.00008, IntervalHours: 1},
+	})
+	rate1h, iv1h, ok1h := fm.GetFundingRateStrictWithInterval("FASTUSDT", t1.Add(90*time.Minute), 4*time.Hour)
+	if !ok1h || iv1h != 1.0 || rate1h != -0.00008 {
+		t.Fatalf("expected 1h funding rate=-0.00008 interval=1.0, got rate=%v iv=%v ok=%v", rate1h, iv1h, ok1h)
+	}
 }
 
 func TestFundingManager_FetchLiveAPIFundingRange(t *testing.T) {

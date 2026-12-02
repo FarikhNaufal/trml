@@ -207,6 +207,33 @@ func (c *Client) FetchPremiumIndexMap(ctx context.Context) (map[string]PremiumIn
 	return out, nil
 }
 
+// FetchFundingIntervals fetches per-symbol funding settlement intervals (in hours, e.g. 1, 2, 4, 8)
+// from Binance USDⓈ-M /fapi/v1/fundingInfo. Symbols omitted by Binance use the standard 8h interval.
+func (c *Client) FetchFundingIntervals(ctx context.Context) (map[string]float64, error) {
+	respBytes, err := c.DoRequest(ctx, http.MethodGet, "/fapi/v1/fundingInfo", nil, false)
+	if err != nil {
+		return nil, fmt.Errorf("fundingInfo: %w", err)
+	}
+
+	var list []struct {
+		Symbol               string  `json:"symbol"`
+		FundingIntervalHours float64 `json:"fundingIntervalHours"`
+	}
+	if err := sonic.Unmarshal(respBytes, &list); err != nil {
+		return nil, fmt.Errorf("decode fundingInfo: %w", err)
+	}
+
+	out := make(map[string]float64, len(list))
+	for _, item := range list {
+		sym := strings.ToUpper(strings.TrimSpace(item.Symbol))
+		if sym == "" || math.IsNaN(item.FundingIntervalHours) || math.IsInf(item.FundingIntervalHours, 0) || item.FundingIntervalHours <= 0 {
+			continue
+		}
+		out[sym] = item.FundingIntervalHours
+	}
+	return out, nil
+}
+
 func (c *Client) fetchKlinesPage(ctx context.Context, symbol, interval string, limit int, endTimeMs int64) ([]model.Candle, error) {
 	params := url.Values{}
 	params.Set("symbol", symbol)

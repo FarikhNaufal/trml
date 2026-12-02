@@ -17,6 +17,7 @@ import (
 
 	"github.com/shopspring/decimal"
 	"trml/internal/broker"
+	"trml/internal/broker/protection"
 	"trml/internal/config"
 	"trml/internal/exchange"
 	"trml/internal/indicator"
@@ -92,8 +93,9 @@ type BotEngine struct {
 	lastBTCER20        float64
 	lastBTCRet24hPct   float64
 
-	filtersMu       sync.RWMutex
-	exchangeFilters map[string]model.ExchangeFilter
+	filtersMu        sync.RWMutex
+	exchangeFilters  map[string]model.ExchangeFilter
+	fundingIntervals map[string]float64
 
 	cooldownMu        sync.RWMutex
 	slv2CooldownExits map[string]storage.RecentExitRecord
@@ -601,7 +603,7 @@ func main() {
 		slog.Info("server time synced successfully", "timeOffsetMs", client.GetTimeOffset())
 	}
 
-	if !cfg.DryRun {
+	if !cfg.DryRun || (cfg.APIKey != "" && cfg.SecretKey != "" && !strings.Contains(cfg.APIKey, "your_binance_api_key")) {
 		preflightCtx, preflightCancel := context.WithTimeout(ctx, 8*time.Second)
 		checkExchangeCommissionPreflight(preflightCtx, client, cfg, "BTCUSDT")
 		preflightCancel()
@@ -769,6 +771,9 @@ func main() {
 							}
 							if wDay > 0 && wEq.GreaterThan(decimal.Zero) {
 								_ = repo.SaveWeeklyStateForMode(ctx, "LIVE", wDay, wEq, effEq, wBreaker)
+							}
+							if engine.liveBroker.GetActiveSlotCount() > 0 {
+								auditLiveLiquidationMargins(pollCtx, engine.client, engine.liveBroker)
 							}
 						}
 						cancel()
@@ -1294,9 +1299,16 @@ func (e *BotEngine) refreshMarketUniverse(ctx context.Context) {
 		slog.Warn("universe refresh: FetchPremiumIndexMap failed", "err", premErr)
 		premMap = nil
 	}
+	fundingIntervals, fiErr := e.client.FetchFundingIntervals(scanCtx)
+	if fiErr != nil {
+		slog.Warn("universe refresh: FetchFundingIntervals failed", "err", fiErr)
+	}
 
 	e.filtersMu.Lock()
 	e.exchangeFilters = filters
+	if fiErr == nil && fundingIntervals != nil {
+		e.fundingIntervals = fundingIntervals
+	}
 	e.filtersMu.Unlock()
 
 	now := e.exchangeNow()
@@ -1356,6 +1368,19 @@ func filterClosedCandlesBefore(candles []model.Candle, barEndUTC time.Time) []mo
 		}
 	}
 	return out
+}
+
+func (e *BotEngine) getFundingIntervalHours(sym string) float64 {
+	if e == nil {
+		return 8.0
+	}
+	e.filtersMu.RLock()
+	iv := e.fundingIntervals[sym]
+	e.filtersMu.RUnlock()
+	if iv <= 0 {
+		return 8.0
+	}
+	return iv
 }
 
 func (e *BotEngine) applyUniverseScan(
@@ -1768,6 +1793,7 @@ func (e *BotEngine) evaluateDuoBarWithData(
 			BestAsk:              bq.BestAsk,
 			MarkPrice:            pq.MarkPrice,
 			FundingRate:          pq.LastFundingRate,
+			FundingIntervalHours: e.getFundingIntervalHours(sym),
 			PortfolioDrawdownPct: portDD,
 		}
 		if hasBook && bq.BestBid > 0 && bq.BestAsk > bq.BestBid {
@@ -2756,6 +2782,47 @@ func checkExchangeCommissionPreflight(
 		"takerRate", resp.TakerCommissionRate.String(),
 	)
 	return true, resp, nil
+}
+
+type positionRiskGetter interface {
+	GetPositionRisk(ctx context.Context, symbol string) ([]exchange.PositionRiskResponse, error)
+}
+
+func auditLiveLiquidationMargins(ctx context.Context, client positionRiskGetter, live *broker.BinanceLiveBroker) int {
+	if client == nil || live == nil {
+		return 0
+	}
+	positions := live.GetActivePositions()
+	if len(positions) == 0 {
+		return 0
+	}
+	risks, err := client.GetPositionRisk(ctx, "")
+	if err != nil {
+		slog.Warn("live liquidation margin audit failed", "err", err)
+		return 0
+	}
+	liqMap := make(map[string]decimal.Decimal, len(risks))
+	for _, r := range risks {
+		if r.Symbol != "" && r.LiquidationPrice.GreaterThan(decimal.Zero) {
+			liqMap[strings.ToUpper(strings.TrimSpace(r.Symbol))] = r.LiquidationPrice
+		}
+	}
+	violations := 0
+	for _, pos := range positions {
+		liqPrice, ok := liqMap[strings.ToUpper(strings.TrimSpace(pos.Symbol))]
+		if !ok || pos.SLPrice <= 0 {
+			continue
+		}
+		slDec := decimal.NewFromFloat(pos.SLPrice)
+		safe, bufPct := protection.IsStopLossInsideLiquidation(model.Side(pos.Side), slDec, liqPrice)
+		if !safe {
+			violations++
+			slog.Error("CRITICAL LIQUIDATION GUARD VIOLATION: protective SL lies beyond exchange liquidationPrice",
+				"symbol", pos.Symbol, "side", pos.Side, "slPrice", pos.SLPrice,
+				"liquidationPrice", liqPrice.String(), "bufferPct", bufPct*100.0)
+		}
+	}
+	return violations
 }
 
 func shouldEmergencyCloseOrphanPosition(storedDBLoadErr error, hasActiveSL bool, algoErr, ordErr error, orphanPolicy string) bool {

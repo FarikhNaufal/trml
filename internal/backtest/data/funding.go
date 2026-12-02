@@ -121,21 +121,42 @@ func (fm *FundingManager) GetFundingRate(symbol string, simTime time.Time) float
 
 // GetFundingRateStrict returns the latest settled funding rate within maxAge before simTime.
 func (fm *FundingManager) GetFundingRateStrict(symbol string, simTime time.Time, maxAge time.Duration) (float64, bool) {
+	rate, _, ok := fm.GetFundingRateStrictWithInterval(symbol, simTime, maxAge)
+	return rate, ok
+}
+
+// GetFundingRateStrictWithInterval returns the latest settled funding rate within maxAge before simTime,
+// along with the inferred settlement interval in hours (1, 2, 4, or 8; defaults to 8).
+func (fm *FundingManager) GetFundingRateStrictWithInterval(symbol string, simTime time.Time, maxAge time.Duration) (float64, float64, bool) {
 	list, ok := fm.rates[symbol]
 	if !ok || len(list) == 0 {
-		return 0, false
+		return 0, 8.0, false
 	}
 	idx := sort.Search(len(list), func(i int) bool {
 		return list[i].FundingTime.After(simTime)
 	})
 	if idx == 0 {
-		return 0, false
+		return 0, 8.0, false
 	}
 	pt := list[idx-1]
 	if maxAge > 0 && simTime.Sub(pt.FundingTime) > maxAge {
-		return 0, false
+		return 0, 8.0, false
 	}
-	return pt.FundingRate, true
+	intervalHours := 8.0
+	if idx >= 2 {
+		dtH := pt.FundingTime.Sub(list[idx-2].FundingTime).Hours()
+		switch {
+		case dtH > 0.5 && dtH <= 1.5:
+			intervalHours = 1.0
+		case dtH > 1.5 && dtH <= 3.0:
+			intervalHours = 2.0
+		case dtH > 3.0 && dtH <= 6.0:
+			intervalHours = 4.0
+		default:
+			intervalHours = 8.0
+		}
+	}
+	return pt.FundingRate, intervalHours, true
 }
 
 // CheckSettlement memeriksa apakah pada bar candlestick [openTime, closeTime] terjadi settlement pendanaan bursa.
