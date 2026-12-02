@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 
 # ==============================================================================
 # TRML BOT - AUTO DEPLOYMENT SCRIPT (DOCKER)
@@ -7,33 +7,325 @@ set -e
 
 APP_NAME="trml-bot"
 IMAGE_NAME="trml-bot:latest"
-PORT="2020"
+DEFAULT_PORT="2020"
+
+SYNC_ENV=0
+FRESH_DB=0
+NO_PULL=0
+PREP_ONLY=0
+
+PRESERVED_KEYS=(
+  BINANCE_API_KEY
+  BINANCE_SECRET_KEY
+  DASHBOARD_PIN
+  GEMINI_API_KEY
+  BINANCE_ENV
+  DRY_RUN_MODE
+  HTTP_PORT
+  GEMINI_MODEL
+  GEMINI_TIMEOUT_SEC
+  AI_RATE_LIMIT_RPM
+)
+
+usage() {
+  cat <<'EOF'
+Usage: ./docker-deploy.sh [OPTIONS]
+
+Options:
+  --sync-env          Rebuild .env from .env.example (backs up old .env and
+                      preserves credentials & deployment settings)
+  --fresh, --fresh-db Stop running container, back up SQLite DB, and remove
+                      DB/WAL/SHM files for a clean fresh start
+  --no-pull           Skip git fetch/reset against origin/main
+  --prep-only         Run --sync-env / --fresh preparation and exit before
+                      Docker build/run
+  -h, --help          Show this help message
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --sync-env)
+      SYNC_ENV=1
+      ;;
+    --fresh|--fresh-db)
+      FRESH_DB=1
+      ;;
+    --no-pull)
+      NO_PULL=1
+      ;;
+    --prep-only)
+      PREP_ONLY=1
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "❌ Unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+  shift
+done
+
+# Read last exact KEY=VALUE from an env file safely without eval/expansion.
+# Outputs raw value and returns 0 if key is present; returns 1 if absent.
+get_env_val() {
+  local file="$1"
+  local key="$2"
+  local found=1
+  local val=""
+  local line trimmed
+
+  if [ ! -f "$file" ]; then
+    return 1
+  fi
+
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    case "$trimmed" in
+      ""|\#*)
+        continue
+        ;;
+      "${key}="*)
+        val="${trimmed#*=}"
+        found=0
+        ;;
+    esac
+  done < "$file"
+
+  if [ "$found" -eq 0 ]; then
+    printf '%s' "$val"
+    return 0
+  fi
+  return 1
+}
+
+strip_quotes_and_cr() {
+  local v="$1"
+  v="${v%$'\r'}"
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  case "$v" in
+    \"*\")
+      v="${v#\"}"
+      v="${v%\"}"
+      ;;
+    \'*\')
+      v="${v#\'}"
+      v="${v%\'}"
+      ;;
+  esac
+  printf '%s' "$v"
+}
+
+sync_env_file() {
+  if [ ! -f .env.example ]; then
+    echo "❌ Error: .env.example not found!" >&2
+    exit 1
+  fi
+
+  local ts backup_file tmp_file line key val preserved_count
+  ts="$(date +%Y%m%d_%H%M%S)"
+  tmp_file=".env.tmp.$$"
+  trap 'rm -f "$tmp_file"' EXIT
+
+  if [ -f .env ]; then
+    backup_file=".env.bak.${ts}"
+    cp .env "$backup_file"
+    chmod 600 "$backup_file"
+    echo "📦 Backed up existing .env -> ${backup_file}"
+
+    : > "$tmp_file"
+    preserved_count=0
+
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line%$'\r'}"
+      local matched=0
+      for key in "${PRESERVED_KEYS[@]}"; do
+        case "$line" in
+          "${key}="*)
+            if val="$(get_env_val "$backup_file" "$key")"; then
+              printf '%s=%s\n' "$key" "$val" >> "$tmp_file"
+              preserved_count=$((preserved_count + 1))
+            else
+              printf '%s\n' "$line" >> "$tmp_file"
+            fi
+            matched=1
+            break
+            ;;
+        esac
+      done
+      if [ "$matched" -eq 0 ]; then
+        printf '%s\n' "$line" >> "$tmp_file"
+      fi
+    done < .env.example
+
+    mv "$tmp_file" .env
+    chmod 600 .env
+    trap - EXIT
+    echo "✅ Synced .env from .env.example (preserved ${preserved_count} credential/deployment keys)"
+  else
+    cp .env.example .env
+    chmod 600 .env
+    echo "✅ Created fresh .env from .env.example"
+  fi
+}
+
+check_env_drift() {
+  if [ ! -f .env ]; then
+    return 0
+  fi
+
+  local has_slv2=0
+  local has_legacy=0
+
+  if grep -qE '^[[:space:]]*SLV2_ENABLED=' .env 2>/dev/null; then
+    has_slv2=1
+  fi
+  if grep -qE '^[[:space:]]*(VWAP_STRATEGY_ENABLED|MAJOR_POD_ENABLED|CTA_POD_ENABLED)=' .env 2>/dev/null; then
+    has_legacy=1
+  fi
+
+  if [ "$has_slv2" -eq 0 ] || [ "$has_legacy" -eq 1 ]; then
+    echo "⚠️  WARNING: .env appears stale or contains legacy strategy keys!"
+    echo "⚠️  Run './docker-deploy.sh --sync-env --fresh' to align with D1_DUO_PURE."
+  fi
+}
+
+resolve_host_db_path() {
+  local raw_path="./data/trml.db"
+  local env_val
+  if env_val="$(get_env_val .env SQLITE_DB_PATH)"; then
+    env_val="$(strip_quotes_and_cr "$env_val")"
+    if [ -n "$env_val" ]; then
+      raw_path="$env_val"
+    fi
+  fi
+
+  case "$raw_path" in
+    /app/data/*)
+      raw_path="./data/${raw_path#/app/data/}"
+      ;;
+    data/*)
+      raw_path="./${raw_path}"
+      ;;
+  esac
+
+  case "$raw_path" in
+    ./data/*.db)
+      ;;
+    *)
+      echo "❌ Refusing DB reset: resolved path '${raw_path}' must stay inside ./data/ and end with .db" >&2
+      exit 1
+      ;;
+  esac
+
+  case "$raw_path" in
+    *..*|./data/backtest/*)
+      echo "❌ Refusing DB reset: unsafe path '${raw_path}'" >&2
+      exit 1
+      ;;
+  esac
+
+  printf '%s' "$raw_path"
+}
+
+reset_fresh_db() {
+  local host_db db_base ts backup_dir any_removed
+  host_db="$(resolve_host_db_path)"
+  db_base="$(basename "$host_db")"
+  ts="$(date +%Y%m%d_%H%M%S)"
+  backup_dir="./data/backups"
+  any_removed=0
+
+  if [ -f "$host_db" ] || [ -f "${host_db}-wal" ] || [ -f "${host_db}-shm" ]; then
+    mkdir -p "$backup_dir"
+    if [ -f "$host_db" ]; then
+      cp "$host_db" "${backup_dir}/${db_base}.${ts}.bak"
+      echo "📦 Backed up DB -> ${backup_dir}/${db_base}.${ts}.bak"
+    fi
+    if [ -s "${host_db}-wal" ]; then
+      cp "${host_db}-wal" "${backup_dir}/${db_base}-wal.${ts}.bak"
+    fi
+    if [ -s "${host_db}-shm" ]; then
+      cp "${host_db}-shm" "${backup_dir}/${db_base}-shm.${ts}.bak"
+    fi
+    rm -f "$host_db" "${host_db}-wal" "${host_db}-shm"
+    any_removed=1
+  fi
+
+  if [ "$any_removed" -eq 1 ]; then
+    echo "🧹 Removed SQLite files (${host_db}*, WAL/SHM) for a fresh DB boot."
+  else
+    echo "ℹ️  No existing DB found at ${host_db}; ready for fresh DB boot."
+  fi
+}
+
+print_safe_config_summary() {
+  local summary_keys=(
+    BINANCE_ENV
+    DRY_RUN_MODE
+    INITIAL_EQUITY
+    RISK_PER_TRADE_PCT
+    MAX_EFFECTIVE_RISK_PER_TRADE_PCT
+    MAX_DAILY_DRAWDOWN_PCT
+    SLV2_ENABLED
+    SLV3_ENABLED
+    SQLITE_DB_PATH
+    HTTP_PORT
+  )
+  local key val
+  echo "------------------------------------------"
+  echo "⚙️  Active Deployment Config (non-secret):"
+  for key in "${summary_keys[@]}"; do
+    if val="$(get_env_val .env "$key")"; then
+      val="$(strip_quotes_and_cr "$val")"
+      printf '  %-34s = %s\n' "$key" "$val"
+    else
+      printf '  %-34s = <unset>\n' "$key"
+    fi
+  done
+  echo "------------------------------------------"
+}
 
 echo "=========================================="
 echo "🚀 Deploying $APP_NAME..."
 echo "=========================================="
 
 # 1. Pull latest code from GitHub main branch
-echo "📥 Pulling latest changes from git main..."
-git fetch origin main
-git reset --hard origin/main
+if [ "$NO_PULL" -eq 0 ]; then
+  echo "📥 Pulling latest changes from git main..."
+  git fetch origin main
+  git reset --hard origin/main
+else
+  echo "⏭️  Skipping git pull (--no-pull)."
+fi
 
-# 2. Check if .env exists
-if [ ! -f .env ]; then
+# 2. Ensure .env exists or sync it from .env.example
+if [ "$SYNC_ENV" -eq 1 ]; then
+  sync_env_file
+elif [ ! -f .env ]; then
   if [ -f .env.example ]; then
     echo "⚠️  .env file not found! Copying from .env.example..."
     cp .env.example .env
+    chmod 600 .env
     echo "⚠️  Please configure your .env file before running in production!"
   else
-    echo "❌ Error: Neither .env nor .env.example found!"
+    echo "❌ Error: Neither .env nor .env.example found!" >&2
     exit 1
   fi
+else
+  check_env_drift
 fi
 
 # Read HTTP_PORT from .env if defined, fallback to 2020
-PORT="2020"
-if [ -f .env ]; then
-  ENV_PORT=$(grep -E '^[[:space:]]*HTTP_PORT=' .env | tail -n 1 | cut -d '=' -f2 | tr -d '\r\n "' || true)
+PORT="$DEFAULT_PORT"
+if ENV_PORT="$(get_env_val .env HTTP_PORT)"; then
+  ENV_PORT="$(strip_quotes_and_cr "$ENV_PORT")"
   if [ -n "$ENV_PORT" ]; then
     PORT="$ENV_PORT"
   fi
@@ -42,15 +334,29 @@ fi
 # 3. Ensure persistent data directory exists on host
 mkdir -p ./data
 
-# 4. Build Docker image
+# 4. Stop existing container before DB reset / replacement
+if [ "$PREP_ONLY" -eq 0 ]; then
+  echo "🛑 Stopping previous container (if any)..."
+  docker rm -f "$APP_NAME" 2>/dev/null || true
+fi
+
+# 5. Reset SQLite DB if --fresh requested
+if [ "$FRESH_DB" -eq 1 ]; then
+  reset_fresh_db
+fi
+
+print_safe_config_summary
+
+if [ "$PREP_ONLY" -eq 1 ]; then
+  echo "✅ Preparation complete (--prep-only). Docker build/run skipped."
+  exit 0
+fi
+
+# 6. Build Docker image
 echo "🔨 Building Docker image ($IMAGE_NAME)..."
 docker build -t "$IMAGE_NAME" .
 
-# 5. Stop and remove existing container if running
-echo "🛑 Cleaning up previous container (if any)..."
-docker rm -f "$APP_NAME" 2>/dev/null || true
-
-# 6. Run new container with persistent volume and env file
+# 7. Run new container with persistent volume and env file
 echo "▶️  Starting new container on port $PORT..."
 docker run -d \
   --name "$APP_NAME" \
@@ -61,7 +367,7 @@ docker run -d \
   --stop-timeout 15 \
   "$IMAGE_NAME"
 
-# 7. Verification & Status
+# 8. Verification & Status
 echo "=========================================="
 echo "✅ $APP_NAME successfully deployed!"
 echo "=========================================="

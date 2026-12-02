@@ -1,6 +1,7 @@
 # Environment & Secrets
 .env
 *.env.local
+.env.bak*
 
 # Binaries & Executables
 bin/
