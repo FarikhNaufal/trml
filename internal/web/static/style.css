@@ -606,6 +606,10 @@ body {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
+.gauge-split + .gauge-split {
+  border-top: 1px solid var(--border-color);
+}
+
 .gauge-card {
   display: flex;
   flex-direction: column;
@@ -966,21 +970,41 @@ body {
 
 .tui-table tbody tr {
   cursor: pointer;
+  transition: background-color 650ms ease-out;
+}
+
+.tui-table tbody tr.pos-pnl-pos {
+  background-color: rgba(74, 222, 128, 0.065);
+  background-color: color-mix(in srgb, var(--green) 7%, transparent);
+}
+
+.tui-table tbody tr.pos-pnl-neg {
+  background-color: rgba(248, 113, 113, 0.065);
+  background-color: color-mix(in srgb, var(--red) 7%, transparent);
+}
+
+.tui-table tbody tr.pos-tick-up {
+  background-color: rgba(74, 222, 128, 0.16);
+  background-color: color-mix(in srgb, var(--green) 16%, transparent);
+  transition: background-color 120ms ease-in;
+}
+
+.tui-table tbody tr.pos-tick-down {
+  background-color: rgba(248, 113, 113, 0.16);
+  background-color: color-mix(in srgb, var(--red) 16%, transparent);
+  transition: background-color 120ms ease-in;
 }
 
 .tui-table tbody tr:hover {
-  background: var(--background2);
+  box-shadow: inset 0 0 0 9999px rgba(255, 255, 255, 0.035);
 }
 
 .tui-table tbody tr.is-selected {
-  background: var(--accent);
-  color: var(--accent-ink);
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 
-.tui-table tbody tr.is-selected td,
-.tui-table tbody tr.is-selected span {
-  color: var(--accent-ink) !important;
-  font-weight: 600;
+.tui-table tbody tr.is-selected:hover {
+  box-shadow: inset 2px 0 0 var(--accent), inset 0 0 0 9999px rgba(255, 255, 255, 0.035);
 }
 
 .sl-trl-hint {
@@ -992,22 +1016,6 @@ body {
   background: var(--background2);
   border: 1px solid var(--border-color);
   vertical-align: middle;
-}
-
-.tui-table tbody tr.is-selected .sl-trl-hint {
-  background: transparent;
-  border-color: var(--accent-ink);
-}
-
-.tui-table tbody tr.is-selected .tui-tag {
-  border-color: var(--accent-ink);
-  background: transparent;
-}
-
-.tui-table tbody tr.is-selected .tui-btn {
-  background: var(--accent-ink);
-  color: var(--accent);
-  border-color: var(--accent-ink);
 }
 
 #view-desk .tui-table thead th {

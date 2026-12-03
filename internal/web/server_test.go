@@ -31,6 +31,7 @@ func (m *mockBroker) GetEffectiveTotalEquityUSDT() decimal.Decimal {
 }
 func (m *mockBroker) GetAvailableBalanceUSDT() decimal.Decimal    { return decimal.NewFromFloat(987.65) }
 func (m *mockBroker) GetDailyTotalDrawdownPct() float64           { return -0.015 }
+func (m *mockBroker) GetWeeklyTotalDrawdownPct() float64          { return -0.025 }
 func (m *mockBroker) GetDrawdownFromPeakPct() float64             { return 0.0 }
 func (m *mockBroker) IsCircuitBreakerTripped() bool               { return false }
 func (m *mockBroker) GetActiveSlotCount() int                     { return 1 }
@@ -154,10 +155,12 @@ func TestServerEndpoints(t *testing.T) {
 	b := &mockBroker{}
 
 	server, err := NewServer(ServerConfig{
-		Port:     "8080",
-		Env:      "DRY-RUN",
-		MaxSlots: 3,
-		Reader:   reader,
+		Port:              "8080",
+		Env:               "DRY-RUN",
+		MaxSlots:          3,
+		MaxDailyDrawdown:  -0.03,
+		MaxWeeklyDrawdown: -0.10,
+		Reader:            reader,
 		Broker:   b,
 		GetScannerCoinsFn: func() []ScannerCoinDTO {
 			return []ScannerCoinDTO{
@@ -188,6 +191,9 @@ func TestServerEndpoints(t *testing.T) {
 	}
 	if !contains(rec.Body.String(), "TRML_DESK") {
 		t.Errorf("index.html missing TRML_DESK brand header")
+	}
+	if !contains(rec.Body.String(), "val-weekly-dd") {
+		t.Errorf("index.html missing val-weekly-dd gauge")
 	}
 	lowerHTML := strings.ToLower(rec.Body.String())
 	if strings.Contains(lowerHTML, "v2.1") || strings.Contains(lowerHTML, "qmax") || strings.Contains(lowerHTML, "basecoat") {
@@ -234,6 +240,10 @@ func TestServerEndpoints(t *testing.T) {
 	}
 	if sumResp["equity"] != 1234.56 {
 		t.Errorf("expected equity 1234.56, got %v", sumResp["equity"])
+	}
+	if sumResp["weekly_drawdown_pct"] != -0.025 || sumResp["max_weekly_drawdown_pct"] != -0.10 {
+		t.Errorf("expected weekly_drawdown_pct=-0.025 max_weekly_drawdown_pct=-0.10, got dd=%v max=%v",
+			sumResp["weekly_drawdown_pct"], sumResp["max_weekly_drawdown_pct"])
 	}
 
 	// 6. Test Trades Endpoint
@@ -1081,8 +1091,8 @@ func TestServer_SummaryTelemetryAndImmutableVendorAssets(t *testing.T) {
 	if !strings.Contains(jsStr, "TRAIL") || !strings.Contains(jsStr, "[TRAIL+]") || !strings.Contains(jsStr, "sl-trl-hint") {
 		t.Fatalf("expected TRAIL/[TRAIL+]/sl-trl-hint SL indicators in /app.js")
 	}
-	if !strings.Contains(jsStr, "STRATEGY_META") || !strings.Contains(jsStr, "macro-pods-list") || !strings.Contains(jsStr, "tag-pod-cta") || !strings.Contains(jsStr, "renderStrategyTag") || !strings.Contains(jsStr, "E36") || !strings.Contains(jsStr, "isDailyProfit") {
-		t.Fatalf("expected normalized STRATEGY_META, macro-pods-list, strategy tags, normalized E36 formatting, and positive daily PnL bar in /app.js")
+	if !strings.Contains(jsStr, "STRATEGY_META") || !strings.Contains(jsStr, "macro-pods-list") || !strings.Contains(jsStr, "tag-pod-cta") || !strings.Contains(jsStr, "renderStrategyTag") || !strings.Contains(jsStr, "E36") || !strings.Contains(jsStr, "renderDrawdownGauge") || !strings.Contains(jsStr, "pos-pnl-pos") || !strings.Contains(jsStr, "pos-tick-up") {
+		t.Fatalf("expected normalized STRATEGY_META, macro-pods-list, strategy tags, normalized E36 formatting, drawdown gauges, and position PnL pulse in /app.js")
 	}
 	if !strings.Contains(recHTML.Body.String(), "data-scan-pod") {
 		t.Fatalf("expected pod filter controls (data-scan-pod) in /")

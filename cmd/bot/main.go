@@ -864,6 +864,7 @@ func main() {
 			Env:                  webEnv,
 			MaxSlots:             cfg.MaxSlots,
 			MaxDailyDrawdown:     cfg.MaxDailyDrawdown,
+			MaxWeeklyDrawdown:    cfg.MaxWeeklyDrawdown,
 			Reader:               webReader,
 			Broker:               engine.broker,
 			GetScannerCoinsFn:    engine.getScannerCoins,

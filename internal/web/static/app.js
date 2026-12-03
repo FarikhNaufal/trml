@@ -19,6 +19,8 @@ const state = {
   activeSlotsCount: 0,
   maxSlots: 3,
   selectedPosSymbol: '',
+  posLastTickMap: new Map(),
+  posFlashTimer: null,
 
   lastSummaryData: null,
   lastScannerCoins: [],
@@ -491,6 +493,8 @@ function renderSummary(data) {
   const avail = Number(data.balance || 0);
   const ddPct = Number(data.daily_drawdown_pct || 0) * 100;
   const maxDdPct = Number(data.max_daily_drawdown_pct || -0.05) * 100;
+  const weeklyDdPct = Number(data.weekly_drawdown_pct || 0) * 100;
+  const maxWeeklyDdPct = Number(data.max_weekly_drawdown_pct || 0) * 100;
   const peakDdPct = Number(data.drawdown_from_peak_pct || 0) * 100;
   const stats = data.stats || {};
   const netPnL = Number(stats.total_net_pnl_usdt || 0);
@@ -624,24 +628,8 @@ function renderSummary(data) {
     : `S2:${slv2Used} · S3:${slv3Used} / ${state.maxSlots} MAX`;
   setText('val-slots-pods', slotSummary);
 
-  const absMaxDd = Math.abs(maxDdPct);
-  const ddAbs = Math.abs(ddPct);
-  const isDailyProfit = ddPct > 0.005;
-  const ddBarPct = absMaxDd > 0 && ddAbs >= 0.005
-    ? Math.min(100, Math.max(1, Number(((ddAbs / absMaxDd) * 100).toFixed(1))))
-    : 0;
-  const ddBarCls = isDailyProfit
-    ? 'fill-green'
-    : ddBarPct >= 75
-      ? 'fill-red'
-      : 'fill-amber';
-  setBar('bar-dd', ddBarPct, ddBarCls);
-  const valDdEl = document.getElementById('val-dd');
-  if (valDdEl) {
-    valDdEl.textContent = ddAbs >= 0.005 ? fmtPct(ddPct, 2, true) : '0.00%';
-    valDdEl.className = `gauge-v ${ddPct <= maxDdPct * 0.7 ? 'c-red' : ddPct < -0.005 ? 'c-amber' : 'c-green'}`;
-  }
-  setText('val-dd-limit', `LIM ${isDailyProfit ? fmtPct(absMaxDd, 1, true) : fmtPct(maxDdPct, 1)}`);
+  renderDrawdownGauge('val-dd', 'bar-dd', 'val-dd-limit', ddPct, maxDdPct, true);
+  renderDrawdownGauge('val-weekly-dd', 'bar-weekly-dd', 'val-weekly-dd-limit', weeklyDdPct, maxWeeklyDdPct, false);
 
   setBar('bar-margin', marginUsedPct, marginUsedPct >= 75 ? 'fill-red' : marginUsedPct >= 40 ? 'fill-amber' : 'fill-cyan');
   const valMarginPctEl = document.getElementById('val-margin-pct');
@@ -753,6 +741,40 @@ function renderSummary(data) {
   }
 }
 
+function renderDrawdownGauge(valId, barId, limId, ddPct, maxDdPct, showLimitWhenProfit) {
+  const absMax = Math.abs(maxDdPct);
+  const ddAbs = Math.abs(ddPct);
+  const isProfit = ddPct > 0.005;
+  const hasLimit = maxDdPct < -0.0001;
+  const barPct = hasLimit && absMax > 0 && ddAbs >= 0.005
+    ? Math.min(100, Math.max(1, Number(((ddAbs / absMax) * 100).toFixed(1))))
+    : (isProfit && ddAbs >= 0.005 ? 25 : 0);
+  const isTripped = hasLimit && ddPct <= maxDdPct;
+  const barCls = isProfit ? 'fill-green' : (hasLimit && barPct >= 75) ? 'fill-red' : 'fill-amber';
+  setBar(barId, barPct, barCls);
+
+  const valEl = document.getElementById(valId);
+  if (valEl) {
+    valEl.textContent = ddAbs >= 0.005 ? fmtPct(ddPct, 2, true) : '0.00%';
+    const isDanger = hasLimit && ddPct <= maxDdPct * 0.7;
+    valEl.className = `gauge-v ${isDanger ? 'c-red' : ddPct < -0.005 ? 'c-amber' : 'c-green'}`;
+  }
+
+  const limEl = document.getElementById(limId);
+  if (limEl) {
+    if (!hasLimit) {
+      limEl.textContent = 'LIM OFF';
+      limEl.className = 'gauge-foot';
+    } else if (isTripped) {
+      limEl.textContent = `TRIPPED (${fmtPct(maxDdPct, 1)})`;
+      limEl.className = 'gauge-foot c-red';
+    } else {
+      limEl.textContent = `LIM ${showLimitWhenProfit && isProfit ? fmtPct(absMax, 1, true) : fmtPct(maxDdPct, 1)}`;
+      limEl.className = 'gauge-foot';
+    }
+  }
+}
+
 function setText(id, text) {
   const el = document.getElementById(id);
   if (el) el.textContent = text;
@@ -860,6 +882,11 @@ function renderActivePositions(positions, scanInterval) {
 
   if (positions.length === 0) {
     state.selectedPosSymbol = '';
+    state.posLastTickMap.clear();
+    if (state.posFlashTimer) {
+      clearTimeout(state.posFlashTimer);
+      state.posFlashTimer = null;
+    }
     tbody.innerHTML = '<tr><td colspan="12" class="tui-empty-cell">No open positions. Capital standing by.</td></tr>';
     return;
   }
@@ -868,12 +895,29 @@ function renderActivePositions(positions, scanInterval) {
     state.selectedPosSymbol = positions[0].symbol;
   }
 
+  const activeSyms = new Set(positions.map((p) => p.symbol));
+  for (const prevSym of state.posLastTickMap.keys()) {
+    if (!activeSyms.has(prevSym)) state.posLastTickMap.delete(prevSym);
+  }
+  let hasTickPulse = false;
+
   tbody.innerHTML = positions.map((pos) => {
     const sym = escapeHtml(pos.symbol);
     const side = String(pos.side || '').toUpperCase();
     const isSelected = pos.symbol === state.selectedPosSymbol;
+    const markPx = Number(pos.mark_price || 0);
     const pnl = Number(pos.unrealized_pnl || 0);
     const roe = Number(pos.unrealized_roe_pct || 0);
+
+    const baseTintCls = pnl > 0.0001 ? 'pos-pnl-pos' : pnl < -0.0001 ? 'pos-pnl-neg' : '';
+    let tickPulseCls = '';
+    const prevTick = state.posLastTickMap.get(pos.symbol);
+    if (prevTick && (Math.abs(pnl - prevTick.pnl) >= 0.005 || (markPx !== prevTick.mark && pnl !== prevTick.pnl))) {
+      tickPulseCls = pnl > prevTick.pnl ? 'pos-tick-up' : 'pos-tick-down';
+      hasTickPulse = true;
+    }
+    state.posLastTickMap.set(pos.symbol, { mark: markPx, pnl });
+
     const tier = fmtTierLabel(pos);
     const trailTrig = Number(pos.trail_activate_price || 0);
     const peakPx = Number(pos.peak_price || 0);
@@ -890,7 +934,7 @@ function renderActivePositions(positions, scanInterval) {
     const pnlCls = pnl > 0 ? 'c-green' : pnl < 0 ? 'c-red' : 'tui-muted';
     const sideTagCls = side === 'LONG' ? 'tag-long' : side === 'SHORT' ? 'tag-short' : 'tag-muted';
 
-    return `<tr data-pos-symbol="${sym}" class="${isSelected ? 'is-selected' : ''}">
+    return `<tr data-pos-symbol="${sym}" class="${isSelected ? 'is-selected' : ''} ${baseTintCls} ${tickPulseCls}">
       <td class="cell-symbol">${sym}</td>
       <td><span class="tui-tag ${sideTagCls}">${escapeHtml(side)}</span></td>
       <td>${renderStrategyTag(pos.strategy_id, false)}</td>
@@ -905,6 +949,19 @@ function renderActivePositions(positions, scanInterval) {
       <td class="act"><button type="button" class="tui-btn tui-btn-ghost" data-ai-health="${sym}">AI HEALTH</button></td>
     </tr>`;
   }).join('');
+
+  if (state.posFlashTimer) {
+    clearTimeout(state.posFlashTimer);
+    state.posFlashTimer = null;
+  }
+  if (hasTickPulse) {
+    state.posFlashTimer = setTimeout(() => {
+      state.posFlashTimer = null;
+      tbody.querySelectorAll('tr.pos-tick-up, tr.pos-tick-down').forEach((row) => {
+        row.classList.remove('pos-tick-up', 'pos-tick-down');
+      });
+    }, 650);
+  }
 }
 
 function syncCopilotPositionSelector(positions) {

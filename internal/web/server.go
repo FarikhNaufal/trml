@@ -80,6 +80,7 @@ type ServerConfig struct {
 	Env                  string
 	MaxSlots             int
 	MaxDailyDrawdown     float64
+	MaxWeeklyDrawdown    float64
 	Reader               *WebReader
 	Broker               broker.ExecutionBroker
 	GetScannerCoinsFn    func() []ScannerCoinDTO
@@ -186,7 +187,7 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	var equityF, balanceF float64
-	var ddPct, ddPeakPct float64
+	var ddPct, weeklyDdPct, ddPeakPct float64
 	var activeSlots int
 	var positions []broker.ActivePositionDTO
 
@@ -198,6 +199,9 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		balanceF, _ = balDec.Float64()
 
 		ddPct = s.cfg.Broker.GetDailyTotalDrawdownPct()
+		if wkReader, ok := s.cfg.Broker.(interface{ GetWeeklyTotalDrawdownPct() float64 }); ok {
+			weeklyDdPct = wkReader.GetWeeklyTotalDrawdownPct()
+		}
 		ddPeakPct = s.cfg.Broker.GetDrawdownFromPeakPct()
 		activeSlots = s.cfg.Broker.GetActiveSlotCount()
 		positions = s.cfg.Broker.GetActivePositions()
@@ -246,13 +250,15 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := map[string]any{
-		"equity":                 equityF,
-		"realized_equity":        realizedEqF,
-		"balance":                balanceF,
-		"daily_drawdown_pct":     ddPct,
-		"drawdown_from_peak_pct": ddPeakPct,
-		"max_daily_drawdown_pct": s.cfg.MaxDailyDrawdown,
-		"active_slots":           activeSlots,
+		"equity":                  equityF,
+		"realized_equity":         realizedEqF,
+		"balance":                 balanceF,
+		"daily_drawdown_pct":      ddPct,
+		"weekly_drawdown_pct":     weeklyDdPct,
+		"drawdown_from_peak_pct":  ddPeakPct,
+		"max_daily_drawdown_pct":  s.cfg.MaxDailyDrawdown,
+		"max_weekly_drawdown_pct": s.cfg.MaxWeeklyDrawdown,
+		"active_slots":            activeSlots,
 		"max_slots":              s.cfg.MaxSlots,
 		"env":                    s.cfg.Env,
 		"gemini_model":           s.gemini.Model(),
