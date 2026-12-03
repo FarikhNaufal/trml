@@ -31,7 +31,7 @@ import (
 
 const (
 	BenchmarkSymbol             = scanner.BenchmarkSymbol
-	maxBookTickerStreamsPerConn = 4
+	maxBookTickerStreamsPerConn = 24
 	maxMarketStreamsPerConn     = 90
 	maxIdleStreamAltCoins       = 16
 )
@@ -106,14 +106,14 @@ type BotEngine struct {
 	evaluatorCfg strategy.EvaluatorConfig
 	universeCfg  scanner.UniverseConfig
 
-	verifiedMu      sync.RWMutex
-	verifiedSymbols map[string]bool
-	oneWayVerified  bool
-	streamCancel    context.CancelFunc
-	publicDynStream *ws.ShardedDynamicStream
-	marketDynStream *ws.ShardedDynamicStream
-	streamMu        sync.Mutex
-	streamWg        sync.WaitGroup
+	verifiedMu       sync.RWMutex
+	verifiedSymbols  map[string]time.Time
+	oneWayVerifiedAt time.Time
+	streamCancel     context.CancelFunc
+	publicDynStream  *ws.ShardedDynamicStream
+	marketDynStream  *ws.ShardedDynamicStream
+	streamMu         sync.Mutex
+	streamWg         sync.WaitGroup
 
 	barMu           sync.Mutex
 	candles2h       map[string][]model.Candle
@@ -207,7 +207,7 @@ func main() {
 		slv3CooldownExits: make(map[string]storage.RecentExitRecord),
 		slv4CooldownExits: make(map[string]storage.RecentExitRecord),
 		slGuard:           strategy.NewStoplossGuard(evalCfg.StoplossGuard),
-		verifiedSymbols:   make(map[string]bool),
+		verifiedSymbols:   make(map[string]time.Time),
 		candles2h:         make(map[string][]model.Candle),
 		candles4h:         make(map[string][]model.Candle),
 		evaluatorCfg:      evalCfg,
@@ -329,7 +329,9 @@ func main() {
 		}
 		engine.dryRunBroker.OnTradeClosedFn = func(rec broker.TradeClosedRecord) {
 			slog.Info("TRADE CLOSED (DRY-RUN)", "symbol", rec.Symbol, "side", rec.Side, "strategyID", rec.StrategyID, "pnl", rec.NetPnL, "reason", rec.ExitReason, "maePct", rec.MAE, "mfePct", rec.MFE, "signalAuditID", rec.SignalAuditID)
-			_ = repo.LogTradeForMode(context.Background(), "DRY_RUN", rec.ClientOrderID, rec.Symbol, rec.Side, rec.Qty, rec.EntryPrice, rec.ExitPrice, rec.SLPrice, rec.TPPrice, rec.NetPnL, rec.ExitReason, rec.OpenedAt, rec.ClosedAt, rec.MAE, rec.MFE, rec.SignalAuditID, rec.StrategyID)
+			if err := repo.LogTradeForMode(context.Background(), "DRY_RUN", rec.ClientOrderID, rec.Symbol, rec.Side, rec.Qty, rec.EntryPrice, rec.ExitPrice, rec.SLPrice, rec.TPPrice, rec.NetPnL, rec.ExitReason, rec.OpenedAt, rec.ClosedAt, rec.MAE, rec.MFE, rec.SignalAuditID, rec.StrategyID); err != nil {
+				slog.Error("failed to log DRY_RUN closed trade", "symbol", rec.Symbol, "clientOrderID", rec.ClientOrderID, "err", err)
+			}
 			pureRealEq := engine.dryRunBroker.GetPureRealizedEquityClosedTradesUSDT()
 			engine.dryRunBroker.Mu.Lock()
 			epochDay := engine.dryRunBroker.SessionDayEpochUTC
@@ -340,7 +342,9 @@ func main() {
 				epochDay = time.Now().UTC().Unix() / 86400
 			}
 			if startEq.GreaterThan(decimal.Zero) {
-				_ = repo.SaveDailyStateForMode(context.Background(), "DRY_RUN", epochDay, startEq, pureRealEq, breakerHit)
+				if err := repo.SaveDailyStateForMode(context.Background(), "DRY_RUN", epochDay, startEq, pureRealEq, breakerHit); err != nil {
+					slog.Warn("failed to save DRY_RUN daily state", "err", err)
+				}
 			}
 			engine.dryRunBroker.Mu.Lock()
 			wDay := engine.dryRunBroker.WeekStartEpochDayUTC
@@ -351,11 +355,13 @@ func main() {
 				wDay = strategy.UTCWeekStartEpochDay(time.Now().UTC())
 			}
 			if wEq.GreaterThan(decimal.Zero) {
-				_ = repo.SaveWeeklyStateForMode(context.Background(), "DRY_RUN", wDay, wEq, pureRealEq, wBreaker)
+				if err := repo.SaveWeeklyStateForMode(context.Background(), "DRY_RUN", wDay, wEq, pureRealEq, wBreaker); err != nil {
+					slog.Warn("failed to save DRY_RUN weekly state", "err", err)
+				}
 			}
 		}
 		engine.dryRunBroker.OnPositionSavedFn = func(pos broker.VirtualOpenPosition) {
-			_ = repo.SaveDryRunPosition(context.Background(), storage.StoredDryRunPosition{
+			if err := repo.SaveDryRunPosition(context.Background(), storage.StoredDryRunPosition{
 				ClientOrderID:    pos.ClientOrderID,
 				Symbol:           pos.Symbol,
 				Side:             string(pos.Side),
@@ -381,10 +387,14 @@ func main() {
 				MaxMAE:           pos.MaxMAE,
 				MaxMFE:           pos.MaxMFE,
 				PeakPrice:        pos.PeakPrice,
-			})
+			}); err != nil {
+				slog.Warn("failed to save DRY_RUN open position", "symbol", pos.Symbol, "err", err)
+			}
 		}
 		engine.dryRunBroker.OnPositionDeletedFn = func(clientOrderIDOrSymbol string) {
-			_ = repo.DeleteDryRunPosition(context.Background(), clientOrderIDOrSymbol)
+			if err := repo.DeleteDryRunPosition(context.Background(), clientOrderIDOrSymbol); err != nil {
+				slog.Warn("failed to delete DRY_RUN open position", "target", clientOrderIDOrSymbol, "err", err)
+			}
 		}
 		engine.dryRunBroker.GetExchangeFilterFn = func(symbol string) (model.ExchangeFilter, bool) {
 			engine.filtersMu.RLock()
@@ -393,6 +403,7 @@ func main() {
 			return f, ok
 		}
 		engine.dryRunBroker.GetBestQuoteFn = engine.getBestQuote
+		engine.dryRunBroker.GetFundingIntervalHoursFn = engine.getFundingIntervalHours
 
 		if storedPositions, err := repo.GetAllDryRunPositions(ctx); err == nil && len(storedPositions) > 0 {
 			for _, sp := range storedPositions {
@@ -628,21 +639,29 @@ func main() {
 			engine.dryRunBroker.Mu.Unlock()
 		}
 	} else if err == nil && !found && engine.dryRunBroker != nil {
-		_, lastRealEq, _, _, latestFound, errLatest := repo.GetLatestDailyStateForMode(ctx, "DRY_RUN")
-		if errLatest == nil && latestFound && lastRealEq.GreaterThan(decimal.Zero) {
-			_ = repo.SaveDailyStateForMode(ctx, "DRY_RUN", todayEpochDay, lastRealEq, lastRealEq, false)
-			engine.dryRunBroker.Mu.Lock()
-			engine.dryRunBroker.SessionDayEpochUTC = todayEpochDay
-			engine.dryRunBroker.SessionStartEquity = lastRealEq
-			engine.dryRunBroker.CircuitBreakerTripped = false
-			engine.dryRunBroker.Mu.Unlock()
-		} else {
-			engine.dryRunBroker.Mu.Lock()
-			engine.dryRunBroker.SessionDayEpochUTC = todayEpochDay
-			startEqInit := engine.dryRunBroker.SessionStartEquity
-			realEqInit := engine.dryRunBroker.RealizedEquityUSDT
-			engine.dryRunBroker.Mu.Unlock()
-			_ = repo.SaveDailyStateForMode(ctx, "DRY_RUN", todayEpochDay, startEqInit, realEqInit, false)
+		// Gunakan EffectiveTotalEquity (memperhitungkan posisi terbuka hasil restore) saat boot di hari UTC baru,
+		// bukan hanya lastRealEq, agar drawdown kemarin tidak memicu false-trip hari baru.
+		effEq := engine.dryRunBroker.GetEffectiveTotalEquityUSDT()
+		pureReal := engine.dryRunBroker.GetPureRealizedEquityClosedTradesUSDT()
+		if effEq.LessThanOrEqual(decimal.Zero) {
+			_, lastRealEq, _, _, latestFound, errLatest := repo.GetLatestDailyStateForMode(ctx, "DRY_RUN")
+			if errLatest == nil && latestFound && lastRealEq.GreaterThan(decimal.Zero) {
+				effEq = lastRealEq
+				pureReal = lastRealEq
+			} else {
+				engine.dryRunBroker.Mu.Lock()
+				effEq = engine.dryRunBroker.SessionStartEquity
+				pureReal = engine.dryRunBroker.RealizedEquityUSDT
+				engine.dryRunBroker.Mu.Unlock()
+			}
+		}
+		engine.dryRunBroker.Mu.Lock()
+		engine.dryRunBroker.SessionDayEpochUTC = todayEpochDay
+		engine.dryRunBroker.SessionStartEquity = effEq
+		engine.dryRunBroker.CircuitBreakerTripped = false
+		engine.dryRunBroker.Mu.Unlock()
+		if saveErr := repo.SaveDailyStateForMode(ctx, "DRY_RUN", todayEpochDay, effEq, pureReal, false); saveErr != nil {
+			slog.Warn("failed to persist initial DRY_RUN daily state", "err", saveErr)
 		}
 	}
 
@@ -774,6 +793,7 @@ func main() {
 							}
 							if engine.liveBroker.GetActiveSlotCount() > 0 {
 								auditLiveLiquidationMargins(pollCtx, engine.client, engine.liveBroker)
+								engine.liveBroker.VerifyLiveProtections(pollCtx)
 							}
 						}
 						cancel()
@@ -798,7 +818,7 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				engine.broker.CheckTimeouts(time.Now().UTC())
+				engine.broker.CheckTimeouts(engine.exchangeNow())
 				if engine.dryRunBroker != nil {
 					_ = engine.dryRunBroker.IsCircuitBreakerTripped()
 					engine.dryRunBroker.Mu.Lock()
@@ -904,6 +924,18 @@ func main() {
 	<-ctx.Done()
 	slog.Info("shutdown signal received, initiating graceful termination...")
 	engine.shuttingDown.Store(true)
+	if engine.liveBroker != nil {
+		engine.liveBroker.MarkShuttingDown()
+	}
+
+	// Tunggu siklus evaluasi yang sedang berjalan selesai sebelum membatalkan pending entry dan mematikan User Data Stream.
+	engine.evalWg.Wait()
+
+	if engine.liveBroker != nil {
+		cancelCtx, cancelPending := context.WithTimeout(context.Background(), 5*time.Second)
+		engine.liveBroker.CancelAllPendingEntries(cancelCtx)
+		cancelPending()
+	}
 
 	if webServer != nil {
 		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 3*time.Second)
@@ -919,7 +951,6 @@ func main() {
 
 	wg.Wait()
 	engine.streamWg.Wait()
-	engine.evalWg.Wait()
 	slog.Info("bot terminated gracefully")
 }
 
@@ -1018,6 +1049,11 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 		return
 	}
 
+	storedMap := make(map[string]storage.StoredLivePosition, len(storedLivePositions))
+	for _, sp := range storedLivePositions {
+		storedMap[sp.Symbol] = sp
+	}
+
 	ctxOpen, cancelOpen := context.WithTimeout(ctx, 15*time.Second)
 	allOpenOrders, errOpen := e.client.GetOpenOrders(ctxOpen, "")
 	cancelOpen()
@@ -1057,7 +1093,7 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 						}
 					}
 					if shouldAdopt {
-						e.liveBroker.AdoptPendingEntryRecord(&model.LiveOrderRecord{
+						adopted := &model.LiveOrderRecord{
 							ClientOrderID:       ord.ClientOrderID,
 							ExchangeOrderID:     ord.OrderID,
 							Symbol:              ord.Symbol,
@@ -1068,7 +1104,16 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 							Status:              ordStatus,
 							IsEntry:             true,
 							CreatedAt:           time.UnixMilli(ord.Time).UTC(),
-						})
+						}
+						if sp, hasStored := storedMap[ord.Symbol]; hasStored {
+							adopted.StrategyID = sp.StrategyID
+							adopted.SLPrice = sp.SLPrice
+							adopted.InitialSLPrice = sp.InitialSLPrice
+							adopted.TPPrice = sp.TPPrice
+							adopted.TP1Price = sp.TP1Price
+							adopted.ATRAtEntry = sp.ATRAtEntry
+						}
+						e.liveBroker.AdoptPendingEntryRecord(adopted)
 					}
 				}
 			}
@@ -1087,34 +1132,24 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 			activeOnExchange[ep.Symbol] = ep
 		}
 	}
-	storedMap := make(map[string]storage.StoredLivePosition, len(storedLivePositions))
-	for _, sp := range storedLivePositions {
-		storedMap[sp.Symbol] = sp
-	}
 
 	for sym, sp := range storedMap {
 		if ep, exists := activeOnExchange[sym]; exists {
-			if sp.SLOrderID != 0 {
-				ctxVer, cancelVer := context.WithTimeout(ctx, 5*time.Second)
-				algoOrds, algoErr := e.client.GetOpenAlgoOrders(ctxVer, sym)
-				cancelVer()
-				if algoErr == nil {
-					slFound := false
-					for _, ao := range algoOrds {
-						if ao.AlgoID == sp.SLOrderID || (sp.SLClientAlgoID != "" && ao.ClientAlgoID == sp.SLClientAlgoID) {
-							slFound = true
-							break
-						}
-					}
-					if !slFound {
-						sp.SLOrderID = 0
-						sp.SLClientAlgoID = ""
-					}
-				}
+			actualSide := model.SideLong
+			if ep.PositionAmt.IsNegative() {
+				actualSide = model.SideShort
+			}
+			if sp.Side != "" && model.Side(sp.Side) != actualSide {
+				slog.Warn("reconcile: stored position side disagrees with Binance PositionAmt; resetting stale protections",
+					"symbol", sym, "storedSide", sp.Side, "exchangeSide", actualSide)
+				sp.SLOrderID = 0
+				sp.SLClientAlgoID = ""
+				sp.TPOrderID = 0
+				sp.TPClientAlgoID = ""
 			}
 			e.liveBroker.RestoreOpenPosition(&broker.LiveOpenPosition{
 				Symbol:           sp.Symbol,
-				Side:             model.Side(sp.Side),
+				Side:             actualSide,
 				StrategyID:       sp.StrategyID,
 				Qty:              ep.PositionAmt.Abs(),
 				InitialQty:       sp.InitialQty,
@@ -1164,6 +1199,7 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 		}
 		if strings.EqualFold(strings.TrimSpace(e.cfg.OrphanPositionPolicy), "IGNORE") {
 			slog.Warn("reconcile: ignoring unmanaged exchange position per ORPHAN_POSITION_POLICY=IGNORE", "symbol", sym, "positionAmt", ep.PositionAmt)
+			e.liveBroker.IgnoreOrphanSymbol(sym)
 			continue
 		}
 		side := model.SideLong
@@ -1215,6 +1251,14 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 
 		if shouldEmergencyCloseOrphanPosition(storedPositionsLoadErr, hasActiveSL, algoErr, ordErr, e.cfg.OrphanPositionPolicy) {
 			slog.Error("CRITICAL: UNMANAGED LIVE POSITION HAS NO ACTIVE SL - EMERGENCY MARKET CLOSE", "symbol", sym, "side", side, "qty", ep.PositionAmt.Abs())
+			// Batalkan reduceOnly open orders terlebih dahulu agar tidak memicu -2022 saat EmergencyMarketClose.
+			for _, oo := range openOrds {
+				if oo.ReduceOnly && oo.OrderID != 0 {
+					ctxC, cancelC := context.WithTimeout(ctx, 5*time.Second)
+					_ = e.client.CancelOrder(ctxC, sym, oo.OrderID, oo.ClientOrderID)
+					cancelC()
+				}
+			}
 			ctxEmg, cancelEmg := context.WithTimeout(ctx, 10*time.Second)
 			closeErr := e.client.EmergencyMarketClose(ctxEmg, sym, side, ep.PositionAmt.Abs())
 			cancelEmg()
@@ -1226,15 +1270,27 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 						cancelC()
 					}
 				}
-				for _, oo := range openOrds {
-					if oo.ReduceOnly && oo.OrderID != 0 {
-						ctxC, cancelC := context.WithTimeout(ctx, 5*time.Second)
-						_ = e.client.CancelOrder(ctxC, sym, oo.OrderID, oo.ClientOrderID)
-						cancelC()
-					}
-				}
 				e.liveBroker.ClearSymbolState(sym)
 				e.recordSymbolExitForStrategy(sym, "", time.Now().UTC(), "ORPHAN_EMERGENCY_CLOSE")
+			} else {
+				slog.Error("reconcile: orphan EmergencyMarketClose failed; restoring as ProtectionFailed for RepairFailedProtections retry",
+					"symbol", sym, "err", closeErr)
+				e.liveBroker.RestoreOpenPosition(&broker.LiveOpenPosition{
+					Symbol:     sym,
+					Side:       side,
+					Qty:        ep.PositionAmt.Abs(),
+					InitialQty: ep.PositionAmt.Abs(),
+					EntryPrice: ep.EntryPrice,
+					SLOrderID:  0,
+					OpenTime:   time.Now().UTC(),
+					UpdatedAt:  time.Now().UTC(),
+				})
+				e.liveBroker.Mu.Lock()
+				if p := e.liveBroker.Protections[sym]; p != nil {
+					p.SLStatus = model.ProtectionFailed
+					p.SLRetryCount = 3
+				}
+				e.liveBroker.Mu.Unlock()
 			}
 		} else {
 			e.liveBroker.RestoreOpenPosition(&broker.LiveOpenPosition{
@@ -1584,8 +1640,9 @@ func (e *BotEngine) evaluateDuoCycle(ctx context.Context) {
 		e.lastEvalBarUnix.CompareAndSwap(barKey, lastKey)
 		return
 	}
+	initialBookAt := e.exchangeNow()
 
-	if e.cfg != nil && !e.cfg.DryRun && e.liveBroker != nil && e.liveBroker.IsAccountStale(e.exchangeNow()) {
+	if e.cfg != nil && !e.cfg.DryRun && e.liveBroker != nil && e.liveBroker.IsAccountStale(time.Now().UTC()) {
 		rCtx, rCancel := context.WithTimeout(cycleCtx, 3*time.Second)
 		_ = e.liveBroker.RefreshAccount(rCtx)
 		rCancel()
@@ -1609,6 +1666,7 @@ func (e *BotEngine) evaluateDuoCycle(ctx context.Context) {
 		if bErr != nil {
 			slog.Warn("duo cycle: post-kline FetchBookTickers failed; using scan-time BBO", "err", bErr)
 			freshBooks = initialBookMap
+			bookAt = initialBookAt
 		}
 		freshPrems, pErr := retryOnceWithBackoff(qCtx, time.Second, func() (map[string]exchange.PremiumIndexQuote, error) {
 			return e.client.FetchPremiumIndexMap(qCtx)
@@ -1617,6 +1675,7 @@ func (e *BotEngine) evaluateDuoCycle(ctx context.Context) {
 		if pErr != nil {
 			slog.Warn("duo cycle: post-kline FetchPremiumIndexMap failed", "err", pErr)
 			freshPrems = nil
+			premAt = time.Time{}
 		}
 		return freshBooks, freshPrems, bookAt, premAt
 	}
@@ -1758,15 +1817,22 @@ func (e *BotEngine) evaluateDuoBarWithData(
 	var btcRegime strategy.BTC4hRegime
 	var btcRegimeValid bool
 	if is4hClose && (e.evaluatorCfg.SLV2.Enabled || e.evaluatorCfg.SLV4.Enabled) {
-		btcRegime, btcRegimeValid = e.updateBTC4hRegimeState(data4h[BenchmarkSymbol])
+		btcBars := data4h[BenchmarkSymbol]
+		expectedBTC4hOpen := barEndUTC.Add(-4 * time.Hour)
+		if len(btcBars) > 0 && btcBars[len(btcBars)-1].OpenTime.Equal(expectedBTC4hOpen) {
+			btcRegime, btcRegimeValid = e.updateBTC4hRegimeState(btcBars)
+		}
 		if !btcRegimeValid {
-			slog.Warn("duo cycle: BTC 4h regime classification invalid/incomplete; preserving prior telemetry regime")
+			slog.Warn("duo cycle: BTC 4h regime classification invalid/stale; blocking regime-dependent entries and preserving telemetry")
 		}
 	}
 
 	bookFetchedAt := now
 	fundingFetchedAt := now
-	if len(refreshQuotesOpt) > 0 && refreshQuotesOpt[0] != nil {
+	refreshQuotes := func() {
+		if len(refreshQuotesOpt) == 0 || refreshQuotesOpt[0] == nil {
+			return
+		}
 		freshBooks, freshPrems, bfAt, ffAt := refreshQuotesOpt[0](ctx)
 		if len(freshBooks) > 0 {
 			bookMap = freshBooks
@@ -1782,6 +1848,7 @@ func (e *BotEngine) evaluateDuoBarWithData(
 		}
 		e.applyUniverseScan(filters, volMap, bookMap, premMap, bookFetchedAt)
 	}
+	refreshQuotes()
 
 	buildSnap := func(sym string, evalNow time.Time, portDD float64, cooldownMap map[string]storage.RecentExitRecord) model.MarketSnapshot {
 		bq, hasBook := bookMap[sym]
@@ -1818,7 +1885,7 @@ func (e *BotEngine) evaluateDuoBarWithData(
 
 	buildRecs := func() ([]duoAuditRecord, []duoAuditRecord, decimal.Decimal, decimal.Decimal) {
 		evalNow := e.exchangeNow()
-		accountStale := e.cfg != nil && !e.cfg.DryRun && e.liveBroker != nil && e.liveBroker.IsAccountStale(evalNow)
+		accountStale := e.cfg != nil && !e.cfg.DryRun && e.liveBroker != nil && e.liveBroker.IsAccountStale(time.Now().UTC())
 		totEq := e.broker.GetEffectiveTotalEquityUSDT()
 		availBal := e.broker.GetAvailableBalanceUSDT()
 		portDD := e.broker.GetDrawdownFromPeakPct()
@@ -1909,16 +1976,7 @@ func (e *BotEngine) evaluateDuoBarWithData(
 		}
 
 		slices.SortFunc(approved, func(a, b duoAuditRecord) int {
-			if a.cand.Score != b.cand.Score {
-				if a.cand.Score > b.cand.Score {
-					return -1
-				}
-				return 1
-			}
-			if a.cand.Symbol != b.cand.Symbol {
-				return strings.Compare(a.cand.Symbol, b.cand.Symbol)
-			}
-			return strings.Compare(a.cand.StrategyID, b.cand.StrategyID)
+			return strategy.CompareDuoCandidates(a.cand, b.cand)
 		})
 		return approved, rejected, sizingEquity, availBal
 	}
@@ -1936,6 +1994,13 @@ func (e *BotEngine) evaluateDuoBarWithData(
 			verified := e.verifyLiveSymbolList(ctx, approvedSyms)
 			for _, s := range verified {
 				verifiedApprovedSet[s] = true
+			}
+			// Refresh BBO/Mark/Funding & akun bila perlu pasca verifikasi REST sekuensial agar timestamp tidak melewati staleness window.
+			refreshQuotes()
+			if e.liveBroker != nil && e.client != nil && e.liveBroker.IsAccountStale(time.Now().UTC()) {
+				rCtx, rCancel := context.WithTimeout(ctx, 3*time.Second)
+				_ = e.liveBroker.RefreshAccount(rCtx)
+				rCancel()
 			}
 		}
 	} else {
@@ -1969,34 +2034,16 @@ func (e *BotEngine) evaluateDuoBarWithData(
 			finalResults = append(finalResults, rec)
 			continue
 		}
-		if maxEntriesPerCycle > 0 && acceptedInCycle >= maxEntriesPerCycle {
+		if allowed, reason, subReason := strategy.CheckCycleSlotLimits(
+			rec.cand,
+			acceptedInCycle, maxEntriesPerCycle,
+			activeSlots, maxSlots,
+			activeLongSlots, activeShortSlots, e.evaluatorCfg.MaxDirectionalSlots,
+			e.broker.HasActiveOrderOrPosition(rec.sym),
+		); !allowed {
 			rec.decision = "REJECT"
-			rec.reason = "MAX_CYCLE_CAP_REACHED"
-			rec.subReason = fmt.Sprintf("CYCLE_%d_MAX_%d", acceptedInCycle, maxEntriesPerCycle)
-			finalResults = append(finalResults, rec)
-			continue
-		}
-		if activeSlots >= maxSlots {
-			rec.decision = "REJECT"
-			rec.reason = "MAX_SLOTS_REACHED"
-			rec.subReason = fmt.Sprintf("SLOTS_%d_MAX_%d", activeSlots, maxSlots)
-			finalResults = append(finalResults, rec)
-			continue
-		}
-		if strategy.IsDirectionalSlotCapReached(rec.cand.Side, activeLongSlots, activeShortSlots, e.evaluatorCfg.MaxDirectionalSlots) {
-			sideUsed := activeShortSlots
-			if rec.cand.Side == model.SideLong {
-				sideUsed = activeLongSlots
-			}
-			rec.decision = "REJECT"
-			rec.reason = "MAX_DIRECTIONAL_SLOTS_REACHED"
-			rec.subReason = fmt.Sprintf("%s_%d_MAX_%d", rec.cand.Side, sideUsed, e.evaluatorCfg.MaxDirectionalSlots)
-			finalResults = append(finalResults, rec)
-			continue
-		}
-		if e.broker.HasActiveOrderOrPosition(rec.sym) {
-			rec.decision = "REJECT"
-			rec.reason = "SYMBOL_ALREADY_ACTIVE"
+			rec.reason = reason
+			rec.subReason = subReason
 			finalResults = append(finalResults, rec)
 			continue
 		}
@@ -2045,7 +2092,9 @@ func (e *BotEngine) evaluateDuoBarWithData(
 				activeLongSlots = sideCounter.GetActiveSideSlotCount(model.SideLong)
 				activeShortSlots = sideCounter.GetActiveSideSlotCount(model.SideShort)
 			}
-			availBal = e.broker.GetAvailableBalanceUSDT()
+			if e.cfg == nil || e.cfg.DeductPendingMargin {
+				availBal = e.broker.GetAvailableBalanceUSDT()
+			}
 		} else {
 			reserved, submitErr := e.broker.SubmitLimitEntry(intent)
 			if reserved && submitErr == nil {
@@ -2059,7 +2108,9 @@ func (e *BotEngine) evaluateDuoBarWithData(
 					activeLongSlots = sideCounter.GetActiveSideSlotCount(model.SideLong)
 					activeShortSlots = sideCounter.GetActiveSideSlotCount(model.SideShort)
 				}
-				availBal = e.broker.GetAvailableBalanceUSDT()
+				if e.cfg == nil || e.cfg.DeductPendingMargin {
+					availBal = e.broker.GetAvailableBalanceUSDT()
+				}
 				slog.Info("DUO ENTRY ACCEPTED", "symbol", intent.Symbol, "side", intent.Side, "strategyID", intent.StrategyID, "score", rec.cand.Score, "qty", intent.Qty, "price", intent.LimitPrice)
 			} else {
 				rec.decision = "REJECT"
@@ -2599,30 +2650,28 @@ func (e *BotEngine) applyMarketStreamUpdateLocked(parentCtx context.Context, sym
 			e.statesMu.RLock()
 			st := e.activeStates[symbol]
 			e.statesMu.RUnlock()
-			var markPrice float64
 			if st != nil {
 				st.Mu.Lock()
 				st.BestBid = bestBid
 				st.BestAsk = bestAsk
 				st.BookUpdatedAt = now
-				markPrice = e.freshCachedMarkPriceLocked(st, now)
 				st.Mu.Unlock()
 			}
-			e.broker.OnRealtimeTick(symbol, bestBid, bestAsk, markPrice, 0, 0, false, now)
+			// Jangan kirim cached markPrice dari OnBookTicker agar MarkUpdatedAt hanya diperbarui oleh stream @markPrice@1s.
+			e.broker.OnRealtimeTick(symbol, bestBid, bestAsk, 0, 0, 0, false, now)
 		},
 		OnAggTrade: func(symbol string, tradePrice, tradeQty float64, isBuyerMaker bool, now time.Time) {
 			e.statesMu.RLock()
 			st := e.activeStates[symbol]
 			e.statesMu.RUnlock()
-			var bestBid, bestAsk, markPrice float64
+			var bestBid, bestAsk float64
 			if st != nil {
 				st.Mu.Lock()
 				bestBid = st.BestBid
 				bestAsk = st.BestAsk
-				markPrice = e.freshCachedMarkPriceLocked(st, now)
 				st.Mu.Unlock()
 			}
-			e.broker.OnRealtimeTick(symbol, bestBid, bestAsk, markPrice, tradePrice, tradeQty, isBuyerMaker, now)
+			e.broker.OnRealtimeTick(symbol, bestBid, bestAsk, 0, tradePrice, tradeQty, isBuyerMaker, now)
 		},
 		OnMarkPrice: func(symbol string, markPrice, fundingRate float64, now time.Time) {
 			e.statesMu.RLock()
@@ -2672,9 +2721,12 @@ func (e *BotEngine) applyMarketStreamUpdateLocked(parentCtx context.Context, sym
 
 // --- Live Verification, Quotes, Cooldowns, User Data Stream ---
 
+const liveVerifyTTL = 15 * time.Minute
+
 func (e *BotEngine) verifyLiveSymbolList(ctx context.Context, candidates []string) []string {
+	now := time.Now().UTC()
 	e.verifiedMu.RLock()
-	oneWayOK := e.oneWayVerified
+	oneWayOK := !e.oneWayVerifiedAt.IsZero() && now.Sub(e.oneWayVerifiedAt) < liveVerifyTTL
 	e.verifiedMu.RUnlock()
 	if !oneWayOK {
 		owCtx, owCancel := context.WithTimeout(ctx, 10*time.Second)
@@ -2685,20 +2737,25 @@ func (e *BotEngine) verifyLiveSymbolList(ctx context.Context, candidates []strin
 			return nil
 		}
 		e.verifiedMu.Lock()
-		e.oneWayVerified = true
+		e.oneWayVerifiedAt = now
 		e.verifiedMu.Unlock()
 	}
 
 	targetLev := int(math.Round(e.cfg.Leverage))
 	verifiedOut := make([]string, 0, len(candidates))
 	verifiedSet := make(map[string]bool, len(candidates))
+	seenCand := make(map[string]bool, len(candidates))
 	var pendingVerify []string
 
 	for _, sym := range candidates {
+		if sym == "" || seenCand[sym] {
+			continue
+		}
+		seenCand[sym] = true
 		e.verifiedMu.RLock()
-		already := e.verifiedSymbols[sym]
+		verifiedAt, okVer := e.verifiedSymbols[sym]
 		e.verifiedMu.RUnlock()
-		if already {
+		if okVer && now.Sub(verifiedAt) < liveVerifyTTL {
 			verifiedSet[sym] = true
 			continue
 		}
@@ -2742,13 +2799,13 @@ func (e *BotEngine) verifyLiveSymbolList(ctx context.Context, candidates []strin
 				}
 				verifiedSet[sym] = true
 				e.verifiedMu.Lock()
-				e.verifiedSymbols[sym] = true
+				e.verifiedSymbols[sym] = now
 				e.verifiedMu.Unlock()
 			}
 		}
 	}
 
-	for _, sym := range candidates {
+	for sym := range seenCand {
 		if verifiedSet[sym] {
 			verifiedOut = append(verifiedOut, sym)
 		}
@@ -2829,9 +2886,16 @@ func auditLiveLiquidationMargins(ctx context.Context, client positionRiskGetter,
 		safe, bufPct := protection.IsStopLossInsideLiquidation(model.Side(pos.Side), slDec, liqPrice)
 		if !safe {
 			violations++
-			slog.Error("CRITICAL LIQUIDATION GUARD VIOLATION: protective SL lies beyond exchange liquidationPrice",
+			slog.Error("CRITICAL LIQUIDATION GUARD VIOLATION: protective SL lies beyond exchange liquidationPrice; tightening SL inside safe margin",
 				"symbol", pos.Symbol, "side", pos.Side, "slPrice", pos.SLPrice,
 				"liquidationPrice", liqPrice.String(), "bufferPct", bufPct*100.0)
+			var safeSL decimal.Decimal
+			if model.Side(pos.Side) == model.SideLong {
+				safeSL = liqPrice.Mul(decimal.NewFromFloat(1.006))
+			} else if model.Side(pos.Side) == model.SideShort {
+				safeSL = liqPrice.Mul(decimal.NewFromFloat(0.994))
+			}
+			live.UpdateLiquidationSafetySL(pos.Symbol, safeSL)
 		}
 	}
 	return violations
@@ -2931,16 +2995,6 @@ func (e *BotEngine) recordSymbolExitForStrategy(symbol, strategyID string, close
 	if exitReason == "STOP_LOSS" && e.slGuard != nil {
 		e.slGuard.RecordStopLoss(closedAt)
 	}
-}
-
-func (e *BotEngine) freshCachedMarkPriceLocked(st *model.SymbolState, now time.Time) float64 {
-	if st == nil || st.MarkPrice <= 0 || st.MarkPriceUpdatedAt.IsZero() {
-		return 0
-	}
-	if e.cfg != nil && e.cfg.MaxMarkStaleness > 0 && now.Sub(st.MarkPriceUpdatedAt) > e.cfg.MaxMarkStaleness {
-		return 0
-	}
-	return st.MarkPrice
 }
 
 func (e *BotEngine) runUserDataStreamSupervisor(ctx context.Context) {

@@ -361,6 +361,15 @@ func ShouldTriggerStaleLossExit(
 	}
 }
 
+// ShouldTriggerMaxHoldingExit evaluates whether an open position has exceeded maxHoldDur
+// (SSOT across SimBroker, DryRunBroker, BinanceLiveBroker).
+func ShouldTriggerMaxHoldingExit(openTime, now time.Time, maxHoldDur time.Duration) bool {
+	if maxHoldDur <= 0 || openTime.IsZero() {
+		return false
+	}
+	return now.Sub(openTime) > maxHoldDur
+}
+
 // UpdatePeakAndDrawdownPct updates a running equity HWM and returns the updated peak and
 // non-negative drawdown fraction in [0, 1] (SSOT across SimBroker, DryRunBroker, BinanceLiveBroker).
 func UpdatePeakAndDrawdownPct(peakEquity, effectiveEquity decimal.Decimal) (decimal.Decimal, float64) {
@@ -429,4 +438,3 @@ func IsStopLossInsideLiquidation(side model.Side, slPrice, liqPrice decimal.Deci
 		return true, 0.0
 	}
 }
-

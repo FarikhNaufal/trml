@@ -143,7 +143,9 @@ func (fm *FundingManager) GetFundingRateStrictWithInterval(symbol string, simTim
 		return 0, 8.0, false
 	}
 	intervalHours := 8.0
-	if idx >= 2 {
+	if pt.IntervalHours > 0 {
+		intervalHours = float64(pt.IntervalHours)
+	} else if idx >= 2 {
 		dtH := pt.FundingTime.Sub(list[idx-2].FundingTime).Hours()
 		switch {
 		case dtH > 0.5 && dtH <= 1.5:

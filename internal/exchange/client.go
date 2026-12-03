@@ -43,7 +43,7 @@ func (c *Client) IsIPBanned() (bool, time.Time) {
 	if b == 0 {
 		return false, time.Time{}
 	}
-	now := time.Now().UnixMilli()
+	now := time.Now().UnixMilli() + atomic.LoadInt64(&c.TimeOffset)
 	if b > now {
 		return true, time.UnixMilli(b)
 	}

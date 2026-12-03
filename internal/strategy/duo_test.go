@@ -2,6 +2,7 @@ package strategy
 
 import (
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -420,5 +421,34 @@ func TestEvaluateSLV4Carry4hLongAndPortfolioProtections(t *testing.T) {
 	}
 	if !IsDirectionalSlotCapReached(model.SideLong, 4, 1, 4) || IsDirectionalSlotCapReached(model.SideShort, 4, 1, 4) {
 		t.Fatalf("unexpected directional slot cap behavior")
+	}
+}
+
+func TestCompareDuoCandidatesAndCycleSlotLimits(t *testing.T) {
+	cands := []DuoCandidate{
+		{Symbol: "ETHUSDT", StrategyID: StrategyIDSLV4Carry4hLong, Side: model.SideLong, Score: 10.0},
+		{Symbol: "BTCUSDT", StrategyID: StrategyIDSLV2CTA4hLong, Side: model.SideLong, Score: 10.0},
+		{Symbol: "BTCUSDT", StrategyID: StrategyIDSLV4Carry4hLong, Side: model.SideLong, Score: 10.0},
+		{Symbol: "SOLUSDT", StrategyID: StrategyIDSLV3Trend2hShort, Side: model.SideShort, Score: 15.0},
+	}
+	slices.SortFunc(cands, CompareDuoCandidates)
+	if cands[0].Symbol != "SOLUSDT" || cands[1].Symbol != "BTCUSDT" || cands[1].StrategyID != StrategyIDSLV2CTA4hLong || cands[3].Symbol != "ETHUSDT" {
+		t.Fatalf("unexpected candidate sort order: %+v", cands)
+	}
+
+	if ok, reason, _ := CheckCycleSlotLimits(cands[0], 2, 2, 1, 6, 0, 1, 4, false); ok || reason != "MAX_CYCLE_CAP_REACHED" {
+		t.Fatalf("expected MAX_CYCLE_CAP_REACHED, got ok=%v reason=%s", ok, reason)
+	}
+	if ok, reason, _ := CheckCycleSlotLimits(cands[0], 0, 2, 6, 6, 3, 3, 4, false); ok || reason != "MAX_SLOTS_REACHED" {
+		t.Fatalf("expected MAX_SLOTS_REACHED, got ok=%v reason=%s", ok, reason)
+	}
+	if ok, reason, _ := CheckCycleSlotLimits(cands[0], 0, 2, 4, 6, 0, 4, 4, false); ok || reason != "MAX_DIRECTIONAL_SLOTS_REACHED" {
+		t.Fatalf("expected MAX_DIRECTIONAL_SLOTS_REACHED, got ok=%v reason=%s", ok, reason)
+	}
+	if ok, reason, _ := CheckCycleSlotLimits(cands[0], 0, 2, 2, 6, 1, 1, 4, true); ok || reason != "SYMBOL_ALREADY_ACTIVE" {
+		t.Fatalf("expected SYMBOL_ALREADY_ACTIVE, got ok=%v reason=%s", ok, reason)
+	}
+	if ok, reason, _ := CheckCycleSlotLimits(cands[0], 0, 2, 2, 6, 1, 1, 4, false); !ok || reason != "" {
+		t.Fatalf("expected allowed=true, got ok=%v reason=%s", ok, reason)
 	}
 }

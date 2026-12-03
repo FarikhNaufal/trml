@@ -1408,12 +1408,12 @@ func TestSimBroker_ExpiredLimitGapDoesNotFillAndIsolatedLiquidation(t *testing.T
 
 	// 1. Expired LIMIT order must expire as TimedOut if a candle gap skips past TimeoutTime (c.OpenTime >= TimeoutTime).
 	bGap := NewSimBroker(SimBrokerConfig{
-		InitialEquityUSDT: decimal.NewFromFloat(1000.0),
-		EntryOrderType:    "LIMIT",
-		CandleDuration:    15 * time.Minute,
-		SignalDelayBars:   1,
-		LimitOrderTimeout: 30 * time.Minute,
-		PenetrationTicks:  1,
+		InitialEquityUSDT:   decimal.NewFromFloat(1000.0),
+		EntryOrderType:      "LIMIT",
+		CandleDuration:      15 * time.Minute,
+		SignalDelayBars:     1,
+		LimitOrderTimeout:   30 * time.Minute,
+		PenetrationTicks:    1,
 		PenetrationTicksSet: true,
 	})
 	bGap.SetExchangeFilter("ETHUSDT", f)
@@ -1811,17 +1811,17 @@ func TestSimBroker_ForceMarketAndDynamicSlippageLatency(t *testing.T) {
 
 func TestSimBroker_IntentLimitTTL_ChandelierWiring_AndDelistSettledGuard(t *testing.T) {
 	b := NewSimBroker(SimBrokerConfig{
-		InitialEquityUSDT:  decimal.NewFromFloat(1000.0),
-		MaxSlots:           2,
-		AccountLeverage:    5.0,
-		EntryOrderType:     "LIMIT",
-		LimitOrderTimeout:  45 * time.Second,
-		TrailingEnabled:    true,
-		ChandelierTrailing: true,
+		InitialEquityUSDT:   decimal.NewFromFloat(1000.0),
+		MaxSlots:            2,
+		AccountLeverage:     5.0,
+		EntryOrderType:      "LIMIT",
+		LimitOrderTimeout:   45 * time.Second,
+		TrailingEnabled:     true,
+		ChandelierTrailing:  true,
 		TrailingDistanceATR: 3.0,
-		SlippageRate:       decimal.NewFromFloat(0.0002),
-		TakerFeeRate:       decimal.NewFromFloat(0.0005),
-		MakerFeeRate:       decimal.NewFromFloat(0.0002),
+		SlippageRate:        decimal.NewFromFloat(0.0002),
+		TakerFeeRate:        decimal.NewFromFloat(0.0005),
+		MakerFeeRate:        decimal.NewFromFloat(0.0002),
 	})
 	if !b.toProtectionConfig().ChandelierTrailing {
 		t.Fatalf("expected SimBroker toProtectionConfig().ChandelierTrailing == true")
@@ -1834,8 +1834,8 @@ func TestSimBroker_IntentLimitTTL_ChandelierWiring_AndDelistSettledGuard(t *test
 	ok, err := b.SubmitLimitEntry(model.OrderIntent{
 		Symbol: "SOLUSDT", Side: model.SideLong, StrategyID: "SLV2_CTA4H_L_100M",
 		Qty: decimal.NewFromFloat(1.0), LimitPrice: decimal.NewFromFloat(90.0),
-		LimitTTL:   2 * time.Hour,
-		SLPrice:    decimal.NewFromFloat(85.0), TPPrice: decimal.Zero,
+		LimitTTL: 2 * time.Hour,
+		SLPrice:  decimal.NewFromFloat(85.0), TPPrice: decimal.Zero,
 		ATRAtEntry: decimal.NewFromFloat(1.0), CreatedAt: t0,
 	})
 	if !ok || err != nil {
@@ -1930,7 +1930,3 @@ func TestSimBroker_IntentLimitTTL_ChandelierWiring_AndDelistSettledGuard(t *test
 		t.Fatalf("expected weekly loss guard to reset next Monday 00:00 UTC")
 	}
 }
-
-
-
-

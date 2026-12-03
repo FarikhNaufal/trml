@@ -47,7 +47,7 @@ func ClassifyBTCRegimes(trades []AggregatedTrade, btcCandles []data.HistoricalCa
 		idx := sort.Search(len(btc4h), func(i int) bool {
 			return normalizeRegimeCloseTime(btc4h[i].CloseTime).After(t.EntryTime)
 		})
-		if idx < 200 {
+		if idx < 201 {
 			unknown.addTrade(t)
 			continue
 		}
@@ -170,7 +170,7 @@ func resampleBTC4hCandles(btcCandles []data.HistoricalCandle) []model.Candle {
 
 func detectWindowRegime(window []model.Candle) string {
 	n := len(window)
-	if n < 200 {
+	if n < 201 {
 		return RegimeUnknown
 	}
 	lastClose := window[n-1].Close
@@ -185,10 +185,10 @@ func detectWindowRegime(window []model.Candle) string {
 		return RegimeUnknown
 	}
 
-	if lastClose > ema50 && ema50 > ema200 && er20 >= 0.25 {
+	if lastClose > ema200 && ema50 > ema200 && er20 >= 0.25 {
 		return RegimeBTCBull
 	}
-	if lastClose < ema50 && ema50 < ema200 && er20 >= 0.25 {
+	if lastClose < ema200 && ema50 < ema200 && er20 >= 0.25 {
 		return RegimeBTCBear
 	}
 	return RegimeBTCChopVol

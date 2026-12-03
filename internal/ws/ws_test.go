@@ -995,3 +995,19 @@ func TestDynamicStream_ControlAckTimeoutTriggersReconnect(t *testing.T) {
 		}
 	})
 }
+
+func TestAlgoUpdate_PrefersTriggerPriceOverZeroStopPrice(t *testing.T) {
+	var gotTrig decimal.Decimal
+	mgr := NewStreamManager(EventHandlers{
+		OnAlgoOrderUpdate: func(evt model.AlgoOrderUpdateEvent) {
+			gotTrig = evt.TriggerPrice
+		},
+	})
+
+	raw := []byte(`{"e":"ALGO_UPDATE","o":{"s":"SOLUSDT","S":"BUY","aid":123,"caid":"ALGO_SL_SOL","o":"STOP_MARKET","X":"NEW","sp":"0","tp":"73.24"}}`)
+	mgr.ProcessMessage(raw)
+
+	if !gotTrig.Equal(decimal.NewFromFloat(73.24)) {
+		t.Fatalf("expected ALGO_UPDATE TriggerPrice=73.24 when sp=0, got %s", gotTrig)
+	}
+}

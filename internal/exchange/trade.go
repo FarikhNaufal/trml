@@ -53,12 +53,12 @@ type AlgoOrderResponse struct {
 }
 
 type QueryAlgoOrderResponse struct {
-	AlgoID       int64  `json:"algoId"`
-	ClientAlgoID string `json:"clientAlgoId"`
-	AlgoType     string `json:"algoType"`
-	OrderType    string `json:"orderType"`
-	Symbol       string `json:"symbol"`
-	Side         string `json:"side"`
+	AlgoID        int64  `json:"algoId"`
+	ClientAlgoID  string `json:"clientAlgoId"`
+	AlgoType      string `json:"algoType"`
+	OrderType     string `json:"orderType"`
+	Symbol        string `json:"symbol"`
+	Side          string `json:"side"`
 	Quantity      string `json:"quantity"`
 	AlgoStatus    string `json:"algoStatus"`
 	TriggerPrice  string `json:"triggerPrice"`
@@ -132,8 +132,11 @@ func (c *Client) PlaceMarketEntryWithResult(ctx context.Context, intent model.Or
 
 	avgPrice, _ := decimal.NewFromString(resp.AvgPrice)
 	executedQty, _ := decimal.NewFromString(resp.ExecutedQty)
-	status := model.OrderLifecycleStatus(strings.ToUpper(strings.TrimSpace(resp.Status)))
-	if status == "" && executedQty.GreaterThan(decimal.Zero) {
+	rawStatus := strings.ToUpper(strings.TrimSpace(resp.Status))
+	var status model.OrderLifecycleStatus
+	if rawStatus != "" {
+		status = mapExchangeOrderStatus(rawStatus)
+	} else if executedQty.GreaterThan(decimal.Zero) {
 		status = model.StatusFilled
 	}
 	return resp.OrderID, avgPrice, executedQty, status, nil
@@ -282,6 +285,12 @@ func (c *Client) CancelAlgoOrder(ctx context.Context, symbol string, algoID int6
 // Untuk menutup posisi LONG, bursa menerima order SELL.
 // Untuk menutup posisi SHORT, bursa menerima order BUY.
 func (c *Client) EmergencyMarketClose(ctx context.Context, symbol string, positionSide model.Side, qty decimal.Decimal) error {
+	if positionSide != model.SideLong && positionSide != model.SideShort {
+		return fmt.Errorf("emergency market close: invalid positionSide %q for %s", positionSide, symbol)
+	}
+	if qty.LessThanOrEqual(decimal.Zero) {
+		return fmt.Errorf("emergency market close: non-positive qty %s for %s", qty, symbol)
+	}
 	params := url.Values{}
 	params.Set("symbol", symbol)
 	if positionSide == model.SideLong {
@@ -295,9 +304,26 @@ func (c *Client) EmergencyMarketClose(ctx context.Context, symbol string, positi
 	params.Set("quantity", qty.String())
 	params.Set("newClientOrderId", model.FormatClientID("live_emg", symbol, time.Now().UTC()))
 
-	_, err := c.DoRequest(ctx, http.MethodPost, "/fapi/v1/order", params, true)
+	respBytes, err := c.DoRequest(ctx, http.MethodPost, "/fapi/v1/order", params, true)
 	if err != nil {
-		return fmt.Errorf("emergency market close: %w", err)
+		return fmt.Errorf("emergency market close: %w (body: %s)", err, string(respBytes))
+	}
+	var resp OrderResponse
+	if err := sonic.Unmarshal(respBytes, &resp); err != nil {
+		return fmt.Errorf("emergency market close: failed to decode response: %w", err)
+	}
+	execQty, _ := decimal.NewFromString(strings.TrimSpace(resp.ExecutedQty))
+	rawStatus := strings.ToUpper(strings.TrimSpace(resp.Status))
+	if rawStatus != "" {
+		st := mapExchangeOrderStatus(rawStatus)
+		if st == model.StatusExpired || st == model.StatusRejected || st == model.StatusCanceled {
+			return fmt.Errorf("emergency market close unfilled (status=%s executedQty=%s)", rawStatus, resp.ExecutedQty)
+		}
+		if st == model.StatusFilled && execQty.LessThanOrEqual(decimal.Zero) {
+			return fmt.Errorf("emergency market close reported FILLED with zero executedQty")
+		}
+	} else if resp.OrderID == 0 && execQty.LessThanOrEqual(decimal.Zero) {
+		return fmt.Errorf("emergency market close returned empty order response")
 	}
 	return nil
 }
@@ -356,9 +382,9 @@ func (c *Client) PlaceLimitClose(ctx context.Context, symbol string, side model.
 
 	respBytes, err := c.DoRequest(ctx, http.MethodPost, "/fapi/v1/order", params, true)
 	if err != nil {
-		// Jika GTX ditolak karena harga sudah melintasi spread, fallback ke GTC reduceOnly
+		// Jika GTX ditolak karena harga sudah melintasi spread (-5022 Post Only), fallback ke GTC reduceOnly
 		errStr := err.Error() + " " + string(respBytes)
-		if strings.Contains(errStr, "-2010") || strings.Contains(errStr, "-5022") || strings.Contains(errStr, "Post Only") {
+		if strings.Contains(errStr, "-5022") || strings.Contains(errStr, "Post Only") {
 			params.Set("timeInForce", "GTC")
 			if clientOrderID != "" {
 				usedClientOrderID = model.FormatClientID("ALGO_TP1", symbol, time.Now().UTC())
@@ -470,6 +496,9 @@ func (c *Client) InitAndVerifySymbol(ctx context.Context, symbol string, leverag
 
 // QueryOrder mengambil status order terkini dari bursa (GET /fapi/v1/order)
 func (c *Client) QueryOrder(ctx context.Context, symbol, clientOrderID string) (*model.LiveOrderRecord, error) {
+	if strings.TrimSpace(symbol) == "" || strings.TrimSpace(clientOrderID) == "" {
+		return nil, fmt.Errorf("query order: symbol and origClientOrderId are required")
+	}
 	params := url.Values{}
 	params.Set("symbol", symbol)
 	params.Set("origClientOrderId", clientOrderID)

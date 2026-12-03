@@ -15,17 +15,17 @@ import (
 
 // ReplayConfig configures synchronized multi-symbol D1_DUO_PURE bar-by-bar simulation.
 type ReplayConfig struct {
-	WarmupBars               int                              // sub-bar warmup count before recording equity / signals
-	SpreadPct                float64                          // baseline spread fallback (default 0.0002)
-	FundingRate              float64                          // fallback funding rate when manager absent (0.0001)
-	FundingMgr               *data.FundingManager             // historical funding rate manager
+	WarmupBars               int                                // sub-bar warmup count before recording equity / signals
+	SpreadPct                float64                            // baseline spread fallback (default 0.0002)
+	FundingRate              float64                            // fallback funding rate when manager absent (0.0001)
+	FundingMgr               *data.FundingManager               // historical funding rate manager
 	ExecCandleMap            map[string][]data.HistoricalCandle // optional 1m candles for sub-bar execution
-	BenchmarkSym             string                           // default "BTCUSDT"
-	ListingTimes             map[string]time.Time             // optional per-symbol onboard timestamps for 180d age filter
-	UnconstrainedMode        bool                             // signal evaluation mode ignoring slot limits/cooldowns
-	DeductPendingMargin      bool                             // deduct pending order margin inside the same bar
-	EquityModeCompounding    bool                             // compounding vs fixed initial equity
-	SettleOpenPositionsAtEnd bool                             // force-close open positions at WFA window boundary
+	BenchmarkSym             string                             // default "BTCUSDT"
+	ListingTimes             map[string]time.Time               // optional per-symbol onboard timestamps for 180d age filter
+	UnconstrainedMode        bool                               // signal evaluation mode ignoring slot limits/cooldowns
+	DeductPendingMargin      bool                               // deduct pending order margin inside the same bar
+	EquityModeCompounding    bool                               // compounding vs fixed initial equity
+	SettleOpenPositionsAtEnd bool                               // force-close open positions at WFA window boundary
 }
 
 // ReplayStats captures execution and delisting telemetry produced by a ReplayEngine run.
@@ -472,7 +472,16 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 	var btcRegime strategy.BTC4hRegime
 	var btcRegimeValid bool
 	if is4hClose && (r.evaluatorCfg.SLV2.Enabled || r.evaluatorCfg.SLV4.Enabled) {
-		btcRegime, btcRegimeValid = strategy.ClassifyBTC4hRegime(cta4hCandles[r.cfg.BenchmarkSym])
+		btcBars := cta4hCandles[r.cfg.BenchmarkSym]
+		if len(btcBars) > 0 {
+			h4Close := effectiveEvalTime(btcBars[len(btcBars)-1].CloseTime)
+			if h4Close.IsZero() {
+				h4Close = btcBars[len(btcBars)-1].OpenTime.Add(4 * time.Hour)
+			}
+			if !h4Close.Before(simClose) {
+				btcRegime, btcRegimeValid = strategy.ClassifyBTC4hRegime(btcBars)
+			}
+		}
 	}
 
 	var slv2Excluded, slv3Excluded, slv4Excluded map[string]bool
@@ -618,13 +627,7 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 		return
 	}
 	sort.Slice(approved, func(i, j int) bool {
-		if approved[i].cand.Score != approved[j].cand.Score {
-			return approved[i].cand.Score > approved[j].cand.Score
-		}
-		if approved[i].cand.Symbol != approved[j].cand.Symbol {
-			return approved[i].cand.Symbol < approved[j].cand.Symbol
-		}
-		return approved[i].cand.StrategyID < approved[j].cand.StrategyID
+		return strategy.CompareDuoCandidates(approved[i].cand, approved[j].cand) < 0
 	})
 
 	maxSlots := r.evaluatorCfg.MaxSlots
@@ -647,25 +650,18 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 	acceptedInCycle := 0
 
 	for _, item := range approved {
-		if !r.cfg.UnconstrainedMode && maxEntriesPerCycle > 0 && acceptedInCycle >= maxEntriesPerCycle {
-			r.SignalsRejected++
-			r.RejectReasons["MAX_CYCLE_CAP_REACHED"]++
-			continue
-		}
-		if !r.cfg.UnconstrainedMode && activeSlots >= maxSlots {
-			r.SignalsRejected++
-			r.RejectReasons["MAX_SLOTS_REACHED"]++
-			continue
-		}
-		if !r.cfg.UnconstrainedMode && strategy.IsDirectionalSlotCapReached(item.cand.Side, activeLongSlots, activeShortSlots, r.evaluatorCfg.MaxDirectionalSlots) {
-			r.SignalsRejected++
-			r.RejectReasons["MAX_DIRECTIONAL_SLOTS_REACHED"]++
-			continue
-		}
-		if !r.cfg.UnconstrainedMode && r.broker.HasActiveOrderOrPosition(item.cand.Symbol) {
-			r.SignalsRejected++
-			r.RejectReasons["SYMBOL_ALREADY_ACTIVE"]++
-			continue
+		if !r.cfg.UnconstrainedMode {
+			if allowed, reason, _ := strategy.CheckCycleSlotLimits(
+				item.cand,
+				acceptedInCycle, maxEntriesPerCycle,
+				activeSlots, maxSlots,
+				activeLongSlots, activeShortSlots, r.evaluatorCfg.MaxDirectionalSlots,
+				r.broker.HasActiveOrderOrPosition(item.cand.Symbol),
+			); !allowed {
+				r.SignalsRejected++
+				r.RejectReasons[reason]++
+				continue
+			}
 		}
 		intent, okBuild, buildReason := strategy.BuildDuoOrderIntent(item.cand, item.snap, totEq, availBal, r.evaluatorCfg)
 		if !okBuild {

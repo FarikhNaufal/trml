@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"strconv"
@@ -145,11 +146,11 @@ func (limiter *IPRateLimiter) Allow(ip string) (bool, time.Duration) {
 	}
 
 	missing := 1.0 - b.tokens
-	retryAfterSec := missing / (limiter.rateRPM / 60.0)
+	retryAfterSec := math.Ceil(missing / (limiter.rateRPM / 60.0))
 	if retryAfterSec < 1.0 {
 		retryAfterSec = 1.0
 	}
-	return false, time.Duration(retryAfterSec) * time.Second
+	return false, time.Duration(int64(retryAfterSec)) * time.Second
 }
 
 func (limiter *IPRateLimiter) RecordFailedPIN(ip string) bool {

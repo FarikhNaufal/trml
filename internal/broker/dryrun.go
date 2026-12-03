@@ -146,6 +146,7 @@ type DryRunBroker struct {
 	OnPositionDeletedFn          func(clientOrderIDOrSymbol string)
 	GetExchangeFilterFn          func(symbol string) (model.ExchangeFilter, bool)
 	GetBestQuoteFn               func(symbol string) (bestBid, bestAsk float64, ok bool)
+	GetFundingIntervalHoursFn    func(symbol string) float64
 
 	eventQueue       []PositionEvent
 	eventCond        *sync.Cond
@@ -171,6 +172,22 @@ func (d *DryRunBroker) goAsync(fn func()) {
 	}()
 }
 
+func (d *DryRunBroker) fundingEpochIntervalSec(symbol string) int64 {
+	const defaultSec int64 = 28800
+	if d.GetFundingIntervalHoursFn == nil {
+		return defaultSec
+	}
+	hrs := d.GetFundingIntervalHoursFn(symbol)
+	if hrs <= 0 || math.IsNaN(hrs) || math.IsInf(hrs, 0) || hrs > 24.0 {
+		return defaultSec
+	}
+	sec := int64(math.Round(hrs * 3600.0))
+	if sec < 3600 {
+		return defaultSec
+	}
+	return sec
+}
+
 // RestoreOpenPosition memulihkan posisi virtual dari database ke memory saat startup
 // dan menyesuaikan saldo realized equity dengan entryFee serta funding posisi agar akuntansi presisi
 func (d *DryRunBroker) RestoreOpenPosition(pos *VirtualOpenPosition) {
@@ -183,7 +200,7 @@ func (d *DryRunBroker) RestoreOpenPosition(pos *VirtualOpenPosition) {
 		pos.PeakPrice = pos.EntryPrice
 	}
 	if pos.LastFundingEpoch == 0 && !pos.OpenTime.IsZero() {
-		pos.LastFundingEpoch = pos.OpenTime.UTC().Unix() / 28800
+		pos.LastFundingEpoch = pos.OpenTime.UTC().Unix() / d.fundingEpochIntervalSec(pos.Symbol)
 	}
 	if _, exists := d.OpenPositions[pos.Symbol]; !exists {
 		entryFeeRem := pos.EntryFee
@@ -409,7 +426,7 @@ func (d *DryRunBroker) SubmitLimitEntry(intent model.OrderIntent) (bool, error) 
 			IsBreakEvenMoved: false,
 			SignalAuditID:    intent.SignalAuditID,
 			PeakPrice:        fillPrice,
-			LastFundingEpoch: now.UTC().Unix() / 28800,
+			LastFundingEpoch: now.UTC().Unix() / d.fundingEpochIntervalSec(intent.Symbol),
 		}
 		d.OpenPositions[intent.Symbol] = pos
 
@@ -731,7 +748,7 @@ func (d *DryRunBroker) OnRealtimeTick(
 			}
 			exitReason := "STOP_LOSS"
 			if pos.ProtectionTier == 3 {
-				if isSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, baseSL) {
+				if isSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, pos.CurrentSLPrice) {
 					exitReason = "TRAILING_STOP"
 				}
 			} else if pos.ProtectionTier == 2 {
@@ -739,7 +756,7 @@ func (d *DryRunBroker) OnRealtimeTick(
 			} else if pos.IsBreakEvenMoved {
 				exitReason = "BREAK_EVEN"
 			}
-			closedRecs = append(closedRecs, d.closePositionLocked(pos, exitPrice, d.Cfg.TakerFeeRate, exitReason))
+			closedRecs = append(closedRecs, d.closePositionAtLocked(pos, exitPrice, d.Cfg.TakerFeeRate, exitReason, now))
 			delete(d.PendingOrders, symbol)
 			return
 		}
@@ -747,12 +764,12 @@ func (d *DryRunBroker) OnRealtimeTick(
 		// 2. Partial Take Profit (Scale-Out) - Maker Limit execution
 		protCfg := d.toProtectionConfigFor(pos.StrategyID)
 		if tp1Touched && protCfg.PartialTPEnabled && !pos.IsTP1Hit && !pos.TP1Price.IsZero() {
-			d.executePartialTP1Locked(pos, pos.TP1Price, d.Cfg.MakerFeeRate)
+			d.executePartialTP1Locked(pos, pos.TP1Price, d.Cfg.MakerFeeRate, now)
 		}
 
 		// 3. Full Take Profit
 		if tpFullTouched && !pos.TPPrice.IsZero() && (!protCfg.TrailingEnabled || !pos.IsTP1Hit) {
-			closedRecs = append(closedRecs, d.closePositionLocked(pos, pos.TPPrice, d.Cfg.TakerFeeRate, "TAKE_PROFIT"))
+			closedRecs = append(closedRecs, d.closePositionAtLocked(pos, pos.TPPrice, d.Cfg.TakerFeeRate, "TAKE_PROFIT", now))
 			delete(d.PendingOrders, symbol)
 			return
 		}
@@ -784,16 +801,16 @@ func (d *DryRunBroker) OnRealtimeTick(
 		staleDur := protection.ResolveStaleLossExitDuration(d.Cfg.StaleLossExitDuration, d.Cfg.StrategyExitProfiles, pos.StrategyID)
 		if protection.ShouldTriggerStaleLossExit(pos.Side, pos.EntryPrice, triggerRefPrice, pos.OpenTime, now, staleDur) {
 			exitPrice := d.applyMarketExitSlippage(pos.Side, triggerRefPrice)
-			closedRecs = append(closedRecs, d.closePositionLocked(pos, exitPrice, d.Cfg.TakerFeeRate, "TIME_STOP_STALE_LOSS"))
+			closedRecs = append(closedRecs, d.closePositionAtLocked(pos, exitPrice, d.Cfg.TakerFeeRate, "TIME_STOP_STALE_LOSS", now))
 			delete(d.PendingOrders, symbol)
 			return
 		}
 
 		// 6. Time-Stop Max Holding (termasuk SlippageRate agar paritas dengan market close & SimBroker)
 		maxHoldDur := protection.ResolveMaxHoldingDuration(d.Cfg.MaxHoldingDuration, d.Cfg.StrategyExitProfiles, pos.StrategyID)
-		if maxHoldDur > 0 && now.Sub(pos.OpenTime) > maxHoldDur {
+		if protection.ShouldTriggerMaxHoldingExit(pos.OpenTime, now, maxHoldDur) {
 			exitPrice := d.applyMarketExitSlippage(pos.Side, triggerRefPrice)
-			closedRecs = append(closedRecs, d.closePositionLocked(pos, exitPrice, d.Cfg.TakerFeeRate, "TIME_STOP_MAX_HOLDING"))
+			closedRecs = append(closedRecs, d.closePositionAtLocked(pos, exitPrice, d.Cfg.TakerFeeRate, "TIME_STOP_MAX_HOLDING", now))
 			delete(d.PendingOrders, symbol)
 			return
 		}
@@ -810,12 +827,13 @@ func (d *DryRunBroker) applyMarketExitSlippage(side model.Side, refPrice decimal
 	return refPrice.Mul(decimal.NewFromFloat(1.0 + d.Cfg.SlippageRate))
 }
 
-// ApplyFundingTick memproses settlement biaya pendanaan tiap batas 8 jam UTC (00:00, 08:00, 16:00).
+// ApplyFundingTick memproses settlement biaya pendanaan sesuai interval koin (1h/2h/4h/8h UTC).
 func (d *DryRunBroker) ApplyFundingTick(symbol string, markPrice, fundingRate float64, now time.Time) {
 	if markPrice <= 0 || math.IsNaN(markPrice) || math.IsNaN(fundingRate) || math.IsInf(fundingRate, 0) {
 		return
 	}
-	currEpoch := now.UTC().Unix() / 28800
+	intervalSec := d.fundingEpochIntervalSec(symbol)
+	currEpoch := now.UTC().Unix() / intervalSec
 
 	d.Mu.Lock()
 	defer d.Mu.Unlock()
@@ -828,7 +846,13 @@ func (d *DryRunBroker) ApplyFundingTick(symbol string, markPrice, fundingRate fl
 		pos.LastFundingEpoch = currEpoch
 		return
 	}
-	if currEpoch <= pos.LastFundingEpoch {
+	// Guard upgrade bila LastFundingEpoch tersimpan memakai pembagi interval lama (mis. 8h vs 4h/1h):
+	// re-anchor ke epoch baru tanpa membebankan settlement palsu.
+	if currEpoch-pos.LastFundingEpoch > 48 || currEpoch < pos.LastFundingEpoch {
+		pos.LastFundingEpoch = currEpoch
+		return
+	}
+	if currEpoch == pos.LastFundingEpoch {
 		return
 	}
 
@@ -878,7 +902,7 @@ func (d *DryRunBroker) syncPartialFillToOpenPositionLocked(ord *VirtualPendingOr
 			IsBreakEvenMoved: false,
 			SignalAuditID:    ord.Intent.SignalAuditID,
 			PeakPrice:        ord.Intent.LimitPrice,
-			LastFundingEpoch: now.UTC().Unix() / 28800,
+			LastFundingEpoch: now.UTC().Unix() / d.fundingEpochIntervalSec(ord.Intent.Symbol),
 		}
 		d.OpenPositions[ord.Intent.Symbol] = pos
 	} else {
@@ -894,7 +918,7 @@ func (d *DryRunBroker) syncPartialFillToOpenPositionLocked(ord *VirtualPendingOr
 	})
 }
 
-func (d *DryRunBroker) executePartialTP1Locked(pos *VirtualOpenPosition, exitPrice decimal.Decimal, feeRate float64) {
+func (d *DryRunBroker) executePartialTP1Locked(pos *VirtualOpenPosition, exitPrice decimal.Decimal, feeRate float64, closedAt time.Time) {
 	// Batalkan antrean pending entry yang masih tersisa agar tidak terisi setelah TP1 milestone tercapai
 	if pending, exists := d.PendingOrders[pos.Symbol]; exists {
 		slog.Info("dryrun: canceling remaining pending entry order upon TP1 hit", "symbol", pos.Symbol, "clientOrderID", pending.Intent.ClientOrderID)
@@ -984,7 +1008,9 @@ func (d *DryRunBroker) executePartialTP1Locked(pos *VirtualOpenPosition, exitPri
 		Pos:  *pos,
 	})
 
-	now := time.Now().UTC()
+	if closedAt.IsZero() {
+		closedAt = time.Now().UTC()
+	}
 	if d.OnTradeClosedFn != nil {
 		slPriceTP1 := pos.InitialSLPrice
 		if slPriceTP1.IsZero() {
@@ -1009,7 +1035,7 @@ func (d *DryRunBroker) executePartialTP1Locked(pos *VirtualOpenPosition, exitPri
 			MFE:           pos.MaxMFE,
 			ExitReason:    "PARTIAL_TAKE_PROFIT",
 			OpenedAt:      pos.OpenTime,
-			ClosedAt:      now,
+			ClosedAt:      closedAt,
 			SignalAuditID: pos.SignalAuditID,
 		}
 		cb := d.OnTradeClosedFn
@@ -1027,6 +1053,10 @@ func (d *DryRunBroker) executePartialTP1Locked(pos *VirtualOpenPosition, exitPri
 }
 
 func (d *DryRunBroker) closePositionLocked(pos *VirtualOpenPosition, exitPrice decimal.Decimal, feeRate float64, reason string) TradeClosedRecord {
+	return d.closePositionAtLocked(pos, exitPrice, feeRate, reason, time.Now().UTC())
+}
+
+func (d *DryRunBroker) closePositionAtLocked(pos *VirtualOpenPosition, exitPrice decimal.Decimal, feeRate float64, reason string, closedAt time.Time) TradeClosedRecord {
 	var grossPnL decimal.Decimal
 	if pos.Side == model.SideLong {
 		grossPnL = exitPrice.Sub(pos.EntryPrice).Mul(pos.Qty)
@@ -1047,7 +1077,9 @@ func (d *DryRunBroker) closePositionLocked(pos *VirtualOpenPosition, exitPrice d
 	// Saldo akun saat entry sudah didebet pos.EntryFee (dan funding saat epoch), maka penambahan saat exit adalah: grossPnL - exitFee
 	d.RealizedEquityUSDT = d.RealizedEquityUSDT.Add(grossPnL.Sub(exitFee))
 
-	now := time.Now().UTC()
+	if closedAt.IsZero() {
+		closedAt = time.Now().UTC()
+	}
 	clientOrderID := pos.ClientOrderID
 	if clientOrderID == "" {
 		clientOrderID = fmt.Sprintf("SIM-%s-%d", pos.Symbol, pos.OpenTime.UnixNano())
@@ -1073,7 +1105,7 @@ func (d *DryRunBroker) closePositionLocked(pos *VirtualOpenPosition, exitPrice d
 		MFE:           pos.MaxMFE,
 		ExitReason:    reason,
 		OpenedAt:      pos.OpenTime,
-		ClosedAt:      now,
+		ClosedAt:      closedAt,
 		SignalAuditID: pos.SignalAuditID,
 	}
 
@@ -1352,7 +1384,7 @@ func (d *DryRunBroker) CheckTimeouts(now time.Time) {
 			reason := ""
 			maxHoldDur := protection.ResolveMaxHoldingDuration(d.Cfg.MaxHoldingDuration, d.Cfg.StrategyExitProfiles, pos.StrategyID)
 			staleDur := protection.ResolveStaleLossExitDuration(d.Cfg.StaleLossExitDuration, d.Cfg.StrategyExitProfiles, pos.StrategyID)
-			if maxHoldDur > 0 && now.Sub(pos.OpenTime) > maxHoldDur {
+			if protection.ShouldTriggerMaxHoldingExit(pos.OpenTime, now, maxHoldDur) {
 				reason = "TIME_STOP_MAX_HOLDING"
 			} else if staleDur > 0 {
 				if protection.ShouldTriggerStaleLossExit(pos.Side, pos.EntryPrice, pos.LastMarkPrice, pos.OpenTime, now, staleDur) {
@@ -1361,7 +1393,7 @@ func (d *DryRunBroker) CheckTimeouts(now time.Time) {
 			}
 			if reason != "" && pos.LastMarkPrice.GreaterThan(decimal.Zero) {
 				exitPrice := d.applyMarketExitSlippage(pos.Side, pos.LastMarkPrice)
-				closedRecs = append(closedRecs, d.closePositionLocked(pos, exitPrice, d.Cfg.TakerFeeRate, reason))
+				closedRecs = append(closedRecs, d.closePositionAtLocked(pos, exitPrice, d.Cfg.TakerFeeRate, reason, now))
 				delete(d.PendingOrders, sym)
 			}
 		}

@@ -105,7 +105,6 @@ func RunWalkForward(ctx context.Context, cfg WalkForwardConfig) (WalkForwardRepo
 		seenTradeKeys     = make(map[string]bool)
 		stitchedCursor    time.Time
 		runningOOSCapital = initEq
-		cumulativeOOSPnL  float64
 		aggAudit          metrics.ExecutionAudit
 		hasAggAudit       bool
 		sumDegrad         float64
@@ -180,25 +179,17 @@ func RunWalkForward(ctx context.Context, cfg WalkForwardConfig) (WalkForwardRepo
 			}
 			seenTradeKeys[tKey] = true
 			stitchedTrades = append(stitchedTrades, tr)
-			if prevCursor.IsZero() || !tr.EntryTime.Before(prevCursor) {
-				netF, _ := tr.NetPnL.Float64()
-				cumulativeOOSPnL += netF
-			}
 		}
 
 		curveOffset := 0.0
-		if !compounding {
-			if len(stitchedCurve) > 0 {
-				curveOffset = stitchedCurve[len(stitchedCurve)-1].RealizedEquity - initEq
-				if !prevCursor.IsZero() && prevCursor.After(oosFrom) {
-					for _, pt := range oosCurve {
-						if !pt.Time.After(prevCursor) {
-							curveOffset = stitchedCurve[len(stitchedCurve)-1].RealizedEquity - pt.RealizedEquity
-						}
+		if !compounding && len(stitchedCurve) > 0 {
+			curveOffset = stitchedCurve[len(stitchedCurve)-1].RealizedEquity - initEq
+			if !prevCursor.IsZero() && prevCursor.After(oosFrom) {
+				for _, pt := range oosCurve {
+					if !pt.Time.After(prevCursor) {
+						curveOffset = stitchedCurve[len(stitchedCurve)-1].RealizedEquity - pt.RealizedEquity
 					}
 				}
-			} else {
-				curveOffset = cumulativeOOSPnL
 			}
 		}
 

@@ -937,3 +937,19 @@ func TestFetchFundingIntervals_ParsesIntervalsAndSkipsInvalid(t *testing.T) {
 		t.Fatalf("unexpected intervals: %+v", intervals)
 	}
 }
+
+func TestEmergencyMarketClose_RejectsExpiredInMatchAndInvalidSide(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"orderId":12345,"symbol":"BTCUSDT","status":"EXPIRED_IN_MATCH","executedQty":"0","avgPrice":"0"}`))
+	}))
+	defer ts.Close()
+
+	client := NewClient(ts.URL, "KEY", "SECRET")
+	if err := client.EmergencyMarketClose(context.Background(), "BTCUSDT", model.Side(""), decimal.NewFromFloat(1.0)); err == nil {
+		t.Fatalf("expected error on invalid empty positionSide")
+	}
+	if err := client.EmergencyMarketClose(context.Background(), "BTCUSDT", model.SideLong, decimal.NewFromFloat(1.0)); err == nil {
+		t.Fatalf("expected EmergencyMarketClose error when Binance returns EXPIRED_IN_MATCH / executedQty=0")
+	}
+}

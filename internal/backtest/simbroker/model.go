@@ -9,68 +9,68 @@ import (
 )
 
 type SimBrokerConfig struct {
-	InitialEquityUSDT        decimal.Decimal
-	MaxSlots                 int
-	MaxDailyDrawdownPct      float64
-	MaxWeeklyDrawdownPct     float64
-	AccountLeverage          float64
-	EntryOrderType           string          // "LIMIT" or "MARKET"
-	MakerFeeRate             decimal.Decimal // default 0.0002 (2.0 bps)
-	TakerFeeRate             decimal.Decimal // default 0.0005 (5.0 bps)
-	SlippageRate             decimal.Decimal // default 0.0005 (5.0 bps pada market SL/exit)
-	MakerFeeSet              bool            // true allows explicit 0 MakerFeeRate
-	TakerFeeSet              bool            // true allows explicit 0 TakerFeeRate
-	SlippageSet              bool            // true allows explicit 0 SlippageRate
-	PenetrationTicksSet      bool            // true allows explicit 0 PenetrationTicks
-	CandleDuration           time.Duration   // bar duration fallback for LimitTimeoutBars (default 15m)
-	SLGapFillEnabled         bool            // false: nominal SL, true: candle open gap fill
-	SignalDelayBars          int             // delay bar sebelum limit entry aktif (default 1)
-	LimitTimeoutBars         int             // fallback batas bar bila LimitOrderTimeout <= 0 (default 1)
-	LimitOrderTimeout        time.Duration   // presisi detik timeout limit entry (misal 150s, selaras Live/DryRun)
-	MaxEntryRepegAttempts    int             // batas GTX Repeg pada pembukaan bar (default 0 untuk backtest murni atau 3 dari env)
-	MaxEntryRepegDriftPct    float64         // batas drift max repeg (default 0.0005)
-	PenetrationTicks         int             // syarat tembus tick agar limit order terisi (default 1)
-	ForceMarketEntry         bool            // paksa semua entry menjadi MARKET order (zero-limit-illusion stress)
-	LimitMinPenetrationBps   float64         // penetrasi minimum berbasis bps di atas/bawah limit price (0 = nonaktif)
-	LimitMinVolumeThroughMult float64        // proxy likuiditas antrean limit: est. quote volume tembus >= N * orderNotional
-	DynamicSlippageRangeMult float64         // komponen slippage dinamis proporsional range candle: (H-L)/O * mult
-	LatencyAdverseBps        float64         // drift latensi pengajuan/eksekusi order (bps) pada market entry & exit
-	IntrabarConflictSLFirst  bool            // pesimistis default: jika SL dan TP tersentuh di bar yg sama, SL kena duluan
-	PartialTPEnabled         bool            // default true
-	PartialTP1Ratio          float64         // default 0.50
-	PartialTP1ATRMult        float64         // default 1.00
-	Tier1BEEnabled           bool            // default true
-	Tier1BETriggerLongATR    float64         // default 0.70
-	Tier1BETriggerShortATR   float64         // default 0.90
-	MinBreakEvenOffsetPct    float64         // default 0.0010
-	RunnerBECushionATR       float64         // default 0.0
-	Tier2ProfitLockEnabled   bool            // default false
-	Tier2ProfitLockATR       float64         // default 1.55 (atau 1.80)
-	Tier2ProfitLockOffsetATR float64         // default 0.75 (atau 0.90)
-	TrailingEnabled          bool            // default true
-	ChandelierTrailing       bool
-	TrailingActivateATR      float64         // default 1.10
-	TrailingDistanceATR      float64         // default 0.55
-	MaxHoldingDuration       time.Duration                             // default 4 hours
-	StaleLossExitDuration    time.Duration                             // optional early exit for trades still underwater after duration
-	EquityModeCompounding    bool                                      // true: compounding, false: fixed start equity
-	StrategyExitProfiles     map[string]protection.StrategyExitProfile // optional per-StrategyID exit overrides
+	InitialEquityUSDT         decimal.Decimal
+	MaxSlots                  int
+	MaxDailyDrawdownPct       float64
+	MaxWeeklyDrawdownPct      float64
+	AccountLeverage           float64
+	EntryOrderType            string          // "LIMIT" or "MARKET"
+	MakerFeeRate              decimal.Decimal // default 0.0002 (2.0 bps)
+	TakerFeeRate              decimal.Decimal // default 0.0005 (5.0 bps)
+	SlippageRate              decimal.Decimal // default 0.0005 (5.0 bps pada market SL/exit)
+	MakerFeeSet               bool            // true allows explicit 0 MakerFeeRate
+	TakerFeeSet               bool            // true allows explicit 0 TakerFeeRate
+	SlippageSet               bool            // true allows explicit 0 SlippageRate
+	PenetrationTicksSet       bool            // true allows explicit 0 PenetrationTicks
+	CandleDuration            time.Duration   // bar duration fallback for LimitTimeoutBars (default 15m)
+	SLGapFillEnabled          bool            // false: nominal SL, true: candle open gap fill
+	SignalDelayBars           int             // delay bar sebelum limit entry aktif (default 1)
+	LimitTimeoutBars          int             // fallback batas bar bila LimitOrderTimeout <= 0 (default 1)
+	LimitOrderTimeout         time.Duration   // presisi detik timeout limit entry (misal 150s, selaras Live/DryRun)
+	MaxEntryRepegAttempts     int             // batas GTX Repeg pada pembukaan bar (default 0 untuk backtest murni atau 3 dari env)
+	MaxEntryRepegDriftPct     float64         // batas drift max repeg (default 0.0005)
+	PenetrationTicks          int             // syarat tembus tick agar limit order terisi (default 1)
+	ForceMarketEntry          bool            // paksa semua entry menjadi MARKET order (zero-limit-illusion stress)
+	LimitMinPenetrationBps    float64         // penetrasi minimum berbasis bps di atas/bawah limit price (0 = nonaktif)
+	LimitMinVolumeThroughMult float64         // proxy likuiditas antrean limit: est. quote volume tembus >= N * orderNotional
+	DynamicSlippageRangeMult  float64         // komponen slippage dinamis proporsional range candle: (H-L)/O * mult
+	LatencyAdverseBps         float64         // drift latensi pengajuan/eksekusi order (bps) pada market entry & exit
+	IntrabarConflictSLFirst   bool            // pesimistis default: jika SL dan TP tersentuh di bar yg sama, SL kena duluan
+	PartialTPEnabled          bool            // default true
+	PartialTP1Ratio           float64         // default 0.50
+	PartialTP1ATRMult         float64         // default 1.00
+	Tier1BEEnabled            bool            // default true
+	Tier1BETriggerLongATR     float64         // default 0.70
+	Tier1BETriggerShortATR    float64         // default 0.90
+	MinBreakEvenOffsetPct     float64         // default 0.0010
+	RunnerBECushionATR        float64         // default 0.0
+	Tier2ProfitLockEnabled    bool            // default false
+	Tier2ProfitLockATR        float64         // default 1.55 (atau 1.80)
+	Tier2ProfitLockOffsetATR  float64         // default 0.75 (atau 0.90)
+	TrailingEnabled           bool            // default true
+	ChandelierTrailing        bool
+	TrailingActivateATR       float64                                   // default 1.10
+	TrailingDistanceATR       float64                                   // default 0.55
+	MaxHoldingDuration        time.Duration                             // default 4 hours
+	StaleLossExitDuration     time.Duration                             // optional early exit for trades still underwater after duration
+	EquityModeCompounding     bool                                      // true: compounding, false: fixed start equity
+	StrategyExitProfiles      map[string]protection.StrategyExitProfile // optional per-StrategyID exit overrides
 }
 
 // SimExecutionStats records execution microstructure telemetry across a backtest run.
 type SimExecutionStats struct {
-	Submitted           int `json:"submitted"`
-	Filled              int `json:"filled"`
-	MarketFilled        int `json:"market_filled"`
-	TimedOut            int `json:"timed_out"`
-	LimitVolRejected    int `json:"limit_vol_rejected"`
-	Repegged            int `json:"repegged"`
-	RepegAborted        int `json:"repeg_aborted"`
-	UnsplittableTP1     int `json:"unsplittable_tp1"`
-	SLFirstConflicts    int `json:"sl_first_conflicts"`
-	DelistSettled       int `json:"delist_settled"`
-	FundingSettlements  int `json:"funding_settlements"`
-	LiquidatedCount     int `json:"liquidated_count"`
+	Submitted          int `json:"submitted"`
+	Filled             int `json:"filled"`
+	MarketFilled       int `json:"market_filled"`
+	TimedOut           int `json:"timed_out"`
+	LimitVolRejected   int `json:"limit_vol_rejected"`
+	Repegged           int `json:"repegged"`
+	RepegAborted       int `json:"repeg_aborted"`
+	UnsplittableTP1    int `json:"unsplittable_tp1"`
+	SLFirstConflicts   int `json:"sl_first_conflicts"`
+	DelistSettled      int `json:"delist_settled"`
+	FundingSettlements int `json:"funding_settlements"`
+	LiquidatedCount    int `json:"liquidated_count"`
 }
 
 type SimTradeRecord struct {
@@ -114,30 +114,30 @@ type SimPendingOrder struct {
 }
 
 type SimPosition struct {
-	Symbol           string
-	Side             model.Side
-	StrategyID       string
-	Qty              decimal.Decimal
-	InitialQty       decimal.Decimal
-	EntryPrice       decimal.Decimal
-	EntryFee         decimal.Decimal
-	EntryWasMaker    bool
-	FundingPaid      decimal.Decimal
-	CurrentSLPrice   decimal.Decimal
-	InitialSLPrice   decimal.Decimal
-	TPPrice          decimal.Decimal
-	TP1Price         decimal.Decimal
-	IsTP1Hit         bool
-	ATRAtEntry       decimal.Decimal
-	PeakPrice        decimal.Decimal
-	OpenTime         time.Time
-	OpenBarIndex     int64
-	MaxMAE           float64
-	MaxMFE           float64
-	SignalAuditID    int64
-	ProtectionTier   int
-	LastClosePrice   decimal.Decimal
-	LastWorstPrice   decimal.Decimal
-	LastWorstBarIdx  int64
-	RepegCount       int
+	Symbol          string
+	Side            model.Side
+	StrategyID      string
+	Qty             decimal.Decimal
+	InitialQty      decimal.Decimal
+	EntryPrice      decimal.Decimal
+	EntryFee        decimal.Decimal
+	EntryWasMaker   bool
+	FundingPaid     decimal.Decimal
+	CurrentSLPrice  decimal.Decimal
+	InitialSLPrice  decimal.Decimal
+	TPPrice         decimal.Decimal
+	TP1Price        decimal.Decimal
+	IsTP1Hit        bool
+	ATRAtEntry      decimal.Decimal
+	PeakPrice       decimal.Decimal
+	OpenTime        time.Time
+	OpenBarIndex    int64
+	MaxMAE          float64
+	MaxMFE          float64
+	SignalAuditID   int64
+	ProtectionTier  int
+	LastClosePrice  decimal.Decimal
+	LastWorstPrice  decimal.Decimal
+	LastWorstBarIdx int64
+	RepegCount      int
 }

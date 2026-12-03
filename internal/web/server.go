@@ -453,6 +453,7 @@ func (s *Server) handleVerifyPIN(w http.ResponseWriter, r *http.Request) {
 	if !s.validatePIN(req.PIN) {
 		if s.rateLimiter != nil {
 			if isBlocked := s.rateLimiter.RecordFailedPIN(ip); isBlocked {
+				w.Header().Set("Retry-After", "300")
 				writeJSON(w, http.StatusTooManyRequests, map[string]string{
 					"error":   "TOO_MANY_FAILED_ATTEMPTS",
 					"message": "Terlalu banyak percobaan PIN yang salah. Akses ditangguhkan selama 5 menit.",

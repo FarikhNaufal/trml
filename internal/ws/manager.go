@@ -91,9 +91,13 @@ func (m *StreamManager) StartSupervisedStream(ctx context.Context, streamURL str
 		default:
 			startTime := time.Now()
 			err := m.ConnectAndStream(ctx, streamURL)
-			if time.Since(startTime) > 5*time.Second {
-				// Reset backoff dan counter gagal jika koneksi sempat terhubung & bertahan > 5 detik
+			uptime := time.Since(startTime)
+			if uptime > 5*time.Second {
+				// Reset backoff jika koneksi bertahan > 5 detik
 				backoff = 1 * time.Second
+			}
+			if uptime > 2*time.Minute {
+				// Reset counter gagal hanya jika koneksi stabil > 2 menit agar listenKey kedaluwarsa yang putus tiap ~10-60s tetap memicu rotasi sesi
 				consecutiveFailures = 0
 			} else if err != nil && ctx.Err() == nil {
 				consecutiveFailures++
@@ -148,6 +152,13 @@ func (m *StreamManager) readLoopWithControl(
 	}
 
 	readCtx, readCancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	// Pisahkan worker pemroses pesan secara FIFO agar lock broker (mis. DryRun/Live Mu.Lock)
+	// tidak menahan conn.Read dan menyebabkan Binance/proxy memutus soket mid-frame (unexpected EOF).
+	msgCh := make(chan []byte, 4096)
+
+	defer wg.Wait()
+	defer close(msgCh)
 	defer readCancel()
 
 	var lastFrameNano atomic.Int64
@@ -166,7 +177,14 @@ func (m *StreamManager) readLoopWithControl(
 		}
 	}
 
-	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for msg := range msgCh {
+			m.ProcessMessage(msg)
+		}
+	}()
+
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -212,7 +230,6 @@ func (m *StreamManager) readLoopWithControl(
 			}
 		}
 	}()
-	defer wg.Wait()
 
 	for {
 		typ, msg, err := conn.Read(readCtx)
@@ -225,7 +242,11 @@ func (m *StreamManager) readLoopWithControl(
 			if onControlFrame != nil && onControlFrame(msg) {
 				continue
 			}
-			m.ProcessMessage(msg)
+			select {
+			case msgCh <- msg:
+			case <-readCtx.Done():
+				return fmt.Errorf("ws: read context closed while queuing message")
+			}
 		}
 	}
 }
@@ -1186,10 +1207,15 @@ func (m *StreamManager) ProcessMessage(msg []byte) {
 			}
 			if inner != nil && inner.Symbol != "" {
 				trig := decimal.Zero
-				if inner.StopPrice != "" {
-					trig, _ = decimal.NewFromString(inner.StopPrice)
-				} else if inner.TriggerPrice != "" {
-					trig, _ = decimal.NewFromString(inner.TriggerPrice)
+				if inner.TriggerPrice != "" {
+					if v, err := decimal.NewFromString(inner.TriggerPrice); err == nil && v.GreaterThan(decimal.Zero) {
+						trig = v
+					}
+				}
+				if trig.IsZero() && inner.StopPrice != "" {
+					if v, err := decimal.NewFromString(inner.StopPrice); err == nil && v.GreaterThan(decimal.Zero) {
+						trig = v
+					}
 				}
 				m.Handlers.OnAlgoOrderUpdate(model.AlgoOrderUpdateEvent{
 					Symbol:       inner.Symbol,

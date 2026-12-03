@@ -135,10 +135,10 @@ func NewSimBroker(cfg SimBrokerConfig) *SimBroker {
 		RealizedEquityUSDT:      cfg.InitialEquityUSDT,
 		PeakEffectiveEquityUSDT: cfg.InitialEquityUSDT,
 		PendingOrders:           make(map[string]*SimPendingOrder),
-		OpenPositions:      make(map[string]*SimPosition),
-		ClosedTrades:       make([]SimTradeRecord, 0),
-		EquityCurve:        make([]EquityPoint, 0, 256),
-		ExchangeFilters:    make(map[string]model.ExchangeFilter),
+		OpenPositions:           make(map[string]*SimPosition),
+		ClosedTrades:            make([]SimTradeRecord, 0),
+		EquityCurve:             make([]EquityPoint, 0, 256),
+		ExchangeFilters:         make(map[string]model.ExchangeFilter),
 	}
 }
 
@@ -656,7 +656,7 @@ func (s *SimBroker) ProcessCandle(c data.HistoricalCandle, barIndex int64) {
 
 	// E. Time-Stop Holding Timeout
 	maxHoldDur := protection.ResolveMaxHoldingDuration(s.Cfg.MaxHoldingDuration, s.Cfg.StrategyExitProfiles, pos.StrategyID)
-	if maxHoldDur > 0 && evalCloseTime.Sub(pos.OpenTime) > maxHoldDur {
+	if protection.ShouldTriggerMaxHoldingExit(pos.OpenTime, evalCloseTime, maxHoldDur) {
 		exitPrice := decimal.NewFromFloat(c.Close)
 		exitSlip := s.effectiveSlippageRate(c, true)
 		if exitSlip.GreaterThan(decimal.Zero) {

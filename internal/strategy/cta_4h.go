@@ -864,8 +864,54 @@ func BuildDuoExitProfiles(cfg *config.Config) map[string]protection.StrategyExit
 		}
 	}
 	return map[string]protection.StrategyExitProfile{
-		StrategyIDSLV2CTA4hLong:   makeProfile(cfg.Duo.SLV2),
+		StrategyIDSLV2CTA4hLong:    makeProfile(cfg.Duo.SLV2),
 		StrategyIDSLV3Trend2hShort: makeProfile(cfg.Duo.SLV3),
 		StrategyIDSLV4Carry4hLong:  makeProfile(cfg.Duo.SLV4),
 	}
+}
+
+// CompareDuoCandidates defines deterministic cycle-ranking order across Replay Backtest, DryRun, and Live:
+// higher Score first, then Symbol ascending, then StrategyID ascending.
+func CompareDuoCandidates(a, b DuoCandidate) int {
+	if a.Score != b.Score {
+		if a.Score > b.Score {
+			return -1
+		}
+		return 1
+	}
+	if a.Symbol != b.Symbol {
+		return strings.Compare(a.Symbol, b.Symbol)
+	}
+	return strings.Compare(a.StrategyID, b.StrategyID)
+}
+
+// CheckCycleSlotLimits enforces per-cycle entry caps, global slot limits, directional slot caps,
+// and per-symbol exclusivity identically across Replay Backtest, DryRun, and Live.
+func CheckCycleSlotLimits(
+	cand DuoCandidate,
+	acceptedInCycle, maxEntriesPerCycle int,
+	activeSlots, maxSlots int,
+	activeLongSlots, activeShortSlots, maxDirectionalSlots int,
+	symbolAlreadyActive bool,
+) (allowed bool, reason, subReason string) {
+	if maxSlots <= 0 {
+		maxSlots = 6
+	}
+	if maxEntriesPerCycle > 0 && acceptedInCycle >= maxEntriesPerCycle {
+		return false, "MAX_CYCLE_CAP_REACHED", fmt.Sprintf("CYCLE_%d_MAX_%d", acceptedInCycle, maxEntriesPerCycle)
+	}
+	if activeSlots >= maxSlots {
+		return false, "MAX_SLOTS_REACHED", fmt.Sprintf("SLOTS_%d_MAX_%d", activeSlots, maxSlots)
+	}
+	if IsDirectionalSlotCapReached(cand.Side, activeLongSlots, activeShortSlots, maxDirectionalSlots) {
+		sideUsed := activeShortSlots
+		if cand.Side == model.SideLong {
+			sideUsed = activeLongSlots
+		}
+		return false, "MAX_DIRECTIONAL_SLOTS_REACHED", fmt.Sprintf("%s_%d_MAX_%d", cand.Side, sideUsed, maxDirectionalSlots)
+	}
+	if symbolAlreadyActive {
+		return false, "SYMBOL_ALREADY_ACTIVE", ""
+	}
+	return true, "", ""
 }
