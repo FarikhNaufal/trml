@@ -402,4 +402,33 @@ func TestReplayEngine_TopNUniverseCap(t *testing.T) {
 	if eng4.TotalSignalsEvaluated == 0 {
 		t.Fatalf("expected standalone SLV4 to resample 4h candles and evaluate signals, got TotalSignalsEvaluated=0")
 	}
+
+	// MaxEntriesPerCycle=1 must allow at most 1 approved entry when 2 symbols qualify on the same 4h bar
+	evalCap1 := evalOnly4
+	evalCap1.MaxEntriesPerCycle = 1
+	evalCap1.SLV4.TopN = 0
+	simCap := simbroker.NewSimBroker(simbroker.SimBrokerConfig{
+		InitialEquityUSDT:    decimal.NewFromFloat(1000.0),
+		CandleDuration:       15 * time.Minute,
+		MaxSlots:             6,
+		AccountLeverage:      8.0,
+		LimitOrderTimeout:    4 * time.Hour,
+		MaxDailyDrawdownPct:  -0.03,
+		StrategyExitProfiles: strategy.BuildDuoExitProfiles(appCfg),
+	})
+	engCap := NewReplayEngine(ReplayConfig{
+		WarmupBars:               210 * 16,
+		SettleOpenPositionsAtEnd: true,
+		ListingTimes:             map[string]time.Time{"ALOWUSDT": matureDate, "ZHIGHUSDT": matureDate},
+	}, evalCap1, simCap, map[string][]data.HistoricalCandle{
+		"BTCUSDT": btcBars, "ALOWUSDT": zHighBars, "ZHIGHUSDT": zHighBars,
+	}, map[string]model.ExchangeFilter{
+		"BTCUSDT": f, "ALOWUSDT": f, "ZHIGHUSDT": f,
+	})
+	if err := engCap.Run(context.Background()); err != nil {
+		t.Fatalf("MaxEntriesPerCycle=1 replay failed: %v", err)
+	}
+	if engCap.RejectReasons["MAX_CYCLE_CAP_REACHED"] == 0 {
+		t.Fatalf("expected MAX_CYCLE_CAP_REACHED rejections when 2 symbols qualify under cap=1, got rejects=%+v", engCap.RejectReasons)
+	}
 }

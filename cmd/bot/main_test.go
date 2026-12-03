@@ -425,6 +425,56 @@ func TestEvaluateDuoBarWithData_SubmitsBothSleevesAndUpdatesTelemetry(t *testing
 	if !slices.Contains(streamSyms, "BTCUSDT") || !slices.Contains(streamSyms, "ETHUSDT") || !slices.Contains(streamSyms, "SOLUSDT") {
 		t.Fatalf("expected reconcileMarketStreams to track BTCUSDT, ETHUSDT, SOLUSDT, got %v", streamSyms)
 	}
+
+	// MaxEntriesPerCycle=1 must accept only 1 entry on the same multi-signal bar and log MAX_CYCLE_CAP_REACHED for the 2nd
+	{
+		dbCap, errCap := storage.OpenDB(":memory:")
+		if errCap != nil {
+			t.Fatal(errCap)
+		}
+		defer func() { _ = dbCap.Close() }()
+		repoCap := storage.NewRepository(dbCap)
+		dryCap := broker.NewDryRunBroker(decimal.NewFromFloat(1000.0), broker.DryRunConfig{
+			MaxSlots:             cfg.MaxSlots,
+			MaxDailyDrawdownPct:  cfg.MaxDailyDrawdown,
+			AccountLeverage:      cfg.Leverage,
+			TrailingEnabled:      true,
+			TrailingDistanceATR:  2.8,
+			LimitOrderTimeout:    4 * time.Hour,
+			MaxHoldingDuration:   168 * time.Hour,
+			StrategyExitProfiles: strategy.BuildDuoExitProfiles(&cfg),
+		})
+		defer dryCap.Close()
+		evalCap := evalCfg
+		evalCap.MaxEntriesPerCycle = 1
+		engCap := &BotEngine{
+			cfg:               &cfg,
+			repo:              repoCap,
+			broker:            dryCap,
+			dryRunBroker:      dryCap,
+			activeStates:      make(map[string]*model.SymbolState),
+			slv2Set:           make(map[string]bool),
+			slv3Set:           make(map[string]bool),
+			duoQuoteCache:     make(map[string]duoCachedQuote),
+			exchangeFilters:   make(map[string]model.ExchangeFilter),
+			slv2CooldownExits: make(map[string]storage.RecentExitRecord),
+			slv3CooldownExits: make(map[string]storage.RecentExitRecord),
+			slGuard:           strategy.NewStoplossGuard(evalCap.StoplossGuard),
+			candles2h:         make(map[string][]model.Candle),
+			candles4h:         make(map[string][]model.Candle),
+			evaluatorCfg:      evalCap,
+			universeCfg:       scanner.FromAppConfig(&cfg),
+		}
+		engCap.evaluateDuoBarWithData(context.Background(), barEndUTC, filters, volMap, bookMap, premMap, fetchFn)
+		if gotSlots := engCap.broker.GetActiveSlotCount(); gotSlots != 1 {
+			t.Fatalf("expected exactly 1 active slot under MaxEntriesPerCycle=1, got %d", gotSlots)
+		}
+		var capRejects int
+		_ = dbCap.RawConn().QueryRow(`SELECT COUNT(*) FROM signal_audit_log WHERE reject_reason_code = 'MAX_CYCLE_CAP_REACHED'`).Scan(&capRejects)
+		if capRejects != 1 {
+			t.Fatalf("expected 1 MAX_CYCLE_CAP_REACHED audit row, got %d", capRejects)
+		}
+	}
 }
 
 func TestBotEngine_IgnoreOrphanAndFailClosedLiveVerification(t *testing.T) {

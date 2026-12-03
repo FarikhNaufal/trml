@@ -514,6 +514,7 @@ func BuildEngineConfigs(ds *LoadedDataset, opts RunOptions) (strategy.EvaluatorC
 		brokerCfg.MaxWeeklyDrawdownPct = 0.0
 		evalCfg.MaxSlots = 1000
 		evalCfg.MaxDirectionalSlots = 0
+		evalCfg.MaxEntriesPerCycle = 0
 		evalCfg.MaxWeeklyDrawdownPct = 0.0
 		evalCfg.SLV2.CooldownMinutes = 0
 		evalCfg.SLV3.CooldownMinutes = 0
@@ -663,6 +664,7 @@ func persistRunResult(
 ) error {
 	maxSlots := 0
 	maxDirSlots := 0
+	maxEntriesPerCycle := 0
 	slv2Enabled := false
 	slv3Enabled := false
 	slv4Enabled := false
@@ -670,6 +672,7 @@ func persistRunResult(
 	if ds.AppCfg != nil {
 		maxSlots = ds.AppCfg.MaxSlots
 		maxDirSlots = ds.AppCfg.MaxDirectionalSlots
+		maxEntriesPerCycle = ds.AppCfg.MaxEntriesPerCycle
 		slv2Enabled = ds.AppCfg.Duo.SLV2.Enabled
 		slv3Enabled = ds.AppCfg.Duo.SLV3.Enabled
 		slv4Enabled = ds.AppCfg.Duo.SLV4.Enabled
@@ -684,6 +687,7 @@ func persistRunResult(
 		"symbols_cnt":           len(ds.Symbols),
 		"max_slots":             maxSlots,
 		"max_directional_slots": maxDirSlots,
+		"max_entries_per_cycle": maxEntriesPerCycle,
 		"slv2_enabled":          slv2Enabled,
 		"slv3_enabled":          slv3Enabled,
 		"slv4_enabled":          slv4Enabled,

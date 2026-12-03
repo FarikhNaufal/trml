@@ -643,7 +643,15 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 		availBal = decimal.NewFromFloat(1_000_000.0)
 	}
 
+	maxEntriesPerCycle := r.evaluatorCfg.MaxEntriesPerCycle
+	acceptedInCycle := 0
+
 	for _, item := range approved {
+		if !r.cfg.UnconstrainedMode && maxEntriesPerCycle > 0 && acceptedInCycle >= maxEntriesPerCycle {
+			r.SignalsRejected++
+			r.RejectReasons["MAX_CYCLE_CAP_REACHED"]++
+			continue
+		}
 		if !r.cfg.UnconstrainedMode && activeSlots >= maxSlots {
 			r.SignalsRejected++
 			r.RejectReasons["MAX_SLOTS_REACHED"]++
@@ -667,6 +675,7 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 		}
 		if okSub, _ := r.broker.SubmitLimitEntry(intent); okSub {
 			r.SignalsApproved++
+			acceptedInCycle++
 			if !r.cfg.UnconstrainedMode {
 				activeSlots = r.broker.GetActiveSlotCount()
 				activeLongSlots = r.broker.GetActiveSideSlotCount(model.SideLong)

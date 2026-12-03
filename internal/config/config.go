@@ -100,6 +100,7 @@ type Config struct {
 	MaxWeeklyDrawdown           float64
 	MaxSlots                    int
 	MaxDirectionalSlots         int
+	MaxEntriesPerCycle          int
 	MaxSlotMarginFrac           decimal.Decimal
 	MaxMarginAvailFrac          decimal.Decimal
 	Leverage                    float64
@@ -286,6 +287,10 @@ func LoadConfigFile(envPath string) (*Config, error) {
 	maxDirSlots, err := parseIntEnvStrict("MAX_DIRECTIONAL_SLOTS", 0)
 	if err != nil || maxDirSlots < 0 || maxDirSlots > maxSlots {
 		return nil, fmt.Errorf("config: MAX_DIRECTIONAL_SLOTS must be between 0 and MAX_SLOTS")
+	}
+	maxEntriesPerCycle, err := parseIntEnvStrict("MAX_ENTRIES_PER_CYCLE", 0)
+	if err != nil || maxEntriesPerCycle < 0 || maxEntriesPerCycle > 20 {
+		return nil, fmt.Errorf("config: MAX_ENTRIES_PER_CYCLE must be between 0 and 20")
 	}
 	maxSlotMargin, err := parseDecimalEnv("MAX_SLOT_MARGIN_FRACTION", "0.30")
 	if err != nil || maxSlotMargin.LessThanOrEqual(decimal.Zero) || maxSlotMargin.GreaterThan(decimal.NewFromFloat(1.0)) {
@@ -489,6 +494,7 @@ func LoadConfigFile(envPath string) (*Config, error) {
 		MaxWeeklyDrawdown:           maxWeeklyDD,
 		MaxSlots:                    maxSlots,
 		MaxDirectionalSlots:         maxDirSlots,
+		MaxEntriesPerCycle:          maxEntriesPerCycle,
 		MaxSlotMarginFrac:           maxSlotMargin,
 		MaxMarginAvailFrac:          maxAvailMargin,
 		Leverage:                    leverage,

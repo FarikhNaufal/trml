@@ -92,6 +92,7 @@ type EvaluatorConfig struct {
 	MaxSpreadPct                float64
 	MaxSlots                    int
 	MaxDirectionalSlots         int
+	MaxEntriesPerCycle          int
 	MaxDailyDrawdownPct         float64
 	MaxWeeklyDrawdownPct        float64
 	DDThrottleThresholdPct      float64
@@ -145,6 +146,7 @@ func FromAppConfig(cfg config.Config) EvaluatorConfig {
 		MaxSpreadPct:                cfg.MaxSpreadPct,
 		MaxSlots:                    cfg.MaxSlots,
 		MaxDirectionalSlots:         cfg.MaxDirectionalSlots,
+		MaxEntriesPerCycle:          cfg.MaxEntriesPerCycle,
 		MaxDailyDrawdownPct:         cfg.MaxDailyDrawdown,
 		MaxWeeklyDrawdownPct:        cfg.MaxWeeklyDrawdown,
 		DDThrottleThresholdPct:      cfg.DDThrottleThresholdPct,

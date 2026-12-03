@@ -1951,6 +1951,8 @@ func (e *BotEngine) evaluateDuoBarWithData(
 	if maxSlots <= 0 {
 		maxSlots = 6
 	}
+	maxEntriesPerCycle := e.evaluatorCfg.MaxEntriesPerCycle
+	acceptedInCycle := 0
 	activeSlots := e.broker.GetActiveSlotCount()
 	var activeLongSlots, activeShortSlots int
 	if sideCounter, okSide := e.broker.(sideSlotCounter); okSide {
@@ -1963,6 +1965,13 @@ func (e *BotEngine) evaluateDuoBarWithData(
 		if verifiedApprovedSet != nil && !verifiedApprovedSet[rec.sym] {
 			rec.decision = "REJECT"
 			rec.reason = "LIVE_SYMBOL_SETUP_FAILED"
+			finalResults = append(finalResults, rec)
+			continue
+		}
+		if maxEntriesPerCycle > 0 && acceptedInCycle >= maxEntriesPerCycle {
+			rec.decision = "REJECT"
+			rec.reason = "MAX_CYCLE_CAP_REACHED"
+			rec.subReason = fmt.Sprintf("CYCLE_%d_MAX_%d", acceptedInCycle, maxEntriesPerCycle)
 			finalResults = append(finalResults, rec)
 			continue
 		}
@@ -2024,6 +2033,7 @@ func (e *BotEngine) evaluateDuoBarWithData(
 			}
 			rec.intent = prepared
 			rec.approved = true
+			acceptedInCycle++
 			rec.decision = "APPROVE"
 			rec.reason = "SIGNAL_APPROVED"
 			rec.needLiveNet = true
@@ -2040,6 +2050,7 @@ func (e *BotEngine) evaluateDuoBarWithData(
 			if reserved && submitErr == nil {
 				rec.intent = intent
 				rec.approved = true
+				acceptedInCycle++
 				rec.decision = "APPROVE"
 				rec.reason = "SIGNAL_APPROVED"
 				activeSlots = e.broker.GetActiveSlotCount()

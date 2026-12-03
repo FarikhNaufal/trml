@@ -162,9 +162,9 @@ func TestLoadBacktestEnvFile(t *testing.T) {
 	if !cfg.Duo.SLV2.Enabled || !cfg.Duo.SLV3.Enabled || !cfg.Duo.SLV4.Enabled {
 		t.Errorf("expected SLV2, SLV3, and SLV4 enabled in backtest.env")
 	}
-	if cfg.MaxDirectionalSlots != 5 || cfg.MaxWeeklyDrawdown != -0.10 {
-		t.Errorf("expected MaxDirectionalSlots=5 and MaxWeeklyDrawdown=-0.10 in backtest.env, got dir=%d weekly=%f",
-			cfg.MaxDirectionalSlots, cfg.MaxWeeklyDrawdown)
+	if cfg.MaxDirectionalSlots != 5 || cfg.MaxEntriesPerCycle != 3 || cfg.MaxWeeklyDrawdown != -0.10 {
+		t.Errorf("expected MaxDirectionalSlots=5, MaxEntriesPerCycle=3, and MaxWeeklyDrawdown=-0.10 in backtest.env, got dir=%d cycle=%d weekly=%f",
+			cfg.MaxDirectionalSlots, cfg.MaxEntriesPerCycle, cfg.MaxWeeklyDrawdown)
 	}
 }
 
@@ -252,5 +252,11 @@ func TestSLV4AndPortfolioProtectionConfig(t *testing.T) {
 	t.Setenv("MAX_DIRECTIONAL_SLOTS", "99")
 	if _, err := LoadConfigFile(""); err == nil {
 		t.Fatalf("expected MAX_DIRECTIONAL_SLOTS > MAX_SLOTS to be rejected")
+	}
+	_ = os.Unsetenv("MAX_DIRECTIONAL_SLOTS")
+
+	t.Setenv("MAX_ENTRIES_PER_CYCLE", "-1")
+	if _, err := LoadConfigFile(""); err == nil {
+		t.Fatalf("expected negative MAX_ENTRIES_PER_CYCLE to be rejected")
 	}
 }
