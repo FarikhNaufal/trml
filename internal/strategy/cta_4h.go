@@ -862,6 +862,10 @@ func EvaluateSLV5Pullback1hShortCandidate(
 		cand.SubReason = sub
 		return cand
 	}
+	if !isFiniteFloat(snap.FundingRate) {
+		cand.Reason = "INVALID_FUNDING_RATE"
+		return cand
+	}
 	if !btcRegimeValid {
 		cand.Reason = "BTC_4H_REGIME_UNAVAILABLE"
 		return cand

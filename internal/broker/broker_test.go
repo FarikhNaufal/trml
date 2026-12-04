@@ -7836,3 +7836,65 @@ func TestLiveBroker_VerifyLiveProtections_FlagsUnderSizedSL(t *testing.T) {
 		t.Fatalf("expected under-sized SL flagged ProtectionFailed with ProtectedQty=1.0, got status=%s qty=%s", st, pQty)
 	}
 }
+
+func TestDryRunBroker_SLV5MaxHolding48hOverrideAndFreshMark(t *testing.T) {
+	b := NewDryRunBroker(decimal.NewFromInt(200), DryRunConfig{
+		MaxSlots:              6,
+		MaxDailyDrawdownPct:   -0.05,
+		AccountLeverage:       8.0,
+		MaxMarkStaleness:      15 * time.Second,
+		MaxHoldingDuration:    168 * time.Hour,
+		StaleLossExitDuration: 2 * time.Hour,
+		StrategyExitProfiles: map[string]protection.StrategyExitProfile{
+			"SLV5_PULLBACK1H_S": {
+				HasOverride:           true,
+				MaxHoldingDuration:    48 * time.Hour,
+				StaleLossExitDuration: 0,
+			},
+		},
+	})
+	defer b.Close()
+
+	now := time.Now().UTC()
+	b.Mu.Lock()
+	b.OpenPositions["PUMPUSDT"] = &VirtualOpenPosition{
+		ClientOrderID:  "SLV5_MAXHOLD_1",
+		Symbol:         "PUMPUSDT",
+		Side:           model.SideShort,
+		StrategyID:     "SLV5_PULLBACK1H_S",
+		Qty:            decimal.NewFromFloat(100),
+		InitialQty:     decimal.NewFromFloat(100),
+		EntryPrice:     decimal.NewFromFloat(1.0),
+		CurrentSLPrice: decimal.NewFromFloat(1.05),
+		LastMarkPrice:  decimal.NewFromFloat(0.99),
+		MarkUpdatedAt:  now,
+		OpenTime:       now.Add(-49 * time.Hour),
+	}
+	b.OpenPositions["ETHUSDT"] = &VirtualOpenPosition{
+		ClientOrderID:  "SLV2_MAXHOLD_2",
+		Symbol:         "ETHUSDT",
+		Side:           model.SideLong,
+		StrategyID:     "SLV2_CTA4H_L_100M",
+		Qty:            decimal.NewFromFloat(1),
+		InitialQty:     decimal.NewFromFloat(1),
+		EntryPrice:     decimal.NewFromFloat(2000),
+		CurrentSLPrice: decimal.NewFromFloat(1900),
+		LastMarkPrice:  decimal.NewFromFloat(2010),
+		MarkUpdatedAt:  now,
+		OpenTime:       now.Add(-49 * time.Hour),
+	}
+	b.Mu.Unlock()
+
+	b.CheckTimeouts(now)
+
+	b.Mu.Lock()
+	_, pumpStillOpen := b.OpenPositions["PUMPUSDT"]
+	_, ethStillOpen := b.OpenPositions["ETHUSDT"]
+	b.Mu.Unlock()
+	if pumpStillOpen {
+		t.Fatalf("expected PUMPUSDT SLV5 >48h to close on TIME_STOP_MAX_HOLDING")
+	}
+	if !ethStillOpen {
+		t.Fatalf("expected ETHUSDT SLV2 (168h default) NOT to close at 49h")
+	}
+}

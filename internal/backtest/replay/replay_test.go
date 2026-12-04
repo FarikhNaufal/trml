@@ -538,3 +538,129 @@ func TestReplayEngine_SLV5StandbyPriorityAndIdleGate(t *testing.T) {
 		}
 	}
 }
+
+func TestSLV5Replay_RejectsStale4hBarsAfterMissing15mGapAndRespects1hTopN(t *testing.T) {
+	t0 := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	total4h := 230
+	btcBars := make15mFor4hHistSeries("BTCUSDT", t0, total4h, func(b int) float64 {
+		return 60000.0 + float64(b%2)*20.0
+	})
+	barsRaw := make([]data.HistoricalCandle, 0, total4h*16)
+	for b := 0; b < total4h; b++ {
+		c4 := 200.0 - float64(b)*0.6
+		for q := 0; q < 16; q++ {
+			// Skip one 15m bar inside block b=225 ([225*4h .. 226*4h)) so that 4h candle fails completion,
+			// while 1h sub-candles in the later hours complete normally.
+			if b == 225 && q == 1 {
+				continue
+			}
+			idx := b*16 + q
+			openT := t0.Add(time.Duration(idx) * 15 * time.Minute)
+			closeT := openT.Add(15*time.Minute - time.Millisecond)
+			hi := c4 + 1.0
+			lo := c4 - 1.0
+			if b == 226 && q >= 0 && q < 3 {
+				hi += 4.0 // Mild 1h bounce near EMA20 in hour 1 of block 226
+			}
+			c := c4
+			op := c4 + 0.2
+			qVol := 1.2e6
+			if b == 226 && q == 3 {
+				c = c4 - 3.5
+				lo = c - 0.5
+				qVol = 8e6
+			}
+			barsRaw = append(barsRaw, data.HistoricalCandle{
+				Symbol: "GAPUSDT", OpenTime: openT, CloseTime: closeT,
+				Open: op, High: hi, Low: lo, Close: c, QuoteVolume: qVol,
+			})
+		}
+	}
+
+	appCfg, err := config.LoadConfigFile("")
+	if err != nil {
+		t.Fatalf("LoadConfigFile: %v", err)
+	}
+	evalCfg := strategy.FromAppConfig(*appCfg)
+	evalCfg.SLV2.Enabled = false
+	evalCfg.SLV3.Enabled = false
+	evalCfg.SLV4.Enabled = false
+	evalCfg.SLV5.Enabled = true
+	evalCfg.SLV5.StandbyMaxBaseSlots = 1
+	evalCfg.SLV5.StandbyMinIdle = 0
+	evalCfg.SLV5.TopN = 1
+
+	sim := simbroker.NewSimBroker(simbroker.SimBrokerConfig{
+		InitialEquityUSDT:    decimal.NewFromFloat(1000.0),
+		CandleDuration:       15 * time.Minute,
+		MaxSlots:             6,
+		AccountLeverage:      8.0,
+		StrategyExitProfiles: strategy.BuildDuoExitProfiles(appCfg),
+	})
+	f := model.ExchangeFilter{TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.01), MinQty: decimal.NewFromFloat(0.01), MinNotional: decimal.NewFromFloat(5)}
+	eng := NewReplayEngine(ReplayConfig{
+		WarmupBars:               215 * 16,
+		SettleOpenPositionsAtEnd: true,
+		ListingTimes:             map[string]time.Time{"GAPUSDT": t0.AddDate(-1, 0, 0)},
+	}, evalCfg, sim, map[string][]data.HistoricalCandle{
+		"BTCUSDT": btcBars, "GAPUSDT": barsRaw,
+	}, map[string]model.ExchangeFilter{
+		"BTCUSDT": f, "GAPUSDT": f,
+	})
+
+	// Run through block 226 hour 1 (226*4h + 1h): block 225 4h failed to complete due to missing bar,
+	// so expectedH4Close (t0 + 226*4h) > sym4h last close (t0 + 225*4h) -> SLV5 must skip stale 4h bars!
+	cutoff := t0.Add(time.Duration(226*16+4) * 15 * time.Minute)
+	var trimmed []data.HistoricalCandle
+	for _, b := range barsRaw {
+		if b.CloseTime.Before(cutoff) {
+			trimmed = append(trimmed, b)
+		}
+	}
+	eng.candleMap["GAPUSDT"] = trimmed
+	var trimmedBTC []data.HistoricalCandle
+	for _, b := range btcBars {
+		if b.CloseTime.Before(cutoff) {
+			trimmedBTC = append(trimmedBTC, b)
+		}
+	}
+	eng.candleMap["BTCUSDT"] = trimmedBTC
+
+	if err := eng.Run(context.Background()); err != nil {
+		t.Fatalf("gap replay failed: %v", err)
+	}
+	block226Start := t0.Add(226 * 4 * time.Hour)
+	for _, tr := range sim.ClosedTrades {
+		if !tr.EntryTime.Before(block226Start) {
+			t.Fatalf("expected NO SLV5 entry after missing 4h bar gap at >= %v, got %+v", block226Start, tr)
+		}
+	}
+
+	// Also verify selectTopNExcludedSymbols uses 1h barSpan when volWindowBars == 24 and CloseTime is zero.
+	simClose := t0.Add(225*4*time.Hour + time.Hour)
+	make24hZeroClose := func(perHourVol float64) []model.Candle {
+		out := make([]model.Candle, 24)
+		for i := 0; i < 24; i++ {
+			out[i] = model.Candle{
+				OpenTime:        simClose.Add(time.Duration(i-24) * time.Hour),
+				QuoteVolumeUSDT: perHourVol,
+			}
+		}
+		return out
+	}
+	zeroClose1h := map[string][]model.Candle{
+		"AUSDT": make24hZeroClose(1.5e6), // $36M / 24h
+		"BUSDT": make24hZeroClose(3.0e6), // $72M / 24h
+	}
+	excluded := eng.selectTopNExcludedSymbols(
+		[]string{"AUSDT", "BUSDT"},
+		map[string]bool{"AUSDT": true, "BUSDT": true},
+		zeroClose1h,
+		simClose,
+		24,
+		strategy.DuoSleeveConfig{TopN: 1},
+	)
+	if !excluded["AUSDT"] || excluded["BUSDT"] {
+		t.Fatalf("expected 1h volWindowBars=24 TopN to exclude lower-vol AUSDT and keep BUSDT, got %+v", excluded)
+	}
+}

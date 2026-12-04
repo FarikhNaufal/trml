@@ -101,7 +101,7 @@ func RunWalkForward(ctx context.Context, cfg WalkForwardConfig) (WalkForwardRepo
 		folds             []WalkForwardFold
 		stitchedTrades    []simbroker.SimTradeRecord
 		stitchedCurve     []simbroker.EquityPoint
-		seenCurveMs       = make(map[int64]bool)
+		seenCurveIdx      = make(map[int64]int)
 		seenTradeKeys     = make(map[string]bool)
 		stitchedCursor    time.Time
 		runningOOSCapital = initEq
@@ -199,15 +199,17 @@ func RunWalkForward(ctx context.Context, cfg WalkForwardConfig) (WalkForwardRepo
 					continue
 				}
 				tsMs := pt.Time.UnixMilli()
-				if seenCurveMs[tsMs] {
-					continue
-				}
-				seenCurveMs[tsMs] = true
 				shifted := pt
 				if !compounding {
 					shifted.RealizedEquity += curveOffset
 					shifted.EffectiveEquity += curveOffset
 				}
+				if prevIdx, exists := seenCurveIdx[tsMs]; exists {
+					// Preserve the latest sample at identical timestamp (e.g., post WINDOW_END_SETTLE point).
+					stitchedCurve[prevIdx] = shifted
+					continue
+				}
+				seenCurveIdx[tsMs] = len(stitchedCurve)
 				stitchedCurve = append(stitchedCurve, shifted)
 			}
 		}

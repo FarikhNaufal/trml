@@ -11,7 +11,7 @@
   <link rel="stylesheet" href="/vendor/webtui-theme-catppuccin.css" />
   <link rel="stylesheet" href="/vendor/webtui-theme-nord.css" />
   <link rel="stylesheet" href="/vendor/webtui-theme-gruvbox.css" />
-  <link rel="stylesheet" href="/style.css?v=26" />
+  <link rel="stylesheet" href="/style.css?v=27" />
 </head>
 <body>
   <div id="tui-toasts" class="tui-toasts" aria-live="polite" aria-atomic="true"></div>
@@ -231,11 +231,11 @@
                     <span id="diag-vwap" class="metric-v">--</span>
                   </div>
                   <div class="metric-cell">
-                    <span class="metric-k">S2/S4</span>
+                    <span id="diag-k-long" class="metric-k">S2/S4</span>
                     <span id="diag-err" class="metric-v">--</span>
                   </div>
                   <div class="metric-cell">
-                    <span class="metric-k">S3/S5</span>
+                    <span id="diag-k-short" class="metric-k">S3/S5</span>
                     <span id="diag-sel" class="metric-v">--</span>
                   </div>
                 </div>
@@ -370,9 +370,9 @@
                   <th>SIDE</th>
                   <th>STRATEGY</th>
                   <th class="num">CLOSE</th>
-                  <th class="num">TREND (EMA200)</th>
-                  <th class="num">REF (EMA36)</th>
-                  <th class="num">SIGNAL (ER20/SC)</th>
+                  <th class="num">TREND REF</th>
+                  <th class="num">FAST / SLOW</th>
+                  <th class="num">SIGNAL / SC</th>
                   <th class="num">VOL24H</th>
                   <th class="num">SPREAD%</th>
                   <th>DECISION</th>
@@ -528,6 +528,6 @@
     </div>
   </dialog>
 
-  <script src="/app.js?v=26" defer></script>
+  <script src="/app.js?v=27" defer></script>
 </body>
 </html>

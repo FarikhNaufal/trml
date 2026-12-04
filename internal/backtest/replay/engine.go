@@ -438,6 +438,8 @@ func (r *ReplayEngine) selectTopNExcludedSymbols(
 	barSpan := 4 * time.Hour
 	if volWindowBars == 12 {
 		barSpan = 2 * time.Hour
+	} else if volWindowBars == 24 {
+		barSpan = time.Hour
 	}
 	ranked := make([]rankedSym, 0, len(sortedSymbols))
 	for _, sym := range sortedSymbols {
@@ -682,7 +684,12 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 				if h1Close.IsZero() {
 					h1Close = sym1h[len(sym1h)-1].OpenTime.Add(time.Hour)
 				}
-				if !h1Close.Before(simClose) {
+				h4Close := effectiveEvalTime(sym4h[len(sym4h)-1].CloseTime)
+				if h4Close.IsZero() {
+					h4Close = sym4h[len(sym4h)-1].OpenTime.Add(4 * time.Hour)
+				}
+				expectedH4Close := simClose.UTC().Truncate(4 * time.Hour)
+				if !h1Close.Before(simClose) && !h4Close.Before(expectedH4Close) {
 					if slv5Excluded[sym] {
 						r.RejectReasons["UNIVERSE_TOPN_EXCLUDED"]++
 					} else {

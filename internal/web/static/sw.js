@@ -1,8 +1,8 @@
-const CACHE_NAME = 'trml-webtui-v26';
+const CACHE_NAME = 'trml-webtui-v27';
 const STATIC_ASSETS = [
   '/',
-  '/style.css?v=26',
-  '/app.js?v=26',
+  '/style.css?v=27',
+  '/app.js?v=27',
   '/manifest.json',
   '/icon.svg',
   '/vendor/webtui-full.css',
@@ -13,18 +13,16 @@ const STATIC_ASSETS = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(STATIC_ASSETS)).catch(() => {})
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(STATIC_ASSETS)).catch(() => {}).then(() => self.skipWaiting())
   );
-  self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    )
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim())
   );
-  self.clients.claim();
 });
 
 self.addEventListener('fetch', (event) => {

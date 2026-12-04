@@ -87,6 +87,7 @@ type Repository interface {
 	LogTrade(ctx context.Context, clientOrderID, symbol, side string, qty, entryPrice, exitPrice, slPrice, tpPrice, netPnL decimal.Decimal, exitReason string, openedAt, closedAt time.Time, mae, mfe float64, signalAuditID int64, strategyID ...string) error
 	LogTradeForMode(ctx context.Context, mode, clientOrderID, symbol, side string, qty, entryPrice, exitPrice, slPrice, tpPrice, netPnL decimal.Decimal, exitReason string, openedAt, closedAt time.Time, mae, mfe float64, signalAuditID int64, strategyID ...string) error
 	LogSignalAudit(ctx context.Context, candleOpenTime time.Time, symbol, side string, closePrice, ema200, sessionVwap, atr14, barDeltaZScore, oiDeltaPct, fundingRate, spreadPct, rvol, impulseATRMult, limitPrice, slPrice, tpPrice float64, decision, rejectReason, rejectSubReason string, strategyID ...string) (int64, error)
+	LogSignalAuditForMode(ctx context.Context, mode string, candleOpenTime time.Time, symbol, side string, closePrice, ema200, sessionVwap, atr14, barDeltaZScore, oiDeltaPct, fundingRate, spreadPct, rvol, impulseATRMult, limitPrice, slPrice, tpPrice float64, decision, rejectReason, rejectSubReason string, strategyID ...string) (int64, error)
 	PruneOldSignalAuditLogs(ctx context.Context, olderThanDays int) (int64, error)
 	SaveDryRunPosition(ctx context.Context, pos StoredDryRunPosition) error
 	DeleteDryRunPosition(ctx context.Context, symbol string) error
@@ -533,17 +534,39 @@ func (r *SQLiteRepository) LogSignalAudit(
 	decision, rejectReason, rejectSubReason string,
 	strategyID ...string,
 ) (int64, error) {
+	return r.LogSignalAuditForMode(
+		ctx, "", candleOpenTime, symbol, side,
+		closePrice, ema200, sessionVwap, atr14, barDeltaZScore, oiDeltaPct, fundingRate, spreadPct, rvol, impulseATRMult, limitPrice, slPrice, tpPrice,
+		decision, rejectReason, rejectSubReason, strategyID...,
+	)
+}
+
+// LogSignalAuditForMode records a signal evaluation tagged with its execution mode (DRY_RUN or LIVE).
+func (r *SQLiteRepository) LogSignalAuditForMode(
+	ctx context.Context,
+	mode string,
+	candleOpenTime time.Time,
+	symbol, side string,
+	closePrice, ema200, sessionVwap, atr14, barDeltaZScore, oiDeltaPct, fundingRate, spreadPct, rvol, impulseATRMult, limitPrice, slPrice, tpPrice float64,
+	decision, rejectReason, rejectSubReason string,
+	strategyID ...string,
+) (int64, error) {
+	normMode := ""
+	if strings.TrimSpace(mode) != "" {
+		normMode = normalizeDailyStateMode(mode)
+	}
 	stratID := resolveRepoStrategyID(strategyID...)
 	query := `
 	INSERT INTO signal_audit_log (
-		candle_open_time_utc, symbol, side, strategy_id, close_price, ema200, session_vwap,
+		mode, candle_open_time_utc, symbol, side, strategy_id, close_price, ema200, session_vwap,
 		atr14, bar_delta_zscore, oi_delta_pct, funding_rate, spread_pct, rvol, impulse_atr_mult,
 		limit_price, sl_price, tp_price, decision, reject_reason_code, reject_sub_reason, created_at_utc
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`
 	res, err := r.db.conn.ExecContext(
 		ctx,
 		query,
+		normMode,
 		formatSQLiteTime(candleOpenTime),
 		symbol,
 		side,

@@ -90,10 +90,11 @@ type BotEngine struct {
 	lastScanAt        time.Time
 	hasScanDiag       bool
 
-	lastBTCRegime      strategy.BTC4hRegime
-	lastBTCRegimeValid bool
-	lastBTCER20        float64
-	lastBTCRet24hPct   float64
+	lastBTCRegime        strategy.BTC4hRegime
+	lastBTCRegimeValid   bool
+	lastBTCRegimeBarOpen time.Time
+	lastBTCER20          float64
+	lastBTCRet24hPct     float64
 
 	filtersMu        sync.RWMutex
 	exchangeFilters  map[string]model.ExchangeFilter
@@ -160,6 +161,8 @@ func main() {
 		"dryRun", cfg.DryRun,
 		"slv2Enabled", cfg.Duo.SLV2.Enabled,
 		"slv3Enabled", cfg.Duo.SLV3.Enabled,
+		"slv4Enabled", cfg.Duo.SLV4.Enabled,
+		"slv5Enabled", cfg.Duo.SLV5.Enabled,
 		"maxSlots", cfg.MaxSlots,
 		"minListingAgeDays", cfg.Duo.MinListingAgeDays,
 	)
@@ -1363,7 +1366,8 @@ func (e *BotEngine) hydrateLastBaseEntryTime(ctx context.Context, repo *storage.
 	}
 	if e.broker != nil {
 		for _, pos := range e.broker.GetActivePositions() {
-			if strategy.IsSLV5Strategy(pos.StrategyID) || pos.OpenTimeUTC == "" {
+			upStrat := strings.ToUpper(strings.TrimSpace(pos.StrategyID))
+			if upStrat == "" || upStrat == "UNKNOWN" || strategy.IsSLV5Strategy(upStrat) || pos.OpenTimeUTC == "" {
 				continue
 			}
 			if t, err := time.Parse(time.RFC3339Nano, pos.OpenTimeUTC); err == nil && t.After(latest) {
@@ -1454,7 +1458,7 @@ func (e *BotEngine) refreshMarketUniverse(ctx context.Context) {
 }
 
 func (e *BotEngine) refreshBTC4hRegime(ctx context.Context) {
-	if e == nil || e.client == nil || (!e.evaluatorCfg.SLV2.Enabled && !e.evaluatorCfg.SLV4.Enabled) {
+	if e == nil || e.client == nil || (!e.evaluatorCfg.SLV2.Enabled && !e.evaluatorCfg.SLV4.Enabled && !e.evaluatorCfg.SLV5.Enabled) {
 		return
 	}
 	btc4h, err := e.client.FetchKlines(ctx, BenchmarkSymbol, "4h", strategy.SLV2HistoryCap)
@@ -1482,6 +1486,9 @@ func (e *BotEngine) updateBTC4hRegimeState(btc4h []model.Candle) (strategy.BTC4h
 	e.statesMu.Lock()
 	e.lastBTCRegime = btcRegime
 	e.lastBTCRegimeValid = true
+	if n := len(btc4h); n > 0 {
+		e.lastBTCRegimeBarOpen = btc4h[n-1].OpenTime
+	}
 	e.lastBTCER20 = btcER
 	e.lastBTCRet24hPct = btcRet24
 	e.statesMu.Unlock()
@@ -1861,6 +1868,7 @@ func (e *BotEngine) evaluateDuoBarWithData(
 	is2hClose := barEndUTC.UTC().Hour()%2 == 0
 	is4hClose := barEndUTC.UTC().Hour()%4 == 0
 
+	e.barMu.Lock()
 	if e.candles1h == nil {
 		e.candles1h = make(map[string][]model.Candle)
 	}
@@ -1870,6 +1878,7 @@ func (e *BotEngine) evaluateDuoBarWithData(
 	if e.candles4h == nil {
 		e.candles4h = make(map[string][]model.Candle)
 	}
+	e.barMu.Unlock()
 
 	var data1h, data2h, data4h map[string][]model.Candle
 	if is2hClose && e.evaluatorCfg.SLV3.Enabled && len(scanRes.SLV3Symbols) > 0 {
@@ -1926,9 +1935,13 @@ func (e *BotEngine) evaluateDuoBarWithData(
 				seenMiss4h[sym] = true
 				missing4h = append(missing4h, sym)
 			}
+			e.statesMu.RLock()
+			curBTCRegimeValid := e.lastBTCRegimeValid
+			curBTCRegimeBarOpen := e.lastBTCRegimeBarOpen
+			e.statesMu.RUnlock()
 			e.barMu.Lock()
 			btcCached := e.candles4h[BenchmarkSymbol]
-			if !e.lastBTCRegimeValid || len(btcCached) == 0 || !btcCached[len(btcCached)-1].OpenTime.Equal(expected4hOpen) {
+			if !curBTCRegimeValid || !curBTCRegimeBarOpen.Equal(expected4hOpen) || len(btcCached) == 0 || !btcCached[len(btcCached)-1].OpenTime.Equal(expected4hOpen) {
 				addMissing4h(BenchmarkSymbol)
 			}
 			for _, s := range scanRes.SLV5Symbols {
@@ -1956,10 +1969,16 @@ func (e *BotEngine) evaluateDuoBarWithData(
 	}
 	e.pruneBarHistoryMaps(scanRes.SLV3Symbols, scanRes.SLV2Symbols, scanRes.SLV4Symbols, scanRes.SLV5Symbols)
 
+	e.statesMu.RLock()
 	btcRegime, btcRegimeValid := e.lastBTCRegime, e.lastBTCRegimeValid
+	btcRegimeBarOpen := e.lastBTCRegimeBarOpen
+	e.statesMu.RUnlock()
+	expectedBTC4hOpen := barEndUTC.UTC().Truncate(4 * time.Hour).Add(-4 * time.Hour)
+	if btcRegimeValid && !btcRegimeBarOpen.IsZero() && !btcRegimeBarOpen.Equal(expectedBTC4hOpen) {
+		btcRegimeValid = false
+	}
 	if (is4hClose || (!btcRegimeValid && okStandbyEval && e.evaluatorCfg.SLV5.Enabled)) && (e.evaluatorCfg.SLV2.Enabled || e.evaluatorCfg.SLV4.Enabled || e.evaluatorCfg.SLV5.Enabled) {
 		btcBars := data4h[BenchmarkSymbol]
-		expectedBTC4hOpen := barEndUTC.UTC().Truncate(4 * time.Hour).Add(-4 * time.Hour)
 		if len(btcBars) > 0 && btcBars[len(btcBars)-1].OpenTime.Equal(expectedBTC4hOpen) {
 			btcRegime, btcRegimeValid = e.updateBTC4hRegimeState(btcBars)
 		} else {
@@ -2130,7 +2149,7 @@ func (e *BotEngine) evaluateDuoBarWithData(
 					cand = strategy.DuoCandidate{Symbol: sym, Side: model.SideShort, StrategyID: strategy.StrategyIDSLV5Pullback1hShort, Reason: "STALE_ACCOUNT_FEED"}
 				case len(c1h) == 0 || !c1h[len(c1h)-1].OpenTime.Equal(bar1hOpen):
 					cand = strategy.DuoCandidate{Symbol: sym, Side: model.SideShort, StrategyID: strategy.StrategyIDSLV5Pullback1hShort, Reason: "STALE_1H_CANDLE"}
-				case len(c4h) == 0:
+				case len(c4h) == 0 || !c4h[len(c4h)-1].OpenTime.Equal(expectedBTC4hOpen):
 					cand = strategy.DuoCandidate{Symbol: sym, Side: model.SideShort, StrategyID: strategy.StrategyIDSLV5Pullback1hShort, Reason: "STALE_4H_CANDLE"}
 				default:
 					cand = strategy.EvaluateSLV5Pullback1hShortCandidate(snap, c1h, c4h, btcRegime, btcRegimeValid, filters[sym].OnboardDate, e.broker.HasActiveOrderOrPosition(sym), isDailyBreached, e.evaluatorCfg)
@@ -2201,6 +2220,11 @@ func (e *BotEngine) evaluateDuoBarWithData(
 		activeBaseSlots = counter.GetActiveSlotCountByFilter(func(id string) bool { return !strategy.IsSLV5Strategy(id) })
 	}
 
+	baseAcceptedInCycle := false
+	baseStampAt := barEndUTC.UTC()
+	if baseStampAt.IsZero() {
+		baseStampAt = now
+	}
 	for i := range approved {
 		rec := approved[i]
 		if verifiedApprovedSet != nil && !verifiedApprovedSet[rec.sym] {
@@ -2210,6 +2234,12 @@ func (e *BotEngine) evaluateDuoBarWithData(
 			continue
 		}
 		if strategy.IsSLV5Strategy(rec.cand.StrategyID) {
+			if baseAcceptedInCycle {
+				rec.decision = "REJECT"
+				rec.reason = "STANDBY_IDLE_WINDOW_NOT_MET"
+				finalResults = append(finalResults, rec)
+				continue
+			}
 			e.lastBaseEntryMu.Lock()
 			curLastBase := e.lastBaseEntryTime
 			e.lastBaseEntryMu.Unlock()
@@ -2281,9 +2311,7 @@ func (e *BotEngine) evaluateDuoBarWithData(
 			rec.liveOrigLimit = intent.LimitPrice
 			rec.liveStartAtt = startAttempt
 			if !strategy.IsSLV5Strategy(intent.StrategyID) {
-				e.lastBaseEntryMu.Lock()
-				e.lastBaseEntryTime = rec.snap.Now
-				e.lastBaseEntryMu.Unlock()
+				baseAcceptedInCycle = true
 			}
 			activeSlots = e.broker.GetActiveSlotCount()
 			if sideCounter, okSide := e.broker.(sideSlotCounter); okSide {
@@ -2306,8 +2334,9 @@ func (e *BotEngine) evaluateDuoBarWithData(
 				rec.decision = "APPROVE"
 				rec.reason = "SIGNAL_APPROVED"
 				if !strategy.IsSLV5Strategy(intent.StrategyID) {
+					baseAcceptedInCycle = true
 					e.lastBaseEntryMu.Lock()
-					e.lastBaseEntryTime = rec.snap.Now
+					e.lastBaseEntryTime = baseStampAt
 					e.lastBaseEntryMu.Unlock()
 				}
 				activeSlots = e.broker.GetActiveSlotCount()
@@ -2337,7 +2366,8 @@ func (e *BotEngine) evaluateDuoBarWithData(
 
 	// Phase A: Dispatch all live network orders and update market WS streams before slow SQLite writes.
 	var acceptedRecs []duoAuditRecord
-	var acceptedSyms []string
+	var streamSyms []string
+	confirmedBaseEntry := false
 	for i := range finalResults {
 		rec := &finalResults[i]
 		if rec.needLiveNet && e.liveBroker != nil {
@@ -2349,16 +2379,28 @@ func (e *BotEngine) evaluateDuoBarWithData(
 				if submitErr != nil {
 					rec.subReason = submitErr.Error()
 				}
+				if e.broker.HasActiveOrderOrPosition(rec.sym) {
+					streamSyms = append(streamSyms, rec.sym)
+				}
 			}
 		}
 		if rec.approved {
+			if !strategy.IsSLV5Strategy(rec.intent.StrategyID) && e.liveBroker != nil {
+				confirmedBaseEntry = true
+			}
 			acceptedRecs = append(acceptedRecs, *rec)
-			acceptedSyms = append(acceptedSyms, rec.sym)
+			streamSyms = append(streamSyms, rec.sym)
 		}
 	}
+	if confirmedBaseEntry {
+		e.lastBaseEntryMu.Lock()
+		e.lastBaseEntryTime = baseStampAt
+		e.lastBaseEntryMu.Unlock()
+	}
 
-	if len(acceptedSyms) > 0 {
-		e.reconcileMarketStreams(ctx, acceptedSyms...)
+	if len(streamSyms) > 0 {
+		e.reconcileMarketStreams(ctx, streamSyms...)
+		e.seedApprovedQuotes(acceptedRecs)
 	}
 
 	// Phase B: Persist SQLite signal audit records and attach IDs asynchronously relative to order entry.
@@ -2382,9 +2424,14 @@ func (e *BotEngine) evaluateDuoBarWithData(
 		if auditTime.IsZero() {
 			auditTime = barEndUTC
 		}
+		stateMode := "DRY_RUN"
+		if e.cfg != nil && !e.cfg.DryRun {
+			stateMode = "LIVE"
+		}
 		if e.repo != nil {
-			sigID, logErr := e.repo.LogSignalAudit(
+			sigID, logErr := e.repo.LogSignalAuditForMode(
 				context.Background(),
+				stateMode,
 				auditTime,
 				rec.sym,
 				evalSide,
@@ -2394,7 +2441,7 @@ func (e *BotEngine) evaluateDuoBarWithData(
 				rec.cand.ATR14,
 				rec.cand.ER20,
 				0.0,
-				rec.snap.FundingRate,
+				rec.cand.FundingRate,
 				spreadPct,
 				rec.cand.Vol24hUSDT/1_000_000.0,
 				rec.cand.Score,

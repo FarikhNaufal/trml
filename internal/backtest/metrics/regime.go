@@ -51,7 +51,7 @@ func ClassifyBTCRegimes(trades []AggregatedTrade, btcCandles []data.HistoricalCa
 			unknown.addTrade(t)
 			continue
 		}
-		start := idx - 250
+		start := idx - 600
 		if start < 0 {
 			start = 0
 		}

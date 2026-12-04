@@ -181,18 +181,30 @@ check_env_drift() {
   fi
 
   local has_slv2=0
+  local has_slv4=0
+  local has_slv5=0
+  local has_weekly=0
   local has_legacy=0
 
   if grep -qE '^[[:space:]]*SLV2_ENABLED=' .env 2>/dev/null; then
     has_slv2=1
   fi
+  if grep -qE '^[[:space:]]*SLV4_ENABLED=' .env 2>/dev/null; then
+    has_slv4=1
+  fi
+  if grep -qE '^[[:space:]]*SLV5_ENABLED=' .env 2>/dev/null; then
+    has_slv5=1
+  fi
+  if grep -qE '^[[:space:]]*MAX_WEEKLY_DRAWDOWN_PCT=' .env 2>/dev/null; then
+    has_weekly=1
+  fi
   if grep -qE '^[[:space:]]*(VWAP_STRATEGY_ENABLED|MAJOR_POD_ENABLED|CTA_POD_ENABLED)=' .env 2>/dev/null; then
     has_legacy=1
   fi
 
-  if [ "$has_slv2" -eq 0 ] || [ "$has_legacy" -eq 1 ]; then
-    echo "⚠️  WARNING: .env appears stale or contains legacy strategy keys!"
-    echo "⚠️  Run './docker-deploy.sh --sync-env --fresh' to align with D1_DUO_PURE."
+  if [ "$has_slv2" -eq 0 ] || [ "$has_slv4" -eq 0 ] || [ "$has_slv5" -eq 0 ] || [ "$has_weekly" -eq 0 ] || [ "$has_legacy" -eq 1 ]; then
+    echo "⚠️  WARNING: .env appears stale or missing multi-sleeve/weekly protection keys!"
+    echo "⚠️  Check SLV4_*, SLV5_*, MAX_WEEKLY_DRAWDOWN_PCT against .env.example."
   fi
 }
 
@@ -272,9 +284,14 @@ print_safe_config_summary() {
     INITIAL_EQUITY
     RISK_PER_TRADE_PCT
     MAX_EFFECTIVE_RISK_PER_TRADE_PCT
+    MAX_SLOTS
     MAX_DAILY_DRAWDOWN_PCT
+    MAX_WEEKLY_DRAWDOWN_PCT
     SLV2_ENABLED
     SLV3_ENABLED
+    SLV4_ENABLED
+    SLV5_ENABLED
+    SLV5_STANDBY_MAX_OWN_SLOTS
     SQLITE_DB_PATH
     HTTP_PORT
   )

@@ -47,6 +47,7 @@ const state = {
 
   summaryTimer: null,
   scannerTimer: null,
+  pollingGen: 0,
   summaryInFlight: false,
   scannerInFlight: false,
   signalsReqSeq: 0,
@@ -196,16 +197,37 @@ function fmtQty(val) {
   return escapeHtml(s.includes('.') ? s.replace(/\.?0+$/, '') : s);
 }
 
+function isDecisionApproved(raw) {
+  const up = String(raw || '').toUpperCase().trim();
+  return up.startsWith('APPROV') || up === 'EXECUTED';
+}
+
 function fmtExitReasonTag(raw, netPnl = 0) {
   const key = String(raw || '--').trim().toUpperCase();
   const pnl = Number(netPnl || 0);
-  if (key === 'TRAILING_STOP' || key === 'TIME_STOP_MAX_HOLDING' || key === 'TIME_STOP_STALE_LOSS' || key === 'OFFLINE_CLOSED' || key === 'STALE_LOSS_EXIT') {
+  if (
+    key === 'TRAILING_STOP' ||
+    key === 'TIME_STOP_MAX_HOLDING' ||
+    key === 'TIME_STOP_STALE_LOSS' ||
+    key === 'OFFLINE_CLOSED' ||
+    key === 'STALE_LOSS_EXIT' ||
+    key === 'MANUAL_CLOSE' ||
+    key === 'EXCHANGE_CLOSED' ||
+    key === 'EMERGENCY_CLOSE_SL_PLACEMENT_FAIL' ||
+    key === 'EMERGENCY_CLOSE_SL_REPAIR_FAIL' ||
+    key === 'ORPHAN_EMERGENCY_CLOSE'
+  ) {
     const labelMap = {
       TRAILING_STOP: 'TRAIL',
       TIME_STOP_MAX_HOLDING: 'TIME_STOP',
       TIME_STOP_STALE_LOSS: 'STALE_EXIT',
       STALE_LOSS_EXIT: 'STALE_EXIT',
-      OFFLINE_CLOSED: 'OFFLINE'
+      OFFLINE_CLOSED: 'OFFLINE',
+      MANUAL_CLOSE: 'MANUAL',
+      EXCHANGE_CLOSED: 'EXCHANGE',
+      EMERGENCY_CLOSE_SL_PLACEMENT_FAIL: 'EMERG_SL',
+      EMERGENCY_CLOSE_SL_REPAIR_FAIL: 'EMERG_RPR',
+      ORPHAN_EMERGENCY_CLOSE: 'ORPHAN'
     };
     const cls = pnl > 0 ? 'tag-win' : pnl < 0 ? 'tag-loss' : 'tag-muted';
     return { label: labelMap[key] || key.slice(0, 14), cls };
@@ -327,7 +349,8 @@ async function apiFetch(url, options = {}) {
     credentials: 'same-origin'
   });
 
-  if (res.status === 401 && state.pinRequired) {
+  if (res.status === 401 && !url.startsWith('/api/auth/')) {
+    state.pinRequired = true;
     handleUnauthorized();
     const err = new Error('UNAUTHORIZED');
     err.status = 401;
@@ -417,25 +440,27 @@ function hidePinOverlay() {
 }
 
 async function initAuth() {
+  let statusKnown = false;
   try {
     const status = await apiFetch('/api/auth/status');
     state.pinRequired = Boolean(status && status.pin_required);
+    statusKnown = true;
   } catch (_) {
-    state.pinRequired = false;
+    statusKnown = false;
   }
 
   const lockBtn = document.getElementById('btn-lock');
   if (lockBtn) lockBtn.classList.toggle('hidden', !state.pinRequired);
 
-  if (!state.pinRequired) {
+  if (statusKnown && !state.pinRequired) {
     state.pinVerified = true;
     hidePinOverlay();
     return true;
   }
 
   const cached = getSavedPin();
-  if (cached) {
-    state.storedPin = cached;
+  if (cached || !statusKnown) {
+    if (cached) state.storedPin = cached;
     try {
       await apiFetch('/api/summary');
       state.pinVerified = true;
@@ -443,13 +468,27 @@ async function initAuth() {
       return true;
     } catch (err) {
       if (err && err.status === 401) {
+        state.pinRequired = true;
         state.storedPin = '';
         clearSavedPin();
-      } else {
-        state.pinVerified = true;
-        hidePinOverlay();
-        return true;
+        state.pinVerified = false;
+        showPinOverlay('');
+        return false;
       }
+      if (err && err.status === 429) {
+        state.pinRequired = true;
+        state.pinVerified = false;
+        showPinOverlay(err.message || 'Too many failed attempts. Please wait and retry.');
+        return false;
+      }
+      if (!statusKnown) {
+        state.pinVerified = false;
+        showPinOverlay('Dashboard server unreachable. Retry or enter PIN.');
+        return false;
+      }
+      state.pinVerified = true;
+      hidePinOverlay();
+      return true;
     }
   }
 
@@ -888,7 +927,8 @@ function renderActivePositions(positions, scanInterval) {
 
   if (badge) badge.textContent = `[${positions.length}/${state.maxSlots}]`;
   if (meta) {
-    const rem = Math.max(0, state.maxSlots - positions.length);
+    const usedTotal = Math.max(positions.length, state.activeSlotsCount);
+    const rem = Math.max(0, state.maxSlots - usedTotal);
     meta.textContent = `${rem} SLOTS FREE · SCAN ${String(scanInterval).toUpperCase()}`;
   }
   if (!tbody) return;
@@ -1021,21 +1061,30 @@ function renderScanDiagnostics(diag, fallbackAt) {
   const slv3Cnt = Number(diag.slv3_eligible || 0);
   const slv4Cnt = Number(diag.slv4_eligible || 0);
   const slv5Cnt = Number(diag.slv5_eligible || 0);
+  const bookMissing = Number(diag.book_missing || 0);
+  const gridEl = document.getElementById('scan-diag-grid');
+  if (gridEl) {
+    gridEl.title = bookMissing > 0 ? `BookMissing: ${bookMissing} symbols without valid BBO` : '';
+  }
 
   setText('diag-pre', String(Number(diag.total_perp_usdt || 0)));
   setText('diag-natr', String(Number(diag.age_rejected || 0)));
   setText('diag-side', String(Number(diag.vol_rejected || 0)));
   setText('diag-vwap', String(Number(diag.spread_rejected || 0)));
 
+  const kLong = document.getElementById('diag-k-long');
+  const showS4 = slv4Cnt > 0 || Boolean(telem.slv4_enabled);
+  if (kLong) kLong.textContent = showS4 ? 'S2/S4' : 'SLV2';
   const errEl = document.getElementById('diag-err');
   if (errEl) {
-    const showS4 = slv4Cnt > 0 || Boolean(telem.slv4_enabled);
     errEl.textContent = showS4 ? `${slv2Cnt}/${slv4Cnt}` : String(slv2Cnt);
     errEl.className = `metric-v ${(slv2Cnt + slv4Cnt) > 0 ? 'c-green' : 'tui-muted'}`;
   }
+  const kShort = document.getElementById('diag-k-short');
+  const showS5 = slv5Cnt > 0 || Boolean(telem.slv5_enabled);
+  if (kShort) kShort.textContent = showS5 ? 'S3/S5' : 'SLV3';
   const selEl = document.getElementById('diag-sel');
   if (selEl) {
-    const showS5 = slv5Cnt > 0 || Boolean(telem.slv5_enabled);
     selEl.textContent = showS5 ? `${slv3Cnt}/${slv5Cnt}` : String(slv3Cnt);
     selEl.className = `metric-v ${(slv3Cnt + slv5Cnt) > 0 ? 'c-cyan' : 'tui-muted'}`;
   }
@@ -1153,7 +1202,7 @@ function renderDeskSignalStream(signals) {
   const latest = signals.slice(0, 12);
   el.innerHTML = latest.map((s) => {
     state.signalRecordsById.set(String(s.id), s);
-    const isAppr = String(s.decision || '').toUpperCase().startsWith('APPROV');
+    const isAppr = isDecisionApproved(s.decision);
     const tag = isAppr ? '[APPR]' : '[REJ ]';
     const cls = isAppr ? 'c-green' : 'c-red';
     const reason = s.reject_reason_code || (isAppr ? 'SIGNAL_APPROVED' : '--');
@@ -1193,21 +1242,25 @@ function renderSignalsTable(data) {
 
   tbody.innerHTML = signals.map((s) => {
     state.signalRecordsById.set(String(s.id), s);
-    const isAppr = String(s.decision || '').toUpperCase().startsWith('APPROV');
+    const isAppr = isDecisionApproved(s.decision);
     const decTagCls = isAppr ? 'tag-appr' : 'tag-rej';
-    const decLabel = isAppr ? 'APPROVE' : 'REJECT';
+    const decLabel = String(s.decision || '').toUpperCase() === 'EXECUTED' ? 'EXECUTED' : isAppr ? 'APPROVE' : 'REJECT';
     const side = String(s.side || '').toUpperCase() || '--';
     const sideTagCls = side === 'LONG' ? 'tag-long' : side === 'SHORT' ? 'tag-short' : 'tag-muted';
     const reason = s.reject_reason_code ? `${s.reject_reason_code}${s.reject_sub_reason ? ` (${s.reject_sub_reason})` : ''}` : 'SIGNAL_APPROVED';
     const meta = getStrategyMeta(s.strategy_id);
+    const trendVal = Number(s.ema200 || 0);
     const refVal = Number(s.session_vwap || 0);
     const erVal = Number(s.bar_delta_zscore || 0);
     const volVal = Number(s.rvol || 0);
     const scoreVal = Number(s.impulse_atr_mult || 0);
 
-    const refCell = refVal > 0 ? `<span class="metric-k-inline">E36</span> ${fmtPrice(refVal)}` : '<span class="tui-muted">--</span>';
+    const trendPrefix = meta.id === 'SLV4_CARRY4H_L' || meta.id === 'SLV5_PULLBACK1H_S' ? 'E50<sub>4H</sub>' : 'E200';
+    const trendCell = trendVal > 0 ? `<span class="metric-k-inline">${trendPrefix}</span> ${fmtPrice(trendVal)}` : '<span class="tui-muted">--</span>';
+    const refPrefix = meta.id === 'SLV5_PULLBACK1H_S' ? 'E50' : 'E36';
+    const refCell = refVal > 0 ? `<span class="metric-k-inline">${refPrefix}</span> ${fmtPrice(refVal)}` : '<span class="tui-muted">--</span>';
     const sigParts = [];
-    if (erVal > 0) sigParts.push(`<span class="metric-k-inline">ER</span> ${erVal.toFixed(2)}`);
+    if (erVal > 0) sigParts.push(`<span class="metric-k-inline">${meta.id === 'SLV5_PULLBACK1H_S' ? 'ER4' : 'ER'}</span> ${erVal.toFixed(2)}`);
     if (scoreVal !== 0) sigParts.push(`<span class="metric-k-inline">SC</span> ${scoreVal.toFixed(2)}`);
     const sigCell = sigParts.length > 0 ? sigParts.join(' <span class="tui-muted">·</span> ') : '<span class="tui-muted">--</span>';
     const actCell = volVal > 0 ? `<span class="metric-k-inline">$${volVal.toFixed(0)}M</span>` : '<span class="tui-muted">--</span>';
@@ -1218,7 +1271,7 @@ function renderSignalsTable(data) {
       <td><span class="tui-tag ${sideTagCls}">${escapeHtml(side)}</span></td>
       <td>${renderStrategyTag(s.strategy_id, true)}</td>
       <td class="num">${fmtPriceOrDash(s.close_price)}</td>
-      <td class="num tui-muted">${fmtPriceOrDash(s.ema200)}</td>
+      <td class="num tui-muted">${trendCell}</td>
       <td class="num tui-muted">${refCell}</td>
       <td class="num">${sigCell}</td>
       <td class="num">${actCell}</td>
@@ -1317,7 +1370,7 @@ function openSignalDialog(signalId) {
   if (refreshBtn) refreshBtn.classList.add('hidden');
   if (titleEl) titleEl.textContent = `SIGNAL_AUDIT // ${sig.symbol} (${sig.decision})`;
 
-  const isAppr = String(sig.decision || '').toUpperCase().startsWith('APPROV');
+  const isAppr = isDecisionApproved(sig.decision);
   const meta = getStrategyMeta(sig.strategy_id);
   const displayTF = meta.tf || '4h';
   const closeVal = Number(sig.close_price || 0);
@@ -1325,11 +1378,18 @@ function openSignalDialog(signalId) {
   const atrPctStr = closeVal > 0 && atrVal > 0 ? ` (${((atrVal / closeVal) * 100).toFixed(2)}%)` : '';
   const tfUpper = escapeHtml(displayTF.toUpperCase());
 
+  const trendLabel = meta.id === 'SLV4_CARRY4H_L' || meta.id === 'SLV5_PULLBACK1H_S' ? 'EMA50 (4H)' : `EMA200 (${tfUpper})`;
+  const slowLabel = meta.id === 'SLV5_PULLBACK1H_S' ? 'EMA50 (1H)' : meta.id === 'SLV4_CARRY4H_L' ? 'SLOW REF (4H)' : `EMA36 (${tfUpper})`;
+  const sigMetricLabel = meta.id === 'SLV5_PULLBACK1H_S' ? 'ER20 (4H) / SCORE' : meta.id === 'SLV4_CARRY4H_L' ? 'CARRY SCORE' : 'ER20 / SCORE';
+  const sigMetricVal = meta.id === 'SLV4_CARRY4H_L'
+    ? Number(sig.impulse_atr_mult || 0).toFixed(2)
+    : `${Number(sig.bar_delta_zscore || 0).toFixed(3)} / ${Number(sig.impulse_atr_mult || 0).toFixed(2)}`;
+
   const stratRows = `
-      <div class="detail-kv"><span class="k">EMA200 (${tfUpper})</span><span class="v">${fmtPriceOrDash(sig.ema200)}</span></div>
-      <div class="detail-kv"><span class="k">EMA36 (${tfUpper})</span><span class="v">${fmtPriceOrDash(sig.session_vwap)}</span></div>
+      <div class="detail-kv"><span class="k">${trendLabel}</span><span class="v">${fmtPriceOrDash(sig.ema200)}</span></div>
+      <div class="detail-kv"><span class="k">${slowLabel}</span><span class="v">${fmtPriceOrDash(sig.session_vwap)}</span></div>
       <div class="detail-kv"><span class="k">ATR14 (${tfUpper})</span><span class="v">${fmtPriceOrDash(atrVal)}${escapeHtml(atrPctStr)}</span></div>
-      <div class="detail-kv"><span class="k">ER20 / SCORE</span><span class="v">${Number(sig.bar_delta_zscore || 0).toFixed(3)} / ${Number(sig.impulse_atr_mult || 0).toFixed(2)}</span></div>
+      <div class="detail-kv"><span class="k">${sigMetricLabel}</span><span class="v">${sigMetricVal}</span></div>
       <div class="detail-kv"><span class="k">VOL24H</span><span class="v">$${Number(sig.rvol || 0).toFixed(1)}M</span></div>`;
 
   bodyEl.innerHTML = `
@@ -1542,22 +1602,26 @@ async function fetchTrades() {
 
 function schedulePolling() {
   stopPolling();
+  const gen = state.pollingGen;
   const runSummaryTick = async () => {
-    if (!state.pinVerified) return;
+    if (!state.pinVerified || gen !== state.pollingGen) return;
     if (!document.hidden) {
       await fetchSummary();
+      if (gen !== state.pollingGen || !state.pinVerified) return;
       if (state.activeTab === 'desk') {
         await fetchSignals(true);
       }
     }
+    if (!state.pinVerified || gen !== state.pollingGen) return;
     const delay = state.activeSlotsCount > 0 ? POLL_SUMMARY_ACTIVE_MS : POLL_SUMMARY_IDLE_MS;
     state.summaryTimer = setTimeout(runSummaryTick, delay);
   };
   const runScannerTick = async () => {
-    if (!state.pinVerified) return;
+    if (!state.pinVerified || gen !== state.pollingGen) return;
     if (!document.hidden && state.activeTab === 'desk') {
       await fetchScanner();
     }
+    if (!state.pinVerified || gen !== state.pollingGen) return;
     state.scannerTimer = setTimeout(runScannerTick, POLL_SCANNER_MS);
   };
   state.summaryTimer = setTimeout(runSummaryTick, state.activeSlotsCount > 0 ? POLL_SUMMARY_ACTIVE_MS : POLL_SUMMARY_IDLE_MS);
@@ -1565,6 +1629,7 @@ function schedulePolling() {
 }
 
 function stopPolling() {
+  state.pollingGen += 1;
   if (state.summaryTimer) clearTimeout(state.summaryTimer);
   if (state.scannerTimer) clearTimeout(state.scannerTimer);
   state.summaryTimer = null;

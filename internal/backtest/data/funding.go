@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -390,7 +391,10 @@ func (fm *FundingManager) queryBinanceFundingAPI(
 
 	res := make([]HistoricalFundingRate, 0, len(rawList))
 	for _, item := range rawList {
-		rate, _ := strconv.ParseFloat(item.FundingRate, 64)
+		rate, err := strconv.ParseFloat(item.FundingRate, 64)
+		if err != nil || math.IsNaN(rate) || math.IsInf(rate, 0) {
+			continue
+		}
 		fTime := time.UnixMilli(item.FundingTime).UTC()
 		res = append(res, HistoricalFundingRate{
 			FundingTime:   fTime,
@@ -436,7 +440,7 @@ func parseFundingCSV(r io.Reader) ([]HistoricalFundingRate, error) {
 		}
 		interval, _ := strconv.Atoi(strings.TrimSpace(row[1]))
 		rate, err := strconv.ParseFloat(strings.TrimSpace(row[2]), 64)
-		if err != nil {
+		if err != nil || math.IsNaN(rate) || math.IsInf(rate, 0) {
 			continue
 		}
 

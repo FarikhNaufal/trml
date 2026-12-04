@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS trade_ledger (
 
 CREATE TABLE IF NOT EXISTS signal_audit_log (
     id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode                 TEXT NOT NULL DEFAULT '',
     candle_open_time_utc TEXT NOT NULL,
     symbol               TEXT NOT NULL,
     side                 TEXT NOT NULL DEFAULT 'NONE',
@@ -208,6 +209,7 @@ func OpenDB(dbPath string) (*DB, error) {
 
 	// Migrasi otomatis kolom signal_audit_log
 	auditCols := []struct{ col, def string }{
+		{"mode", "TEXT NOT NULL DEFAULT ''"},
 		{"reject_sub_reason", "TEXT NOT NULL DEFAULT ''"},
 		{"spread_pct", "REAL NOT NULL DEFAULT 0.0"},
 		{"rvol", "REAL NOT NULL DEFAULT 0.0"},
@@ -290,6 +292,10 @@ func OpenDB(dbPath string) (*DB, error) {
 	if _, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_signal_audit_log_decision_id ON signal_audit_log (decision, id DESC);`); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("failed to create index idx_signal_audit_log_decision_id: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_signal_audit_log_mode_decision_id ON signal_audit_log (mode, decision, id DESC);`); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("failed to create index idx_signal_audit_log_mode_decision_id: %w", err)
 	}
 
 	// Schema version check / user_version migration guard

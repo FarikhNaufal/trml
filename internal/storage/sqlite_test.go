@@ -712,4 +712,18 @@ func TestSQLiteTimestampFixedWidthOrdering_ModeExits_AndLiveOpenedAtUpdate(t *te
 	if err != nil || !latestDryBase.Equal(dryOpen) {
 		t.Fatalf("expected latest DRY_RUN base entry %v, got %v err=%v", dryOpen, latestDryBase, err)
 	}
+
+	// 4. LogSignalAuditForMode persists isolated LIVE vs DRY_RUN rows
+	if _, err := repo.LogSignalAuditForMode(ctx, "DRY_RUN", baseSec, "SOLUSDT", "SHORT", 100, 105, 102, 2, 0.3, 0, 0.0001, 0.02, 80, 1.0, 100, 104, 0, "APPROVE", "SIGNAL_APPROVED", "", "SLV5_PULLBACK1H_S"); err != nil {
+		t.Fatalf("LogSignalAuditForMode DRY_RUN failed: %v", err)
+	}
+	if _, err := repo.LogSignalAuditForMode(ctx, "LIVE", baseSec, "BTCUSDT", "LONG", 60000, 58000, 59000, 500, 0.3, 0, 0.0001, 0.01, 500, 8.0, 60000, 58500, 0, "APPROVE", "SIGNAL_APPROVED", "", "SLV2_CTA4H_L_100M"); err != nil {
+		t.Fatalf("LogSignalAuditForMode LIVE failed: %v", err)
+	}
+	var liveSigCnt, drySigCnt int
+	_ = db.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM signal_audit_log WHERE mode = 'LIVE'`).Scan(&liveSigCnt)
+	_ = db.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM signal_audit_log WHERE mode = 'DRY_RUN'`).Scan(&drySigCnt)
+	if liveSigCnt != 1 || drySigCnt != 1 {
+		t.Fatalf("expected 1 LIVE and 1 DRY_RUN signal_audit_log row, got live=%d dry=%d", liveSigCnt, drySigCnt)
+	}
 }

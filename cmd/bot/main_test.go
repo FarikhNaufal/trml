@@ -847,4 +847,104 @@ func TestSLV5_ColdBootOddHourHydrationAndStandbyGate(t *testing.T) {
 	if diag := eng.getScanDiagnostics(); diag == nil || diag.SLV5Eligible != 2 {
 		t.Fatalf("expected SLV5Eligible=2 in diagnostics, got %+v", diag)
 	}
+
+	// Adversarial Check A: Cached stale 4h bars on SLV5 symbol when odd-hour 4h fetch fails must reject with STALE_4H_CANDLE!
+	nextHour := barEndUTC.Add(time.Hour)
+	if nextHour.Hour()%4 == 0 {
+		nextHour = nextHour.Add(time.Hour)
+	}
+	stale4hBars := down4h[:65] // Ends days earlier than latest4hEnd of nextHour
+	eng.barMu.Lock()
+	eng.candles4h["ADAUSDT"] = slices.Clone(stale4hBars)
+	eng.candles4h[BenchmarkSymbol] = slices.Clone(btc4h)
+	eng.barMu.Unlock()
+	eng.evaluateDuoBarWithData(context.Background(), nextHour, filters, volMap, bookMap, premMap, func(sym, interval string, limit int) []model.Candle {
+		if interval == "1h" && sym == "ADAUSDT" {
+			c1 := makeDown1h()
+			for i := range c1 {
+				openT := nextHour.Add(time.Duration(i-len(c1)) * time.Hour)
+				c1[i].OpenTime = openT
+				c1[i].CloseTime = openT.Add(time.Hour - time.Millisecond)
+			}
+			return c1
+		}
+		return nil // fail 4h refresh for ADAUSDT & BTC
+	})
+	var adaRejReason string
+	_ = db.RawConn().QueryRow(`SELECT reject_reason_code FROM signal_audit_log WHERE symbol = 'ADAUSDT' ORDER BY id DESC LIMIT 1`).Scan(&adaRejReason)
+	if adaRejReason != "STALE_4H_CANDLE" {
+		t.Fatalf("expected ADAUSDT with stale cached 4h bars and failed refresh to reject STALE_4H_CANDLE, got %q", adaRejReason)
+	}
+
+	// Adversarial Check B: hydrateLastBaseEntryTime must ignore UNKNOWN active positions (orphan DB-less boot restore).
+	unknownMock := &mockLastBaseBroker{
+		positions: []broker.ActivePositionDTO{{
+			Symbol:      "ORPHANUSDT",
+			StrategyID:  "UNKNOWN",
+			OpenTimeUTC: nextHour.Format(time.RFC3339Nano),
+		}},
+	}
+	eng2 := &BotEngine{
+		cfg: cfg, broker: unknownMock, lastBaseEntryTime: nextHour.Add(-30 * time.Hour),
+	}
+	eng2.hydrateLastBaseEntryTime(context.Background(), repo, "DRY_RUN")
+	if eng2.lastBaseEntryTime.After(nextHour.Add(-25 * time.Hour)) {
+		t.Fatalf("expected UNKNOWN orphan position NOT to overwrite lastBaseEntryTime, got %v", eng2.lastBaseEntryTime)
+	}
+
+	// Adversarial Check C: Concurrent BTC 4h telemetry update vs evaluation & stale bar open rejection.
+	staleBTCEnd := latest4hEnd.Add(4 * time.Hour)
+	oddAfterStale4h := staleBTCEnd.Add(time.Hour)
+	eng3 := &BotEngine{
+		cfg: cfg, repo: repo, broker: broker.NewDryRunBroker(decimal.NewFromInt(200), broker.DryRunConfig{MaxSlots: 6, AccountLeverage: 8}),
+		activeStates: make(map[string]*model.SymbolState), duoQuoteCache: make(map[string]duoCachedQuote),
+		exchangeFilters: filters, slv5CooldownExits: make(map[string]storage.RecentExitRecord),
+		evaluatorCfg: evalCfg, universeCfg: scanner.FromAppConfig(cfg),
+		candles1h: make(map[string][]model.Candle), candles2h: make(map[string][]model.Candle),
+		candles4h: map[string][]model.Candle{
+			BenchmarkSymbol: slices.Clone(btc4h),
+			"ADAUSDT":       slices.Clone(down4h),
+		},
+		lastBTCRegime: strategy.BTCRegimeChop, lastBTCRegimeValid: true, lastBTCRegimeBarOpen: btc4h[len(btc4h)-1].OpenTime,
+		lastBaseEntryTime: oddAfterStale4h.Add(-24 * time.Hour),
+	}
+	defer eng3.broker.(*broker.DryRunBroker).Close()
+	// Simulate BTC regime bar being older than oddAfterStale4h's expectedBTC4hOpen while fetch fails -> SLV5 must see BTC_4H_REGIME_UNAVAILABLE (not poisoned stale regime)
+	eng3.evaluateDuoBarWithData(context.Background(), oddAfterStale4h, filters, volMap, bookMap, premMap, func(sym, interval string, limit int) []model.Candle {
+		if interval == "1h" && sym == "ADAUSDT" {
+			c1 := makeDown1h()
+			for i := range c1 {
+				openT := oddAfterStale4h.Add(time.Duration(i-len(c1)) * time.Hour)
+				c1[i].OpenTime = openT
+				c1[i].CloseTime = openT.Add(time.Hour - time.Millisecond)
+			}
+			return c1
+		}
+		if interval == "4h" && sym == "ADAUSDT" {
+			d4 := make([]model.Candle, len(down4h))
+			copy(d4, down4h)
+			for i := range d4 {
+				openT := staleBTCEnd.Add(time.Duration(i-len(d4)) * 4 * time.Hour)
+				d4[i].OpenTime = openT
+				d4[i].CloseTime = openT.Add(4*time.Hour - time.Millisecond)
+			}
+			return d4
+		}
+		return nil // fail BTC 4h fetch
+	})
+	var btcRej string
+	_ = db.RawConn().QueryRow(`SELECT reject_reason_code FROM signal_audit_log WHERE symbol = 'ADAUSDT' ORDER BY id DESC LIMIT 1`).Scan(&btcRej)
+	if btcRej != "BTC_4H_REGIME_UNAVAILABLE" {
+		t.Fatalf("expected stale BTC 4h bar open to block with BTC_4H_REGIME_UNAVAILABLE instead of sticky poisoning, got %q", btcRej)
+	}
+	if telem := eng3.getTelemetry(); telem.MacroRegime != "CHOP" {
+		t.Fatalf("expected telemetry MacroRegime CHOP preserved during transient BTC failure, got %q", telem.MacroRegime)
+	}
 }
+
+type mockLastBaseBroker struct {
+	broker.ExecutionBroker
+	positions []broker.ActivePositionDTO
+}
+
+func (m *mockLastBaseBroker) GetActivePositions() []broker.ActivePositionDTO { return m.positions }

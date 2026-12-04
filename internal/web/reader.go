@@ -169,6 +169,17 @@ func (r *WebReader) modeFilterClause(colPrefix string) (string, []any) {
 	return colPrefix + "mode = ?", []any{r.mode}
 }
 
+func (r *WebReader) signalModeFilterClause() (string, []any) {
+	if r == nil || r.mode == "" {
+		return "", nil
+	}
+	if r.mode == "DRY_RUN" {
+		// Preserve legacy rows written prior to signal_audit_log.mode migration while excluding LIVE rows.
+		return "(mode = ? OR mode = '')", []any{"DRY_RUN"}
+	}
+	return "mode = ?", []any{r.mode}
+}
+
 func enrichTradeItem(it *TradeItem, leverage float64) {
 	entryF, _ := strconv.ParseFloat(it.EntryPrice, 64)
 	exitF, _ := strconv.ParseFloat(it.ExitPrice, 64)
@@ -222,13 +233,13 @@ func enrichTradeItem(it *TradeItem, leverage float64) {
 }
 
 func classifySetupOutcome(pnl float64, hasTP1, hasRunnerWin, hasBE, hasSL int) (isFullWin, isPartialWin, isBE, isLoss bool) {
-	if (hasRunnerWin == 1 && pnl > 0) || (hasSL == 0 && hasBE == 0 && pnl > 0.05) {
+	if (hasRunnerWin == 1 && pnl > 0) || (hasSL == 0 && hasBE == 0 && pnl > 0.0001) {
 		return true, false, false, false
 	}
 	if hasTP1 == 1 && pnl > 0.005 {
 		return false, true, false, false
 	}
-	if (hasBE == 1 && pnl >= -0.05) || (hasSL == 0 && math.Abs(pnl) <= 0.05) {
+	if (hasBE == 1 && pnl >= -0.05) || (hasSL == 0 && math.Abs(pnl) <= 0.0001) {
 		return false, false, true, false
 	}
 	return false, false, false, true
@@ -280,15 +291,15 @@ func (r *WebReader) GetTradesPaginated(ctx context.Context, page, limit int, sta
 		args = append(args, modeArgs...)
 	}
 
-	if statusFilter != "" && statusFilter != "ALL" {
-		sf := strings.ToUpper(strings.TrimSpace(statusFilter))
+	sf := strings.ToUpper(strings.TrimSpace(statusFilter))
+	if sf != "" && sf != "ALL" {
 		switch sf {
 		case "TAKE_PROFIT", "TP", "WIN":
-			whereClauses = append(whereClauses, "(exit_reason IN ('TAKE_PROFIT', 'TP', 'PROFIT_LOCK', 'PARTIAL_TAKE_PROFIT') OR (exit_reason IN ('TRAILING_STOP', 'TIME_STOP_MAX_HOLDING', 'TIME_STOP_STALE_LOSS', 'OFFLINE_CLOSED') AND CAST(net_pnl_usdt AS REAL) > 0))")
+			whereClauses = append(whereClauses, "(exit_reason IN ('TAKE_PROFIT', 'TP', 'PROFIT_LOCK', 'PARTIAL_TAKE_PROFIT') OR (exit_reason IN ('TRAILING_STOP', 'TIME_STOP_MAX_HOLDING', 'TIME_STOP_STALE_LOSS', 'OFFLINE_CLOSED', 'MANUAL_CLOSE', 'EMERGENCY_CLOSE_SL_PLACEMENT_FAIL', 'EMERGENCY_CLOSE_SL_REPAIR_FAIL', 'EXCHANGE_CLOSED', 'ORPHAN_EMERGENCY_CLOSE') AND CAST(net_pnl_usdt AS REAL) > 0))")
 		case "BREAK_EVEN", "BE":
 			whereClauses = append(whereClauses, "exit_reason IN ('BREAK_EVEN', 'BE')")
 		case "STOP_LOSS", "SL", "LOSS":
-			whereClauses = append(whereClauses, "(exit_reason IN ('STOP_LOSS', 'SL') OR (exit_reason IN ('TRAILING_STOP', 'TIME_STOP_MAX_HOLDING', 'TIME_STOP_STALE_LOSS', 'OFFLINE_CLOSED') AND CAST(net_pnl_usdt AS REAL) <= 0))")
+			whereClauses = append(whereClauses, "(exit_reason IN ('STOP_LOSS', 'SL') OR (exit_reason IN ('TRAILING_STOP', 'TIME_STOP_MAX_HOLDING', 'TIME_STOP_STALE_LOSS', 'OFFLINE_CLOSED', 'MANUAL_CLOSE', 'EMERGENCY_CLOSE_SL_PLACEMENT_FAIL', 'EMERGENCY_CLOSE_SL_REPAIR_FAIL', 'EXCHANGE_CLOSED', 'ORPHAN_EMERGENCY_CLOSE') AND CAST(net_pnl_usdt AS REAL) <= 0))")
 		default:
 			whereClauses = append(whereClauses, "exit_reason = ?")
 			args = append(args, statusFilter)
@@ -410,9 +421,13 @@ func (r *WebReader) GetSignalsPaginated(ctx context.Context, page, limit int, de
 
 	whereClauses := []string{activeStrategyAllowlistClause}
 	var args []any
+	if sigModeClause, sigModeArgs := r.signalModeFilterClause(); sigModeClause != "" {
+		whereClauses = append(whereClauses, sigModeClause)
+		args = append(args, sigModeArgs...)
+	}
 
-	if decisionFilter != "" && decisionFilter != "ALL" {
-		df := strings.ToUpper(strings.TrimSpace(decisionFilter))
+	df := strings.ToUpper(strings.TrimSpace(decisionFilter))
+	if df != "" && df != "ALL" {
 		switch df {
 		case "APPROVED", "APPROVE", "EXECUTED", "EXEC":
 			whereClauses = append(whereClauses, "decision IN ('APPROVE', 'APPROVED', 'EXECUTED')")
@@ -424,9 +439,10 @@ func (r *WebReader) GetSignalsPaginated(ctx context.Context, page, limit int, de
 		}
 	}
 
-	if symbolFilter != "" && symbolFilter != "ALL" {
+	symF := strings.ToUpper(strings.TrimSpace(symbolFilter))
+	if symF != "" && symF != "ALL" {
 		whereClauses = append(whereClauses, "symbol = ?")
-		args = append(args, symbolFilter)
+		args = append(args, symF)
 	}
 
 	if len(strategyFilter) > 0 {
@@ -650,8 +666,16 @@ func (r *WebReader) GetSignalAuditSummary(ctx context.Context) (SignalAuditSumma
 		return summary, errors.New("reader: database not available")
 	}
 
-	// 1. Agregasi total evaluasi, approved, rejected (dibatasi pada strategi aktif saat ini)
-	rows, err := r.db.QueryContext(ctx, `SELECT decision, COUNT(*) FROM signal_audit_log WHERE `+activeStrategyAllowlistClause+` GROUP BY decision`)
+	sumClauses := []string{activeStrategyAllowlistClause}
+	var sumArgs []any
+	if sigModeClause, sigModeArgs := r.signalModeFilterClause(); sigModeClause != "" {
+		sumClauses = append(sumClauses, sigModeClause)
+		sumArgs = append(sumArgs, sigModeArgs...)
+	}
+	sumWhere := strings.Join(sumClauses, " AND ")
+
+	// 1. Agregasi total evaluasi, approved, rejected (dibatasi pada strategi & mode aktif saat ini)
+	rows, err := r.db.QueryContext(ctx, `SELECT decision, COUNT(*) FROM signal_audit_log WHERE `+sumWhere+` GROUP BY decision`, sumArgs...)
 	if err != nil {
 		return summary, fmt.Errorf("query decision counts: %w", err)
 	}
@@ -682,11 +706,11 @@ func (r *WebReader) GetSignalAuditSummary(ctx context.Context) (SignalAuditSumma
 	rejRows, err := r.db.QueryContext(ctx, `
 		SELECT reject_reason_code, COUNT(*) as cnt 
 		FROM signal_audit_log 
-		WHERE `+activeStrategyAllowlistClause+` AND decision IN ('REJECT', 'REJECTED')
+		WHERE `+sumWhere+` AND decision IN ('REJECT', 'REJECTED')
 		GROUP BY reject_reason_code 
 		ORDER BY cnt DESC 
 		LIMIT 5
-	`)
+	`, sumArgs...)
 	if err == nil {
 		defer func() { _ = rejRows.Close() }()
 		for rejRows.Next() {

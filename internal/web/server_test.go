@@ -1401,10 +1401,10 @@ func TestWeb_SignalAllowlist_OutcomeFilters_Tier3Trailing_AndDynamicRateLimit(t 
 		t.Fatalf("expected 429 with dynamic '4 req/menit', got code=%d body=%s", rec429.Code, rec429.Body.String())
 	}
 
-	// Verify static UI contains updated cache version v26 without /index.html precache, plus SLV5 UI wiring
+	// Verify static UI contains updated cache version v27 without /index.html precache, plus SLV5 UI wiring
 	swRec := httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(swRec, httptest.NewRequest("GET", "/sw.js", nil))
-	if swRec.Code != http.StatusOK || !strings.Contains(swRec.Body.String(), "trml-webtui-v26") || strings.Contains(swRec.Body.String(), "'/index.html'") {
+	if swRec.Code != http.StatusOK || !strings.Contains(swRec.Body.String(), "trml-webtui-v27") || strings.Contains(swRec.Body.String(), "'/index.html'") {
 		t.Fatalf("unexpected sw.js response: code=%d body=%s", swRec.Code, swRec.Body.String())
 	}
 	indexRec := httptest.NewRecorder()
@@ -1414,10 +1414,73 @@ func TestWeb_SignalAllowlist_OutcomeFilters_Tier3Trailing_AndDynamicRateLimit(t 
 	}
 	appRec := httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(appRec, httptest.NewRequest("GET", "/app.js", nil))
-	if appRec.Code != http.StatusOK || !strings.Contains(appRec.Body.String(), "SLV5_PULLBACK1H_S") || !strings.Contains(appRec.Body.String(), "slv5_enabled") {
-		t.Fatalf("expected SLV5 metadata and telemetry rendering in app.js, code=%d", appRec.Code)
+	appJS := appRec.Body.String()
+	if appRec.Code != http.StatusOK || !strings.Contains(appJS, "SLV5_PULLBACK1H_S") || !strings.Contains(appJS, "isDecisionApproved") || !strings.Contains(appJS, "EMA50 (1H)") {
+		t.Fatalf("expected SLV5 metadata, EXECUTED decision helper, and EMA50 (1H) labels in app.js, code=%d", appRec.Code)
 	}
 	_ = ai.AIResponse{}
+}
+
+func TestWebReader_ModeSignalIsolation_OutcomeAndFilterEdgeCases(t *testing.T) {
+	db, err := storage.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	repo := storage.NewRepository(db)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 4, 21, 0, 0, 0, time.UTC)
+
+	// 1. Seed legacy (''), DRY_RUN, and LIVE signals
+	_, _ = repo.LogSignalAudit(ctx, t0.Add(-time.Hour), "ETHUSDT", "LONG", 2500, 2400, 2450, 50, 0.3, 0, 0.0001, 0.02, 200, 8.2, 2500, 2400, 0, "APPROVE", "SIGNAL_APPROVED", "", "SLV2_CTA4H_L_100M")
+	_, _ = repo.LogSignalAuditForMode(ctx, "DRY_RUN", t0, "PUMPUSDT", "SHORT", 0.00247, 0.0028, 0.00255, 0.0001, 0.3, 0, 0.0001, 0.03, 50, 0.9, 0.00247, 0.002615, 0, "APPROVE", "SIGNAL_APPROVED", "", "SLV5_PULLBACK1H_S")
+	_, _ = repo.LogSignalAuditForMode(ctx, "LIVE", t0, "BTCUSDT", "LONG", 90000, 85000, 88000, 1000, 0.4, 0, 0.0001, 0.01, 1000, 9.5, 90000, 87000, 0, "REJECT", "SPREAD_EXCEEDED", "", "SLV2_CTA4H_L_100M")
+
+	liveReader := &WebReader{db: db.RawConn(), leverage: 8.0, mode: "LIVE"}
+	liveSigs, liveTot, err := liveReader.GetSignalsPaginated(ctx, 1, 20, "all", "all")
+	if err != nil || liveTot != 1 || len(liveSigs) != 1 || liveSigs[0].Symbol != "BTCUSDT" {
+		t.Fatalf("expected LIVE reader to see ONLY LIVE signals with lowercase 'all', got tot=%d sigs=%+v err=%v", liveTot, liveSigs, err)
+	}
+	liveSum, err := liveReader.GetSignalAuditSummary(ctx)
+	if err != nil || liveSum.TotalEvaluated != 1 || liveSum.TotalRejected != 1 || liveSum.TotalApproved != 0 {
+		t.Fatalf("expected LIVE signal summary strictly isolated, got %+v err=%v", liveSum, err)
+	}
+
+	dryReader := &WebReader{db: db.RawConn(), leverage: 8.0, mode: "DRY_RUN"}
+	drySigs, dryTot, err := dryReader.GetSignalsPaginated(ctx, 1, 20, "APPROVE", "ALL", "SLV5_PULLBACK1H_S")
+	if err != nil || dryTot != 1 || len(drySigs) != 1 || drySigs[0].Symbol != "PUMPUSDT" {
+		t.Fatalf("expected DRY_RUN reader to see PUMPUSDT SLV5 signal, got tot=%d sigs=%+v err=%v", dryTot, drySigs, err)
+	}
+	drySum, err := dryReader.GetSignalAuditSummary(ctx)
+	if err != nil || drySum.TotalEvaluated != 2 || drySum.TotalApproved != 2 || drySum.TotalRejected != 0 {
+		t.Fatalf("expected DRY_RUN summary to include legacy+DRY_RUN and exclude LIVE, got %+v err=%v", drySum, err)
+	}
+
+	// 2. Small losses (-$0.03) on TRAILING_STOP / MANUAL_CLOSE must count as LOSS (not Break-Even), while real BREAK_EVEN stays BE.
+	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "SLV5_SMALL_LOSS", "PUMPUSDT", "SHORT", decimal.NewFromInt(100), decimal.NewFromFloat(0.0025), decimal.NewFromFloat(0.0025003), decimal.NewFromFloat(0.0026), decimal.Zero, decimal.NewFromFloat(-0.03), "TRAILING_STOP", t0, t0.Add(time.Hour), 0.1, 0.2, 1, "SLV5_PULLBACK1H_S")
+	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "MANUAL_LOSS", "ADAUSDT", "LONG", decimal.NewFromInt(10), decimal.NewFromFloat(0.5), decimal.NewFromFloat(0.49), decimal.NewFromFloat(0.48), decimal.Zero, decimal.NewFromFloat(-0.10), "MANUAL_CLOSE", t0, t0.Add(time.Hour), 2.0, 0.0, 2, "SLV2_CTA4H_L_100M")
+	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "EMERG_WIN", "SOLUSDT", "SHORT", decimal.NewFromInt(1), decimal.NewFromFloat(100), decimal.NewFromFloat(99), decimal.NewFromFloat(105), decimal.Zero, decimal.NewFromFloat(0.90), "EMERGENCY_CLOSE_SL_PLACEMENT_FAIL", t0, t0.Add(30*time.Minute), 0.1, 1.0, 3, "SLV3_TREND2H_S")
+	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "REAL_BE", "XRPUSDT", "LONG", decimal.NewFromInt(10), decimal.NewFromFloat(1.0), decimal.NewFromFloat(1.0), decimal.NewFromFloat(0.95), decimal.Zero, decimal.NewFromFloat(-0.02), "BREAK_EVEN", t0, t0.Add(time.Hour), 0.1, 0.8, 4, "SLV2_CTA4H_L_100M")
+
+	stats, err := dryReader.GetOverallStats(ctx)
+	if err != nil {
+		t.Fatalf("GetOverallStats failed: %v", err)
+	}
+	if stats.WinsCount != 1 || stats.LossesCount != 2 || stats.BreakEvenCount != 1 {
+		t.Fatalf("expected 1W/2L/1B (small -$0.03 loss NOT misclassified as BE), got %+v", stats)
+	}
+	wins, winTot, _ := dryReader.GetTradesPaginated(ctx, 1, 10, "win")
+	if winTot != 1 || wins[0].ClientOrderID != "EMERG_WIN" {
+		t.Fatalf("expected lowercase status=win to include positive EMERGENCY_CLOSE, got tot=%d rows=%+v", winTot, wins)
+	}
+	losses, lossTot, _ := dryReader.GetTradesPaginated(ctx, 1, 10, "loss")
+	if lossTot != 2 {
+		t.Fatalf("expected status=loss to include SLV5_SMALL_LOSS + MANUAL_LOSS (2 rows), got tot=%d rows=%+v", lossTot, losses)
+	}
+	allTrades, allTot, _ := dryReader.GetTradesPaginated(ctx, 1, 10, "all")
+	if allTot != 4 || len(allTrades) != 4 {
+		t.Fatalf("expected lowercase status=all to return all 4 trades, got tot=%d", allTot)
+	}
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

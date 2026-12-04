@@ -574,4 +574,10 @@ func TestEvaluateSLV5Pullback1hShortCandidate_And_StandbyGate(t *testing.T) {
 	if CompareDuoCandidates(baseCand, chopCand) >= 0 {
 		t.Fatalf("expected base sleeve to outrank SLV5 regardless of raw score")
 	}
+
+	nanSnap := snap
+	nanSnap.FundingRate = math.NaN()
+	if nanCand := EvaluateSLV5Pullback1hShortCandidate(nanSnap, sym1h, sym4h, BTCRegimeChop, true, listTime, false, false, evalCfg); nanCand.Approved || nanCand.Reason != "INVALID_FUNDING_RATE" {
+		t.Fatalf("expected SLV5 NaN funding rejected with INVALID_FUNDING_RATE, got %+v", nanCand)
+	}
 }

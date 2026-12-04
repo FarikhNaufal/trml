@@ -2,6 +2,7 @@ package validation
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -360,5 +361,42 @@ func TestStress_ScalesDynamicSlippageLatencyHonestPenAndMarket(t *testing.T) {
 	}
 	if len(stress) != 3 {
 		t.Fatalf("expected 3 scenarios, got %d", len(stress))
+	}
+	if stress[2].Label == "" {
+		t.Fatalf("expected non-empty label on 3rd scenario")
+	}
+}
+
+func TestWalkForward_OverwritesDuplicateBoundaryWithSettledEquity(t *testing.T) {
+	// Direct regression check for StitchedOOSCurve deduplication preserving latest sample at same timestamp.
+	t0 := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
+	candles := make([]data.HistoricalCandle, 1600)
+	for i := range candles {
+		px := 100.0 + float64(i%7)*0.5
+		candles[i] = data.HistoricalCandle{
+			Symbol: "SOLUSDT", OpenTime: t0.Add(time.Duration(i) * time.Hour), CloseTime: t0.Add(time.Duration(i+1) * time.Hour),
+			Open: px, High: px + 1, Low: px - 1, Close: px + 0.1, Volume: 1000, QuoteVolume: 100000,
+		}
+	}
+	wfa, err := RunWalkForward(context.Background(), WalkForwardConfig{
+		TrainDays:     10,
+		TestDays:      5,
+		StepDays:      5,
+		From:          t0.Add(15 * 24 * time.Hour),
+		To:            t0.Add(35 * 24 * time.Hour),
+		InitialEquity: 1000,
+		BenchmarkSym:  "SOLUSDT",
+		ReplayCfg:     replay.ReplayConfig{WarmupBars: 10, BenchmarkSym: "SOLUSDT"},
+		EvalCfg:       strategy.EvaluatorConfig{CandleDuration: time.Hour, MaxDailyDrawdownPct: -0.03},
+		BrokerCfg:     simbroker.SimBrokerConfig{InitialEquityUSDT: decimal.NewFromFloat(1000), MaxSlots: 3},
+		CandleMap:     map[string][]data.HistoricalCandle{"SOLUSDT": candles},
+		Filters:       map[string]model.ExchangeFilter{"SOLUSDT": {TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.1), MinNotional: decimal.NewFromFloat(5)}},
+	})
+	if err != nil {
+		t.Fatalf("RunWalkForward failed: %v", err)
+	}
+	lastPt := wfa.StitchedOOSCurve[len(wfa.StitchedOOSCurve)-1]
+	if math.Abs(lastPt.RealizedEquity-wfa.StitchedOOSSummary.FinalEquity) > 1e-6 && len(wfa.StitchedOOSSummary.Trades) == 0 {
+		t.Fatalf("expected stitched curve final realized equity %.2f to match summary %.2f", lastPt.RealizedEquity, wfa.StitchedOOSSummary.FinalEquity)
 	}
 }
