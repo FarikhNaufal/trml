@@ -761,7 +761,12 @@ func main() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		slog.Info("D1_DUO_PURE scheduler active (2h SLV3 Short + 4h SLV2 Long)")
+		slog.Info("D1_DUO_PURE scheduler active (1h SLV5 + 2h SLV3 + 4h SLV2/SLV4)",
+			"slv2", cfg.Duo.SLV2.Enabled,
+			"slv3", cfg.Duo.SLV3.Enabled,
+			"slv4", cfg.Duo.SLV4.Enabled,
+			"slv5", cfg.Duo.SLV5.Enabled,
+		)
 		for {
 			step := 2 * time.Hour
 			if cfg.Duo.SLV5.Enabled {
@@ -1442,6 +1447,7 @@ func (e *BotEngine) refreshMarketUniverse(ctx context.Context) {
 		"slv2", len(scanRes.SLV2Symbols),
 		"slv3", len(scanRes.SLV3Symbols),
 		"slv4", len(scanRes.SLV4Symbols),
+		"slv5", len(scanRes.SLV5Symbols),
 		"ageRejected", scanRes.Diagnostics.AgeRejected,
 		"volRejected", scanRes.Diagnostics.VolRejected,
 	)
@@ -2414,6 +2420,7 @@ func (e *BotEngine) evaluateDuoBarWithData(
 		"slv3Eval", len(scanRes.SLV3Symbols),
 		"slv2Eval", len(scanRes.SLV2Symbols),
 		"slv4Eval", len(scanRes.SLV4Symbols),
+		"slv5Eval", len(scanRes.SLV5Symbols),
 		"approved", len(acceptedRecs),
 	)
 }
@@ -2699,6 +2706,7 @@ func (e *BotEngine) getTelemetry() *web.TelemetryDTO {
 	slv2Count := len(e.slv2Symbols)
 	slv3Count := len(e.slv3Symbols)
 	slv4Count := len(e.slv4Symbols)
+	slv5Count := len(e.slv5Symbols)
 	e.statesMu.RUnlock()
 
 	var slGuardPaused bool
@@ -2773,7 +2781,7 @@ func (e *BotEngine) getTelemetry() *web.TelemetryDTO {
 			Strategies: []string{strategy.StrategyIDSLV5Pullback1hShort},
 			MaxSlots:   maxOwn,
 			UsedSlots:  slv5Used,
-			Universe:   len(e.slv5Symbols),
+			Universe:   slv5Count,
 		})
 	}
 
@@ -2803,6 +2811,8 @@ func (e *BotEngine) getTelemetry() *web.TelemetryDTO {
 		SLV3Count:             slv3Count,
 		SLV4Enabled:           e.cfg.Duo.SLV4.Enabled,
 		SLV4Count:             slv4Count,
+		SLV5Enabled:           e.cfg.Duo.SLV5.Enabled,
+		SLV5Count:             slv5Count,
 		ActivePods:            activePods,
 	}
 }
@@ -2840,6 +2850,7 @@ func (e *BotEngine) getScanDiagnostics() *web.ScanDiagnosticsDTO {
 		SLV2Eligible:   d.SLV2Eligible,
 		SLV3Eligible:   d.SLV3Eligible,
 		SLV4Eligible:   d.SLV4Eligible,
+		SLV5Eligible:   d.SLV5Eligible,
 		SelectedCount:  d.SelectedCount,
 		ScannedAtUTC:   scannedAt.UTC().Format(time.RFC3339),
 	}

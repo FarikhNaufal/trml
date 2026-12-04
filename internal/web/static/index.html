@@ -11,7 +11,7 @@
   <link rel="stylesheet" href="/vendor/webtui-theme-catppuccin.css" />
   <link rel="stylesheet" href="/vendor/webtui-theme-nord.css" />
   <link rel="stylesheet" href="/vendor/webtui-theme-gruvbox.css" />
-  <link rel="stylesheet" href="/style.css?v=25" />
+  <link rel="stylesheet" href="/style.css?v=26" />
 </head>
 <body>
   <div id="tui-toasts" class="tui-toasts" aria-live="polite" aria-atomic="true"></div>
@@ -203,7 +203,7 @@
               </div>
               <div class="macro-pods-block">
                 <div class="macro-kv">
-                  <span class="tui-muted-xs">D1_DUO_PURE SLEEVES</span>
+                  <span class="tui-muted-xs">ACTIVE SLEEVES</span>
                   <span id="macro-pods" class="mono-val c-cyan">2-SLEEVE</span>
                 </div>
                 <div id="macro-pods-list" class="macro-pod-list"></div>
@@ -231,11 +231,11 @@
                     <span id="diag-vwap" class="metric-v">--</span>
                   </div>
                   <div class="metric-cell">
-                    <span class="metric-k">SLV2</span>
+                    <span class="metric-k">S2/S4</span>
                     <span id="diag-err" class="metric-v">--</span>
                   </div>
                   <div class="metric-cell">
-                    <span class="metric-k">SLV3</span>
+                    <span class="metric-k">S3/S5</span>
                     <span id="diag-sel" class="metric-v">--</span>
                   </div>
                 </div>
@@ -286,6 +286,7 @@
                   <button type="button" class="tui-seg-btn" data-scan-pod="SLV2">SLV2</button>
                   <button type="button" class="tui-seg-btn" data-scan-pod="SLV3">SLV3</button>
                   <button type="button" class="tui-seg-btn" data-scan-pod="SLV4">SLV4</button>
+                  <button type="button" class="tui-seg-btn" data-scan-pod="SLV5">SLV5</button>
                 </div>
                 <input id="scanner-filter" type="search" class="tui-input-sm" placeholder="/ filter coin" aria-label="Filter watchlist" />
               </div>
@@ -349,10 +350,11 @@
           </div>
           <select id="sig-strategy-filter" class="tui-select-sm" aria-label="Filter signal strategy">
             <option value="ALL">STRAT: ALL</option>
-            <optgroup label="D1_DUO + SLV4 SLEEVES">
+            <optgroup label="PORTFOLIO SLEEVES">
               <option value="SLV2_CTA4H_L_100M">SLV2_CTA4H_L_100M (4h LONG)</option>
               <option value="SLV3_TREND2H_S">SLV3_TREND2H_S (2h SHORT)</option>
               <option value="SLV4_CARRY4H_L">SLV4_CARRY4H_L (4h CARRY LONG)</option>
+              <option value="SLV5_PULLBACK1H_S">SLV5_PULLBACK1H_S (1h STANDBY SHORT)</option>
             </optgroup>
           </select>
           <input id="sig-symbol-filter" type="search" class="tui-input-sm" placeholder="/ symbol (e.g. SOLUSDT)" aria-label="Filter signal symbol" />
@@ -415,10 +417,11 @@
           </div>
           <select id="led-strategy-filter" class="tui-select-sm" aria-label="Filter trade strategy">
             <option value="ALL">STRAT: ALL</option>
-            <optgroup label="D1_DUO + SLV4 SLEEVES">
+            <optgroup label="PORTFOLIO SLEEVES">
               <option value="SLV2_CTA4H_L_100M">SLV2_CTA4H_L_100M (4h LONG)</option>
               <option value="SLV3_TREND2H_S">SLV3_TREND2H_S (2h SHORT)</option>
               <option value="SLV4_CARRY4H_L">SLV4_CARRY4H_L (4h CARRY LONG)</option>
+              <option value="SLV5_PULLBACK1H_S">SLV5_PULLBACK1H_S (1h STANDBY SHORT)</option>
             </optgroup>
           </select>
         </div>
@@ -525,6 +528,6 @@
     </div>
   </dialog>
 
-  <script src="/app.js?v=25" defer></script>
+  <script src="/app.js?v=26" defer></script>
 </body>
 </html>

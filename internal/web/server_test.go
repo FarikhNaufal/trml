@@ -1141,6 +1141,8 @@ func TestWebReader_GetEquityCurveAndServerDiagnostics(t *testing.T) {
 				SpreadRejected: 5,
 				SLV2Eligible:   42,
 				SLV3Eligible:   110,
+				SLV4Eligible:   28,
+				SLV5Eligible:   55,
 				SelectedCount:  110,
 				ScannedAtUTC:   "2026-11-26T18:42:34Z",
 			}
@@ -1179,7 +1181,7 @@ func TestWebReader_GetEquityCurveAndServerDiagnostics(t *testing.T) {
 		t.Fatalf("decode /api/scanner: %v", err)
 	}
 	diag, ok := scanPayload["diagnostics"].(map[string]any)
-	if !ok || int(diag["total_perp_usdt"].(float64)) != 280 || int(diag["age_rejected"].(float64)) != 25 || int(diag["slv2_eligible"].(float64)) != 42 {
+	if !ok || int(diag["total_perp_usdt"].(float64)) != 280 || int(diag["age_rejected"].(float64)) != 25 || int(diag["slv2_eligible"].(float64)) != 42 || int(diag["slv5_eligible"].(float64)) != 55 {
 		t.Fatalf("unexpected diagnostics in /api/scanner: %#v", scanPayload["diagnostics"])
 	}
 }
@@ -1380,11 +1382,21 @@ func TestWeb_SignalAllowlist_OutcomeFilters_Tier3Trailing_AndDynamicRateLimit(t 
 		t.Fatalf("expected 429 with dynamic '4 req/menit', got code=%d body=%s", rec429.Code, rec429.Body.String())
 	}
 
-	// Verify static UI contains updated cache version v25 without /index.html precache
+	// Verify static UI contains updated cache version v26 without /index.html precache, plus SLV5 UI wiring
 	swRec := httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(swRec, httptest.NewRequest("GET", "/sw.js", nil))
-	if swRec.Code != http.StatusOK || !strings.Contains(swRec.Body.String(), "trml-webtui-v25") || strings.Contains(swRec.Body.String(), "'/index.html'") {
+	if swRec.Code != http.StatusOK || !strings.Contains(swRec.Body.String(), "trml-webtui-v26") || strings.Contains(swRec.Body.String(), "'/index.html'") {
 		t.Fatalf("unexpected sw.js response: code=%d body=%s", swRec.Code, swRec.Body.String())
+	}
+	indexRec := httptest.NewRecorder()
+	srv.httpServer.Handler.ServeHTTP(indexRec, httptest.NewRequest("GET", "/", nil))
+	if indexRec.Code != http.StatusOK || !strings.Contains(indexRec.Body.String(), `data-scan-pod="SLV5"`) || !strings.Contains(indexRec.Body.String(), `value="SLV5_PULLBACK1H_S"`) {
+		t.Fatalf("expected SLV5 filter and strategy options in index.html, code=%d", indexRec.Code)
+	}
+	appRec := httptest.NewRecorder()
+	srv.httpServer.Handler.ServeHTTP(appRec, httptest.NewRequest("GET", "/app.js", nil))
+	if appRec.Code != http.StatusOK || !strings.Contains(appRec.Body.String(), "SLV5_PULLBACK1H_S") || !strings.Contains(appRec.Body.String(), "slv5_enabled") {
+		t.Fatalf("expected SLV5 metadata and telemetry rendering in app.js, code=%d", appRec.Code)
 	}
 	_ = ai.AIResponse{}
 }

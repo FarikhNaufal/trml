@@ -841,4 +841,10 @@ func TestSLV5_ColdBootOddHourHydrationAndStandbyGate(t *testing.T) {
 	if len(pos) != 1 || pos[0].StrategyID != strategy.StrategyIDSLV5Pullback1hShort {
 		t.Fatalf("expected exactly 1 SLV5 position (OwnCap=1), got %+v", pos)
 	}
+	if telem := eng.getTelemetry(); !telem.SLV5Enabled || telem.SLV5Count != 2 {
+		t.Fatalf("expected SLV5 telemetry enabled with count=2, got %+v", telem)
+	}
+	if diag := eng.getScanDiagnostics(); diag == nil || diag.SLV5Eligible != 2 {
+		t.Fatalf("expected SLV5Eligible=2 in diagnostics, got %+v", diag)
+	}
 }
