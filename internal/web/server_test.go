@@ -656,7 +656,8 @@ func TestStrategyStatsAndFiltering(t *testing.T) {
 		INSERT INTO signal_audit_log (candle_open_time_utc, symbol, side, strategy_id, close_price, ema200, session_vwap, atr14, bar_delta_zscore, oi_delta_pct, funding_rate, spread_pct, rvol, impulse_atr_mult, decision, reject_reason_code, reject_sub_reason, created_at_utc)
 		VALUES
 		('2026-11-04T10:00:00Z', 'BTCUSDT', 'LONG', 'SLV2_CTA4H_L_100M', 100, 99, 100, 1, 0.35, 0.0, 0.0001, 0.01, 150.0, 1.0, 'APPROVE', 'SIGNAL_APPROVED', '', '2026-11-04T10:00:00Z'),
-		('2026-11-04T11:00:00Z', 'SOLUSDT', 'SHORT', 'SLV3_TREND2H_S', 200, 205, 201, 2, 0.40, 0.0, 0.0001, 0.01, 50.0, 0.8, 'APPROVE', 'SIGNAL_APPROVED', 'SLV3_TREND2H_S', '2026-11-04T11:00:00Z');
+		('2026-11-04T11:00:00Z', 'SOLUSDT', 'SHORT', 'SLV3_TREND2H_S', 200, 205, 201, 2, 0.40, 0.0, 0.0001, 0.01, 50.0, 0.8, 'APPROVE', 'SIGNAL_APPROVED', 'SLV3_TREND2H_S', '2026-11-04T11:00:00Z'),
+		('2026-11-04T12:00:00Z', 'PUMPUSDT', 'SHORT', 'SLV5_PULLBACK1H_S', 0.002472, 0.0026, 0.0025, 0.0001, 0.30, 0.0, 0.0001, 0.02, 80.0, 0.9, 'APPROVE', 'SIGNAL_APPROVED', 'SLV5_PULLBACK1H_S', '2026-11-04T12:00:00Z');
 	`)
 	if err != nil {
 		t.Fatalf("failed seed signals: %v", err)
@@ -749,6 +750,24 @@ func TestStrategyStatsAndFiltering(t *testing.T) {
 	}
 	if sgResp.Total != 1 || len(sgResp.Signals) != 1 || sgResp.Signals[0].StrategyID != "SLV3_TREND2H_S" {
 		t.Fatalf("unexpected filtered signals: %+v", sgResp)
+	}
+
+	// 4. Verify /api/signals?decision=APPROVE&strategy=SLV5_PULLBACK1H_S returns SLV5 signals (not hidden by allowlist)
+	req = httptest.NewRequest("GET", "/api/signals?page=1&limit=25&decision=APPROVE&strategy=SLV5_PULLBACK1H_S", nil)
+	rec = httptest.NewRecorder()
+	server.httpServer.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 /api/signals SLV5 filter, got %d", rec.Code)
+	}
+	var sg5Resp struct {
+		Total   int          `json:"total"`
+		Signals []SignalItem `json:"signals"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &sg5Resp); err != nil {
+		t.Fatalf("unmarshal SLV5 signals: %v", err)
+	}
+	if sg5Resp.Total != 1 || len(sg5Resp.Signals) != 1 || sg5Resp.Signals[0].Symbol != "PUMPUSDT" || sg5Resp.Signals[0].StrategyID != "SLV5_PULLBACK1H_S" {
+		t.Fatalf("expected 1 SLV5 signal for PUMPUSDT, got %+v", sg5Resp)
 	}
 }
 
