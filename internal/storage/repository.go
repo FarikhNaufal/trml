@@ -40,16 +40,16 @@ type StoredDryRunPosition struct {
 }
 
 type StoredLivePosition struct {
-	Symbol         string
-	Side           string
-	StrategyID     string
-	Qty            decimal.Decimal
-	InitialQty     decimal.Decimal
-	EntryPrice     decimal.Decimal
-	SLOrderID      int64
-	SLClientAlgoID string
-	SLPrice        decimal.Decimal
-	InitialSLPrice decimal.Decimal
+	Symbol           string
+	Side             string
+	StrategyID       string
+	Qty              decimal.Decimal
+	InitialQty       decimal.Decimal
+	EntryPrice       decimal.Decimal
+	SLOrderID        int64
+	SLClientAlgoID   string
+	SLPrice          decimal.Decimal
+	InitialSLPrice   decimal.Decimal
 	TPOrderID        int64
 	TPClientAlgoID   string
 	TPPrice          decimal.Decimal
@@ -57,14 +57,14 @@ type StoredLivePosition struct {
 	TP1OrderID       int64
 	TP1ClientOrderID string
 	IsTP1Hit         bool
-	ATRAtEntry     decimal.Decimal
-	ProtectionTier int
-	SignalAuditID  int64
-	OpenedAt       time.Time
-	MaxMAE         float64
-	MaxMFE         float64
-	UpdatedAt      time.Time
-	PeakPrice      decimal.Decimal
+	ATRAtEntry       decimal.Decimal
+	ProtectionTier   int
+	SignalAuditID    int64
+	OpenedAt         time.Time
+	MaxMAE           float64
+	MaxMFE           float64
+	UpdatedAt        time.Time
+	PeakPrice        decimal.Decimal
 }
 
 type RecentExitRecord struct {
@@ -1026,13 +1026,13 @@ func (r *SQLiteRepository) GetRecentStopLossTimesForMode(ctx context.Context, mo
 		normMode := normalizeDailyStateMode(mode)
 		rows, err = r.db.conn.QueryContext(
 			ctx,
-			`SELECT closed_at_utc FROM trade_ledger WHERE exit_reason = 'STOP_LOSS' AND mode = ? AND closed_at_utc >= ? AND COALESCE(NULLIF(strategy_id, ''), '') IN ('SLV2_CTA4H_L_100M', 'SLV3_TREND2H_S', 'SLV4_CARRY4H_L') ORDER BY closed_at_utc ASC;`,
+			`SELECT closed_at_utc FROM trade_ledger WHERE exit_reason = 'STOP_LOSS' AND mode = ? AND closed_at_utc >= ? AND COALESCE(NULLIF(strategy_id, ''), '') IN ('SLV2_CTA4H_L_100M', 'SLV3_TREND2H_S', 'SLV4_CARRY4H_L', 'SLV5_PULLBACK1H_S') ORDER BY closed_at_utc ASC;`,
 			normMode, sinceStr,
 		)
 	} else {
 		rows, err = r.db.conn.QueryContext(
 			ctx,
-			`SELECT closed_at_utc FROM trade_ledger WHERE exit_reason = 'STOP_LOSS' AND closed_at_utc >= ? AND COALESCE(NULLIF(strategy_id, ''), '') IN ('SLV2_CTA4H_L_100M', 'SLV3_TREND2H_S', 'SLV4_CARRY4H_L') ORDER BY closed_at_utc ASC;`,
+			`SELECT closed_at_utc FROM trade_ledger WHERE exit_reason = 'STOP_LOSS' AND closed_at_utc >= ? AND COALESCE(NULLIF(strategy_id, ''), '') IN ('SLV2_CTA4H_L_100M', 'SLV3_TREND2H_S', 'SLV4_CARRY4H_L', 'SLV5_PULLBACK1H_S') ORDER BY closed_at_utc ASC;`,
 			sinceStr,
 		)
 	}
@@ -1274,4 +1274,31 @@ func (r *SQLiteRepository) GetAllLivePositions(ctx context.Context) ([]StoredLiv
 		return nil, fmt.Errorf("storage: error iterating live positions: %w", err)
 	}
 	return results, nil
+}
+
+// GetLatestBaseEntryTimeForMode returns the most recent opened_at_utc from trade_ledger
+// for non-standby sleeves (anything other than SLV5_PULLBACK1H_S) scoped by mode.
+func (r *SQLiteRepository) GetLatestBaseEntryTimeForMode(ctx context.Context, mode string) (time.Time, error) {
+	normMode := normalizeDailyStateMode(mode)
+	row := r.db.conn.QueryRowContext(
+		ctx,
+		`SELECT COALESCE(MAX(opened_at_utc), '') FROM trade_ledger WHERE mode = ? AND COALESCE(NULLIF(strategy_id, ''), '') != 'SLV5_PULLBACK1H_S';`,
+		normMode,
+	)
+	var tsStr string
+	if err := row.Scan(&tsStr); err != nil {
+		return time.Time{}, fmt.Errorf("storage: failed to query latest base entry time: %w", err)
+	}
+	tsStr = strings.TrimSpace(tsStr)
+	if tsStr == "" {
+		return time.Time{}, nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, tsStr)
+	if err != nil {
+		t, err = time.Parse(time.RFC3339, tsStr)
+	}
+	if err != nil {
+		return time.Time{}, fmt.Errorf("storage: invalid latest base entry timestamp %q: %w", tsStr, err)
+	}
+	return t.UTC(), nil
 }

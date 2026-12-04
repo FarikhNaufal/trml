@@ -646,9 +646,9 @@ func TestSQLiteTimestampFixedWidthOrdering_ModeExits_AndLiveOpenedAtUpdate(t *te
 
 	// 1. Boundary second lexicographical ordering test: .000000000Z < .100000000Z < .199999999Z
 	baseSec := time.Date(2026, 11, 25, 15, 0, 0, 0, time.UTC)
-	t0 := baseSec                                         // 15:00:00.000000000Z
-	t1 := baseSec.Add(100 * time.Millisecond)             // 15:00:00.100000000Z (RFC3339Nano ".1Z" used to sort AFTER .199Z!)
-	t2 := baseSec.Add(199999999 * time.Nanosecond)        // 15:00:00.199999999Z
+	t0 := baseSec                                  // 15:00:00.000000000Z
+	t1 := baseSec.Add(100 * time.Millisecond)      // 15:00:00.100000000Z (RFC3339Nano ".1Z" used to sort AFTER .199Z!)
+	t2 := baseSec.Add(199999999 * time.Nanosecond) // 15:00:00.199999999Z
 	qtyOne := decimal.NewFromInt(1)
 
 	_ = repo.LogTradeForMode(ctx, "LIVE", "E_EARLY", "ETHUSDT", "SHORT", qtyOne, decimal.NewFromInt(100), decimal.NewFromInt(102), decimal.NewFromInt(102), decimal.NewFromInt(95), decimal.NewFromInt(-2), "STOP_LOSS", t0.Add(-5*time.Minute), t1, 0, 0, 1, "SLV3_TREND2H_S")
@@ -695,5 +695,21 @@ func TestSQLiteTimestampFixedWidthOrdering_ModeExits_AndLiveOpenedAtUpdate(t *te
 	loaded, err := repo.GetAllLivePositions(ctx)
 	if err != nil || len(loaded) != 1 || !loaded[0].OpenedAt.Equal(newOpen) {
 		t.Fatalf("expected SaveLivePosition conflict update to update OpenedAt to %v, got %+v err=%v", newOpen, loaded, err)
+	}
+
+	// 3. GetLatestBaseEntryTimeForMode ignores SLV5_PULLBACK1H_S and scopes by mode
+	baseOpen1 := baseSec.Add(2 * time.Hour)
+	slv5Open := baseSec.Add(4 * time.Hour)
+	dryOpen := baseSec.Add(3 * time.Hour)
+	_ = repo.LogTradeForMode(ctx, "LIVE", "CID_BASE_LIVE", "BTCUSDT", "LONG", qtyOne, decimal.NewFromInt(100), decimal.NewFromInt(101), decimal.NewFromInt(95), decimal.NewFromInt(110), decimal.NewFromInt(1), "TRAILING_STOP", baseOpen1, baseOpen1.Add(time.Hour), 0, 0, 10, "SLV2_CTA4H_L_100M")
+	_ = repo.LogTradeForMode(ctx, "LIVE", "CID_SLV5_LIVE", "SOLUSDT", "SHORT", qtyOne, decimal.NewFromInt(100), decimal.NewFromInt(99), decimal.NewFromInt(105), decimal.NewFromInt(90), decimal.NewFromInt(1), "TRAILING_STOP", slv5Open, slv5Open.Add(30*time.Minute), 0, 0, 11, "SLV5_PULLBACK1H_S")
+	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "CID_BASE_DRY", "ETHUSDT", "SHORT", qtyOne, decimal.NewFromInt(200), decimal.NewFromInt(198), decimal.NewFromInt(210), decimal.NewFromInt(190), decimal.NewFromInt(2), "TRAILING_STOP", dryOpen, dryOpen.Add(time.Hour), 0, 0, 12, "SLV3_TREND2H_S")
+	latestLiveBase, err := repo.GetLatestBaseEntryTimeForMode(ctx, "LIVE")
+	if err != nil || !latestLiveBase.Equal(baseOpen1) {
+		t.Fatalf("expected latest LIVE base entry %v (ignoring newer SLV5 and DRY_RUN), got %v err=%v", baseOpen1, latestLiveBase, err)
+	}
+	latestDryBase, err := repo.GetLatestBaseEntryTimeForMode(ctx, "DRY_RUN")
+	if err != nil || !latestDryBase.Equal(dryOpen) {
+		t.Fatalf("expected latest DRY_RUN base entry %v, got %v err=%v", dryOpen, latestDryBase, err)
 	}
 }

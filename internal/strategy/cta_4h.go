@@ -19,6 +19,8 @@ const (
 	SLV2HistoryCap = 600
 	// SLV3HistoryCap retains 600 completed 2h bars (50 days) so 2h EMA200 converges cleanly.
 	SLV3HistoryCap = 600
+	// SLV5HistoryCap retains 600 completed 1h bars (25 days) so 1h EMA/ATR/RVOL converge cleanly.
+	SLV5HistoryCap = 600
 )
 
 // BTC4hRegime classifies BTC 4h macro trend state for SLV2's BEAR filter.
@@ -43,22 +45,23 @@ func (r BTC4hRegime) String() string {
 
 // DuoCandidate holds the deterministic causal signal output for SLV2 (4h Long) or SLV3 (2h Short).
 type DuoCandidate struct {
-	Symbol      string
-	Side        model.Side
-	StrategyID  string
-	Score       float64
-	Close       float64
-	ATR14       float64
-	EMAFast     float64
-	EMASlow     float64
-	EMATrend    float64
-	ER20        float64
-	Vol24hUSDT  float64
-	FundingRate float64
-	BarOpenUTC  time.Time
-	Approved    bool
-	Reason      string
-	SubReason   string
+	Symbol                  string
+	Side                    model.Side
+	StrategyID              string
+	Score                   float64
+	Close                   float64
+	ATR14                   float64
+	EMAFast                 float64
+	EMASlow                 float64
+	EMATrend                float64
+	ER20                    float64
+	Vol24hUSDT              float64
+	FundingRate             float64
+	SLATRMultiplierOverride float64
+	BarOpenUTC              time.Time
+	Approved                bool
+	Reason                  string
+	SubReason               string
 }
 
 func normalizeBoundaryTime(t time.Time) time.Time {
@@ -84,6 +87,15 @@ func Is2HourCloseTimestamp(t time.Time) bool {
 	}
 	norm := normalizeBoundaryTime(t).UTC()
 	return norm.Hour()%2 == 0 && norm.Minute() == 0 && norm.Second() == 0
+}
+
+// Is1HourCloseTimestamp reports whether t falls on an exact UTC 1h bar boundary.
+func Is1HourCloseTimestamp(t time.Time) bool {
+	if t.IsZero() {
+		return false
+	}
+	norm := normalizeBoundaryTime(t).UTC()
+	return norm.Minute() == 0 && norm.Second() == 0
 }
 
 type intervalResampleBucket struct {
@@ -296,6 +308,16 @@ func MergeCompleted2HourlyCandle(existing, recentSubCandles []model.Candle, expe
 	return mergeCompletedIntervalCandle(existing, recentSubCandles, 2*time.Hour, expectedSubStep, maxBars)
 }
 
+// ResampleCompleted1HourlyStrict deterministically aggregates closed sub-1h candles into complete UTC 1h bars.
+func ResampleCompleted1HourlyStrict(candles []model.Candle, expectedSubStep time.Duration) []model.Candle {
+	return resampleCompletedIntervalStrict(candles, 1*time.Hour, expectedSubStep)
+}
+
+// MergeCompleted1HourlyCandle resamples recent sub-1h bars into completed UTC 1h candles capped to maxBars.
+func MergeCompleted1HourlyCandle(existing, recentSubCandles []model.Candle, expectedSubStep time.Duration, maxBars int) []model.Candle {
+	return mergeCompletedIntervalCandle(existing, recentSubCandles, 1*time.Hour, expectedSubStep, maxBars)
+}
+
 // ClassifyBTC4hRegime classifies BTC 4h regime (BULL / CHOP / BEAR) using EMA50, EMA200, and ER20 >= 0.25.
 func ClassifyBTC4hRegime(btc4h []model.Candle) (BTC4hRegime, bool) {
 	if len(btc4h) < 201 {
@@ -425,6 +447,44 @@ func calculateEMALastTwo(candles []model.Candle, period int) (prev, curr float64
 		return 0, 0, false
 	}
 	return prev, ema, true
+}
+
+func calculateEMASeriesTail(candles []model.Candle, period, tail int) ([]float64, bool) {
+	if period <= 0 || tail <= 0 || len(candles) < period+tail-1 {
+		return nil, false
+	}
+	sum := 0.0
+	for i := 0; i < period; i++ {
+		c := candles[i].Close
+		if !isFinitePositive(c) {
+			return nil, false
+		}
+		sum += c
+	}
+	ema := sum / float64(period)
+	if !isFinitePositive(ema) {
+		return nil, false
+	}
+	k := 2.0 / float64(period+1)
+	tailStart := len(candles) - tail
+	out := make([]float64, tail)
+	if period-1 >= tailStart {
+		out[period-1-tailStart] = ema
+	}
+	for i := period; i < len(candles); i++ {
+		c := candles[i].Close
+		if !isFinitePositive(c) {
+			return nil, false
+		}
+		ema = (c-ema)*k + ema
+		if !isFinitePositive(ema) {
+			return nil, false
+		}
+		if i >= tailStart {
+			out[i-tailStart] = ema
+		}
+	}
+	return out, true
 }
 
 // EvaluateSLV2LongCandidate evaluates Sleeve 1 (SLV2_CTA4H_L_100M): 4h Long EMA12/36 cross above EMA200,
@@ -756,6 +816,180 @@ func EvaluateSLV4Carry4hLongCandidate(
 	return cand
 }
 
+// CanEvaluateStandbySleeve reports whether a conditional standby sleeve (SLV5) is permitted to run
+// in the current cycle based on active base positions and idle hours since last base entry.
+func CanEvaluateStandbySleeve(
+	slv DuoSleeveConfig,
+	activeBaseSlots int,
+	lastBaseEntryTime, now time.Time,
+) (allowed bool, reason string) {
+	if !slv.Enabled {
+		return false, "SLV5_DISABLED"
+	}
+	if activeBaseSlots > slv.StandbyMaxBaseSlots {
+		return false, "STANDBY_BASE_SLOTS_BUSY"
+	}
+	if slv.StandbyMinIdle > 0 && !lastBaseEntryTime.IsZero() && now.Sub(lastBaseEntryTime) < slv.StandbyMinIdle {
+		return false, "STANDBY_IDLE_WINDOW_NOT_MET"
+	}
+	return true, ""
+}
+
+// EvaluateSLV5Pullback1hShortCandidate evaluates Sleeve 4 (SLV5_PULLBACK1H_S):
+// 4H downtrend filter (EMA20 < EMA50, ER20 >= 0.22, non-BULL BTC) + 1H EMA20 pullback rejection SHORT.
+func EvaluateSLV5Pullback1hShortCandidate(
+	snap model.MarketSnapshot,
+	candles1h, candles4h []model.Candle,
+	btcRegime BTC4hRegime,
+	btcRegimeValid bool,
+	listingTime time.Time,
+	hasActiveSymbol, isDailyBreached bool,
+	cfg EvaluatorConfig,
+) DuoCandidate {
+	slv := cfg.SLV5
+	cand := DuoCandidate{
+		Symbol:      snap.Symbol,
+		Side:        model.SideShort,
+		StrategyID:  StrategyIDSLV5Pullback1hShort,
+		FundingRate: snap.FundingRate,
+	}
+	if !slv.Enabled {
+		cand.Reason = "SLV5_DISABLED"
+		return cand
+	}
+	if ok, r, sub := evaluateDuoPreGuards(snap, hasActiveSymbol, isDailyBreached, listingTime, cfg.MinListingAgeDays, slv.CooldownMinutes, cfg); !ok {
+		cand.Reason = r
+		cand.SubReason = sub
+		return cand
+	}
+	if !btcRegimeValid {
+		cand.Reason = "BTC_4H_REGIME_UNAVAILABLE"
+		return cand
+	}
+	if btcRegime == BTCRegimeBull {
+		cand.Reason = "SLV5_BTC_4H_BULL_BLOCKED"
+		return cand
+	}
+
+	sym4h := candles4h
+	if len(sym4h) == 0 {
+		sym4h = ResampleCompleted4HourlyStrict(snap.ClosedCandles, cfg.CandleDuration)
+	}
+	if len(sym4h) < 60 {
+		cand.Reason = "INSUFFICIENT_4H_HISTORY"
+		return cand
+	}
+	er20_4h, okER4 := indicator.CalculateEfficiencyRatio(sym4h, 20)
+	minER4 := slv.MinER20
+	if minER4 <= 0 {
+		minER4 = 0.22
+	}
+	if !okER4 || er20_4h < minER4 {
+		cand.Reason = "SLV5_LOW_4H_ER20"
+		cand.SubReason = fmt.Sprintf("ER20_4H_%.3f_LT_%.3f", er20_4h, minER4)
+		return cand
+	}
+	e20_4h, okE20_4 := indicator.CalculateEMASafe(sym4h, 20)
+	e50_4h, okE50_4 := indicator.CalculateEMASafe(sym4h, 50)
+	if !okE20_4 || !okE50_4 || !isFinitePositive(e20_4h) || !isFinitePositive(e50_4h) {
+		cand.Reason = "INVALID_4H_EMA"
+		return cand
+	}
+	if e20_4h >= e50_4h || sym4h[len(sym4h)-1].Close >= e20_4h {
+		cand.Reason = "SLV5_NO_4H_DOWNTREND"
+		return cand
+	}
+
+	sym1h := candles1h
+	if len(sym1h) == 0 {
+		sym1h = ResampleCompleted1HourlyStrict(snap.ClosedCandles, cfg.CandleDuration)
+	}
+	min1hBars := max(slv.EMATrend+1, max(slv.EMASlow+4, 60))
+	if len(sym1h) < min1hBars {
+		cand.Reason = "INSUFFICIENT_1H_HISTORY"
+		cand.SubReason = fmt.Sprintf("1H_BARS_%d_LT_%d", len(sym1h), min1hBars)
+		return cand
+	}
+
+	vol24 := RollingQuoteVolumeUSDT(sym1h, 24)
+	cand.Vol24hUSDT = vol24
+	if slv.MinVolume24hUSDT > 0 && vol24 < slv.MinVolume24hUSDT {
+		cand.Reason = "SLV5_LOW_24H_VOLUME"
+		cand.SubReason = fmt.Sprintf("VOL24_%.0f_LT_%.0f", vol24, slv.MinVolume24hUSDT)
+		return cand
+	}
+
+	last := len(sym1h) - 1
+	b := sym1h[last]
+	pb := sym1h[last-1]
+	cand.BarOpenUTC = b.OpenTime
+	cand.Close = b.Close
+	cand.ER20 = er20_4h
+
+	atr14, okATR := indicator.CalculateATRSafe(sym1h, 14)
+	if !okATR || !isFinitePositive(atr14) || !isFinitePositive(b.Close) {
+		cand.Reason = "INVALID_1H_ATR"
+		return cand
+	}
+	natr := atr14 / b.Close
+	if natr < 0.004 || natr > 0.055 {
+		cand.Reason = "SLV5_NATR_OUT_OF_RANGE"
+		cand.SubReason = fmt.Sprintf("NATR_%.4f", natr)
+		return cand
+	}
+
+	rvol20 := indicator.CalculateVolumeRatio(sym1h, 20)
+	if slv.MinRVOL20 > 0 && rvol20 < slv.MinRVOL20 {
+		cand.Reason = "SLV5_LOW_RVOL20"
+		cand.SubReason = fmt.Sprintf("RVOL20_%.2f_LT_%.2f", rvol20, slv.MinRVOL20)
+		return cand
+	}
+
+	ema20Tail, ok20 := calculateEMASeriesTail(sym1h, slv.EMAFast, 4)
+	ema50Tail, ok50 := calculateEMASeriesTail(sym1h, slv.EMASlow, 4)
+	if !ok20 || !ok50 {
+		cand.Reason = "INVALID_1H_EMA"
+		return cand
+	}
+	cand.ATR14 = atr14
+	cand.EMAFast = ema20Tail[3]
+	cand.EMASlow = ema50Tail[3]
+	cand.EMATrend = e50_4h
+
+	if ema20Tail[3] >= ema50Tail[3] {
+		cand.Reason = "SLV5_NO_1H_DOWNTREND"
+		return cand
+	}
+
+	touched := false
+	held50 := true
+	maxHi := b.High
+	for i := 0; i < 3; i++ {
+		barK := sym1h[last-3+i]
+		if barK.High >= ema20Tail[i]*0.998 {
+			touched = true
+		}
+		if barK.Close > ema50Tail[i] {
+			held50 = false
+		}
+		if barK.High > maxHi {
+			maxHi = barK.High
+		}
+	}
+	if !(touched && held50 && b.Close < pb.Low && b.Close < ema20Tail[3] && b.Close < b.Open) {
+		cand.Reason = "SLV5_NO_1H_PULLBACK_BREAK"
+		return cand
+	}
+
+	slDist := math.Max(1.3*atr14, math.Min(3.0*atr14, (maxHi-b.Close)+0.4*atr14))
+	cand.SLATRMultiplierOverride = slDist / atr14
+	cand.Score = er20_4h * rvol20
+	cand.Approved = true
+	cand.Reason = "SIGNAL_APPROVED"
+	cand.SubReason = fmt.Sprintf("1H_PULLBACK_SHORT_ER4_%.2f_RVOL_%.2f", er20_4h, rvol20)
+	return cand
+}
+
 // BuildDuoOrderIntent constructs a friction-aware OrderIntent enforcing sleeve entry mode (Market for SLV2/SLV4,
 // Limit@Close for SLV3), SL floor, MaxSLDistancePct <= 8%, and Chandelier effective ATR.
 func BuildDuoOrderIntent(
@@ -773,11 +1007,13 @@ func BuildDuoOrderIntent(
 		slv = cfg.SLV2
 	} else if IsSLV4Strategy(cand.StrategyID) {
 		slv = cfg.SLV4
+	} else if IsSLV5Strategy(cand.StrategyID) {
+		slv = cfg.SLV5
 	}
 
 	entryType := strings.ToUpper(strings.TrimSpace(slv.EntryOrderType))
 	if entryType == "" {
-		if IsSLV2Strategy(cand.StrategyID) || IsSLV4Strategy(cand.StrategyID) {
+		if IsSLV2Strategy(cand.StrategyID) || IsSLV4Strategy(cand.StrategyID) || IsSLV5Strategy(cand.StrategyID) {
 			entryType = "MARKET"
 		} else {
 			entryType = "LIMIT"
@@ -806,7 +1042,13 @@ func BuildDuoOrderIntent(
 	}
 
 	riskPct := applyPortfolioDDThrottleAndCap(cfg.Sizing.RiskPerTradePct, snap, cfg)
+	if slv.RiskScale > 0 && slv.RiskScale != 1.0 {
+		riskPct = riskPct.Mul(decimal.NewFromFloat(slv.RiskScale))
+	}
 	slMult := slv.SLATRMultiplier
+	if cand.SLATRMultiplierOverride > 0 {
+		slMult = cand.SLATRMultiplierOverride
+	}
 	if slMult <= 0 {
 		slMult = 2.8
 	}
@@ -864,15 +1106,24 @@ func BuildDuoExitProfiles(cfg *config.Config) map[string]protection.StrategyExit
 		}
 	}
 	return map[string]protection.StrategyExitProfile{
-		StrategyIDSLV2CTA4hLong:    makeProfile(cfg.Duo.SLV2),
-		StrategyIDSLV3Trend2hShort: makeProfile(cfg.Duo.SLV3),
-		StrategyIDSLV4Carry4hLong:  makeProfile(cfg.Duo.SLV4),
+		StrategyIDSLV2CTA4hLong:       makeProfile(cfg.Duo.SLV2),
+		StrategyIDSLV3Trend2hShort:    makeProfile(cfg.Duo.SLV3),
+		StrategyIDSLV4Carry4hLong:     makeProfile(cfg.Duo.SLV4),
+		StrategyIDSLV5Pullback1hShort: makeProfile(cfg.Duo.SLV5),
 	}
 }
 
 // CompareDuoCandidates defines deterministic cycle-ranking order across Replay Backtest, DryRun, and Live:
-// higher Score first, then Symbol ascending, then StrategyID ascending.
+// base sleeves (SLV2/SLV3/SLV4) before standby (SLV5), then higher Score first, then Symbol ascending, then StrategyID ascending.
 func CompareDuoCandidates(a, b DuoCandidate) int {
+	aStandby := IsSLV5Strategy(a.StrategyID)
+	bStandby := IsSLV5Strategy(b.StrategyID)
+	if aStandby != bStandby {
+		if !aStandby {
+			return -1
+		}
+		return 1
+	}
 	if a.Score != b.Score {
 		if a.Score > b.Score {
 			return -1
@@ -912,6 +1163,14 @@ func CheckCycleSlotLimits(
 	}
 	if symbolAlreadyActive {
 		return false, "SYMBOL_ALREADY_ACTIVE", ""
+	}
+	return true, "", ""
+}
+
+// CheckStandbyOwnSlotLimit enforces StandbyMaxOwnSlots for SLV5 across Replay Backtest, DryRun, and Live.
+func CheckStandbyOwnSlotLimit(cand DuoCandidate, activeStandbySlots int, cfg EvaluatorConfig) (allowed bool, reason, subReason string) {
+	if IsSLV5Strategy(cand.StrategyID) && cfg.SLV5.StandbyMaxOwnSlots > 0 && activeStandbySlots >= cfg.SLV5.StandbyMaxOwnSlots {
+		return false, "STANDBY_MAX_OWN_SLOTS_REACHED", fmt.Sprintf("SLV5_%d_MAX_%d", activeStandbySlots, cfg.SLV5.StandbyMaxOwnSlots)
 	}
 	return true, "", ""
 }

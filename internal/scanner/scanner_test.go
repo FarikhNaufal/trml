@@ -14,31 +14,31 @@ func TestSelectLiquidUniverse_FiltersAndRanking(t *testing.T) {
 	young := now.AddDate(0, 0, -60)
 
 	filters := map[string]model.ExchangeFilter{
-		"BTCUSDT":    {OnboardDate: mature},
-		"SOLUSDT":    {OnboardDate: mature},
-		"ETHUSDT":    {OnboardDate: mature},
-		"DOGEUSDT":   {OnboardDate: mature},
-		"NEWCOINUSDT":{OnboardDate: young},
-		"ILLIQUSDT":  {OnboardDate: mature},
-		"WIDESPUSDT": {OnboardDate: mature},
+		"BTCUSDT":     {OnboardDate: mature},
+		"SOLUSDT":     {OnboardDate: mature},
+		"ETHUSDT":     {OnboardDate: mature},
+		"DOGEUSDT":    {OnboardDate: mature},
+		"NEWCOINUSDT": {OnboardDate: young},
+		"ILLIQUSDT":   {OnboardDate: mature},
+		"WIDESPUSDT":  {OnboardDate: mature},
 	}
 	vol24 := map[string]float64{
-		"BTCUSDT":    5_000_000_000,
-		"SOLUSDT":    220_000_000,
-		"ETHUSDT":    400_000_000,
-		"DOGEUSDT":   45_000_000,
-		"NEWCOINUSDT":180_000_000,
-		"ILLIQUSDT":  5_000_000,
-		"WIDESPUSDT": 150_000_000,
+		"BTCUSDT":     5_000_000_000,
+		"SOLUSDT":     220_000_000,
+		"ETHUSDT":     400_000_000,
+		"DOGEUSDT":    45_000_000,
+		"NEWCOINUSDT": 180_000_000,
+		"ILLIQUSDT":   5_000_000,
+		"WIDESPUSDT":  150_000_000,
 	}
 	books := map[string]model.BookQuote{
-		"BTCUSDT":    {BestBid: 100000, BestAsk: 100010},
-		"SOLUSDT":    {BestBid: 150.0, BestAsk: 150.05},
-		"ETHUSDT":    {BestBid: 3000.0, BestAsk: 3000.5},
-		"DOGEUSDT":   {BestBid: 0.1500, BestAsk: 0.1501},
-		"NEWCOINUSDT":{BestBid: 1.0, BestAsk: 1.0005},
-		"ILLIQUSDT":  {BestBid: 2.0, BestAsk: 2.001},
-		"WIDESPUSDT": {BestBid: 10.0, BestAsk: 10.05}, // 0.50% > 0.15%
+		"BTCUSDT":     {BestBid: 100000, BestAsk: 100010},
+		"SOLUSDT":     {BestBid: 150.0, BestAsk: 150.05},
+		"ETHUSDT":     {BestBid: 3000.0, BestAsk: 3000.5},
+		"DOGEUSDT":    {BestBid: 0.1500, BestAsk: 0.1501},
+		"NEWCOINUSDT": {BestBid: 1.0, BestAsk: 1.0005},
+		"ILLIQUSDT":   {BestBid: 2.0, BestAsk: 2.001},
+		"WIDESPUSDT":  {BestBid: 10.0, BestAsk: 10.05}, // 0.50% > 0.15%
 	}
 
 	appCfg, err := config.LoadConfigFile("")

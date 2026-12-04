@@ -187,11 +187,20 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 
 	httpClient := data.NewBacktestHTTPClient(data.BacktestHTTPConfig{AllowRESTFallback: opts.AllowRESTFallback})
 	minFloorVol := univCfg.SLV3MinVol24h
-	if !univCfg.SLV3Enabled && univCfg.SLV4Enabled {
-		minFloorVol = univCfg.SLV4MinVol24h
-	}
-	if !univCfg.SLV3Enabled && !univCfg.SLV4Enabled && univCfg.SLV2Enabled {
-		minFloorVol = univCfg.SLV2MinVol24h
+	if !univCfg.SLV3Enabled {
+		for _, pair := range []struct {
+			en  bool
+			vol float64
+		}{
+			{univCfg.SLV4Enabled, univCfg.SLV4MinVol24h},
+			{univCfg.SLV5Enabled, univCfg.SLV5MinVol24h},
+			{univCfg.SLV2Enabled, univCfg.SLV2MinVol24h},
+		} {
+			if pair.en {
+				minFloorVol = pair.vol
+				break
+			}
+		}
 	}
 	symbols, cat, univRes := ResolveDatasetSymbols(
 		ctx, opts.SymbolsCSV, opts.UniverseMode, opts.DynamicUniverse,
@@ -507,6 +516,7 @@ func BuildEngineConfigs(ds *LoadedDataset, opts RunOptions) (strategy.EvaluatorC
 		evalCfg.SLV2.EntryOrderType = "MARKET"
 		evalCfg.SLV3.EntryOrderType = "MARKET"
 		evalCfg.SLV4.EntryOrderType = "MARKET"
+		evalCfg.SLV5.EntryOrderType = "MARKET"
 	}
 	if opts.Unconstrained {
 		brokerCfg.MaxSlots = 1000
@@ -519,6 +529,10 @@ func BuildEngineConfigs(ds *LoadedDataset, opts RunOptions) (strategy.EvaluatorC
 		evalCfg.SLV2.CooldownMinutes = 0
 		evalCfg.SLV3.CooldownMinutes = 0
 		evalCfg.SLV4.CooldownMinutes = 0
+		evalCfg.SLV5.CooldownMinutes = 0
+		evalCfg.SLV5.StandbyMaxBaseSlots = 999
+		evalCfg.SLV5.StandbyMinIdle = 0
+		evalCfg.SLV5.StandbyMaxOwnSlots = 0
 		evalCfg.StoplossGuard.TradeLimit = 0
 	}
 
@@ -668,6 +682,7 @@ func persistRunResult(
 	slv2Enabled := false
 	slv3Enabled := false
 	slv4Enabled := false
+	slv5Enabled := false
 	minAgeDays := 0
 	if ds.AppCfg != nil {
 		maxSlots = ds.AppCfg.MaxSlots
@@ -676,6 +691,7 @@ func persistRunResult(
 		slv2Enabled = ds.AppCfg.Duo.SLV2.Enabled
 		slv3Enabled = ds.AppCfg.Duo.SLV3.Enabled
 		slv4Enabled = ds.AppCfg.Duo.SLV4.Enabled
+		slv5Enabled = ds.AppCfg.Duo.SLV5.Enabled
 		minAgeDays = ds.AppCfg.Duo.MinListingAgeDays
 	}
 	cfgBytes, _ := json.Marshal(map[string]any{
@@ -691,6 +707,7 @@ func persistRunResult(
 		"slv2_enabled":          slv2Enabled,
 		"slv3_enabled":          slv3Enabled,
 		"slv4_enabled":          slv4Enabled,
+		"slv5_enabled":          slv5Enabled,
 		"min_listing_age_days":  minAgeDays,
 		"sl_gap_fill":           slGapFill,
 		"deduct_pending_margin": deductPendingMargin,
@@ -858,7 +875,7 @@ func computePreFromWarmupLead(appCfg *config.Config, candleDur time.Duration) ti
 	if barLead := time.Duration(200) * candleDur; barLead > minLead {
 		minLead = barLead
 	}
-	if appCfg != nil && (appCfg.Duo.SLV2.Enabled || appCfg.Duo.SLV4.Enabled) && minLead < 100*24*time.Hour {
+	if appCfg != nil && (appCfg.Duo.SLV2.Enabled || appCfg.Duo.SLV4.Enabled || appCfg.Duo.SLV5.Enabled) && minLead < 100*24*time.Hour {
 		minLead = 100 * 24 * time.Hour
 	} else if appCfg != nil && appCfg.Duo.SLV3.Enabled && minLead < 50*24*time.Hour {
 		minLead = 50 * 24 * time.Hour

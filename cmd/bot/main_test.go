@@ -693,3 +693,152 @@ func TestBotEngine_FundingIntervalHoursLookup(t *testing.T) {
 		t.Fatalf("expected default 8h interval for BTCUSDT, got %v", got)
 	}
 }
+
+func TestSLV5_ColdBootOddHourHydrationAndStandbyGate(t *testing.T) {
+	cfg, err := config.LoadConfigFile("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DryRun = true
+	cfg.Duo.SLV2.Enabled = false
+	cfg.Duo.SLV3.Enabled = false
+	cfg.Duo.SLV4.Enabled = false
+	cfg.Duo.SLV5.Enabled = true
+	cfg.Duo.SLV5.TopN = 0
+	cfg.Duo.SLV5.MinVolume24hUSDT = 0
+	cfg.Duo.SLV5.StandbyMaxBaseSlots = 1
+	cfg.Duo.SLV5.StandbyMinIdle = 18 * time.Hour
+	cfg.Duo.SLV5.StandbyMaxOwnSlots = 1
+	cfg.MaxSlots = 6
+
+	now := time.Now().UTC()
+	barEndUTC := now.Truncate(time.Hour)
+	if barEndUTC.Hour()%4 == 0 {
+		barEndUTC = barEndUTC.Add(-time.Hour) // Force an odd/non-4h UTC hour!
+	}
+	latest4hEnd := barEndUTC.Truncate(4 * time.Hour)
+
+	db, err := storage.OpenDB(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	repo := storage.NewRepository(db)
+
+	dry := broker.NewDryRunBroker(decimal.NewFromInt(1000), broker.DryRunConfig{
+		MaxSlots: cfg.MaxSlots, MaxDailyDrawdownPct: cfg.MaxDailyDrawdown, AccountLeverage: cfg.Leverage,
+		TrailingEnabled: true, ChandelierTrailing: true, TrailingDistanceATR: 2.8,
+		MaxHoldingDuration: 48 * time.Hour, StrategyExitProfiles: strategy.BuildDuoExitProfiles(cfg),
+	})
+	defer dry.Close()
+
+	// Build BTC 4h (220 bars, CHOP), SOL/ADA 4h downtrend (80 bars), and SOL/ADA 1h pullback breakdown (220 bars).
+	btc4h := make([]model.Candle, 220)
+	for i := range btc4h {
+		openT := latest4hEnd.Add(time.Duration(i-220) * 4 * time.Hour)
+		btc4h[i] = model.Candle{
+			OpenTime: openT, CloseTime: openT.Add(4*time.Hour - time.Millisecond),
+			Open: 60000, High: 60100, Low: 59900, Close: 60000, QuoteVolumeUSDT: 5e8,
+		}
+	}
+	down4h := make([]model.Candle, 80)
+	for i := range down4h {
+		px := 200.0 - float64(i)*1.2
+		openT := latest4hEnd.Add(time.Duration(i-80) * 4 * time.Hour)
+		down4h[i] = model.Candle{
+			OpenTime: openT, CloseTime: openT.Add(4*time.Hour - time.Millisecond),
+			Open: px + 0.5, High: px + 1.0, Low: px - 1.0, Close: px, QuoteVolumeUSDT: 4e7,
+		}
+	}
+	makeDown1h := func() []model.Candle {
+		c1 := make([]model.Candle, 220)
+		for i := 0; i < 216; i++ {
+			px := 150.0 - float64(i)*0.25
+			openT := barEndUTC.Add(time.Duration(i-220) * time.Hour)
+			c1[i] = model.Candle{
+				OpenTime: openT, CloseTime: openT.Add(time.Hour - time.Millisecond),
+				Open: px + 0.3, High: px + 0.6, Low: px - 0.6, Close: px, QuoteVolumeUSDT: 2e6,
+			}
+		}
+		lastClosed := c1[215].Close
+		// 3 pullback bars bouncing above mild high/close near EMA20, staying below EMA50.
+		for j := 0; j < 3; j++ {
+			idx := 216 + j
+			px := lastClosed + 0.5*float64(j+1)
+			openT := barEndUTC.Add(time.Duration(idx-220) * time.Hour)
+			c1[idx] = model.Candle{
+				OpenTime: openT, CloseTime: openT.Add(time.Hour - time.Millisecond),
+				Open: px - 0.1, High: px + 3.0, Low: px - 0.2, Close: px, QuoteVolumeUSDT: 2.2e6,
+			}
+		}
+		// Trigger red bar breaking prior low with RVOL >= 1.1.
+		openT := barEndUTC.Add(-time.Hour)
+		trigC := c1[218].Low - 0.8
+		c1[219] = model.Candle{
+			OpenTime: openT, CloseTime: openT.Add(time.Hour - time.Millisecond),
+			Open: c1[218].Close, High: c1[218].Close + 0.2, Low: trigC - 0.2, Close: trigC, QuoteVolumeUSDT: 5e6,
+		}
+		return c1
+	}
+	oneHMap := map[string][]model.Candle{"SOLUSDT": makeDown1h(), "ADAUSDT": makeDown1h()}
+
+	fetchFn := func(sym, interval string, limit int) []model.Candle {
+		switch interval {
+		case "4h":
+			if sym == BenchmarkSymbol {
+				return btc4h
+			}
+			return down4h
+		case "1h":
+			return oneHMap[sym]
+		}
+		return nil
+	}
+
+	mature := now.AddDate(-1, 0, 0)
+	ef := model.ExchangeFilter{TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.01), MinQty: decimal.NewFromFloat(0.01), MinNotional: decimal.NewFromFloat(5), OnboardDate: mature}
+	filters := map[string]model.ExchangeFilter{"BTCUSDT": ef, "SOLUSDT": ef, "ADAUSDT": ef}
+	volMap := map[string]float64{"BTCUSDT": 5e9, "SOLUSDT": 8e7, "ADAUSDT": 6e7}
+	bookMap := map[string]model.BookQuote{
+		"BTCUSDT": {BestBid: 59995, BestAsk: 60005},
+		"SOLUSDT": {BestBid: 95.0, BestAsk: 95.05},
+		"ADAUSDT": {BestBid: 95.0, BestAsk: 95.05},
+	}
+	premMap := map[string]exchange.PremiumIndexQuote{
+		"BTCUSDT": {MarkPrice: 60000, LastFundingRate: 0.0001},
+		"SOLUSDT": {MarkPrice: 95.02, LastFundingRate: 0.0001},
+		"ADAUSDT": {MarkPrice: 95.02, LastFundingRate: 0.0001},
+	}
+
+	evalCfg := strategy.FromAppConfig(*cfg)
+	eng := &BotEngine{
+		cfg: cfg, repo: repo, broker: dry, dryRunBroker: dry,
+		activeStates: make(map[string]*model.SymbolState), slv2Set: make(map[string]bool),
+		slv3Set: make(map[string]bool), slv4Set: make(map[string]bool), slv5Set: make(map[string]bool),
+		duoQuoteCache: make(map[string]duoCachedQuote), exchangeFilters: filters,
+		slv2CooldownExits: make(map[string]storage.RecentExitRecord), slv3CooldownExits: make(map[string]storage.RecentExitRecord),
+		slv4CooldownExits: make(map[string]storage.RecentExitRecord), slv5CooldownExits: make(map[string]storage.RecentExitRecord),
+		slGuard:   strategy.NewStoplossGuard(evalCfg.StoplossGuard),
+		candles1h: make(map[string][]model.Candle), candles2h: make(map[string][]model.Candle), candles4h: make(map[string][]model.Candle),
+		evaluatorCfg: evalCfg, universeCfg: scanner.FromAppConfig(cfg),
+		lastBaseEntryTime: now.Add(-6 * time.Hour), // Recent base entry (< 18h) must gate SLV5!
+	}
+
+	eng.evaluateDuoBarWithData(context.Background(), barEndUTC, filters, volMap, bookMap, premMap, fetchFn)
+	if slots := eng.broker.GetActiveSlotCount(); slots != 0 {
+		t.Fatalf("expected SLV5 gated when lastBaseEntryTime is 6h ago (<18h), got slots=%d", slots)
+	}
+
+	// Now advance idle beyond 18h -> cold-boot odd hour must auto-hydrate BTC+symbols 4h klines and open exactly 1 SLV5 position!
+	eng.lastBaseEntryMu.Lock()
+	eng.lastBaseEntryTime = now.Add(-20 * time.Hour)
+	eng.lastBaseEntryMu.Unlock()
+	eng.evaluateDuoBarWithData(context.Background(), barEndUTC, filters, volMap, bookMap, premMap, fetchFn)
+	if !eng.lastBTCRegimeValid {
+		t.Fatalf("expected cold-boot odd hour to auto-hydrate BTC 4h regime")
+	}
+	pos := eng.broker.GetActivePositions()
+	if len(pos) != 1 || pos[0].StrategyID != strategy.StrategyIDSLV5Pullback1hShort {
+		t.Fatalf("expected exactly 1 SLV5 position (OwnCap=1), got %+v", pos)
+	}
+}

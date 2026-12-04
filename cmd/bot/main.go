@@ -82,6 +82,8 @@ type BotEngine struct {
 	slv3Set           map[string]bool
 	slv4Symbols       []string
 	slv4Set           map[string]bool
+	slv5Symbols       []string
+	slv5Set           map[string]bool
 	duoQuoteCache     map[string]duoCachedQuote
 	lastStreamSymbols []string
 	lastScanDiag      scanner.UniverseDiagnostics
@@ -101,7 +103,10 @@ type BotEngine struct {
 	slv2CooldownExits map[string]storage.RecentExitRecord
 	slv3CooldownExits map[string]storage.RecentExitRecord
 	slv4CooldownExits map[string]storage.RecentExitRecord
+	slv5CooldownExits map[string]storage.RecentExitRecord
 	slGuard           *strategy.StoplossGuard
+	lastBaseEntryMu   sync.Mutex
+	lastBaseEntryTime time.Time
 
 	evaluatorCfg strategy.EvaluatorConfig
 	universeCfg  scanner.UniverseConfig
@@ -116,6 +121,7 @@ type BotEngine struct {
 	streamWg         sync.WaitGroup
 
 	barMu           sync.Mutex
+	candles1h       map[string][]model.Candle
 	candles2h       map[string][]model.Candle
 	candles4h       map[string][]model.Candle
 	lastEvalBarUnix atomic.Int64
@@ -201,13 +207,17 @@ func main() {
 		activeStates:      make(map[string]*model.SymbolState),
 		slv2Set:           make(map[string]bool),
 		slv3Set:           make(map[string]bool),
+		slv4Set:           make(map[string]bool),
+		slv5Set:           make(map[string]bool),
 		duoQuoteCache:     make(map[string]duoCachedQuote),
 		exchangeFilters:   make(map[string]model.ExchangeFilter),
 		slv2CooldownExits: make(map[string]storage.RecentExitRecord),
 		slv3CooldownExits: make(map[string]storage.RecentExitRecord),
 		slv4CooldownExits: make(map[string]storage.RecentExitRecord),
+		slv5CooldownExits: make(map[string]storage.RecentExitRecord),
 		slGuard:           strategy.NewStoplossGuard(evalCfg.StoplossGuard),
 		verifiedSymbols:   make(map[string]time.Time),
+		candles1h:         make(map[string][]model.Candle),
 		candles2h:         make(map[string][]model.Candle),
 		candles4h:         make(map[string][]model.Candle),
 		evaluatorCfg:      evalCfg,
@@ -246,6 +256,17 @@ func main() {
 			}
 			engine.cooldownMu.Unlock()
 			slog.Info("hydrated SLV4 cooldowns from trade ledger", "mode", stateMode, "count", len(exits), "since", cutoff)
+		}
+	}
+	if cfg.Duo.SLV5.Enabled && cfg.Duo.SLV5.CooldownMinutes > 0 {
+		cutoff := nowUTC.Add(-time.Duration(cfg.Duo.SLV5.CooldownMinutes) * time.Minute)
+		if exits, err := repo.GetRecentExitsByStrategyForMode(ctx, stateMode, strategy.StrategyIDSLV5Pullback1hShort, cutoff); err == nil && len(exits) > 0 {
+			engine.cooldownMu.Lock()
+			for sym, rec := range exits {
+				engine.slv5CooldownExits[sym] = rec
+			}
+			engine.cooldownMu.Unlock()
+			slog.Info("hydrated SLV5 cooldowns from trade ledger", "mode", stateMode, "count", len(exits), "since", cutoff)
 		}
 	}
 	if evalCfg.StoplossGuard.TradeLimit > 0 && evalCfg.StoplossGuard.Lookback > 0 {
@@ -708,6 +729,7 @@ func main() {
 	if engine.liveBroker != nil {
 		engine.reconcileLivePositionsAtBoot(ctx, repo)
 	}
+	engine.hydrateLastBaseEntryTime(ctx, repo, stateMode)
 
 	slog.Info("running initial D1_DUO_PURE universe scan & WS stream setup...")
 	engine.refreshMarketUniverse(ctx)
@@ -741,7 +763,11 @@ func main() {
 		defer wg.Done()
 		slog.Info("D1_DUO_PURE scheduler active (2h SLV3 Short + 4h SLV2 Long)")
 		for {
-			delay := nextDuoEvalDelay(engine.exchangeNow())
+			step := 2 * time.Hour
+			if cfg.Duo.SLV5.Enabled {
+				step = time.Hour
+			}
+			delay := nextDuoEvalDelayStep(engine.exchangeNow(), step)
 			timer := time.NewTimer(delay)
 			select {
 			case <-ctx.Done():
@@ -1320,11 +1346,50 @@ func (e *BotEngine) exchangeNow() time.Time {
 }
 
 // nextDuoEvalDelay waits until 6 seconds after the next UTC 2h boundary (covering 2h SLV3 & 4h SLV2 closes).
+func (e *BotEngine) hydrateLastBaseEntryTime(ctx context.Context, repo *storage.SQLiteRepository, stateMode string) {
+	if e == nil {
+		return
+	}
+	var latest time.Time
+	if repo != nil {
+		if t, err := repo.GetLatestBaseEntryTimeForMode(ctx, stateMode); err == nil && t.After(latest) {
+			latest = t
+		}
+	}
+	if e.broker != nil {
+		for _, pos := range e.broker.GetActivePositions() {
+			if strategy.IsSLV5Strategy(pos.StrategyID) || pos.OpenTimeUTC == "" {
+				continue
+			}
+			if t, err := time.Parse(time.RFC3339Nano, pos.OpenTimeUTC); err == nil && t.After(latest) {
+				latest = t
+			} else if t, err := time.Parse(time.RFC3339, pos.OpenTimeUTC); err == nil && t.After(latest) {
+				latest = t
+			}
+		}
+	}
+	if !latest.IsZero() {
+		e.lastBaseEntryMu.Lock()
+		if latest.After(e.lastBaseEntryTime) {
+			e.lastBaseEntryTime = latest.UTC()
+		}
+		e.lastBaseEntryMu.Unlock()
+		slog.Info("hydrated standby gate lastBaseEntryTime", "mode", stateMode, "lastBaseEntryUTC", latest.UTC())
+	}
+}
+
 func nextDuoEvalDelay(now time.Time) time.Duration {
+	return nextDuoEvalDelayStep(now, 2*time.Hour)
+}
+
+func nextDuoEvalDelayStep(now time.Time, step time.Duration) time.Duration {
+	if step <= 0 {
+		step = 2 * time.Hour
+	}
 	utcNow := now.UTC()
-	target := utcNow.Truncate(2 * time.Hour).Add(6 * time.Second)
+	target := utcNow.Truncate(step).Add(6 * time.Second)
 	for !target.After(utcNow) {
-		target = target.Add(2 * time.Hour)
+		target = target.Add(step)
 	}
 	return target.Sub(utcNow)
 }
@@ -1460,6 +1525,10 @@ func (e *BotEngine) applyUniverseScan(
 	for _, s := range res.SLV4Symbols {
 		slv4Set[s] = true
 	}
+	slv5Set := make(map[string]bool, len(res.SLV5Symbols))
+	for _, s := range res.SLV5Symbols {
+		slv5Set[s] = true
+	}
 
 	quotes := make(map[string]duoCachedQuote, len(res.Symbols)+1)
 	fillQuote := func(sym string, vol float64) {
@@ -1494,6 +1563,8 @@ func (e *BotEngine) applyUniverseScan(
 	e.slv3Set = slv3Set
 	e.slv4Symbols = res.SLV4Symbols
 	e.slv4Set = slv4Set
+	e.slv5Symbols = res.SLV5Symbols
+	e.slv5Set = slv5Set
 	e.duoQuoteCache = quotes
 	e.lastScanDiag = res.Diagnostics
 	e.lastScanAt = res.ScannedAtUTC
@@ -1596,7 +1667,11 @@ func (e *BotEngine) evaluateDuoCycle(ctx context.Context) {
 		return
 	}
 	now := e.exchangeNow()
-	barEndUTC := now.UTC().Truncate(2 * time.Hour)
+	step := 2 * time.Hour
+	if e.cfg.Duo.SLV5.Enabled {
+		step = time.Hour
+	}
+	barEndUTC := now.UTC().Truncate(step)
 	barKey := barEndUTC.Unix()
 	lastKey := e.lastEvalBarUnix.Load()
 	if barKey <= lastKey {
@@ -1771,13 +1846,18 @@ func (e *BotEngine) evaluateDuoBarWithData(
 	fetchKlinesFn func(symbol, interval string, limit int) []model.Candle,
 	refreshQuotesOpt ...quoteRefreshFunc,
 ) {
-	if e == nil || (!e.evaluatorCfg.SLV2.Enabled && !e.evaluatorCfg.SLV3.Enabled && !e.evaluatorCfg.SLV4.Enabled) || e.shuttingDown.Load() || e.broker == nil {
+	if e == nil || (!e.evaluatorCfg.SLV2.Enabled && !e.evaluatorCfg.SLV3.Enabled && !e.evaluatorCfg.SLV4.Enabled && !e.evaluatorCfg.SLV5.Enabled) || e.shuttingDown.Load() || e.broker == nil {
 		return
 	}
 	now := e.exchangeNow()
 	scanRes := e.applyUniverseScan(filters, volMap, bookMap, premMap, now)
+	is1hClose := true
+	is2hClose := barEndUTC.UTC().Hour()%2 == 0
 	is4hClose := barEndUTC.UTC().Hour()%4 == 0
 
+	if e.candles1h == nil {
+		e.candles1h = make(map[string][]model.Candle)
+	}
 	if e.candles2h == nil {
 		e.candles2h = make(map[string][]model.Candle)
 	}
@@ -1785,13 +1865,13 @@ func (e *BotEngine) evaluateDuoBarWithData(
 		e.candles4h = make(map[string][]model.Candle)
 	}
 
-	var data2h, data4h map[string][]model.Candle
-	if e.evaluatorCfg.SLV3.Enabled && len(scanRes.SLV3Symbols) > 0 {
+	var data1h, data2h, data4h map[string][]model.Candle
+	if is2hClose && e.evaluatorCfg.SLV3.Enabled && len(scanRes.SLV3Symbols) > 0 {
 		data2h = e.fetchAndMergeBarHistory(ctx, scanRes.SLV3Symbols, "2h", 2*time.Hour, barEndUTC, strategy.SLV3HistoryCap, e.candles2h, fetchKlinesFn)
 	}
-	if is4hClose && (e.evaluatorCfg.SLV2.Enabled || e.evaluatorCfg.SLV4.Enabled) {
-		seen4h := make(map[string]bool, 1+len(scanRes.SLV2Symbols)+len(scanRes.SLV4Symbols))
-		targets4h := make([]string, 0, 1+len(scanRes.SLV2Symbols)+len(scanRes.SLV4Symbols))
+	if is4hClose && (e.evaluatorCfg.SLV2.Enabled || e.evaluatorCfg.SLV4.Enabled || e.evaluatorCfg.SLV5.Enabled) {
+		seen4h := make(map[string]bool, 1+len(scanRes.SLV2Symbols)+len(scanRes.SLV4Symbols)+len(scanRes.SLV5Symbols))
+		targets4h := make([]string, 0, 1+len(scanRes.SLV2Symbols)+len(scanRes.SLV4Symbols)+len(scanRes.SLV5Symbols))
 		add4h := func(s string) {
 			if s == "" || seen4h[s] {
 				return
@@ -1810,17 +1890,74 @@ func (e *BotEngine) evaluateDuoBarWithData(
 				add4h(s)
 			}
 		}
+		if e.evaluatorCfg.SLV5.Enabled {
+			for _, s := range scanRes.SLV5Symbols {
+				add4h(s)
+			}
+		}
 		data4h = e.fetchAndMergeBarHistory(ctx, targets4h, "4h", 4*time.Hour, barEndUTC, strategy.SLV2HistoryCap, e.candles4h, fetchKlinesFn)
 	}
-	e.pruneBarHistoryMaps(scanRes.SLV3Symbols, scanRes.SLV2Symbols, scanRes.SLV4Symbols)
+	e.lastBaseEntryMu.Lock()
+	lastBaseAt := e.lastBaseEntryTime
+	e.lastBaseEntryMu.Unlock()
+	activeBaseSlotsAtStart := e.broker.GetActiveSlotCount()
+	if counter, okC := e.broker.(sleeveSlotCounter); okC {
+		activeBaseSlotsAtStart = counter.GetActiveSlotCountByFilter(func(id string) bool { return !strategy.IsSLV5Strategy(id) })
+	}
+	okStandbyEval, _ := strategy.CanEvaluateStandbySleeve(e.evaluatorCfg.SLV5, activeBaseSlotsAtStart, lastBaseAt, now)
+	if is1hClose && okStandbyEval && len(scanRes.SLV5Symbols) > 0 {
+		data1h = e.fetchAndMergeBarHistory(ctx, scanRes.SLV5Symbols, "1h", time.Hour, barEndUTC, strategy.SLV5HistoryCap, e.candles1h, fetchKlinesFn)
+		if !is4hClose {
+			// Reuse cached 4h candles for SLV5 on odd UTC hours; hydrate cold/newly-promoted symbols + BTC on boot cleanly.
+			latest4hEnd := barEndUTC.UTC().Truncate(4 * time.Hour)
+			expected4hOpen := latest4hEnd.Add(-4 * time.Hour)
+			var missing4h []string
+			seenMiss4h := make(map[string]bool, len(scanRes.SLV5Symbols)+1)
+			addMissing4h := func(sym string) {
+				if sym == "" || seenMiss4h[sym] {
+					return
+				}
+				seenMiss4h[sym] = true
+				missing4h = append(missing4h, sym)
+			}
+			e.barMu.Lock()
+			btcCached := e.candles4h[BenchmarkSymbol]
+			if !e.lastBTCRegimeValid || len(btcCached) == 0 || !btcCached[len(btcCached)-1].OpenTime.Equal(expected4hOpen) {
+				addMissing4h(BenchmarkSymbol)
+			}
+			for _, s := range scanRes.SLV5Symbols {
+				bars := e.candles4h[s]
+				if len(bars) < 60 || bars[len(bars)-1].OpenTime.Before(expected4hOpen) {
+					addMissing4h(s)
+				}
+			}
+			e.barMu.Unlock()
+			if len(missing4h) > 0 {
+				_ = e.fetchAndMergeBarHistory(ctx, missing4h, "4h", 4*time.Hour, latest4hEnd, strategy.SLV2HistoryCap, e.candles4h, fetchKlinesFn)
+			}
+			e.barMu.Lock()
+			data4h = make(map[string][]model.Candle, len(scanRes.SLV5Symbols)+1)
+			if btcBars := e.candles4h[BenchmarkSymbol]; len(btcBars) > 0 {
+				data4h[BenchmarkSymbol] = slices.Clone(btcBars)
+			}
+			for _, s := range scanRes.SLV5Symbols {
+				if bars := e.candles4h[s]; len(bars) > 0 {
+					data4h[s] = slices.Clone(bars)
+				}
+			}
+			e.barMu.Unlock()
+		}
+	}
+	e.pruneBarHistoryMaps(scanRes.SLV3Symbols, scanRes.SLV2Symbols, scanRes.SLV4Symbols, scanRes.SLV5Symbols)
 
-	var btcRegime strategy.BTC4hRegime
-	var btcRegimeValid bool
-	if is4hClose && (e.evaluatorCfg.SLV2.Enabled || e.evaluatorCfg.SLV4.Enabled) {
+	btcRegime, btcRegimeValid := e.lastBTCRegime, e.lastBTCRegimeValid
+	if (is4hClose || (!btcRegimeValid && okStandbyEval && e.evaluatorCfg.SLV5.Enabled)) && (e.evaluatorCfg.SLV2.Enabled || e.evaluatorCfg.SLV4.Enabled || e.evaluatorCfg.SLV5.Enabled) {
 		btcBars := data4h[BenchmarkSymbol]
-		expectedBTC4hOpen := barEndUTC.Add(-4 * time.Hour)
+		expectedBTC4hOpen := barEndUTC.UTC().Truncate(4 * time.Hour).Add(-4 * time.Hour)
 		if len(btcBars) > 0 && btcBars[len(btcBars)-1].OpenTime.Equal(expectedBTC4hOpen) {
 			btcRegime, btcRegimeValid = e.updateBTC4hRegimeState(btcBars)
+		} else {
+			btcRegimeValid = false
 		}
 		if !btcRegimeValid {
 			slog.Warn("duo cycle: BTC 4h regime classification invalid/stale; blocking regime-dependent entries and preserving telemetry")
@@ -1906,10 +2043,11 @@ func (e *BotEngine) evaluateDuoBarWithData(
 
 		var approved []duoAuditRecord
 		var rejected []duoAuditRecord
+		bar1hOpen := barEndUTC.Add(-1 * time.Hour)
 		bar2hOpen := barEndUTC.Add(-2 * time.Hour)
 		bar4hOpen := barEndUTC.Add(-4 * time.Hour)
 
-		if e.evaluatorCfg.SLV3.Enabled {
+		if is2hClose && e.evaluatorCfg.SLV3.Enabled {
 			for _, sym := range scanRes.SLV3Symbols {
 				snap := buildSnap(sym, evalNow, portDD, e.slv3CooldownExits)
 				c2h := data2h[sym]
@@ -1975,6 +2113,31 @@ func (e *BotEngine) evaluateDuoBarWithData(
 			}
 		}
 
+		if is1hClose && okStandbyEval && e.evaluatorCfg.SLV5.Enabled {
+			for _, sym := range scanRes.SLV5Symbols {
+				snap := buildSnap(sym, evalNow, portDD, e.slv5CooldownExits)
+				c1h := data1h[sym]
+				c4h := data4h[sym]
+				var cand strategy.DuoCandidate
+				switch {
+				case accountStale:
+					cand = strategy.DuoCandidate{Symbol: sym, Side: model.SideShort, StrategyID: strategy.StrategyIDSLV5Pullback1hShort, Reason: "STALE_ACCOUNT_FEED"}
+				case len(c1h) == 0 || !c1h[len(c1h)-1].OpenTime.Equal(bar1hOpen):
+					cand = strategy.DuoCandidate{Symbol: sym, Side: model.SideShort, StrategyID: strategy.StrategyIDSLV5Pullback1hShort, Reason: "STALE_1H_CANDLE"}
+				case len(c4h) == 0:
+					cand = strategy.DuoCandidate{Symbol: sym, Side: model.SideShort, StrategyID: strategy.StrategyIDSLV5Pullback1hShort, Reason: "STALE_4H_CANDLE"}
+				default:
+					cand = strategy.EvaluateSLV5Pullback1hShortCandidate(snap, c1h, c4h, btcRegime, btcRegimeValid, filters[sym].OnboardDate, e.broker.HasActiveOrderOrPosition(sym), isDailyBreached, e.evaluatorCfg)
+				}
+				rec := duoAuditRecord{sym: sym, snap: snap, cand: cand, decision: "REJECT", reason: cand.Reason, subReason: cand.SubReason}
+				if cand.Approved {
+					approved = append(approved, rec)
+				} else {
+					rejected = append(rejected, rec)
+				}
+			}
+		}
+
 		slices.SortFunc(approved, func(a, b duoAuditRecord) int {
 			return strategy.CompareDuoCandidates(a.cand, b.cand)
 		})
@@ -2025,6 +2188,12 @@ func (e *BotEngine) evaluateDuoBarWithData(
 		activeLongSlots = sideCounter.GetActiveSideSlotCount(model.SideLong)
 		activeShortSlots = sideCounter.GetActiveSideSlotCount(model.SideShort)
 	}
+	activeStandbySlots := 0
+	activeBaseSlots := activeSlots
+	if counter, okC := e.broker.(sleeveSlotCounter); okC {
+		activeStandbySlots = counter.GetActiveSlotCountByFilter(strategy.IsSLV5Strategy)
+		activeBaseSlots = counter.GetActiveSlotCountByFilter(func(id string) bool { return !strategy.IsSLV5Strategy(id) })
+	}
 
 	for i := range approved {
 		rec := approved[i]
@@ -2033,6 +2202,24 @@ func (e *BotEngine) evaluateDuoBarWithData(
 			rec.reason = "LIVE_SYMBOL_SETUP_FAILED"
 			finalResults = append(finalResults, rec)
 			continue
+		}
+		if strategy.IsSLV5Strategy(rec.cand.StrategyID) {
+			e.lastBaseEntryMu.Lock()
+			curLastBase := e.lastBaseEntryTime
+			e.lastBaseEntryMu.Unlock()
+			if okSB, sbReason := strategy.CanEvaluateStandbySleeve(e.evaluatorCfg.SLV5, activeBaseSlots, curLastBase, rec.snap.Now); !okSB {
+				rec.decision = "REJECT"
+				rec.reason = sbReason
+				finalResults = append(finalResults, rec)
+				continue
+			}
+			if okOwn, ownReason, ownSub := strategy.CheckStandbyOwnSlotLimit(rec.cand, activeStandbySlots, e.evaluatorCfg); !okOwn {
+				rec.decision = "REJECT"
+				rec.reason = ownReason
+				rec.subReason = ownSub
+				finalResults = append(finalResults, rec)
+				continue
+			}
 		}
 		if allowed, reason, subReason := strategy.CheckCycleSlotLimits(
 			rec.cand,
@@ -2087,10 +2274,19 @@ func (e *BotEngine) evaluateDuoBarWithData(
 			rec.needLiveNet = true
 			rec.liveOrigLimit = intent.LimitPrice
 			rec.liveStartAtt = startAttempt
+			if !strategy.IsSLV5Strategy(intent.StrategyID) {
+				e.lastBaseEntryMu.Lock()
+				e.lastBaseEntryTime = rec.snap.Now
+				e.lastBaseEntryMu.Unlock()
+			}
 			activeSlots = e.broker.GetActiveSlotCount()
 			if sideCounter, okSide := e.broker.(sideSlotCounter); okSide {
 				activeLongSlots = sideCounter.GetActiveSideSlotCount(model.SideLong)
 				activeShortSlots = sideCounter.GetActiveSideSlotCount(model.SideShort)
+			}
+			if counter, okC := e.broker.(sleeveSlotCounter); okC {
+				activeStandbySlots = counter.GetActiveSlotCountByFilter(strategy.IsSLV5Strategy)
+				activeBaseSlots = counter.GetActiveSlotCountByFilter(func(id string) bool { return !strategy.IsSLV5Strategy(id) })
 			}
 			if e.cfg == nil || e.cfg.DeductPendingMargin {
 				availBal = e.broker.GetAvailableBalanceUSDT()
@@ -2103,10 +2299,19 @@ func (e *BotEngine) evaluateDuoBarWithData(
 				acceptedInCycle++
 				rec.decision = "APPROVE"
 				rec.reason = "SIGNAL_APPROVED"
+				if !strategy.IsSLV5Strategy(intent.StrategyID) {
+					e.lastBaseEntryMu.Lock()
+					e.lastBaseEntryTime = rec.snap.Now
+					e.lastBaseEntryMu.Unlock()
+				}
 				activeSlots = e.broker.GetActiveSlotCount()
 				if sideCounter, okSide := e.broker.(sideSlotCounter); okSide {
 					activeLongSlots = sideCounter.GetActiveSideSlotCount(model.SideLong)
 					activeShortSlots = sideCounter.GetActiveSideSlotCount(model.SideShort)
+				}
+				if counter, okC := e.broker.(sleeveSlotCounter); okC {
+					activeStandbySlots = counter.GetActiveSlotCountByFilter(strategy.IsSLV5Strategy)
+					activeBaseSlots = counter.GetActiveSlotCountByFilter(func(id string) bool { return !strategy.IsSLV5Strategy(id) })
 				}
 				if e.cfg == nil || e.cfg.DeductPendingMargin {
 					availBal = e.broker.GetAvailableBalanceUSDT()
@@ -2256,12 +2461,16 @@ func (e *BotEngine) seedApprovedQuotes(recs []duoAuditRecord) {
 	}
 }
 
-func (e *BotEngine) pruneBarHistoryMaps(slv3Syms, slv2Syms, slv4Syms []string) {
+func (e *BotEngine) pruneBarHistoryMaps(slv3Syms, slv2Syms, slv4Syms, slv5Syms []string) {
+	keep1h := make(map[string]bool, len(slv5Syms)+8)
+	for _, s := range slv5Syms {
+		keep1h[s] = true
+	}
 	keep2h := make(map[string]bool, len(slv3Syms)+8)
 	for _, s := range slv3Syms {
 		keep2h[s] = true
 	}
-	keep4h := make(map[string]bool, len(slv2Syms)+len(slv4Syms)+9)
+	keep4h := make(map[string]bool, len(slv2Syms)+len(slv4Syms)+len(slv5Syms)+9)
 	keep4h[BenchmarkSymbol] = true
 	for _, s := range slv2Syms {
 		keep4h[s] = true
@@ -2269,13 +2478,22 @@ func (e *BotEngine) pruneBarHistoryMaps(slv3Syms, slv2Syms, slv4Syms []string) {
 	for _, s := range slv4Syms {
 		keep4h[s] = true
 	}
+	for _, s := range slv5Syms {
+		keep4h[s] = true
+	}
 	if e.broker != nil {
 		for _, s := range e.broker.GetMonitoredSymbols() {
+			keep1h[s] = true
 			keep2h[s] = true
 			keep4h[s] = true
 		}
 	}
 	e.barMu.Lock()
+	for sym := range e.candles1h {
+		if !keep1h[sym] {
+			delete(e.candles1h, sym)
+		}
+	}
 	for sym := range e.candles2h {
 		if !keep2h[sym] {
 			delete(e.candles2h, sym)
@@ -2317,6 +2535,7 @@ func (e *BotEngine) getScannerCoins() []web.ScannerCoinDTO {
 	slv2List := slices.Clone(e.slv2Symbols)
 	slv3List := slices.Clone(e.slv3Symbols)
 	slv4List := slices.Clone(e.slv4Symbols)
+	slv5List := slices.Clone(e.slv5Symbols)
 	slv2Set := make(map[string]bool, len(e.slv2Set))
 	for k, v := range e.slv2Set {
 		slv2Set[k] = v
@@ -2329,6 +2548,10 @@ func (e *BotEngine) getScannerCoins() []web.ScannerCoinDTO {
 	for k, v := range e.slv4Set {
 		slv4Set[k] = v
 	}
+	slv5Set := make(map[string]bool, len(e.slv5Set))
+	for k, v := range e.slv5Set {
+		slv5Set[k] = v
+	}
 	quotes := make(map[string]duoCachedQuote, len(e.duoQuoteCache))
 	for k, v := range e.duoQuoteCache {
 		quotes[k] = v
@@ -2339,9 +2562,9 @@ func (e *BotEngine) getScannerCoins() []web.ScannerCoinDTO {
 	}
 	e.statesMu.RUnlock()
 
-	seen := make(map[string]bool, len(slv2List)+len(slv3List)+len(slv4List))
-	ordered := make([]string, 0, len(slv2List)+len(slv3List)+len(slv4List))
-	for _, list := range [][]string{slv2List, slv3List, slv4List} {
+	seen := make(map[string]bool, len(slv2List)+len(slv3List)+len(slv4List)+len(slv5List))
+	ordered := make([]string, 0, len(slv2List)+len(slv3List)+len(slv4List)+len(slv5List))
+	for _, list := range [][]string{slv2List, slv3List, slv4List, slv5List} {
 		for _, s := range list {
 			if !seen[s] {
 				seen[s] = true
@@ -2355,10 +2578,12 @@ func (e *BotEngine) getScannerCoins() []web.ScannerCoinDTO {
 		inSLV2 := slv2Set[sym]
 		inSLV3 := slv3Set[sym]
 		inSLV4 := slv4Set[sym]
+		inSLV5 := slv5Set[sym]
 		var pods, strats []string
 		primaryPod := "SLV2"
 		has4h := false
 		has2h := false
+		has1h := false
 		if inSLV2 {
 			pods = append(pods, "SLV2")
 			strats = append(strats, strategy.StrategyIDSLV2CTA4hLong)
@@ -2380,11 +2605,27 @@ func (e *BotEngine) getScannerCoins() []web.ScannerCoinDTO {
 				primaryPod = "SLV4"
 			}
 		}
+		if inSLV5 {
+			pods = append(pods, "SLV5")
+			strats = append(strats, strategy.StrategyIDSLV5Pullback1hShort)
+			has1h = true
+			if !inSLV2 && !inSLV3 && !inSLV4 {
+				primaryPod = "SLV5"
+			}
+		}
+		var tfParts []string
+		if has4h {
+			tfParts = append(tfParts, "4h")
+		}
+		if has2h {
+			tfParts = append(tfParts, "2h")
+		}
+		if has1h {
+			tfParts = append(tfParts, "1h")
+		}
 		tf := "4h"
-		if has4h && has2h {
-			tf = "4h/2h"
-		} else if has2h {
-			tf = "2h"
+		if len(tfParts) > 0 {
+			tf = strings.Join(tfParts, "/")
 		}
 
 		q := quotes[sym]
@@ -2474,10 +2715,12 @@ func (e *BotEngine) getTelemetry() *web.TelemetryDTO {
 	slv2Used := 0
 	slv3Used := 0
 	slv4Used := 0
+	slv5Used := 0
 	if counter, ok := e.broker.(sleeveSlotCounter); ok {
 		slv2Used = counter.GetActiveSlotCountByFilter(strategy.IsSLV2Strategy)
 		slv3Used = counter.GetActiveSlotCountByFilter(strategy.IsSLV3Strategy)
 		slv4Used = counter.GetActiveSlotCountByFilter(strategy.IsSLV4Strategy)
+		slv5Used = counter.GetActiveSlotCountByFilter(strategy.IsSLV5Strategy)
 	}
 
 	var activePods []web.ActivePodDTO
@@ -2517,10 +2760,26 @@ func (e *BotEngine) getTelemetry() *web.TelemetryDTO {
 			Universe:   slv4Count,
 		})
 	}
+	if e.cfg.Duo.SLV5.Enabled {
+		maxOwn := e.cfg.Duo.SLV5.StandbyMaxOwnSlots
+		if maxOwn <= 0 {
+			maxOwn = e.cfg.MaxSlots
+		}
+		activePods = append(activePods, web.ActivePodDTO{
+			ID:         "SLV5",
+			Label:      "SLV5 PULLBACK 1H SHORT",
+			Timeframe:  "1h",
+			Side:       "SHORT",
+			Strategies: []string{strategy.StrategyIDSLV5Pullback1hShort},
+			MaxSlots:   maxOwn,
+			UsedSlots:  slv5Used,
+			Universe:   len(e.slv5Symbols),
+		})
+	}
 
 	side := "NONE"
 	hasLong := e.cfg.Duo.SLV2.Enabled || e.cfg.Duo.SLV4.Enabled
-	hasShort := e.cfg.Duo.SLV3.Enabled
+	hasShort := e.cfg.Duo.SLV3.Enabled || e.cfg.Duo.SLV5.Enabled
 	if hasLong && hasShort {
 		side = "BOTH"
 	} else if hasLong {
@@ -2985,10 +3244,13 @@ func (e *BotEngine) recordSymbolExitForStrategy(symbol, strategyID string, close
 		upsertCooldownExitLocked(&e.slv3CooldownExits, symbol, strategyID, closedAt, exitReason)
 	case strategy.IsSLV4Strategy(strategyID):
 		upsertCooldownExitLocked(&e.slv4CooldownExits, symbol, strategyID, closedAt, exitReason)
+	case strategy.IsSLV5Strategy(strategyID):
+		upsertCooldownExitLocked(&e.slv5CooldownExits, symbol, strategyID, closedAt, exitReason)
 	default:
 		upsertCooldownExitLocked(&e.slv2CooldownExits, symbol, strategyID, closedAt, exitReason)
 		upsertCooldownExitLocked(&e.slv3CooldownExits, symbol, strategyID, closedAt, exitReason)
 		upsertCooldownExitLocked(&e.slv4CooldownExits, symbol, strategyID, closedAt, exitReason)
+		upsertCooldownExitLocked(&e.slv5CooldownExits, symbol, strategyID, closedAt, exitReason)
 	}
 	e.cooldownMu.Unlock()
 

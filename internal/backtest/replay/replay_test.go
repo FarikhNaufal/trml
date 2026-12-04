@@ -432,3 +432,109 @@ func TestReplayEngine_TopNUniverseCap(t *testing.T) {
 		t.Fatalf("expected MAX_CYCLE_CAP_REACHED rejections when 2 symbols qualify under cap=1, got rejects=%+v", engCap.RejectReasons)
 	}
 }
+
+func TestReplayEngine_SLV5StandbyPriorityAndIdleGate(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	total4h := 240
+	total15m := total4h * 16
+
+	// Downtrending 4h/1h curve with periodic mild bounces & red breakdown closes.
+	barsA := make([]data.HistoricalCandle, total15m)
+	barsB := make([]data.HistoricalCandle, total15m)
+	btcBars := make([]data.HistoricalCandle, total15m)
+	px := 200.0
+	for i := 0; i < total15m; i++ {
+		openT := t0.Add(time.Duration(i) * 15 * time.Minute)
+		closeT := openT.Add(15*time.Minute - time.Millisecond)
+		hrIdx := i / 4
+		subIdx := i % 4
+		// Gentle steady bear drift with small hourly bounce on bar 0-2 and sharp red breakdown on bar 3 every 8 hours
+		stepPx := px - float64(i)*0.02
+		qv := 2_500_000.0
+		hi := stepPx + 0.35
+		lo := stepPx - 0.35
+		c := stepPx
+		if hrIdx >= 220 && hrIdx%10 >= 5 && hrIdx%10 <= 7 {
+			// Pullback bounce up toward EMA20
+			c = stepPx + 0.9
+			hi = stepPx + 1.4
+			lo = stepPx - 0.1
+		} else if hrIdx >= 220 && hrIdx%10 == 8 {
+			// Breakdown hour: bar 3 dumps sharply with higher volume
+			if subIdx == 3 {
+				c = stepPx - 1.2
+				lo = c - 0.3
+				qv = 6_000_000.0
+			}
+		}
+		mkBar := func(sym string, mult float64) data.HistoricalCandle {
+			return data.HistoricalCandle{
+				Symbol: sym, OpenTime: openT, CloseTime: closeT,
+				Open: stepPx * mult, High: hi * mult, Low: lo * mult, Close: c * mult,
+				Volume: 1000, QuoteVolume: qv,
+			}
+		}
+		barsA[i] = mkBar("COIN1USDT", 1.0)
+		barsB[i] = mkBar("COIN2USDT", 1.1)
+		btcBars[i] = data.HistoricalCandle{
+			Symbol: "BTCUSDT", OpenTime: openT, CloseTime: closeT,
+			Open: 60000.0, High: 60100.0, Low: 59900.0, Close: 60000.0, // flat CHOP
+			Volume: 1000, QuoteVolume: 50_000_000.0,
+		}
+	}
+
+	f := model.ExchangeFilter{
+		TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.01),
+		MinQty: decimal.NewFromFloat(0.01), MinNotional: decimal.NewFromFloat(5.0),
+	}
+	appCfg, _ := config.LoadConfigFile("")
+	evalCfg := strategy.FromAppConfig(*appCfg)
+	evalCfg.Sizing.RiskPerTradePct = decimal.NewFromFloat(0.01)
+	evalCfg.SLV2.Enabled = false
+	evalCfg.SLV3.Enabled = false
+	evalCfg.SLV4.Enabled = false
+	evalCfg.SLV5.Enabled = true
+	evalCfg.SLV5.StandbyMaxOwnSlots = 1
+	evalCfg.SLV5.StandbyMaxBaseSlots = 1
+	evalCfg.SLV5.StandbyMinIdle = 18 * time.Hour
+
+	sim := simbroker.NewSimBroker(simbroker.SimBrokerConfig{
+		InitialEquityUSDT:    decimal.NewFromFloat(1000.0),
+		CandleDuration:       15 * time.Minute,
+		MaxSlots:             6,
+		AccountLeverage:      8.0,
+		TrailingEnabled:      true,
+		ChandelierTrailing:   true,
+		TrailingDistanceATR:  2.8,
+		MaxHoldingDuration:   48 * time.Hour,
+		MaxDailyDrawdownPct:  -0.03,
+		StrategyExitProfiles: strategy.BuildDuoExitProfiles(appCfg),
+	})
+	matureDate := t0.AddDate(-1, 0, 0)
+	eng := NewReplayEngine(ReplayConfig{
+		WarmupBars:               210 * 16,
+		SettleOpenPositionsAtEnd: true,
+		ListingTimes:             map[string]time.Time{"COIN1USDT": matureDate, "COIN2USDT": matureDate},
+	}, evalCfg, sim, map[string][]data.HistoricalCandle{
+		"BTCUSDT": btcBars, "COIN1USDT": barsA, "COIN2USDT": barsB,
+	}, map[string]model.ExchangeFilter{
+		"BTCUSDT": f, "COIN1USDT": f, "COIN2USDT": f,
+	})
+	if err := eng.Run(context.Background()); err != nil {
+		t.Fatalf("SLV5 replay run failed: %v", err)
+	}
+	if len(sim.ClosedTrades) == 0 {
+		t.Fatalf("expected at least 1 SLV5 trade in downtrend chop replay, rejects=%+v", eng.RejectReasons)
+	}
+	for _, tr := range sim.ClosedTrades {
+		if tr.StrategyID != strategy.StrategyIDSLV5Pullback1hShort {
+			t.Fatalf("unexpected strategy ID: %s", tr.StrategyID)
+		}
+	}
+	// With StandbyMaxOwnSlots=1 and 2 qualifying coins, check max concurrent opens stayed <= 1.
+	for _, pt := range sim.EquityCurve {
+		if pt.OpenPositions > 1 {
+			t.Fatalf("expected StandbyMaxOwnSlots=1 to cap SLV5 opens <= 1, got %d at %s", pt.OpenPositions, pt.Time)
+		}
+	}
+}

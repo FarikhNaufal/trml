@@ -248,16 +248,20 @@ func TestBuildDuoExitProfiles_AndStoplossGuard(t *testing.T) {
 		t.Fatalf("LoadConfigFile: %v", err)
 	}
 	profiles := BuildDuoExitProfiles(appCfg)
-	if len(profiles) != 3 {
-		t.Fatalf("expected 3 Duo/Carry exit profiles, got %d", len(profiles))
+	if len(profiles) != 4 {
+		t.Fatalf("expected 4 Duo/Carry/Standby exit profiles, got %d", len(profiles))
 	}
 	if !profiles[StrategyIDSLV2CTA4hLong].ChandelierTrailing ||
 		!profiles[StrategyIDSLV3Trend2hShort].ChandelierTrailing ||
-		!profiles[StrategyIDSLV4Carry4hLong].ChandelierTrailing {
-		t.Fatalf("expected ChandelierTrailing=true on all 3 sleeves")
+		!profiles[StrategyIDSLV4Carry4hLong].ChandelierTrailing ||
+		!profiles[StrategyIDSLV5Pullback1hShort].ChandelierTrailing {
+		t.Fatalf("expected ChandelierTrailing=true on all 4 sleeves")
 	}
 	if profiles[StrategyIDSLV4Carry4hLong].MaxHoldingDuration != 96*time.Hour {
 		t.Fatalf("expected SLV4 MaxHoldingDuration=96h, got %v", profiles[StrategyIDSLV4Carry4hLong].MaxHoldingDuration)
+	}
+	if profiles[StrategyIDSLV5Pullback1hShort].MaxHoldingDuration != 48*time.Hour {
+		t.Fatalf("expected SLV5 MaxHoldingDuration=48h, got %v", profiles[StrategyIDSLV5Pullback1hShort].MaxHoldingDuration)
 	}
 
 	guard := NewStoplossGuard(StoplossGuardConfig{
@@ -291,8 +295,8 @@ func TestBuildDuoExitProfiles_AndStoplossGuard(t *testing.T) {
 	appCfg.Duo.SLV2.Enabled = false
 	appCfg.Duo.SLV4.Enabled = false
 	profDisabled := BuildDuoExitProfiles(appCfg)
-	if len(profDisabled) != 3 || profDisabled[StrategyIDSLV4Carry4hLong].MaxHoldingDuration != 96*time.Hour {
-		t.Fatalf("expected all 3 sleeve exit profiles retained when SLV2/SLV4 disabled, got len=%d slv4=%+v",
+	if len(profDisabled) != 4 || profDisabled[StrategyIDSLV4Carry4hLong].MaxHoldingDuration != 96*time.Hour {
+		t.Fatalf("expected all 4 sleeve exit profiles retained when SLV2/SLV4 disabled, got len=%d slv4=%+v",
 			len(profDisabled), profDisabled[StrategyIDSLV4Carry4hLong])
 	}
 }
@@ -450,5 +454,124 @@ func TestCompareDuoCandidatesAndCycleSlotLimits(t *testing.T) {
 	}
 	if ok, reason, _ := CheckCycleSlotLimits(cands[0], 0, 2, 2, 6, 1, 1, 4, false); !ok || reason != "" {
 		t.Fatalf("expected allowed=true, got ok=%v reason=%s", ok, reason)
+	}
+}
+
+func TestEvaluateSLV5Pullback1hShortCandidate_And_StandbyGate(t *testing.T) {
+	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
+	evalCfg := makeDuoEvalConfig()
+	if evalCfg.SLV5.Enabled {
+		t.Fatalf("expected SLV5 default Enabled=false so live behavior is untouched")
+	}
+	evalCfg.SLV5.Enabled = true
+
+	// Build clean downtrending 4H series (70 bars) -> EMA20 < EMA50, ER20 >= 0.22, Close < EMA20.
+	sym4h := make([]model.Candle, 70)
+	for i := range sym4h {
+		px := 200.0 - float64(i)*1.2
+		sym4h[i] = model.Candle{
+			OpenTime:        now.Add(time.Duration(i-70) * 4 * time.Hour),
+			CloseTime:       now.Add(time.Duration(i-69)*4*time.Hour - time.Millisecond),
+			Open:            px + 0.5,
+			High:            px + 1.0,
+			Low:             px - 1.0,
+			Close:           px,
+			QuoteVolumeUSDT: 20_000_000,
+		}
+	}
+
+	// Build 210 1H bars: steady decline for 206 bars, mild 3-bar pullback touching EMA20 (staying <= EMA50),
+	// then breakdown bar closing red below previous bar low and below EMA20 with RVOL20 >= 1.1.
+	sym1h := make([]model.Candle, 210)
+	for i := 0; i < 206; i++ {
+		px := 150.0 - float64(i)*0.25
+		sym1h[i] = model.Candle{
+			OpenTime:        now.Add(time.Duration(i-210) * time.Hour),
+			CloseTime:       now.Add(time.Duration(i-209)*time.Hour - time.Millisecond),
+			Open:            px + 0.3,
+			High:            px + 0.6,
+			Low:             px - 0.6,
+			Close:           px,
+			QuoteVolumeUSDT: 2_000_000,
+		}
+	}
+	emaTail, okTail := calculateEMASeriesTail(sym1h[:206], 20, 1)
+	if !okTail {
+		t.Fatalf("failed warmup EMA20")
+	}
+	basePx := sym1h[205].Close
+	// Bar 206..208: gentle bounce touching EMA20 (~emaTail[0]) without closing above EMA50.
+	for j := 0; j < 3; j++ {
+		idx := 206 + j
+		px := basePx + 0.3*float64(j+1)
+		hi := math.Max(px+0.4, emaTail[0]*1.001)
+		sym1h[idx] = model.Candle{
+			OpenTime:        now.Add(time.Duration(idx-210) * time.Hour),
+			CloseTime:       now.Add(time.Duration(idx-209)*time.Hour - time.Millisecond),
+			Open:            px - 0.1,
+			High:            hi,
+			Low:             px - 0.3,
+			Close:           px,
+			QuoteVolumeUSDT: 2_200_000,
+		}
+	}
+	// Bar 209 (trigger): red breakdown close < sym1h[208].Low and < EMA20 with volume boost.
+	trigClose := sym1h[208].Low - 0.5
+	sym1h[209] = model.Candle{
+		OpenTime:        now.Add(-time.Hour),
+		CloseTime:       now.Add(-time.Millisecond),
+		Open:            sym1h[208].Close,
+		High:            sym1h[208].Close + 0.2,
+		Low:             trigClose - 0.3,
+		Close:           trigClose,
+		QuoteVolumeUSDT: 5_000_000,
+	}
+
+	snap := makeReadySnap("SOLUSDT", now, trigClose)
+	listTime := now.AddDate(-1, 0, 0)
+
+	// Must block when BTC 4H regime is unavailable or BULL.
+	invalidCand := EvaluateSLV5Pullback1hShortCandidate(snap, sym1h, sym4h, BTCRegimeChop, false, listTime, false, false, evalCfg)
+	if invalidCand.Approved || invalidCand.Reason != "BTC_4H_REGIME_UNAVAILABLE" {
+		t.Fatalf("expected SLV5 blocked when BTC regime unavailable, got %+v", invalidCand)
+	}
+	bullCand := EvaluateSLV5Pullback1hShortCandidate(snap, sym1h, sym4h, BTCRegimeBull, true, listTime, false, false, evalCfg)
+	if bullCand.Approved || bullCand.Reason != "SLV5_BTC_4H_BULL_BLOCKED" {
+		t.Fatalf("expected SLV5 blocked in BTC BULL regime, got %+v", bullCand)
+	}
+
+	// Must approve in BTC CHOP regime.
+	chopCand := EvaluateSLV5Pullback1hShortCandidate(snap, sym1h, sym4h, BTCRegimeChop, true, listTime, false, false, evalCfg)
+	if !chopCand.Approved || chopCand.Side != model.SideShort || chopCand.SLATRMultiplierOverride < 1.3 {
+		t.Fatalf("expected SLV5 approved in BTC CHOP regime, got %+v", chopCand)
+	}
+
+	// BuildDuoOrderIntent applies 0.50 RiskScale for SLV5 vs 1.0 for base sleeves.
+	intent, okIntent, intentReason := BuildDuoOrderIntent(chopCand, snap, decimal.NewFromInt(1000), decimal.NewFromInt(1000), evalCfg)
+	if !okIntent {
+		t.Fatalf("BuildDuoOrderIntent failed: %s", intentReason)
+	}
+	// Expected risk ~ 0.5% * 1000 = $5 => qty * slDist ~ $5.
+	actualSLDist := intent.SLPrice.Sub(intent.LimitPrice)
+	if impliedRisk := intent.Qty.Mul(actualSLDist); impliedRisk.GreaterThan(decimal.NewFromFloat(6.0)) {
+		t.Fatalf("expected 0.5x risk scale (~$5), got qty=%s slDist=%s impliedRisk=%s", intent.Qty, actualSLDist, impliedRisk)
+	}
+
+	// Standby gate and base-over-standby cycle priority checks.
+	if okSB, reasonSB := CanEvaluateStandbySleeve(evalCfg.SLV5, 2, now.Add(-24*time.Hour), now); okSB || reasonSB != "STANDBY_BASE_SLOTS_BUSY" {
+		t.Fatalf("expected standby gate blocked when baseSlots=2, got ok=%v reason=%s", okSB, reasonSB)
+	}
+	if okSB, reasonSB := CanEvaluateStandbySleeve(evalCfg.SLV5, 1, now.Add(-12*time.Hour), now); okSB || reasonSB != "STANDBY_IDLE_WINDOW_NOT_MET" {
+		t.Fatalf("expected standby gate blocked when idle=12h < 18h, got ok=%v reason=%s", okSB, reasonSB)
+	}
+	if okSB, _ := CanEvaluateStandbySleeve(evalCfg.SLV5, 1, now.Add(-18*time.Hour), now); !okSB {
+		t.Fatalf("expected standby gate allowed at exact 18h idle & baseSlots=1")
+	}
+	if okOwn, ownReason, _ := CheckStandbyOwnSlotLimit(chopCand, 2, evalCfg); okOwn || ownReason != "STANDBY_MAX_OWN_SLOTS_REACHED" {
+		t.Fatalf("expected STANDBY_MAX_OWN_SLOTS_REACHED at 2 own slots, got ok=%v reason=%s", okOwn, ownReason)
+	}
+	baseCand := DuoCandidate{Symbol: "BTCUSDT", StrategyID: StrategyIDSLV2CTA4hLong, Score: 1.0}
+	if CompareDuoCandidates(baseCand, chopCand) >= 0 {
+		t.Fatalf("expected base sleeve to outrank SLV5 regardless of raw score")
 	}
 }

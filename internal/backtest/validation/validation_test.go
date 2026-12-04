@@ -299,11 +299,11 @@ func TestWFA_NoOOSTradesExcludedAndBoundaryBarIncluded(t *testing.T) {
 	candles := make([]data.HistoricalCandle, 12*96)
 	for i := range candles {
 		candles[i] = data.HistoricalCandle{
-			Symbol:      "SOLUSDT",
-			OpenTime:    t0.Add(time.Duration(i) * 15 * time.Minute),
-			CloseTime:   t0.Add(time.Duration(i+1)*15*time.Minute - time.Millisecond),
-			Open:        100, High: 101, Low: 99, Close: 100.1,
-			Volume:      1000, QuoteVolume: 100000,
+			Symbol:    "SOLUSDT",
+			OpenTime:  t0.Add(time.Duration(i) * 15 * time.Minute),
+			CloseTime: t0.Add(time.Duration(i+1)*15*time.Minute - time.Millisecond),
+			Open:      100, High: 101, Low: 99, Close: 100.1,
+			Volume: 1000, QuoteVolume: 100000,
 		}
 	}
 	wfa, err := RunWalkForward(context.Background(), WalkForwardConfig{

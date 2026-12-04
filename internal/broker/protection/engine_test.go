@@ -406,22 +406,6 @@ func TestShouldTriggerMaxHoldingExit(t *testing.T) {
 		t.Fatalf("expected elapsed > maxHoldDur to trigger max holding exit")
 	}
 }
-func TestShouldTriggerMaxHoldingExit(t *testing.T) {
-	openAt := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-	maxHold := 96 * time.Hour
 
-	if ShouldTriggerMaxHoldingExit(time.Time{}, openAt.Add(100*time.Hour), maxHold) {
-		t.Fatalf("zero openTime must never trigger max holding exit")
-	}
-	if ShouldTriggerMaxHoldingExit(openAt, openAt.Add(100*time.Hour), 0) {
-		t.Fatalf("zero maxHoldDur must never trigger max holding exit")
-	}
-	if ShouldTriggerMaxHoldingExit(openAt, openAt.Add(maxHold), maxHold) {
-		t.Fatalf("exact boundary == maxHoldDur should not trigger (requires strictly >)")
-	}
-	if !ShouldTriggerMaxHoldingExit(openAt, openAt.Add(maxHold+time.Second), maxHold) {
-		t.Fatalf("expected elapsed > maxHoldDur to trigger max holding exit")
-	}
-}
 
 
