@@ -140,13 +140,13 @@ func RunWalkForward(ctx context.Context, cfg WalkForwardConfig) (WalkForwardRepo
 		var oosSum metrics.BacktestSummary
 		var oosTrades []simbroker.SimTradeRecord
 		var oosCurve []simbroker.EquityPoint
+		foldStartEq := initEq
+		if compounding {
+			foldStartEq = runningOOSCapital
+		}
 		if compounding && runningOOSCapital <= 0 {
 			oosSum = metrics.BacktestSummary{InitialEquity: 0, FinalEquity: 0, SampleWarning: true}
 		} else {
-			foldStartEq := initEq
-			if compounding {
-				foldStartEq = runningOOSCapital
-			}
 			oosSum, oosTrades, oosCurve, err = runWindowedSlice(ctx, cfg, oosFrom, oosTo, warmupLead, warmupBars, foldStartEq)
 			if err != nil {
 				return WalkForwardReport{}, fmt.Errorf("fold %d OOS failed: %w", foldIdx, err)
@@ -172,7 +172,11 @@ func RunWalkForward(ctx context.Context, cfg WalkForwardConfig) (WalkForwardRepo
 
 		oosToExcl := oosTo.Add(time.Second)
 		prevCursor := stitchedCursor
+		isOverlapFold := !prevCursor.IsZero() && prevCursor.After(oosFrom)
 		for _, tr := range oosTrades {
+			if isOverlapFold && tr.EntryTime.Before(prevCursor) {
+				continue
+			}
 			tKey := fmt.Sprintf("%s|%s|%d", tr.Symbol, tr.Side, tr.EntryTime.UnixMilli())
 			if seenTradeKeys[tKey] {
 				continue
@@ -182,14 +186,21 @@ func RunWalkForward(ctx context.Context, cfg WalkForwardConfig) (WalkForwardRepo
 		}
 
 		curveOffset := 0.0
-		if !compounding && len(stitchedCurve) > 0 {
-			curveOffset = stitchedCurve[len(stitchedCurve)-1].RealizedEquity - initEq
-			if !prevCursor.IsZero() && prevCursor.After(oosFrom) {
+		curveScale := 1.0
+		if len(stitchedCurve) > 0 {
+			stitchedLastEq := stitchedCurve[len(stitchedCurve)-1].RealizedEquity
+			foldAnchorEq := foldStartEq
+			if isOverlapFold {
 				for _, pt := range oosCurve {
 					if !pt.Time.After(prevCursor) {
-						curveOffset = stitchedCurve[len(stitchedCurve)-1].RealizedEquity - pt.RealizedEquity
+						foldAnchorEq = pt.RealizedEquity
 					}
 				}
+			}
+			if !compounding {
+				curveOffset = stitchedLastEq - foldAnchorEq
+			} else if foldAnchorEq > 0 {
+				curveScale = stitchedLastEq / foldAnchorEq
 			}
 		}
 
@@ -203,6 +214,9 @@ func RunWalkForward(ctx context.Context, cfg WalkForwardConfig) (WalkForwardRepo
 				if !compounding {
 					shifted.RealizedEquity += curveOffset
 					shifted.EffectiveEquity += curveOffset
+				} else {
+					shifted.RealizedEquity *= curveScale
+					shifted.EffectiveEquity *= curveScale
 				}
 				if prevIdx, exists := seenCurveIdx[tsMs]; exists {
 					// Preserve the latest sample at identical timestamp (e.g., post WINDOW_END_SETTLE point).
@@ -217,7 +231,13 @@ func RunWalkForward(ctx context.Context, cfg WalkForwardConfig) (WalkForwardRepo
 			stitchedCursor = oosToExcl
 		}
 		if compounding {
-			if oosSum.FinalEquity > 0 {
+			if len(stitchedCurve) > 0 {
+				if lastStitched := stitchedCurve[len(stitchedCurve)-1].RealizedEquity; lastStitched > 0 {
+					runningOOSCapital = lastStitched
+				} else {
+					runningOOSCapital = 0
+				}
+			} else if oosSum.FinalEquity > 0 {
 				runningOOSCapital = oosSum.FinalEquity
 			} else {
 				runningOOSCapital = 0

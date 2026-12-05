@@ -475,7 +475,10 @@ func (b *BinanceLiveBroker) CheckMaxHoldingTimeouts(now time.Time) {
 		if reason == "" {
 			continue
 		}
-		if b.ClosingInFlight[sym] || (!b.LastClosingAttempt[sym].IsZero() && now.Sub(b.LastClosingAttempt[sym]) < 10*time.Second) {
+		backoffUntil := b.ops.emergencyFailBackoff[sym]
+		if b.ClosingInFlight[sym] ||
+			(!b.LastClosingAttempt[sym].IsZero() && now.Sub(b.LastClosingAttempt[sym]) < 10*time.Second) ||
+			(!backoffUntil.IsZero() && now.Before(backoffUntil)) {
 			continue
 		}
 		qty, exists := b.ActivePositions[sym]
@@ -562,7 +565,10 @@ func (b *BinanceLiveBroker) RepairFailedProtections(now time.Time) {
 		if !hasPos || !qty.GreaterThan(decimal.Zero) {
 			continue
 		}
-		if b.ClosingInFlight[sym] || (!b.LastClosingAttempt[sym].IsZero() && now.Sub(b.LastClosingAttempt[sym]) < 10*time.Second) {
+		backoffUntil := b.ops.emergencyFailBackoff[sym]
+		if b.ClosingInFlight[sym] ||
+			(!b.LastClosingAttempt[sym].IsZero() && now.Sub(b.LastClosingAttempt[sym]) < 10*time.Second) ||
+			(!backoffUntil.IsZero() && now.Before(backoffUntil)) {
 			continue
 		}
 		// Jika retry sudah mencapai 3x, posisikan ke emergency close agar modal uang riil aman
@@ -581,6 +587,7 @@ func (b *BinanceLiveBroker) RepairFailedProtections(now time.Time) {
 					b.Mu.Lock()
 					delete(b.ClosingInFlight, s)
 					if closeErr == nil {
+						delete(b.ops.emergencyFailBackoff, s)
 						if b.LastClosingAttempt == nil {
 							b.LastClosingAttempt = make(map[string]time.Time)
 						}
@@ -590,7 +597,11 @@ func (b *BinanceLiveBroker) RepairFailedProtections(now time.Time) {
 						if b.ops.emergencyFailBackoff == nil {
 							b.ops.emergencyFailBackoff = make(map[string]time.Time)
 						}
-						b.ops.emergencyFailBackoff[s] = now.Add(10 * time.Second)
+						backoffBase := now
+						if realNow := time.Now().UTC(); now.Before(realNow) && realNow.Sub(now) < time.Minute {
+							backoffBase = realNow
+						}
+						b.ops.emergencyFailBackoff[s] = backoffBase.Add(10 * time.Second)
 					}
 					b.Mu.Unlock()
 				}()
@@ -1194,26 +1205,24 @@ func (b *BinanceLiveBroker) UpdateLiquidationSafetySL(symbol string, safeSL deci
 	clientSLAlgoID := model.FormatClientID("ALGO_SL", symbol, time.Now().UTC())
 	b.Mu.Unlock()
 
-	b.goAsync(func() {
-		defer func() {
+	b.replaceStopLossAsync(slReplaceRequest{
+		symbol:          symbol,
+		exitSide:        exitSide,
+		targetQty:       qty,
+		targetSL:        targetSL,
+		clientSLAlgoID:  clientSLAlgoID,
+		oldSLID:         oldSLID,
+		oldClientSLID:   oldClientSLID,
+		generation:      gen,
+		targetTier:      targetTier,
+		maxAttempts:     3,
+		markFailedOnErr: true,
+		contextLabel:    "liq_guard",
+		onDone: func() {
 			b.Mu.Lock()
 			delete(b.AlgoUpdateInFlight, symbol)
 			b.Mu.Unlock()
-		}()
-		b.replaceStopLossAsync(slReplaceRequest{
-			symbol:          symbol,
-			exitSide:        exitSide,
-			targetQty:       qty,
-			targetSL:        targetSL,
-			clientSLAlgoID:  clientSLAlgoID,
-			oldSLID:         oldSLID,
-			oldClientSLID:   oldClientSLID,
-			generation:      gen,
-			targetTier:      targetTier,
-			maxAttempts:     3,
-			markFailedOnErr: true,
-			contextLabel:    "liq_guard",
-		})
+		},
 	})
 	return true
 }

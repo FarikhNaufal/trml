@@ -400,3 +400,46 @@ func TestWalkForward_OverwritesDuplicateBoundaryWithSettledEquity(t *testing.T) 
 		t.Fatalf("expected stitched curve final realized equity %.2f to match summary %.2f", lastPt.RealizedEquity, wfa.StitchedOOSSummary.FinalEquity)
 	}
 }
+
+func TestWalkForward_OverlappingCompoundingHasContinuousCurveAndNoPreCursorTrades(t *testing.T) {
+	t0 := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	candles := make([]data.HistoricalCandle, 40*24)
+	px := 100.0
+	for i := range candles {
+		// Gentle uptrend with waves across 40 days
+		if i%48 < 36 {
+			px += 0.35
+		} else {
+			px -= 0.15
+		}
+		candles[i] = data.HistoricalCandle{
+			Symbol: "SOLUSDT", OpenTime: t0.Add(time.Duration(i) * time.Hour), CloseTime: t0.Add(time.Duration(i+1) * time.Hour),
+			Open: px - 0.1, High: px + 0.5, Low: px - 0.5, Close: px, Volume: 1000, QuoteVolume: 100000,
+		}
+	}
+	wfa, err := RunWalkForward(context.Background(), WalkForwardConfig{
+		TrainDays:     8,
+		TestDays:      6,
+		StepDays:      3, // Overlapping StepDays < TestDays
+		From:          t0,
+		To:            t0.Add(38 * 24 * time.Hour),
+		InitialEquity: 1000.0,
+		BenchmarkSym:  "SOLUSDT",
+		ReplayCfg:     replay.ReplayConfig{WarmupBars: 10, BenchmarkSym: "SOLUSDT"},
+		EvalCfg:       strategy.EvaluatorConfig{CandleDuration: time.Hour, MaxDailyDrawdownPct: -0.05},
+		BrokerCfg:     simbroker.SimBrokerConfig{InitialEquityUSDT: decimal.NewFromFloat(1000), MaxSlots: 3, EquityModeCompounding: true},
+		CandleMap:     map[string][]data.HistoricalCandle{"SOLUSDT": candles},
+		Filters:       map[string]model.ExchangeFilter{"SOLUSDT": {TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.1), MinNotional: decimal.NewFromFloat(5)}},
+	})
+	if err != nil {
+		t.Fatalf("compounding overlapping RunWalkForward failed: %v", err)
+	}
+	if len(wfa.Folds) < 3 || len(wfa.StitchedOOSCurve) == 0 {
+		t.Fatalf("expected >=3 folds and non-empty stitched curve, got folds=%d pts=%d", len(wfa.Folds), len(wfa.StitchedOOSCurve))
+	}
+	for i := 1; i < len(wfa.StitchedOOSCurve); i++ {
+		if !wfa.StitchedOOSCurve[i].Time.After(wfa.StitchedOOSCurve[i-1].Time) {
+			t.Fatalf("stitched curve timestamps not strictly increasing at %d: %v vs %v", i, wfa.StitchedOOSCurve[i-1].Time, wfa.StitchedOOSCurve[i].Time)
+		}
+	}
+}

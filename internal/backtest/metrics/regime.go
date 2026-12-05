@@ -88,8 +88,13 @@ func normalizeRegimeCloseTime(t time.Time) time.Time {
 }
 
 func resampleBTC4hCandles(btcCandles []data.HistoricalCandle) []model.Candle {
-	sorted := make([]data.HistoricalCandle, len(btcCandles))
-	copy(sorted, btcCandles)
+	sorted := make([]data.HistoricalCandle, 0, len(btcCandles))
+	for _, c := range btcCandles {
+		if c.Close <= 0 {
+			continue
+		}
+		sorted = append(sorted, c)
+	}
 	sort.Slice(sorted, func(i, j int) bool {
 		if !sorted[i].OpenTime.Equal(sorted[j].OpenTime) {
 			return sorted[i].OpenTime.Before(sorted[j].OpenTime)
@@ -97,26 +102,42 @@ func resampleBTC4hCandles(btcCandles []data.HistoricalCandle) []model.Candle {
 		return sorted[i].CloseTime.Before(sorted[j].CloseTime)
 	})
 
-	// Infer sub-bar duration from consecutive candles so partial trailing 4h buckets are excluded.
+	// Deduplicate identical OpenTime timestamps (retaining the latest sample).
+	dedup := make([]data.HistoricalCandle, 0, len(sorted))
+	for _, c := range sorted {
+		if len(dedup) > 0 && dedup[len(dedup)-1].OpenTime.Equal(c.OpenTime) {
+			dedup[len(dedup)-1] = c
+			continue
+		}
+		dedup = append(dedup, c)
+	}
+
+	// Infer sub-bar duration from minimum positive OpenTime spacing so leading gaps don't inflate subDur.
 	subDur := time.Duration(0)
-	for i := 1; i < len(sorted); i++ {
-		if d := sorted[i].OpenTime.Sub(sorted[i-1].OpenTime); d > 0 && d <= 4*time.Hour {
-			subDur = d
-			break
+	for i := 1; i < len(dedup); i++ {
+		if d := dedup[i].OpenTime.Sub(dedup[i-1].OpenTime); d > 0 && d <= 4*time.Hour {
+			if subDur == 0 || d < subDur {
+				subDur = d
+			}
 		}
 	}
-	if subDur == 0 && len(sorted) > 0 {
-		if d := normalizeRegimeCloseTime(sorted[0].CloseTime).Sub(sorted[0].OpenTime); d > 0 && d <= 4*time.Hour {
+	if subDur == 0 && len(dedup) > 0 {
+		if d := normalizeRegimeCloseTime(dedup[0].CloseTime).Sub(dedup[0].OpenTime); d > 0 && d <= 4*time.Hour {
 			subDur = d
 		}
 	}
 
 	const bucketDur = 4 * time.Hour
-	out := make([]model.Candle, 0, len(sorted))
+	expectedBars := 1
+	if subDur > 0 && subDur < bucketDur && bucketDur%subDur == 0 {
+		expectedBars = int(bucketDur / subDur)
+	}
+	out := make([]model.Candle, 0, len(dedup))
 	var (
 		hasCur      bool
 		curBucket   time.Time
 		curCandle   model.Candle
+		curCount    int
 		lastCloseTs time.Time
 	)
 
@@ -125,23 +146,20 @@ func resampleBTC4hCandles(btcCandles []data.HistoricalCandle) []model.Candle {
 			return
 		}
 		bucketEnd := curBucket.Add(bucketDur)
-		// Completed if lastCloseTs reached bucketEnd (within subDur/1m tolerance when already 4h or final bar).
+		// Completed if lastCloseTs reached bucketEnd and expected sub-bar count is present.
 		completeTol := subDur + time.Minute
 		if subDur <= 0 || subDur >= bucketDur {
 			completeTol = 5 * time.Minute
 		}
-		if bucketEnd.Sub(lastCloseTs) <= completeTol {
+		if bucketEnd.Sub(lastCloseTs) <= completeTol && (expectedBars <= 1 || curCount == expectedBars) {
 			curCandle.OpenTime = curBucket
 			curCandle.CloseTime = bucketEnd.Add(-time.Millisecond)
 			out = append(out, curCandle)
 		}
 	}
 
-	for _, c := range sorted {
+	for _, c := range dedup {
 		mc := c.ToModelCandle()
-		if mc.Close <= 0 {
-			continue
-		}
 		bStart := mc.OpenTime.UTC().Truncate(bucketDur)
 		normClose := normalizeRegimeCloseTime(mc.CloseTime)
 		if !hasCur || !bStart.Equal(curBucket) {
@@ -149,9 +167,11 @@ func resampleBTC4hCandles(btcCandles []data.HistoricalCandle) []model.Candle {
 			hasCur = true
 			curBucket = bStart
 			curCandle = mc
+			curCount = 1
 			lastCloseTs = normClose
 			continue
 		}
+		curCount++
 		if mc.High > curCandle.High {
 			curCandle.High = mc.High
 		}

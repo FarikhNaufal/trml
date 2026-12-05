@@ -7898,3 +7898,151 @@ func TestDryRunBroker_SLV5MaxHolding48hOverrideAndFreshMark(t *testing.T) {
 		t.Fatalf("expected ETHUSDT SLV2 (168h default) NOT to close at 49h")
 	}
 }
+
+func TestLiveBroker_AmbiguousMarketEntryExpiresIn15sAndCleansUpOnReject(t *testing.T) {
+	b := NewBinanceLiveBroker(LiveBrokerConfig{
+		MaxSlots:          3,
+		AccountLeverage:   8.0,
+		LimitOrderTimeout: 4 * time.Hour,
+		EntryOrderType:    "MARKET",
+	})
+	defer b.Close()
+
+	b.PlaceMarketEntryWithResultFn = func(ctx context.Context, intent model.OrderIntent) (int64, decimal.Decimal, decimal.Decimal, model.OrderLifecycleStatus, error) {
+		return 0, decimal.Zero, decimal.Zero, "", fmt.Errorf("504 gateway timeout")
+	}
+	var queryErr error = fmt.Errorf("503 service unavailable")
+	b.QueryOrderFn = func(ctx context.Context, symbol, clientOrderID string) (*model.LiveOrderRecord, error) {
+		return nil, queryErr
+	}
+	b.HandleAccountUpdate(decimal.NewFromInt(1000), decimal.Zero, decimal.NewFromInt(1000), nil, time.Now().UTC())
+
+	ok, err := b.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID:  "MKT_AMBIG_1",
+		Symbol:         "SUIUSDT",
+		Side:           model.SideShort,
+		StrategyID:     "SLV5_PULLBACK1H_S",
+		EntryOrderType: "MARKET",
+		Qty:            decimal.NewFromFloat(50),
+		LimitPrice:     decimal.NewFromFloat(2.0),
+		SLPrice:        decimal.NewFromFloat(2.1),
+	})
+	if ok || err == nil {
+		t.Fatalf("expected ambiguous MARKET failure, got ok=%v err=%v", ok, err)
+	}
+	b.Mu.Lock()
+	ord := b.OrdersByClient["MKT_AMBIG_1"]
+	createdAt := ord.CreatedAt
+	marg := b.ReservedEntryMargins["MKT_AMBIG_1"]
+	b.Mu.Unlock()
+	if ord == nil || ord.Status != model.StatusPendingNew || marg.LessThanOrEqual(decimal.Zero) {
+		t.Fatalf("expected ambiguous MARKET entry reserved pending reconciliation, got ord=%+v marg=%s", ord, marg)
+	}
+
+	// At +5s (<15s) order remains pending; at +16s (<4h) definitive -2013 reject clears reservation.
+	b.CheckPendingEntryTimeouts(createdAt.Add(5 * time.Second))
+	if b.GetActiveSlotCount() != 1 {
+		t.Fatalf("expected ambiguous MARKET slot preserved at +5s, got %d", b.GetActiveSlotCount())
+	}
+	queryErr = fmt.Errorf("API error (-2013): Order does not exist.")
+	b.CheckPendingEntryTimeouts(createdAt.Add(16 * time.Second))
+	if b.GetActiveSlotCount() != 0 {
+		t.Fatalf("expected rejected ambiguous MARKET entry cleaned up after 15s (not 4h), got slots=%d", b.GetActiveSlotCount())
+	}
+	b.Mu.Lock()
+	_, hasOrd := b.OrdersByClient["MKT_AMBIG_1"]
+	_, hasMarg := b.ReservedEntryMargins["MKT_AMBIG_1"]
+	b.Mu.Unlock()
+	if hasOrd || hasMarg {
+		t.Fatalf("expected OrdersByClient & ReservedEntryMargins cleared after definitive missing MARKET order")
+	}
+}
+
+func TestLiveBroker_EmergencyFailBackoffAndLiqGuardInFlight(t *testing.T) {
+	b := NewBinanceLiveBroker(LiveBrokerConfig{
+		MaxSlots:        3,
+		AccountLeverage: 8.0,
+	})
+	defer b.Close()
+
+	baseNow := time.Date(2026, 12, 5, 1, 0, 0, 0, time.UTC)
+	b.Mu.Lock()
+	b.ActivePositions["SOLUSDT"] = decimal.NewFromFloat(5.0)
+	b.PositionSides["SOLUSDT"] = model.SideShort
+	b.Protections["SOLUSDT"] = &model.LivePositionProtection{
+		Symbol:       "SOLUSDT",
+		Side:         model.SideShort,
+		SLStatus:     model.ProtectionFailed,
+		SLRetryCount: 3,
+	}
+	b.Mu.Unlock()
+
+	var closeInvocations atomic.Int32
+	b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
+		return 1, nil
+	}
+	b.EmergencyMarketCloseFn = func(ctx context.Context, symbol string, posSide model.Side, qty decimal.Decimal, reason string) error {
+		closeInvocations.Add(1)
+		return fmt.Errorf("exchange busy")
+	}
+
+	b.RepairFailedProtections(baseNow)
+	b.asyncWg.Wait()
+	if got := closeInvocations.Load(); got != 3 {
+		t.Fatalf("expected 3 initial emergency close attempts, got %d", got)
+	}
+
+	// Within 10s backoff window: must NOT fire another storm of 3 calls.
+	b.RepairFailedProtections(baseNow.Add(2 * time.Second))
+	b.asyncWg.Wait()
+	if got := closeInvocations.Load(); got != 3 {
+		t.Fatalf("expected emergencyFailBackoff to block retry at +2s, got calls=%d", got)
+	}
+
+	// Past 10s backoff window: retry fires.
+	b.RepairFailedProtections(baseNow.Add(11 * time.Second))
+	b.asyncWg.Wait()
+	if got := closeInvocations.Load(); got != 6 {
+		t.Fatalf("expected emergency close retry after 10s backoff, got calls=%d", got)
+	}
+
+	// Verify UpdateLiquidationSafetySL holds AlgoUpdateInFlight until PlaceAlgoOrderFn actually finishes.
+	b.Mu.Lock()
+	b.ActivePositions["ETHUSDT"] = decimal.NewFromFloat(1.0)
+	b.PositionSides["ETHUSDT"] = model.SideLong
+	b.Protections["ETHUSDT"] = &model.LivePositionProtection{
+		Symbol:         "ETHUSDT",
+		Side:           model.SideLong,
+		SLPrice:        decimal.NewFromFloat(1900),
+		SLOrderID:      501,
+		SLClientAlgoID: "OLD_SL",
+		SLStatus:       model.ProtectionAcked,
+	}
+	b.Mu.Unlock()
+
+	startedCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+	b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
+		close(startedCh)
+		<-releaseCh
+		return 502, nil
+	}
+	if ok := b.UpdateLiquidationSafetySL("ETHUSDT", decimal.NewFromFloat(1950)); !ok {
+		t.Fatalf("expected UpdateLiquidationSafetySL to start async replacement")
+	}
+	<-startedCh
+	b.Mu.Lock()
+	inFlightDuringPlace := b.AlgoUpdateInFlight["ETHUSDT"]
+	b.Mu.Unlock()
+	if !inFlightDuringPlace {
+		t.Fatalf("expected AlgoUpdateInFlight=true while PlaceAlgoOrderFn is in-flight")
+	}
+	close(releaseCh)
+	b.asyncWg.Wait()
+	b.Mu.Lock()
+	inFlightAfter := b.AlgoUpdateInFlight["ETHUSDT"]
+	b.Mu.Unlock()
+	if inFlightAfter {
+		t.Fatalf("expected AlgoUpdateInFlight cleared after PlaceAlgoOrderFn completed")
+	}
+}

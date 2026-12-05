@@ -948,3 +948,80 @@ type mockLastBaseBroker struct {
 }
 
 func (m *mockLastBaseBroker) GetActivePositions() []broker.ActivePositionDTO { return m.positions }
+
+func TestBotEngine_StreamRestartUsesRootCtxInsteadOfCycleTimeout(t *testing.T) {
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	defer rootCancel()
+
+	eng := &BotEngine{
+		cfg: &config.Config{
+			DryRun:      true,
+			WSPublicURL: "ws://127.0.0.1:1/public",
+			WSMarketURL: "ws://127.0.0.1:1/market",
+		},
+		rootCtx:         rootCtx,
+		activeStates:    make(map[string]*model.SymbolState),
+		exchangeFilters: make(map[string]model.ExchangeFilter),
+	}
+
+	// Simulate 90s cycleCtx being canceled immediately once evaluateDuoCycle returns.
+	cycleCtx, cycleCancel := context.WithTimeout(rootCtx, 40*time.Millisecond)
+	eng.reconcileMarketStreams(cycleCtx, "SOLUSDT")
+	cycleCancel()
+	time.Sleep(60 * time.Millisecond)
+
+	eng.streamMu.Lock()
+	sCtx := eng.streamCtx
+	eng.streamMu.Unlock()
+	if sCtx == nil || sCtx.Err() != nil {
+		t.Fatalf("expected restarted streamCtx to stay alive via rootCtx after cycleCtx canceled, got sCtx=%v err=%v", sCtx, func() error {
+			if sCtx == nil {
+				return nil
+			}
+			return sCtx.Err()
+		}())
+	}
+
+	// Simulate unexpected streamCtx death and verify next reconcile bypasses unchanged=true and recreates a live stream.
+	eng.streamMu.Lock()
+	prevCancel := eng.streamCancel
+	eng.streamMu.Unlock()
+	prevCancel()
+	eng.streamWg.Wait()
+
+	eng.reconcileMarketStreams(rootCtx, "SOLUSDT")
+	eng.streamMu.Lock()
+	sCtx2 := eng.streamCtx
+	eng.streamMu.Unlock()
+	if sCtx2 == nil || sCtx2 == sCtx || sCtx2.Err() != nil {
+		t.Fatalf("expected reconcileMarketStreams to recreate dead stream even with unchanged symbols")
+	}
+
+	rootCancel()
+	eng.streamWg.Wait()
+
+	// Without explicit rootCtx, a deadline-bounded opCtx still must NOT tie stream lifetime to the short deadline.
+	eng2 := &BotEngine{
+		cfg: &config.Config{
+			DryRun:      true,
+			WSPublicURL: "ws://127.0.0.1:1/public",
+			WSMarketURL: "ws://127.0.0.1:1/market",
+		},
+		activeStates:    make(map[string]*model.SymbolState),
+		exchangeFilters: make(map[string]model.ExchangeFilter),
+	}
+	shortOpCtx, shortCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	eng2.reconcileMarketStreams(shortOpCtx, "BTCUSDT")
+	shortCancel()
+	eng2.streamMu.Lock()
+	sCtx3 := eng2.streamCtx
+	cancel3 := eng2.streamCancel
+	eng2.streamMu.Unlock()
+	if sCtx3 == nil || sCtx3.Err() != nil {
+		t.Fatalf("expected fallback context without rootCtx to decouple from timed cycleCtx, err=%v", sCtx3)
+	}
+	if cancel3 != nil {
+		cancel3()
+	}
+	eng2.streamWg.Wait()
+}

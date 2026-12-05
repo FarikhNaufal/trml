@@ -119,7 +119,7 @@ func (c *GeminiClient) GenerateExecutiveDebrief(ctx context.Context, payload any
 	if err != nil {
 		return AIResponse{Error: "FAILED_TO_MARSHAL_PAYLOAD", Source: "fallback"}
 	}
-	userPrompt := fmt.Sprintf("Berikut data performa dan audit sinyal bot TRML 24 jam terakhir:\n```json\n%s\n```\nSajikan audit risiko kuantitatif yang jujur, tajam, dan transparan sesuai instruksi sistem.", string(jsonBytes))
+	userPrompt := fmt.Sprintf("Berikut data performa historis dan audit sinyal terbaru bot TRML:\n```json\n%s\n```\nSajikan audit risiko kuantitatif yang jujur, tajam, dan transparan sesuai instruksi sistem.", string(jsonBytes))
 	return c.GenerateContent(ctx, "executive-summary", SystemPromptExecutive, userPrompt)
 }
 

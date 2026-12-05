@@ -2,7 +2,11 @@ package data
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -96,5 +100,63 @@ func TestFundingManager_FetchLiveAPIFundingRange(t *testing.T) {
 		if r.FundingTime.IsZero() {
 			t.Fatalf("invalid zero funding time in %+v", r)
 		}
+	}
+}
+
+func TestFundingManager_RESTPaginationAndIntervalInference(t *testing.T) {
+	t0 := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	totalRows := 1250
+	type item struct {
+		Symbol      string `json:"symbol"`
+		FundingRate string `json:"fundingRate"`
+		FundingTime int64  `json:"fundingTime"`
+	}
+	all := make([]item, totalRows)
+	for i := 0; i < totalRows; i++ {
+		all[i] = item{
+			Symbol:      "FAST1HUSDT",
+			FundingRate: "-0.00005",
+			FundingTime: t0.Add(time.Duration(i) * time.Hour).UnixMilli(),
+		}
+	}
+
+	pageCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pageCalls++
+		q := r.URL.Query()
+		startMs, _ := strconv.ParseInt(q.Get("startTime"), 10, 64)
+		endMs, _ := strconv.ParseInt(q.Get("endTime"), 10, 64)
+		var out []item
+		for _, it := range all {
+			if it.FundingTime >= startMs && it.FundingTime <= endMs {
+				out = append(out, it)
+				if len(out) == 1000 {
+					break
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	defer srv.Close()
+
+	fm := NewFundingManager(t.TempDir())
+	fm.apiBaseURL = srv.URL
+	fm.SetAllowRESTFallback(true)
+
+	rates, err := fm.queryBinanceFundingAPI(context.Background(), "FAST1HUSDT", all[0].FundingTime, all[totalRows-1].FundingTime)
+	if err != nil {
+		t.Fatalf("queryBinanceFundingAPI failed: %v", err)
+	}
+	if pageCalls != 2 {
+		t.Fatalf("expected 2 paginated REST requests for 1250 rows, got %d", pageCalls)
+	}
+	if len(rates) != totalRows {
+		t.Fatalf("expected all %d paginated rates, got %d", totalRows, len(rates))
+	}
+	fm.SetRatesForTesting("FAST1HUSDT", rates)
+	rate, iv, ok := fm.GetFundingRateStrictWithInterval("FAST1HUSDT", t0.Add(1240*time.Hour+10*time.Minute), 4*time.Hour)
+	if !ok || iv != 1.0 || rate != -0.00005 {
+		t.Fatalf("expected paginated REST 1h interval inference iv=1.0 rate=-0.00005, got ok=%v iv=%v rate=%v", ok, iv, rate)
 	}
 }

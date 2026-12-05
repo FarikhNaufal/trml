@@ -1300,12 +1300,12 @@ func (r *SQLiteRepository) GetAllLivePositions(ctx context.Context) ([]StoredLiv
 }
 
 // GetLatestBaseEntryTimeForMode returns the most recent opened_at_utc from trade_ledger
-// for non-standby sleeves (anything other than SLV5_PULLBACK1H_S) scoped by mode.
+// for known base sleeves (SLV2, SLV3, SLV4) scoped by mode, ignoring SLV5 and UNKNOWN/legacy rows.
 func (r *SQLiteRepository) GetLatestBaseEntryTimeForMode(ctx context.Context, mode string) (time.Time, error) {
 	normMode := normalizeDailyStateMode(mode)
 	row := r.db.conn.QueryRowContext(
 		ctx,
-		`SELECT COALESCE(MAX(opened_at_utc), '') FROM trade_ledger WHERE mode = ? AND COALESCE(NULLIF(strategy_id, ''), '') != 'SLV5_PULLBACK1H_S';`,
+		`SELECT COALESCE(MAX(opened_at_utc), '') FROM trade_ledger WHERE mode = ? AND strategy_id IN ('SLV2_CTA4H_L_100M', 'SLV3_TREND2H_S', 'SLV4_CARRY4H_L');`,
 		normMode,
 	)
 	var tsStr string

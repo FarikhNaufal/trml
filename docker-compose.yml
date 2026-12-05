@@ -7,7 +7,7 @@ services:
     container_name: trml-bot
     restart: unless-stopped
     ports:
-      - "2020:2020"
+      - "${HTTP_PORT:-2020}:${HTTP_PORT:-2020}"
     env_file:
       - .env
     volumes:

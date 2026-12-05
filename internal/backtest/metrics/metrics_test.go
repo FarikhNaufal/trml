@@ -309,6 +309,38 @@ func TestClassifyBTCRegimes_4hEMAAndER20(t *testing.T) {
 	if gotChop[RegimeBTCChopVol] != 1 {
 		t.Fatalf("expected 15m resampled chop -> BTC_CHOP_HIGH_VOL=1, got %+v", gotChop)
 	}
+
+	// Leading gap + duplicate 15m bars must NOT inflate volume or emit incomplete 4h bar
+	gapped15m := []data.HistoricalCandle{
+		// Bucket 0: missing interior 15m bars (only 00:00 and 02:00..03:45 = 9 bars instead of 16 -> must drop!)
+		{Symbol: "BTCUSDT", OpenTime: t0, CloseTime: t0.Add(15*time.Minute - time.Millisecond), Open: 100, High: 101, Low: 99, Close: 100, Volume: 10, QuoteVolume: 1000},
+		// Duplicate timestamp of 00:00
+		{Symbol: "BTCUSDT", OpenTime: t0, CloseTime: t0.Add(15*time.Minute - time.Millisecond), Open: 100, High: 101, Low: 99, Close: 100, Volume: 10, QuoteVolume: 1000},
+	}
+	for q := 8; q < 16; q++ {
+		openT := t0.Add(time.Duration(q) * 15 * time.Minute)
+		gapped15m = append(gapped15m, data.HistoricalCandle{
+			Symbol: "BTCUSDT", OpenTime: openT, CloseTime: openT.Add(15*time.Minute - time.Millisecond),
+			Open: 100, High: 101, Low: 99, Close: 100, Volume: 10, QuoteVolume: 1000,
+		})
+	}
+	// Bucket 1: full 16 x 15m bars + 1 duplicate bar -> must emit exactly 1 complete 4h bar with QuoteVolumeUSDT=16000
+	b1 := t0.Add(4 * time.Hour)
+	for q := 0; q < 16; q++ {
+		openT := b1.Add(time.Duration(q) * 15 * time.Minute)
+		bar := data.HistoricalCandle{
+			Symbol: "BTCUSDT", OpenTime: openT, CloseTime: openT.Add(15*time.Minute - time.Millisecond),
+			Open: 100, High: 101, Low: 99, Close: 100, Volume: 10, QuoteVolume: 1000,
+		}
+		gapped15m = append(gapped15m, bar)
+		if q == 5 {
+			gapped15m = append(gapped15m, bar) // duplicate
+		}
+	}
+	resampled := resampleBTC4hCandles(gapped15m)
+	if len(resampled) != 1 || resampled[0].OpenTime != b1 || resampled[0].QuoteVolumeUSDT != 16000 {
+		t.Fatalf("expected only complete deduplicated 4h bucket b1 with vol=16000, got %+v", resampled)
+	}
 }
 
 

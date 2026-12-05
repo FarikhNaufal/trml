@@ -115,6 +115,8 @@ type BotEngine struct {
 	verifiedMu       sync.RWMutex
 	verifiedSymbols  map[string]time.Time
 	oneWayVerifiedAt time.Time
+	rootCtx          context.Context
+	streamCtx        context.Context
 	streamCancel     context.CancelFunc
 	publicDynStream  *ws.ShardedDynamicStream
 	marketDynStream  *ws.ShardedDynamicStream
@@ -207,6 +209,7 @@ func main() {
 		cfg:               cfg,
 		repo:              repo,
 		client:            client,
+		rootCtx:           ctx,
 		activeStates:      make(map[string]*model.SymbolState),
 		slv2Set:           make(map[string]bool),
 		slv3Set:           make(map[string]bool),
@@ -1637,7 +1640,8 @@ func (e *BotEngine) reconcileMarketStreams(ctx context.Context, extraSymbols ...
 	slices.Sort(desired)
 
 	e.statesMu.Lock()
-	unchanged := slices.Equal(prevStream, desired) && e.publicDynStream != nil && e.marketDynStream != nil
+	streamAlive := e.publicDynStream != nil && e.marketDynStream != nil && (e.streamCtx == nil || e.streamCtx.Err() == nil)
+	unchanged := slices.Equal(prevStream, desired) && streamAlive
 	for sym := range e.activeStates {
 		if !desiredSet[sym] {
 			delete(e.activeStates, sym)
@@ -2185,6 +2189,9 @@ func (e *BotEngine) evaluateDuoBarWithData(
 			}
 			// Refresh BBO/Mark/Funding & akun bila perlu pasca verifikasi REST sekuensial agar timestamp tidak melewati staleness window.
 			refreshQuotes()
+			if freshApproved, _, _, _ := buildRecs(); len(freshApproved) > 0 {
+				e.seedApprovedQuotes(freshApproved)
+			}
 			if e.liveBroker != nil && e.client != nil && e.liveBroker.IsAccountStale(time.Now().UTC()) {
 				rCtx, rCancel := context.WithTimeout(ctx, 3*time.Second)
 				_ = e.liveBroker.RefreshAccount(rCtx)
@@ -2932,17 +2939,37 @@ func buildMarketStreamSubscriptions(symbols []string, includeAggTrade bool) (pub
 }
 
 // applyMarketStreamUpdateLocked must be called with e.streamMu held.
+// applyMarketStreamUpdateLocked must be called with e.streamMu held.
 func (e *BotEngine) applyMarketStreamUpdateLocked(parentCtx context.Context, symbols []string) {
-
-	if parentCtx == nil || parentCtx.Err() != nil {
+	opCtx := parentCtx
+	if opCtx == nil {
+		if e.rootCtx != nil {
+			opCtx = e.rootCtx
+		} else {
+			opCtx = context.Background()
+		}
+	}
+	if opCtx.Err() != nil {
+		return
+	}
+	lifeCtx := e.rootCtx
+	if lifeCtx == nil {
+		if _, hasDeadline := opCtx.Deadline(); hasDeadline {
+			lifeCtx = context.Background()
+		} else {
+			lifeCtx = opCtx
+		}
+	}
+	if lifeCtx.Err() != nil {
 		return
 	}
 	includeAggTrade := e.cfg == nil || e.cfg.DryRun
 	publicStreams, marketStreams := buildMarketStreamSubscriptions(symbols, includeAggTrade)
 
-	if e.publicDynStream != nil && e.marketDynStream != nil && e.streamCancel != nil {
-		pubErr := e.publicDynStream.UpdateStreams(parentCtx, publicStreams)
-		mktErr := e.marketDynStream.UpdateStreams(parentCtx, marketStreams)
+	streamAlive := e.publicDynStream != nil && e.marketDynStream != nil && e.streamCancel != nil && (e.streamCtx == nil || e.streamCtx.Err() == nil)
+	if streamAlive {
+		pubErr := e.publicDynStream.UpdateStreams(opCtx, publicStreams)
+		mktErr := e.marketDynStream.UpdateStreams(opCtx, marketStreams)
 		if pubErr == nil && mktErr == nil {
 			return
 		}
@@ -2953,7 +2980,8 @@ func (e *BotEngine) applyMarketStreamUpdateLocked(parentCtx context.Context, sym
 		e.streamCancel()
 	}
 
-	streamCtx, cancel := context.WithCancel(parentCtx)
+	streamCtx, cancel := context.WithCancel(lifeCtx)
+	e.streamCtx = streamCtx
 	publicCtx, publicCancel := context.WithCancel(streamCtx)
 	marketCtx, marketCancel := context.WithCancel(streamCtx)
 	e.streamCancel = func() {

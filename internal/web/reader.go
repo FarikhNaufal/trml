@@ -236,8 +236,11 @@ func classifySetupOutcome(pnl float64, hasTP1, hasRunnerWin, hasBE, hasSL int) (
 	if (hasRunnerWin == 1 && pnl > 0) || (hasSL == 0 && hasBE == 0 && pnl > 0.0001) {
 		return true, false, false, false
 	}
-	if hasTP1 == 1 && pnl > 0.005 {
+	if hasTP1 == 1 && pnl > 0.0001 {
 		return false, true, false, false
+	}
+	if pnl > 0.0001 {
+		return true, false, false, false
 	}
 	if (hasBE == 1 && pnl >= -0.05) || (hasSL == 0 && math.Abs(pnl) <= 0.0001) {
 		return false, false, true, false
@@ -295,11 +298,11 @@ func (r *WebReader) GetTradesPaginated(ctx context.Context, page, limit int, sta
 	if sf != "" && sf != "ALL" {
 		switch sf {
 		case "TAKE_PROFIT", "TP", "WIN":
-			whereClauses = append(whereClauses, "(exit_reason IN ('TAKE_PROFIT', 'TP', 'PROFIT_LOCK', 'PARTIAL_TAKE_PROFIT') OR (exit_reason IN ('TRAILING_STOP', 'TIME_STOP_MAX_HOLDING', 'TIME_STOP_STALE_LOSS', 'OFFLINE_CLOSED', 'MANUAL_CLOSE', 'EMERGENCY_CLOSE_SL_PLACEMENT_FAIL', 'EMERGENCY_CLOSE_SL_REPAIR_FAIL', 'EXCHANGE_CLOSED', 'ORPHAN_EMERGENCY_CLOSE') AND CAST(net_pnl_usdt AS REAL) > 0))")
+			whereClauses = append(whereClauses, "(exit_reason IN ('TAKE_PROFIT', 'TP', 'PROFIT_LOCK', 'PARTIAL_TAKE_PROFIT', 'PARTIAL_TP1') OR (exit_reason IN ('TRAILING_STOP', 'TIME_STOP_MAX_HOLDING', 'TIME_STOP_STALE_LOSS', 'STALE_LOSS_EXIT', 'OFFLINE_CLOSED', 'MANUAL_CLOSE', 'EMERGENCY_CLOSE_SL_PLACEMENT_FAIL', 'EMERGENCY_CLOSE_SL_REPAIR_FAIL', 'EXCHANGE_CLOSED', 'ORPHAN_EMERGENCY_CLOSE', 'LIQUIDATION') AND CAST(net_pnl_usdt AS REAL) > 0))")
 		case "BREAK_EVEN", "BE":
 			whereClauses = append(whereClauses, "exit_reason IN ('BREAK_EVEN', 'BE')")
 		case "STOP_LOSS", "SL", "LOSS":
-			whereClauses = append(whereClauses, "(exit_reason IN ('STOP_LOSS', 'SL') OR (exit_reason IN ('TRAILING_STOP', 'TIME_STOP_MAX_HOLDING', 'TIME_STOP_STALE_LOSS', 'OFFLINE_CLOSED', 'MANUAL_CLOSE', 'EMERGENCY_CLOSE_SL_PLACEMENT_FAIL', 'EMERGENCY_CLOSE_SL_REPAIR_FAIL', 'EXCHANGE_CLOSED', 'ORPHAN_EMERGENCY_CLOSE') AND CAST(net_pnl_usdt AS REAL) <= 0))")
+			whereClauses = append(whereClauses, "(exit_reason IN ('STOP_LOSS', 'SL') OR (exit_reason IN ('TRAILING_STOP', 'TIME_STOP_MAX_HOLDING', 'TIME_STOP_STALE_LOSS', 'STALE_LOSS_EXIT', 'OFFLINE_CLOSED', 'MANUAL_CLOSE', 'EMERGENCY_CLOSE_SL_PLACEMENT_FAIL', 'EMERGENCY_CLOSE_SL_REPAIR_FAIL', 'EXCHANGE_CLOSED', 'ORPHAN_EMERGENCY_CLOSE', 'LIQUIDATION') AND CAST(net_pnl_usdt AS REAL) <= 0))")
 		default:
 			whereClauses = append(whereClauses, "exit_reason = ?")
 			args = append(args, statusFilter)

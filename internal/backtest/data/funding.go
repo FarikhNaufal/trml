@@ -30,6 +30,7 @@ type HistoricalFundingRate struct {
 type FundingManager struct {
 	dirs       BacktestDirs
 	cacheDir   string
+	apiBaseURL string
 	httpClient *BacktestHTTPClient
 	rates      map[string][]HistoricalFundingRate
 	offline    bool
@@ -40,6 +41,7 @@ func NewFundingManager(cacheDir string) *FundingManager {
 	return &FundingManager{
 		dirs:       dirs,
 		cacheDir:   dirs.LegacyCSV,
+		apiBaseURL: "https://fapi.binance.com",
 		httpClient: NewBacktestHTTPClient(BacktestHTTPConfig{AllowRESTFallback: false}),
 		rates:      make(map[string][]HistoricalFundingRate),
 	}
@@ -126,6 +128,23 @@ func (fm *FundingManager) GetFundingRateStrict(symbol string, simTime time.Time,
 	return rate, ok
 }
 
+func inferFundingIntervalHours(prev, curr time.Time) int {
+	if prev.IsZero() || curr.IsZero() || !curr.After(prev) {
+		return 8
+	}
+	dtH := curr.Sub(prev).Hours()
+	switch {
+	case dtH > 0.5 && dtH <= 1.5:
+		return 1
+	case dtH > 1.5 && dtH <= 3.0:
+		return 2
+	case dtH > 3.0 && dtH <= 6.0:
+		return 4
+	default:
+		return 8
+	}
+}
+
 // GetFundingRateStrictWithInterval returns the latest settled funding rate within maxAge before simTime,
 // along with the inferred settlement interval in hours (1, 2, 4, or 8; defaults to 8).
 func (fm *FundingManager) GetFundingRateStrictWithInterval(symbol string, simTime time.Time, maxAge time.Duration) (float64, float64, bool) {
@@ -147,17 +166,7 @@ func (fm *FundingManager) GetFundingRateStrictWithInterval(symbol string, simTim
 	if pt.IntervalHours > 0 {
 		intervalHours = float64(pt.IntervalHours)
 	} else if idx >= 2 {
-		dtH := pt.FundingTime.Sub(list[idx-2].FundingTime).Hours()
-		switch {
-		case dtH > 0.5 && dtH <= 1.5:
-			intervalHours = 1.0
-		case dtH > 1.5 && dtH <= 3.0:
-			intervalHours = 2.0
-		case dtH > 3.0 && dtH <= 6.0:
-			intervalHours = 4.0
-		default:
-			intervalHours = 8.0
-		}
+		intervalHours = float64(inferFundingIntervalHours(list[idx-2].FundingTime, pt.FundingTime))
 	}
 	return pt.FundingRate, intervalHours, true
 }
@@ -371,36 +380,82 @@ func (fm *FundingManager) queryBinanceFundingAPI(
 	symbol string,
 	startMs, endMs int64,
 ) ([]HistoricalFundingRate, error) {
-	apiURL := fmt.Sprintf("https://fapi.binance.com/fapi/v1/fundingRate?symbol=%s&startTime=%d&endTime=%d&limit=1000",
-		symbol, startMs, endMs)
-
-	body, _, err := fm.httpClient.GetREST(ctx, apiURL, 1, false)
-	if err != nil {
-		return nil, err
+	const pageLimit = 1000
+	const maxPages = 200
+	baseURL := strings.TrimRight(fm.apiBaseURL, "/")
+	if baseURL == "" {
+		baseURL = "https://fapi.binance.com"
 	}
 
-	var rawList []struct {
+	type rawFundingItem struct {
 		Symbol      string `json:"symbol"`
 		FundingRate string `json:"fundingRate"`
 		FundingTime int64  `json:"fundingTime"`
 	}
 
-	if err := json.Unmarshal(body, &rawList); err != nil {
-		return nil, err
+	res := make([]HistoricalFundingRate, 0)
+	seen := make(map[int64]bool)
+	curStart := startMs
+	for page := 0; page < maxPages; page++ {
+		if endMs > 0 && curStart > endMs {
+			break
+		}
+		apiURL := fmt.Sprintf("%s/fapi/v1/fundingRate?symbol=%s&startTime=%d&endTime=%d&limit=%d",
+			baseURL, symbol, curStart, endMs, pageLimit)
+
+		body, _, err := fm.httpClient.GetREST(ctx, apiURL, 1, false)
+		if err != nil {
+			if len(res) > 0 {
+				slog.Warn("funding REST pagination interrupted; returning partial rates", "symbol", symbol, "rows", len(res), "err", err)
+				break
+			}
+			return nil, err
+		}
+
+		var rawList []rawFundingItem
+		if err := json.Unmarshal(body, &rawList); err != nil {
+			if len(res) > 0 {
+				slog.Warn("funding REST pagination unmarshal failed; returning partial rates", "symbol", symbol, "rows", len(res), "err", err)
+				break
+			}
+			return nil, err
+		}
+
+		var maxBatchMs int64
+		added := 0
+		for _, item := range rawList {
+			if item.FundingTime > maxBatchMs {
+				maxBatchMs = item.FundingTime
+			}
+			rate, err := strconv.ParseFloat(item.FundingRate, 64)
+			if err != nil || math.IsNaN(rate) || math.IsInf(rate, 0) {
+				continue
+			}
+			if seen[item.FundingTime] {
+				continue
+			}
+			seen[item.FundingTime] = true
+			res = append(res, HistoricalFundingRate{
+				FundingTime:   time.UnixMilli(item.FundingTime).UTC(),
+				FundingRate:   rate,
+				IntervalHours: 0,
+			})
+			added++
+		}
+		if len(rawList) < pageLimit || added == 0 || maxBatchMs < curStart {
+			break
+		}
+		curStart = maxBatchMs + 1
 	}
 
-	res := make([]HistoricalFundingRate, 0, len(rawList))
-	for _, item := range rawList {
-		rate, err := strconv.ParseFloat(item.FundingRate, 64)
-		if err != nil || math.IsNaN(rate) || math.IsInf(rate, 0) {
-			continue
+	sort.Slice(res, func(i, j int) bool {
+		return res[i].FundingTime.Before(res[j].FundingTime)
+	})
+	if len(res) >= 2 {
+		res[0].IntervalHours = inferFundingIntervalHours(res[0].FundingTime, res[1].FundingTime)
+		for i := 1; i < len(res); i++ {
+			res[i].IntervalHours = inferFundingIntervalHours(res[i-1].FundingTime, res[i].FundingTime)
 		}
-		fTime := time.UnixMilli(item.FundingTime).UTC()
-		res = append(res, HistoricalFundingRate{
-			FundingTime:   fTime,
-			FundingRate:   rate,
-			IntervalHours: 8,
-		})
 	}
 
 	return res, nil

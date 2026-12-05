@@ -479,6 +479,8 @@ func (b *BinanceLiveBroker) cancelEntryOrdersAsync(entries []model.LiveOrderReco
 	})
 }
 
+const ambiguousMarketEntryTimeout = 15 * time.Second
+
 func (b *BinanceLiveBroker) CheckPendingEntryTimeouts(now time.Time) {
 	var expiredOrders []model.LiveOrderRecord
 
@@ -486,6 +488,10 @@ func (b *BinanceLiveBroker) CheckPendingEntryTimeouts(now time.Time) {
 	for _, ord := range b.OrdersByClient {
 		if ord != nil && ord.IsEntry && (ord.Status == model.StatusNew || ord.Status == model.StatusPendingNew || ord.Status == model.StatusPartiallyFilled) {
 			ttl := resolveOrderLimitTimeout(ord.LimitTTL, b.Cfg.LimitOrderTimeout)
+			isAmbiguousMarket := strings.EqualFold(strings.TrimSpace(ord.EntryOrderType), "MARKET") && ord.Status == model.StatusPendingNew
+			if isAmbiguousMarket && (ttl <= 0 || ttl > ambiguousMarketEntryTimeout) {
+				ttl = ambiguousMarketEntryTimeout
+			}
 			if ttl > 0 && now.Sub(ord.CreatedAt) > ttl {
 				expiredOrders = append(expiredOrders, *ord)
 			}
@@ -493,11 +499,54 @@ func (b *BinanceLiveBroker) CheckPendingEntryTimeouts(now time.Time) {
 	}
 	b.Mu.Unlock()
 
-	if len(expiredOrders) == 0 || (b.CancelOrderFn == nil && b.CancelOrderWithResultFn == nil) {
+	if len(expiredOrders) == 0 {
 		return
 	}
 
 	for _, ord := range expiredOrders {
+		isAmbiguousMarket := strings.EqualFold(strings.TrimSpace(ord.EntryOrderType), "MARKET") && ord.Status == model.StatusPendingNew
+		if isAmbiguousMarket && b.QueryOrderFn != nil {
+			qCtx, qCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			qRec, qErr := b.QueryOrderFn(qCtx, ord.Symbol, ord.ClientOrderID)
+			qCancel()
+			if qErr != nil {
+				if isDefinitiveExchangeReject(qErr) {
+					b.Mu.Lock()
+					if rec, exists := b.OrdersByClient[ord.ClientOrderID]; exists {
+						if rec.ExchangeOrderID != 0 {
+							delete(b.OrdersByExchangeID, rec.ExchangeOrderID)
+						}
+						b.rollbackReservedEntryLocked(ord.Symbol, ord.ClientOrderID)
+					}
+					b.Mu.Unlock()
+				} else {
+					slog.Warn("live: ambiguous MARKET entry verification failed; retaining reservation for retry",
+						"symbol", ord.Symbol, "clientOrderID", ord.ClientOrderID, "err", qErr)
+				}
+				continue
+			}
+			if qRec != nil {
+				if qRec.CumulativeFilledQty.GreaterThan(decimal.Zero) {
+					b.reconcileQueriedPendingFill(ord, qRec, now)
+					continue
+				}
+				isTerminalZero := qRec.Status == model.StatusCanceled || qRec.Status == model.StatusExpired || qRec.Status == model.StatusRejected
+				if isTerminalZero || qRec.ExchangeOrderID == 0 {
+					b.Mu.Lock()
+					if rec, exists := b.OrdersByClient[ord.ClientOrderID]; exists {
+						if rec.ExchangeOrderID != 0 {
+							delete(b.OrdersByExchangeID, rec.ExchangeOrderID)
+						}
+						b.rollbackReservedEntryLocked(ord.Symbol, ord.ClientOrderID)
+					}
+					b.Mu.Unlock()
+					continue
+				}
+			}
+		}
+		if b.CancelOrderFn == nil && b.CancelOrderWithResultFn == nil {
+			continue
+		}
 		var canceledRec *model.LiveOrderRecord
 		var err error
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -594,73 +643,7 @@ func (b *BinanceLiveBroker) CheckPendingEntryTimeouts(now time.Time) {
 					continue
 				}
 				if qErr == nil && qRec != nil && qRec.CumulativeFilledQty.GreaterThan(decimal.Zero) {
-					var refreshErr error
-					if b.FetchAccountFn != nil {
-						rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
-						refreshErr = b.RefreshAccount(rCtx)
-						rCancel()
-					}
-					b.Mu.Lock()
-					openQty := b.ActivePositions[ord.Symbol]
-					_, hasProt := b.Protections[ord.Symbol]
-					b.Mu.Unlock()
-					if (b.FetchAccountFn == nil || openQty.GreaterThan(decimal.Zero)) && !hasProt {
-						b.HandleUserDataOrderUpdate(
-							qRec.ClientOrderID,
-							qRec.ExchangeOrderID,
-							qRec.Symbol,
-							qRec.Status,
-							qRec.CumulativeFilledQty,
-							qRec.AvgPrice,
-							decimal.Zero,
-						)
-					} else if b.FetchAccountFn != nil && refreshErr != nil {
-						slog.Warn("live: RefreshAccount failed after -2011 filled entry query; retaining entry record for retry",
-							"symbol", ord.Symbol, "clientOrderID", ord.ClientOrderID, "err", refreshErr)
-						continue
-					} else if b.FetchAccountFn != nil && refreshErr == nil && openQty.LessThanOrEqual(decimal.Zero) {
-						// Terisi dan sudah tertutup selama offline: bersihkan order lokal agar tidak leak slot atau loop tiap 2 detik
-						b.Mu.Lock()
-						delete(b.OrdersByClient, ord.ClientOrderID)
-						delete(b.ReservedEntryMargins, ord.ClientOrderID)
-						if ord.ExchangeOrderID != 0 {
-							delete(b.OrdersByExchangeID, ord.ExchangeOrderID)
-						}
-						if qRec.ExchangeOrderID != 0 {
-							delete(b.OrdersByExchangeID, qRec.ExchangeOrderID)
-						}
-						b.Mu.Unlock()
-					} else if hasProt {
-						var upgradePlan model.ProtectionPlanAction
-						var needUpgrade bool
-						b.Mu.Lock()
-						if rec, exists := b.OrdersByClient[ord.ClientOrderID]; exists {
-							prevFilled := rec.CumulativeFilledQty
-							rec.Status = qRec.Status
-							rec.CumulativeFilledQty = qRec.CumulativeFilledQty
-							if qRec.AvgPrice.GreaterThan(decimal.Zero) {
-								rec.AvgPrice = qRec.AvgPrice
-							}
-							if qRec.CumulativeFilledQty.GreaterThan(prevFilled) {
-								upgradePlan, needUpgrade = b.applyEntryFillLocked(rec, qRec.CumulativeFilledQty, qRec.AvgPrice, now)
-							}
-							if qRec.Status == model.StatusFilled || qRec.Status == model.StatusCanceled || qRec.Status == model.StatusExpired {
-								delete(b.ReservedEntryMargins, ord.ClientOrderID)
-							}
-							if qRec.Status == model.StatusCanceled || qRec.Status == model.StatusExpired {
-								b.InitialQtys[ord.Symbol] = qRec.CumulativeFilledQty
-								delete(b.OrdersByClient, ord.ClientOrderID)
-								if rec.ExchangeOrderID != 0 {
-									delete(b.OrdersByExchangeID, rec.ExchangeOrderID)
-								}
-							}
-						}
-						b.Mu.Unlock()
-						if needUpgrade {
-							p := upgradePlan
-							b.goAsync(func() { b.executeProtectionPlan(p) })
-						}
-					}
+					b.reconcileQueriedPendingFill(ord, qRec, now)
 					continue
 				}
 			}
@@ -686,6 +669,78 @@ func (b *BinanceLiveBroker) CheckPendingEntryTimeouts(now time.Time) {
 				delete(b.OrdersByExchangeID, ord.ExchangeOrderID)
 			}
 			b.Mu.Unlock()
+		}
+	}
+}
+
+func (b *BinanceLiveBroker) reconcileQueriedPendingFill(ord model.LiveOrderRecord, qRec *model.LiveOrderRecord, now time.Time) {
+	var refreshErr error
+	if b.FetchAccountFn != nil {
+		rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		refreshErr = b.RefreshAccount(rCtx)
+		rCancel()
+	}
+	b.Mu.Lock()
+	openQty := b.ActivePositions[ord.Symbol]
+	_, hasProt := b.Protections[ord.Symbol]
+	b.Mu.Unlock()
+	if (b.FetchAccountFn == nil || openQty.GreaterThan(decimal.Zero)) && !hasProt {
+		cid := qRec.ClientOrderID
+		if cid == "" {
+			cid = ord.ClientOrderID
+		}
+		b.HandleUserDataOrderUpdate(
+			cid,
+			qRec.ExchangeOrderID,
+			qRec.Symbol,
+			qRec.Status,
+			qRec.CumulativeFilledQty,
+			qRec.AvgPrice,
+			decimal.Zero,
+		)
+	} else if b.FetchAccountFn != nil && refreshErr != nil {
+		slog.Warn("live: RefreshAccount failed after filled pending entry query; retaining entry record for retry",
+			"symbol", ord.Symbol, "clientOrderID", ord.ClientOrderID, "err", refreshErr)
+	} else if b.FetchAccountFn != nil && refreshErr == nil && openQty.LessThanOrEqual(decimal.Zero) {
+		b.Mu.Lock()
+		delete(b.OrdersByClient, ord.ClientOrderID)
+		delete(b.ReservedEntryMargins, ord.ClientOrderID)
+		if ord.ExchangeOrderID != 0 {
+			delete(b.OrdersByExchangeID, ord.ExchangeOrderID)
+		}
+		if qRec.ExchangeOrderID != 0 {
+			delete(b.OrdersByExchangeID, qRec.ExchangeOrderID)
+		}
+		b.Mu.Unlock()
+	} else if hasProt {
+		var upgradePlan model.ProtectionPlanAction
+		var needUpgrade bool
+		b.Mu.Lock()
+		if rec, exists := b.OrdersByClient[ord.ClientOrderID]; exists {
+			prevFilled := rec.CumulativeFilledQty
+			rec.Status = qRec.Status
+			rec.CumulativeFilledQty = qRec.CumulativeFilledQty
+			if qRec.AvgPrice.GreaterThan(decimal.Zero) {
+				rec.AvgPrice = qRec.AvgPrice
+			}
+			if qRec.CumulativeFilledQty.GreaterThan(prevFilled) {
+				upgradePlan, needUpgrade = b.applyEntryFillLocked(rec, qRec.CumulativeFilledQty, qRec.AvgPrice, now)
+			}
+			if qRec.Status == model.StatusFilled || qRec.Status == model.StatusCanceled || qRec.Status == model.StatusExpired {
+				delete(b.ReservedEntryMargins, ord.ClientOrderID)
+			}
+			if qRec.Status == model.StatusCanceled || qRec.Status == model.StatusExpired {
+				b.InitialQtys[ord.Symbol] = qRec.CumulativeFilledQty
+				delete(b.OrdersByClient, ord.ClientOrderID)
+				if rec.ExchangeOrderID != 0 {
+					delete(b.OrdersByExchangeID, rec.ExchangeOrderID)
+				}
+			}
+		}
+		b.Mu.Unlock()
+		if needUpgrade {
+			p := upgradePlan
+			b.goAsync(func() { b.executeProtectionPlan(p) })
 		}
 	}
 }

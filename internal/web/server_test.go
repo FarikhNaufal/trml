@@ -1461,25 +1461,30 @@ func TestWebReader_ModeSignalIsolation_OutcomeAndFilterEdgeCases(t *testing.T) {
 	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "MANUAL_LOSS", "ADAUSDT", "LONG", decimal.NewFromInt(10), decimal.NewFromFloat(0.5), decimal.NewFromFloat(0.49), decimal.NewFromFloat(0.48), decimal.Zero, decimal.NewFromFloat(-0.10), "MANUAL_CLOSE", t0, t0.Add(time.Hour), 2.0, 0.0, 2, "SLV2_CTA4H_L_100M")
 	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "EMERG_WIN", "SOLUSDT", "SHORT", decimal.NewFromInt(1), decimal.NewFromFloat(100), decimal.NewFromFloat(99), decimal.NewFromFloat(105), decimal.Zero, decimal.NewFromFloat(0.90), "EMERGENCY_CLOSE_SL_PLACEMENT_FAIL", t0, t0.Add(30*time.Minute), 0.1, 1.0, 3, "SLV3_TREND2H_S")
 	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "REAL_BE", "XRPUSDT", "LONG", decimal.NewFromInt(10), decimal.NewFromFloat(1.0), decimal.NewFromFloat(1.0), decimal.NewFromFloat(0.95), decimal.Zero, decimal.NewFromFloat(-0.02), "BREAK_EVEN", t0, t0.Add(time.Hour), 0.1, 0.8, 4, "SLV2_CTA4H_L_100M")
+	// Profitable STOP_LOSS setup (e.g., negative funding carry exceeded SL hit) + tiny profit TP1+SL + STALE_LOSS_EXIT
+	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "SLV4_CARRY_SL_PROFIT", "DOGEUSDT", "LONG", decimal.NewFromInt(100), decimal.NewFromFloat(0.10), decimal.NewFromFloat(0.098), decimal.NewFromFloat(0.098), decimal.Zero, decimal.NewFromFloat(1.25), "STOP_LOSS", t0, t0.Add(4*time.Hour), 2.0, 1.0, 5, "SLV4_CARRY4H_L")
+	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "TINY_TP1_PART1", "LINKUSDT", "LONG", decimal.NewFromInt(1), decimal.NewFromFloat(10), decimal.NewFromFloat(10.5), decimal.NewFromFloat(9.5), decimal.Zero, decimal.NewFromFloat(0.25), "PARTIAL_TAKE_PROFIT", t0, t0.Add(time.Hour), 0.2, 2.0, 6, "SLV2_CTA4H_L_100M")
+	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "TINY_TP1_SL", "LINKUSDT", "LONG", decimal.NewFromInt(1), decimal.NewFromFloat(10), decimal.NewFromFloat(9.75), decimal.NewFromFloat(9.5), decimal.Zero, decimal.NewFromFloat(-0.247), "STOP_LOSS", t0, t0.Add(2*time.Hour), 1.5, 2.0, 6, "SLV2_CTA4H_L_100M")
+	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "STALE_LOSS_ROW", "AVAXUSDT", "SHORT", decimal.NewFromInt(1), decimal.NewFromFloat(20), decimal.NewFromFloat(20.5), decimal.NewFromFloat(21), decimal.Zero, decimal.NewFromFloat(-0.50), "STALE_LOSS_EXIT", t0, t0.Add(2*time.Hour), 2.5, 0.1, 7, "SLV5_PULLBACK1H_S")
 
 	stats, err := dryReader.GetOverallStats(ctx)
 	if err != nil {
 		t.Fatalf("GetOverallStats failed: %v", err)
 	}
-	if stats.WinsCount != 1 || stats.LossesCount != 2 || stats.BreakEvenCount != 1 {
-		t.Fatalf("expected 1W/2L/1B (small -$0.03 loss NOT misclassified as BE), got %+v", stats)
+	if stats.WinsCount != 3 || stats.LossesCount != 3 || stats.BreakEvenCount != 1 {
+		t.Fatalf("expected 3W (incl. carry+tiny TP1)/3L/1B, got %+v", stats)
 	}
 	wins, winTot, _ := dryReader.GetTradesPaginated(ctx, 1, 10, "win")
-	if winTot != 1 || wins[0].ClientOrderID != "EMERG_WIN" {
-		t.Fatalf("expected lowercase status=win to include positive EMERGENCY_CLOSE, got tot=%d rows=%+v", winTot, wins)
+	if winTot != 2 {
+		t.Fatalf("expected status=win to return EMERG_WIN + TINY_TP1_PART1 (2 rows), got tot=%d rows=%+v", winTot, wins)
 	}
 	losses, lossTot, _ := dryReader.GetTradesPaginated(ctx, 1, 10, "loss")
-	if lossTot != 2 {
-		t.Fatalf("expected status=loss to include SLV5_SMALL_LOSS + MANUAL_LOSS (2 rows), got tot=%d rows=%+v", lossTot, losses)
+	if lossTot != 5 {
+		t.Fatalf("expected status=loss to include STALE_LOSS_EXIT + STOP_LOSS rows (5 rows), got tot=%d rows=%+v", lossTot, losses)
 	}
 	allTrades, allTot, _ := dryReader.GetTradesPaginated(ctx, 1, 10, "all")
-	if allTot != 4 || len(allTrades) != 4 {
-		t.Fatalf("expected lowercase status=all to return all 4 trades, got tot=%d", allTot)
+	if allTot != 8 || len(allTrades) != 8 {
+		t.Fatalf("expected lowercase status=all to return all 8 trades, got tot=%d", allTot)
 	}
 }
 

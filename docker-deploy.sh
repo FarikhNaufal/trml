@@ -25,6 +25,16 @@ PRESERVED_KEYS=(
   GEMINI_MODEL
   GEMINI_TIMEOUT_SEC
   AI_RATE_LIMIT_RPM
+  INITIAL_EQUITY
+  MAX_SLOTS
+  MAX_DIRECTIONAL_SLOTS
+  MAX_ENTRIES_PER_CYCLE
+  MAX_WEEKLY_DRAWDOWN_PCT
+  SLV2_ENABLED
+  SLV3_ENABLED
+  SLV4_ENABLED
+  SLV5_ENABLED
+  SLV5_STANDBY_MAX_OWN_SLOTS
 )
 
 usage() {
@@ -184,6 +194,8 @@ check_env_drift() {
   local has_slv4=0
   local has_slv5=0
   local has_weekly=0
+  local has_dir_slots=0
+  local has_cycle_cap=0
   local has_legacy=0
 
   if grep -qE '^[[:space:]]*SLV2_ENABLED=' .env 2>/dev/null; then
@@ -198,13 +210,19 @@ check_env_drift() {
   if grep -qE '^[[:space:]]*MAX_WEEKLY_DRAWDOWN_PCT=' .env 2>/dev/null; then
     has_weekly=1
   fi
+  if grep -qE '^[[:space:]]*MAX_DIRECTIONAL_SLOTS=' .env 2>/dev/null; then
+    has_dir_slots=1
+  fi
+  if grep -qE '^[[:space:]]*MAX_ENTRIES_PER_CYCLE=' .env 2>/dev/null; then
+    has_cycle_cap=1
+  fi
   if grep -qE '^[[:space:]]*(VWAP_STRATEGY_ENABLED|MAJOR_POD_ENABLED|CTA_POD_ENABLED)=' .env 2>/dev/null; then
     has_legacy=1
   fi
 
-  if [ "$has_slv2" -eq 0 ] || [ "$has_slv4" -eq 0 ] || [ "$has_slv5" -eq 0 ] || [ "$has_weekly" -eq 0 ] || [ "$has_legacy" -eq 1 ]; then
-    echo "⚠️  WARNING: .env appears stale or missing multi-sleeve/weekly protection keys!"
-    echo "⚠️  Check SLV4_*, SLV5_*, MAX_WEEKLY_DRAWDOWN_PCT against .env.example."
+  if [ "$has_slv2" -eq 0 ] || [ "$has_slv4" -eq 0 ] || [ "$has_slv5" -eq 0 ] || [ "$has_weekly" -eq 0 ] || [ "$has_dir_slots" -eq 0 ] || [ "$has_cycle_cap" -eq 0 ] || [ "$has_legacy" -eq 1 ]; then
+    echo "⚠️  WARNING: .env appears stale or missing multi-sleeve/portfolio protection keys!"
+    echo "⚠️  Check SLV4_*, SLV5_*, MAX_WEEKLY_DRAWDOWN_PCT, MAX_DIRECTIONAL_SLOTS, MAX_ENTRIES_PER_CYCLE against .env.example."
   fi
 }
 
@@ -351,9 +369,13 @@ fi
 # 3. Ensure persistent data directory exists on host
 mkdir -p ./data
 
-# 4. Stop existing container before DB reset / replacement
+# 4. Gracefully stop existing container before DB reset / replacement
 if [ "$PREP_ONLY" -eq 0 ]; then
-  echo "🛑 Stopping previous container (if any)..."
+  if docker ps -q --filter "name=^/${APP_NAME}$" | grep -q .; then
+    echo "🛑 Gracefully stopping previous container ($APP_NAME, timeout 15s)..."
+    docker stop --time 15 "$APP_NAME" >/dev/null 2>&1 || true
+  fi
+  echo "🧹 Removing previous container (if any)..."
   docker rm -f "$APP_NAME" 2>/dev/null || true
 fi
 

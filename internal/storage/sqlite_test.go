@@ -697,16 +697,18 @@ func TestSQLiteTimestampFixedWidthOrdering_ModeExits_AndLiveOpenedAtUpdate(t *te
 		t.Fatalf("expected SaveLivePosition conflict update to update OpenedAt to %v, got %+v err=%v", newOpen, loaded, err)
 	}
 
-	// 3. GetLatestBaseEntryTimeForMode ignores SLV5_PULLBACK1H_S and scopes by mode
+	// 3. GetLatestBaseEntryTimeForMode ignores SLV5_PULLBACK1H_S, UNKNOWN orphans, and scopes by mode
 	baseOpen1 := baseSec.Add(2 * time.Hour)
 	slv5Open := baseSec.Add(4 * time.Hour)
+	unknownOpen := baseSec.Add(5 * time.Hour)
 	dryOpen := baseSec.Add(3 * time.Hour)
 	_ = repo.LogTradeForMode(ctx, "LIVE", "CID_BASE_LIVE", "BTCUSDT", "LONG", qtyOne, decimal.NewFromInt(100), decimal.NewFromInt(101), decimal.NewFromInt(95), decimal.NewFromInt(110), decimal.NewFromInt(1), "TRAILING_STOP", baseOpen1, baseOpen1.Add(time.Hour), 0, 0, 10, "SLV2_CTA4H_L_100M")
 	_ = repo.LogTradeForMode(ctx, "LIVE", "CID_SLV5_LIVE", "SOLUSDT", "SHORT", qtyOne, decimal.NewFromInt(100), decimal.NewFromInt(99), decimal.NewFromInt(105), decimal.NewFromInt(90), decimal.NewFromInt(1), "TRAILING_STOP", slv5Open, slv5Open.Add(30*time.Minute), 0, 0, 11, "SLV5_PULLBACK1H_S")
+	_ = repo.LogTradeForMode(ctx, "LIVE", "CID_UNKNOWN_LIVE", "XRPUSDT", "LONG", qtyOne, decimal.NewFromInt(1), decimal.NewFromFloat(0.95), decimal.NewFromFloat(0.95), decimal.Zero, decimal.NewFromFloat(-1), "ORPHAN_EMERGENCY_CLOSE", unknownOpen, unknownOpen.Add(5*time.Minute), 0, 0, 0, "UNKNOWN")
 	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "CID_BASE_DRY", "ETHUSDT", "SHORT", qtyOne, decimal.NewFromInt(200), decimal.NewFromInt(198), decimal.NewFromInt(210), decimal.NewFromInt(190), decimal.NewFromInt(2), "TRAILING_STOP", dryOpen, dryOpen.Add(time.Hour), 0, 0, 12, "SLV3_TREND2H_S")
 	latestLiveBase, err := repo.GetLatestBaseEntryTimeForMode(ctx, "LIVE")
 	if err != nil || !latestLiveBase.Equal(baseOpen1) {
-		t.Fatalf("expected latest LIVE base entry %v (ignoring newer SLV5 and DRY_RUN), got %v err=%v", baseOpen1, latestLiveBase, err)
+		t.Fatalf("expected latest LIVE base entry %v (ignoring newer SLV5, UNKNOWN orphan, and DRY_RUN), got %v err=%v", baseOpen1, latestLiveBase, err)
 	}
 	latestDryBase, err := repo.GetLatestBaseEntryTimeForMode(ctx, "DRY_RUN")
 	if err != nil || !latestDryBase.Equal(dryOpen) {
