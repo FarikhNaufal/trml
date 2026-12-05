@@ -146,11 +146,12 @@ type Config struct {
 	TrailingDistanceATR float64
 
 	// Dashboard & AI Copilot
-	DashboardPIN     string
-	GeminiAPIKey     string
-	GeminiModel      string
-	GeminiTimeoutSec int
-	AIRateLimitRPM   int
+	DashboardPIN      string
+	TrustProxyHeaders bool
+	GeminiAPIKey      string
+	GeminiModel       string
+	GeminiTimeoutSec  int
+	AIRateLimitRPM    int
 
 	// D1_DUO_PURE Strategy Configuration
 	Duo DuoStrategyConfig
@@ -464,6 +465,10 @@ func LoadConfigFile(envPath string) (*Config, error) {
 	if err != nil || geminiTimeout < 1 {
 		return nil, fmt.Errorf("config: invalid GEMINI_TIMEOUT_SEC")
 	}
+	trustProxy, err := parseBoolEnvStrict("TRUST_PROXY_HEADERS", getEnv("TRUST_PROXY_HEADERS", "true"))
+	if err != nil {
+		return nil, err
+	}
 	aiRPM, err := parseIntEnvStrict("AI_RATE_LIMIT_RPM", 10)
 	if err != nil || aiRPM < 1 {
 		return nil, fmt.Errorf("config: invalid AI_RATE_LIMIT_RPM")
@@ -535,6 +540,7 @@ func LoadConfigFile(envPath string) (*Config, error) {
 		TrailingActivateATR:         trailAct,
 		TrailingDistanceATR:         trailDist,
 		DashboardPIN:                getRawEnv("DASHBOARD_PIN", ""),
+		TrustProxyHeaders:           trustProxy,
 		GeminiAPIKey:                strings.TrimSpace(getRawEnv("GEMINI_API_KEY", "")),
 		GeminiModel:                 getEnv("GEMINI_MODEL", "gemini-2.5-flash"),
 		GeminiTimeoutSec:            geminiTimeout,

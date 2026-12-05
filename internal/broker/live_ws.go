@@ -1838,19 +1838,20 @@ skipTP1Handling:
 
 				symCopy := symbol
 				b.replaceStopLossAsync(slReplaceRequest{
-					symbol:          symCopy,
-					exitSide:        exitSide,
-					targetQty:       targetQty,
-					targetSL:        newSL,
-					clientSLAlgoID:  clientSLID,
-					oldSLID:         oldSLID,
-					oldClientSLID:   oldClientSLID,
-					generation:      gen,
-					targetTier:      newTargetTier,
-					maxAttempts:     1,
-					markFailedOnErr: false,
-					contextLabel:    "dynamic_protection",
-					attemptTime:     nowUTC,
+					symbol:                  symCopy,
+					exitSide:                exitSide,
+					targetQty:               targetQty,
+					targetSL:                newSL,
+					clientSLAlgoID:          clientSLID,
+					oldSLID:                 oldSLID,
+					oldClientSLID:           oldClientSLID,
+					generation:              gen,
+					targetTier:              newTargetTier,
+					maxAttempts:             1,
+					markFailedOnErr:         false,
+					closeOnImmediateTrigger: true,
+					contextLabel:            "dynamic_protection",
+					attemptTime:             nowUTC,
 					onDone: func() {
 						b.Mu.Lock()
 						b.AlgoUpdateInFlight[symCopy] = false

@@ -46,18 +46,18 @@ func NewIPRateLimiter(rateRPM int, burst int) *IPRateLimiter {
 	}
 }
 
-func isLoopbackRemoteAddr(remoteAddr string) bool {
+func isTrustedProxyPeer(remoteAddr string) bool {
 	host, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr))
 	if err != nil {
 		host = strings.TrimSpace(remoteAddr)
 	}
 	parsed := net.ParseIP(host)
-	return parsed != nil && parsed.IsLoopback()
+	return parsed != nil && (parsed.IsLoopback() || parsed.IsPrivate())
 }
 
 func (limiter *IPRateLimiter) getClientIP(r *http.Request) string {
-	// Hanya percaya header proxy jika eksplisit diaktifkan DAN peer koneksi langsung berasal dari loopback proxy tepercaya.
-	if limiter.TrustProxyHeaders && isLoopbackRemoteAddr(r.RemoteAddr) {
+	// Hanya percaya header proxy jika eksplisit diaktifkan DAN peer koneksi langsung berasal dari loopback atau jaringan privat (Docker bridge / nginx lokal).
+	if limiter.TrustProxyHeaders && isTrustedProxyPeer(r.RemoteAddr) {
 		if cf := r.Header.Get("CF-Connecting-IP"); cf != "" {
 			return strings.TrimSpace(cf)
 		}
@@ -220,9 +220,28 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 
+		pin := r.Header.Get("X-TRML-PIN")
+		if pin == "" {
+			if cookie, err := r.Cookie("trml_pin"); err == nil {
+				pin = cookie.Value
+			}
+		}
+
 		var ip string
 		if s.rateLimiter != nil {
 			ip = s.rateLimiter.getClientIP(r)
+		}
+
+		// Jika request membawa PIN valid, jangan blokir oleh lockout IP akibat percobaan salah pihak lain di belakang reverse proxy bersama.
+		if s.validatePIN(pin) {
+			if s.rateLimiter != nil && ip != "" {
+				s.rateLimiter.ResetFailedPIN(ip)
+			}
+			next(w, r)
+			return
+		}
+
+		if s.rateLimiter != nil && ip != "" {
 			if blocked, wait := s.rateLimiter.IsBlocked(ip); blocked {
 				seconds := int(wait.Seconds())
 				if seconds < 1 {
@@ -239,30 +258,15 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			}
 		}
 
-		pin := r.Header.Get("X-TRML-PIN")
-		if pin == "" {
-			if cookie, err := r.Cookie("trml_pin"); err == nil {
-				pin = cookie.Value
-			}
+		if s.rateLimiter != nil && ip != "" && pin != "" {
+			s.rateLimiter.RecordFailedPIN(ip)
 		}
-
-		if !s.validatePIN(pin) {
-			if s.rateLimiter != nil && ip != "" && pin != "" {
-				s.rateLimiter.RecordFailedPIN(ip)
-			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnauthorized)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"error":   "UNAUTHORIZED",
-				"message": "PIN otentikasi diperlukan atau tidak valid.",
-			})
-			return
-		}
-		if s.rateLimiter != nil && ip != "" {
-			s.rateLimiter.ResetFailedPIN(ip)
-		}
-
-		next(w, r)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"error":   "UNAUTHORIZED",
+			"message": "PIN otentikasi diperlukan atau tidak valid.",
+		})
 	}
 }
 

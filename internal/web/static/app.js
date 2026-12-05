@@ -215,6 +215,7 @@ function fmtExitReasonTag(raw, netPnl = 0) {
     key === 'EXCHANGE_CLOSED' ||
     key === 'EMERGENCY_CLOSE_SL_PLACEMENT_FAIL' ||
     key === 'EMERGENCY_CLOSE_SL_REPAIR_FAIL' ||
+    key === 'EMERGENCY_CLOSE_SL_BREACHED' ||
     key === 'ORPHAN_EMERGENCY_CLOSE'
   ) {
     const labelMap = {
@@ -227,6 +228,7 @@ function fmtExitReasonTag(raw, netPnl = 0) {
       EXCHANGE_CLOSED: 'EXCHANGE',
       EMERGENCY_CLOSE_SL_PLACEMENT_FAIL: 'EMERG_SL',
       EMERGENCY_CLOSE_SL_REPAIR_FAIL: 'EMERG_RPR',
+      EMERGENCY_CLOSE_SL_BREACHED: 'EMERG_SL',
       ORPHAN_EMERGENCY_CLOSE: 'ORPHAN'
     };
     const cls = pnl > 0 ? 'tag-win' : pnl < 0 ? 'tag-loss' : 'tag-muted';

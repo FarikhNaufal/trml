@@ -578,50 +578,7 @@ func (b *BinanceLiveBroker) RepairFailedProtections(now time.Time) {
 				slog.Warn("live: cannot determine position side for SL repair emergency close, skipping", "symbol", sym)
 				continue
 			}
-			b.ClosingInFlight[sym] = true
-			b.ClosingReason[sym] = "EMERGENCY_CLOSE_SL_REPAIR_FAIL"
-			b.goAsync(func() {
-				s, q, pSide := sym, qty, posSide
-				var closeErr error
-				defer func() {
-					b.Mu.Lock()
-					delete(b.ClosingInFlight, s)
-					if closeErr == nil {
-						delete(b.ops.emergencyFailBackoff, s)
-						if b.LastClosingAttempt == nil {
-							b.LastClosingAttempt = make(map[string]time.Time)
-						}
-						b.LastClosingAttempt[s] = time.Now().UTC()
-					} else {
-						delete(b.ClosingReason, s)
-						if b.ops.emergencyFailBackoff == nil {
-							b.ops.emergencyFailBackoff = make(map[string]time.Time)
-						}
-						backoffBase := now
-						if realNow := time.Now().UTC(); now.Before(realNow) && realNow.Sub(now) < time.Minute {
-							backoffBase = realNow
-						}
-						b.ops.emergencyFailBackoff[s] = backoffBase.Add(10 * time.Second)
-					}
-					b.Mu.Unlock()
-				}()
-				if b.EmergencyMarketCloseFn != nil {
-					for closeAttempt := 1; closeAttempt <= 3; closeAttempt++ {
-						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-						closeErr = b.EmergencyMarketCloseFn(ctx, s, pSide, q, "SL repair exceeded max retries; emergency close")
-						cancel()
-						if closeErr == nil {
-							break
-						}
-						if closeAttempt < 3 {
-							time.Sleep(time.Duration(closeAttempt*250) * time.Millisecond)
-						}
-					}
-					if closeErr != nil {
-						slog.Error("CRITICAL ALERT: EMERGENCY CLOSE FAILED", "symbol", s, "positionSide", pSide, "qty", q, "err", closeErr)
-					}
-				}
-			})
+			b.dispatchEmergencyCloseLocked(sym, posSide, qty, "EMERGENCY_CLOSE_SL_REPAIR_FAIL", "SL repair exceeded max retries; emergency close", now)
 			continue
 		}
 		if prot.SLRetryCount > 0 && !prot.LastAttemptTime.IsZero() && now.Sub(prot.LastAttemptTime) < 5*time.Second {
@@ -703,10 +660,20 @@ func (b *BinanceLiveBroker) RepairFailedProtections(now time.Time) {
 		prot, hasProt := b.Protections[tgt.symbol]
 
 		if err != nil || newSLID == 0 {
+			immediateTrigger := isImmediateTriggerError(err)
 			if hasProt && prot.PlanGeneration == tgt.generation {
 				prot.LastError = fmt.Sprintf("SL repair attempt %d failed: %v", tgt.retryCount, err)
+				if immediateTrigger {
+					prot.SLRetryCount = 3
+				}
 			}
-			slog.Warn("SL repair placement failed", "symbol", tgt.symbol, "attempt", tgt.retryCount, "err", err)
+			slog.Warn("SL repair placement failed", "symbol", tgt.symbol, "attempt", tgt.retryCount, "immediateTrigger", immediateTrigger, "err", err)
+			if immediateTrigger && stillActive && posQty.GreaterThan(decimal.Zero) && b.EmergencyMarketCloseFn != nil {
+				if posSide := b.PositionSides[tgt.symbol]; posSide != "" {
+					b.dispatchEmergencyCloseLocked(tgt.symbol, posSide, posQty, "EMERGENCY_CLOSE_SL_REPAIR_FAIL",
+						fmt.Sprintf("SL repair rejected -2021 (price crossed trigger %s); immediate emergency close", slPrice), time.Now().UTC())
+				}
+			}
 			b.Mu.Unlock()
 			continue
 		}
@@ -934,20 +901,94 @@ func isImmediateTriggerError(err error) bool {
 }
 
 type slReplaceRequest struct {
-	symbol          string
-	exitSide        model.Side
-	targetQty       decimal.Decimal
-	targetSL        decimal.Decimal
-	clientSLAlgoID  string
-	oldSLID         int64
-	oldClientSLID   string
-	generation      uint64
-	targetTier      int
-	maxAttempts     int
-	markFailedOnErr bool
-	contextLabel    string
-	attemptTime     time.Time
-	onDone          func()
+	symbol                  string
+	exitSide                model.Side
+	targetQty               decimal.Decimal
+	targetSL                decimal.Decimal
+	clientSLAlgoID          string
+	oldSLID                 int64
+	oldClientSLID           string
+	generation              uint64
+	targetTier              int
+	maxAttempts             int
+	markFailedOnErr         bool
+	closeOnImmediateTrigger bool
+	contextLabel            string
+	attemptTime             time.Time
+	onDone                  func()
+}
+
+// reserveEmergencyCloseLocked marks ClosingInFlight and ClosingReason if an immediate/repair close can be launched.
+func (b *BinanceLiveBroker) reserveEmergencyCloseLocked(sym string, posSide model.Side, qty decimal.Decimal, closingReason string, now time.Time) bool {
+	if b.EmergencyMarketCloseFn == nil || posSide == "" || qty.LessThanOrEqual(decimal.Zero) {
+		return false
+	}
+	if b.ClosingInFlight == nil {
+		b.ClosingInFlight = make(map[string]bool)
+	}
+	if b.ClosingReason == nil {
+		b.ClosingReason = make(map[string]string)
+	}
+	backoffUntil := b.ops.emergencyFailBackoff[sym]
+	if b.ClosingInFlight[sym] ||
+		(!b.LastClosingAttempt[sym].IsZero() && now.Sub(b.LastClosingAttempt[sym]) < 10*time.Second) ||
+		(!backoffUntil.IsZero() && now.Before(backoffUntil)) {
+		return false
+	}
+	b.ClosingInFlight[sym] = true
+	b.ClosingReason[sym] = closingReason
+	return true
+}
+
+func (b *BinanceLiveBroker) executeEmergencyClose(sym string, posSide model.Side, qty decimal.Decimal, closingReason, detail string, now time.Time) {
+	var closeErr error
+	defer func() {
+		b.Mu.Lock()
+		delete(b.ClosingInFlight, sym)
+		if closeErr == nil {
+			delete(b.ops.emergencyFailBackoff, sym)
+			if b.LastClosingAttempt == nil {
+				b.LastClosingAttempt = make(map[string]time.Time)
+			}
+			b.LastClosingAttempt[sym] = time.Now().UTC()
+		} else {
+			delete(b.ClosingReason, sym)
+			if b.ops.emergencyFailBackoff == nil {
+				b.ops.emergencyFailBackoff = make(map[string]time.Time)
+			}
+			backoffBase := now
+			if realNow := time.Now().UTC(); now.Before(realNow) && realNow.Sub(now) < time.Minute {
+				backoffBase = realNow
+			}
+			b.ops.emergencyFailBackoff[sym] = backoffBase.Add(10 * time.Second)
+		}
+		b.Mu.Unlock()
+	}()
+	for closeAttempt := 1; closeAttempt <= 3; closeAttempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		closeErr = b.EmergencyMarketCloseFn(ctx, sym, posSide, qty, detail)
+		cancel()
+		if closeErr == nil {
+			break
+		}
+		if closeAttempt < 3 {
+			time.Sleep(time.Duration(closeAttempt*250) * time.Millisecond)
+		}
+	}
+	if closeErr != nil {
+		slog.Error("CRITICAL ALERT: EMERGENCY CLOSE FAILED", "symbol", sym, "positionSide", posSide, "qty", qty, "reason", closingReason, "err", closeErr)
+	}
+}
+
+// dispatchEmergencyCloseLocked schedules an asynchronous 3-attempt market close under Mu lock.
+func (b *BinanceLiveBroker) dispatchEmergencyCloseLocked(sym string, posSide model.Side, qty decimal.Decimal, closingReason, detail string, now time.Time) bool {
+	if !b.reserveEmergencyCloseLocked(sym, posSide, qty, closingReason, now) {
+		return false
+	}
+	b.goAsync(func() {
+		b.executeEmergencyClose(sym, posSide, qty, closingReason, detail, now)
+	})
+	return true
 }
 
 func (b *BinanceLiveBroker) replaceStopLossAsync(req slReplaceRequest) {
@@ -1070,7 +1111,37 @@ func (b *BinanceLiveBroker) replaceStopLossAsync(req slReplaceRequest) {
 				}
 			}
 		}
+		var emgPosSide model.Side
+		var emgQty decimal.Decimal
+		var emgReason, emgDetail string
+		var runEmgClose bool
+		if req.closeOnImmediateTrigger && isImmediateTriggerError(slErr) && b.EmergencyMarketCloseFn != nil {
+			posQty, stillActive := b.ActivePositions[req.symbol]
+			posSide := b.PositionSides[req.symbol]
+			entryPrice := b.PositionEntryPrices[req.symbol]
+			p, hasProt := b.Protections[req.symbol]
+			if stillActive && posQty.GreaterThan(decimal.Zero) && posSide != "" && hasProt && p.PlanGeneration == req.generation {
+				closingReason := "EMERGENCY_CLOSE_SL_BREACHED"
+				if entryPrice.GreaterThan(decimal.Zero) &&
+					((posSide == model.SideLong && req.targetSL.GreaterThanOrEqual(entryPrice)) ||
+						(posSide == model.SideShort && req.targetSL.LessThanOrEqual(entryPrice))) {
+					closingReason = "TRAILING_STOP"
+				}
+				if b.reserveEmergencyCloseLocked(req.symbol, posSide, posQty, closingReason, failAt) {
+					emgPosSide = posSide
+					emgQty = posQty
+					emgReason = closingReason
+					emgDetail = fmt.Sprintf("%s SL rejected -2021 (targetSL=%s); immediate market close", req.contextLabel, req.targetSL)
+					runEmgClose = true
+					slog.Warn("live: dynamic SL rejected -2021 (price crossed trailing/BE SL); closing position at market immediately",
+						"symbol", req.symbol, "context", req.contextLabel, "targetSL", req.targetSL, "reason", closingReason)
+				}
+			}
+		}
 		b.Mu.Unlock()
+		if runEmgClose {
+			b.executeEmergencyClose(req.symbol, emgPosSide, emgQty, emgReason, emgDetail, failAt)
+		}
 		slog.Error("live: failed to place replacement SL",
 			"symbol", req.symbol, "context", req.contextLabel, "targetSL", req.targetSL, "err", slErr)
 	})

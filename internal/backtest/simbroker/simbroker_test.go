@@ -1930,3 +1930,73 @@ func TestSimBroker_IntentLimitTTL_ChandelierWiring_AndDelistSettledGuard(t *test
 		t.Fatalf("expected weekly loss guard to reset next Monday 00:00 UTC")
 	}
 }
+
+func TestSimBroker_BaseFillTimeGatingAndFixedEquityDownsideCap(t *testing.T) {
+	cfg := SimBrokerConfig{
+		InitialEquityUSDT:     decimal.NewFromFloat(1000.0),
+		EquityModeCompounding: false,
+		MaxDailyDrawdownPct:   -0.50,
+		AccountLeverage:       8.0,
+		MaxSlots:              3,
+		CandleDuration:        15 * time.Minute,
+		LimitOrderTimeout:     1 * time.Hour,
+		SignalDelayBars:       1,
+		PenetrationTicks:      1,
+	}
+	sb := NewSimBroker(cfg)
+	sb.SetExchangeFilter("SOLUSDT", model.ExchangeFilter{
+		TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.1), MinQty: decimal.NewFromFloat(0.1), MinNotional: decimal.NewFromFloat(5),
+	})
+
+	// 1. Unfilled SLV3 LIMIT order expires without updating LastBaseEntryFillTime
+	t0 := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	_, _ = sb.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID: "UNFILLED_SLV3", Symbol: "SOLUSDT", Side: model.SideShort,
+		StrategyID: "SLV3_TREND2H_S", EntryOrderType: "LIMIT",
+		Qty: decimal.NewFromFloat(1.0), LimitPrice: decimal.NewFromFloat(120.0),
+		SLPrice: decimal.NewFromFloat(130.0), CreatedAt: t0, LimitTTL: 1 * time.Hour,
+	})
+	sb.ProcessCandle(data.HistoricalCandle{
+		Symbol: "SOLUSDT", OpenTime: t0.Add(15 * time.Minute), CloseTime: t0.Add(30 * time.Minute),
+		Open: 110, High: 115, Low: 109, Close: 112, QuoteVolume: 1e6,
+	}, 0)
+	sb.ProcessCandle(data.HistoricalCandle{
+		Symbol: "SOLUSDT", OpenTime: t0.Add(60 * time.Minute), CloseTime: t0.Add(75 * time.Minute),
+		Open: 110, High: 115, Low: 109, Close: 112, QuoteVolume: 1e6,
+	}, 1)
+	if !sb.GetLastBaseEntryFillTime().IsZero() {
+		t.Fatalf("expected unfilled expired SLV3 limit NOT to stamp LastBaseEntryFillTime, got %v", sb.GetLastBaseEntryFillTime())
+	}
+
+	// 2. Filled SLV3 LIMIT order stamps LastBaseEntryFillTime at fill bar OpenTime
+	tFillSubmit := t0.Add(2 * time.Hour)
+	_, _ = sb.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID: "FILLED_SLV3", Symbol: "SOLUSDT", Side: model.SideShort,
+		StrategyID: "SLV3_TREND2H_S", EntryOrderType: "LIMIT",
+		Qty: decimal.NewFromFloat(1.0), LimitPrice: decimal.NewFromFloat(115.0),
+		SLPrice: decimal.NewFromFloat(125.0), CreatedAt: tFillSubmit, LimitTTL: 2 * time.Hour,
+	})
+	fillBarOpen := tFillSubmit.Add(15 * time.Minute)
+	sb.ProcessCandle(data.HistoricalCandle{
+		Symbol: "SOLUSDT", OpenTime: fillBarOpen, CloseTime: fillBarOpen.Add(15 * time.Minute),
+		Open: 114, High: 116, Low: 113, Close: 114, QuoteVolume: 1e6,
+	}, 2)
+	if !sb.GetLastBaseEntryFillTime().Equal(fillBarOpen) {
+		t.Fatalf("expected filled SLV3 limit to stamp %v, got %v", fillBarOpen, sb.GetLastBaseEntryFillTime())
+	}
+
+	// 3. Fixed-equity mode caps upside at InitialEquityUSDT (1000) AND shrinks sizing during drawdown
+	sb.Mu.Lock()
+	sb.RealizedEquityUSDT = decimal.NewFromFloat(1500.0)
+	sb.OpenPositions = make(map[string]*SimPosition)
+	sb.Mu.Unlock()
+	if eq := sb.GetSizingEquityUSDT(); !eq.Equal(decimal.NewFromFloat(1000.0)) {
+		t.Fatalf("expected fixed sizing equity capped at 1000 during profit, got %s", eq)
+	}
+	sb.Mu.Lock()
+	sb.RealizedEquityUSDT = decimal.NewFromFloat(720.0)
+	sb.Mu.Unlock()
+	if eq := sb.GetSizingEquityUSDT(); !eq.Equal(decimal.NewFromFloat(720.0)) {
+		t.Fatalf("expected fixed sizing equity shrunk to 720 during drawdown, got %s", eq)
+	}
+}

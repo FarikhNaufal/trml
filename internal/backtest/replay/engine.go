@@ -531,6 +531,11 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 		slv4Excluded = r.selectTopNExcludedSymbols(sortedSymbols, closedAtSimTime, cta4hCandles, simClose, 6, r.evaluatorCfg.SLV4)
 	}
 	standbyOpenOK := false
+	if r.broker != nil {
+		if fillT := r.broker.GetLastBaseEntryFillTime(); fillT.After(r.lastBaseEntryTime) {
+			r.lastBaseEntryTime = fillT
+		}
+	}
 	if is1hClose && r.evaluatorCfg.SLV5.Enabled {
 		if r.cfg.UnconstrainedMode {
 			standbyOpenOK = true
@@ -730,7 +735,10 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 	activeShortSlots := r.broker.GetActiveSideSlotCount(model.SideShort)
 	activeStandbySlots := r.broker.GetActiveSlotCountByFilter(strategy.IsSLV5Strategy)
 	activeBaseSlots := r.broker.GetActiveSlotCountByFilter(func(id string) bool { return !strategy.IsSLV5Strategy(id) })
-	totEq := r.broker.GetEffectiveTotalEquityUSDT()
+	totEq := r.broker.GetSizingEquityUSDT()
+	if !r.cfg.EquityModeCompounding && r.broker.Cfg.InitialEquityUSDT.GreaterThan(decimal.Zero) && totEq.GreaterThan(r.broker.Cfg.InitialEquityUSDT) {
+		totEq = r.broker.Cfg.InitialEquityUSDT
+	}
 	availBal := r.broker.GetAvailableBalanceUSDT()
 	if r.cfg.UnconstrainedMode {
 		activeSlots = 0
@@ -747,6 +755,9 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 	for _, item := range approved {
 		if !r.cfg.UnconstrainedMode {
 			if strategy.IsSLV5Strategy(item.cand.StrategyID) {
+				if fillT := r.broker.GetLastBaseEntryFillTime(); fillT.After(r.lastBaseEntryTime) {
+					r.lastBaseEntryTime = fillT
+				}
 				if okSB, sbReason := strategy.CanEvaluateStandbySleeve(r.evaluatorCfg.SLV5, activeBaseSlots, r.lastBaseEntryTime, simClose); !okSB {
 					r.SignalsRejected++
 					r.RejectReasons[sbReason]++
@@ -779,9 +790,6 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 		if okSub, _ := r.broker.SubmitLimitEntry(intent); okSub {
 			r.SignalsApproved++
 			acceptedInCycle++
-			if !strategy.IsSLV5Strategy(intent.StrategyID) {
-				r.lastBaseEntryTime = simClose
-			}
 			if !r.cfg.UnconstrainedMode {
 				activeSlots = r.broker.GetActiveSlotCount()
 				activeLongSlots = r.broker.GetActiveSideSlotCount(model.SideLong)

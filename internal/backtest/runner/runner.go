@@ -160,7 +160,7 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 
 	requestedFrom := opts.From
 	loadFrom := opts.From
-	minLead := computePreFromWarmupLead(appCfg, candleDur)
+	minLead := ComputePreFromWarmupLead(appCfg, candleDur)
 
 	todayStart := opts.TodayStartUTC
 	if opts.TodayMode {
@@ -870,7 +870,8 @@ func findEarliestStoreMonth(storeDir, sym, interval string) string {
 	return earliest
 }
 
-func computePreFromWarmupLead(appCfg *config.Config, candleDur time.Duration) time.Duration {
+// ComputePreFromWarmupLead returns the pre-window lookback duration required to warm up 4h/2h/1h strategy indicators.
+func ComputePreFromWarmupLead(appCfg *config.Config, candleDur time.Duration) time.Duration {
 	minLead := 24 * time.Hour
 	if barLead := time.Duration(200) * candleDur; barLead > minLead {
 		minLead = barLead

@@ -90,12 +90,13 @@ type ServerConfig struct {
 	GetTelemetryFn       func() *TelemetryDTO
 	GetScanDiagnosticsFn func() *ScanDiagnosticsDTO
 	IsCircuitBreaker     func() bool
-	Repo              storage.Repository
-	DashboardPIN      string
-	GeminiAPIKey      string
-	GeminiModel       string
-	GeminiTimeoutSec  int
-	AIRateLimitRPM    int
+	Repo                 storage.Repository
+	DashboardPIN         string
+	TrustProxyHeaders    bool
+	GeminiAPIKey         string
+	GeminiModel          string
+	GeminiTimeoutSec     int
+	AIRateLimitRPM       int
 }
 
 type Server struct {
@@ -113,9 +114,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		cfg.Port = ":" + cfg.Port
 	}
 
+	limiter := NewIPRateLimiter(cfg.AIRateLimitRPM, 3)
+	limiter.TrustProxyHeaders = cfg.TrustProxyHeaders
 	s := &Server{
 		cfg:         cfg,
-		rateLimiter: NewIPRateLimiter(cfg.AIRateLimitRPM, 3),
+		rateLimiter: limiter,
 		gemini:      ai.NewGeminiClient(cfg.GeminiAPIKey, cfg.GeminiModel, cfg.GeminiTimeoutSec),
 	}
 
@@ -262,16 +265,16 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		"max_daily_drawdown_pct":  s.cfg.MaxDailyDrawdown,
 		"max_weekly_drawdown_pct": s.cfg.MaxWeeklyDrawdown,
 		"active_slots":            activeSlots,
-		"max_slots":              s.cfg.MaxSlots,
-		"env":                    s.cfg.Env,
-		"gemini_model":           s.gemini.Model(),
-		"circuit_breaker":        circuitBreaker,
-		"positions":              positions,
-		"stats":                  stats,
-		"strategy_stats":         strategyStats,
-		"equity_curve":           equityCurve,
-		"audit_summary":          auditSummary,
-		"telemetry":              telemetry,
+		"max_slots":               s.cfg.MaxSlots,
+		"env":                     s.cfg.Env,
+		"gemini_model":            s.gemini.Model(),
+		"circuit_breaker":         circuitBreaker,
+		"positions":               positions,
+		"stats":                   stats,
+		"strategy_stats":          strategyStats,
+		"equity_curve":            equityCurve,
+		"audit_summary":           auditSummary,
+		"telemetry":               telemetry,
 	}
 
 	writeJSON(w, http.StatusOK, resp)

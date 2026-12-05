@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -772,4 +773,96 @@ func (c *Client) GetCommissionRate(ctx context.Context, symbol string) (Commissi
 		resp.Symbol = sym
 	}
 	return resp, nil
+}
+
+type rawUserTrade struct {
+	ID              int64  `json:"id"`
+	OrderID         int64  `json:"orderId"`
+	Symbol          string `json:"symbol"`
+	Side            string `json:"side"`
+	Price           string `json:"price"`
+	Qty             string `json:"qty"`
+	RealizedPnL     string `json:"realizedPnl"`
+	Commission      string `json:"commission"`
+	CommissionAsset string `json:"commissionAsset"`
+	Time            int64  `json:"time"`
+	Buyer           bool   `json:"buyer"`
+	Maker           bool   `json:"maker"`
+}
+
+// FetchSymbolUserTrades retrieves recent authenticated Futures trade fills for a symbol via GET /fapi/v1/userTrades.
+func (c *Client) FetchSymbolUserTrades(ctx context.Context, symbol string, startTime time.Time, limit int) ([]model.LiveUserTrade, error) {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	if sym == "" {
+		return nil, fmt.Errorf("fetch userTrades: symbol is required")
+	}
+	if limit <= 0 {
+		limit = 50
+	} else if limit > 1000 {
+		limit = 1000
+	}
+	params := url.Values{}
+	params.Set("symbol", sym)
+	params.Set("limit", strconv.Itoa(limit))
+	if !startTime.IsZero() {
+		params.Set("startTime", strconv.FormatInt(startTime.UTC().UnixMilli(), 10))
+	}
+
+	respBytes, err := c.DoRequest(ctx, http.MethodGet, "/fapi/v1/userTrades", params, true)
+	if err != nil {
+		return nil, fmt.Errorf("fetch userTrades: %w", err)
+	}
+
+	var raw []rawUserTrade
+	if err := sonic.Unmarshal(respBytes, &raw); err != nil {
+		return nil, fmt.Errorf("fetch userTrades decode: %w", err)
+	}
+
+	trades := make([]model.LiveUserTrade, 0, len(raw))
+	for _, r := range raw {
+		price, err := decimal.NewFromString(strings.TrimSpace(r.Price))
+		if err != nil {
+			continue
+		}
+		qty, err := decimal.NewFromString(strings.TrimSpace(r.Qty))
+		if err != nil {
+			continue
+		}
+		realized, _ := decimal.NewFromString(strings.TrimSpace(r.RealizedPnL))
+		comm, _ := decimal.NewFromString(strings.TrimSpace(r.Commission))
+		t := model.LiveUserTrade{
+			ID:              r.ID,
+			OrderID:         r.OrderID,
+			Symbol:          strings.ToUpper(strings.TrimSpace(r.Symbol)),
+			Side:            strings.ToUpper(strings.TrimSpace(r.Side)),
+			Price:           price,
+			Qty:             qty,
+			RealizedPnL:     realized,
+			Commission:      comm,
+			CommissionAsset: strings.ToUpper(strings.TrimSpace(r.CommissionAsset)),
+			Time:            time.UnixMilli(r.Time).UTC(),
+			Buyer:           r.Buyer,
+			Maker:           r.Maker,
+		}
+		if t.Symbol == "" {
+			t.Symbol = sym
+		}
+		trades = append(trades, t)
+	}
+	slices.SortFunc(trades, func(a, b model.LiveUserTrade) int {
+		if !a.Time.Equal(b.Time) {
+			if a.Time.Before(b.Time) {
+				return -1
+			}
+			return 1
+		}
+		if a.ID < b.ID {
+			return -1
+		}
+		if a.ID > b.ID {
+			return 1
+		}
+		return 0
+	})
+	return trades, nil
 }

@@ -8046,3 +8046,167 @@ func TestLiveBroker_EmergencyFailBackoffAndLiqGuardInFlight(t *testing.T) {
 		t.Fatalf("expected AlgoUpdateInFlight cleared after PlaceAlgoOrderFn completed")
 	}
 }
+
+func TestLiveBroker_DynamicProtection2021ImmediateEmergencyClose(t *testing.T) {
+	b := NewBinanceLiveBroker(LiveBrokerConfig{
+		MaxSlots:              3,
+		AccountLeverage:       8.0,
+		Tier1BEEnabled:        true,
+		Tier1BETriggerLongATR: 0.70,
+		TrailingEnabled:       true,
+		TrailingActivateATR:   1.5,
+		TrailingDistanceATR:   1.0,
+		MinBreakEvenOffsetPct: 0.0010,
+	})
+	now := time.Now().UTC()
+	b.Mu.Lock()
+	b.ActivePositions["SOLUSDT"] = decimal.NewFromFloat(2.0)
+	b.PositionSides["SOLUSDT"] = model.SideLong
+	b.PositionEntryPrices["SOLUSDT"] = decimal.NewFromFloat(100.0)
+	b.PositionOpenTimes["SOLUSDT"] = now.Add(-10 * time.Minute)
+	b.ATRAtEntry["SOLUSDT"] = decimal.NewFromFloat(2.0)
+	b.PeakPrices["SOLUSDT"] = decimal.NewFromFloat(105.0)
+	b.ProtectionTiers["SOLUSDT"] = 2
+	b.Protections["SOLUSDT"] = &model.LivePositionProtection{
+		Symbol: "SOLUSDT", Side: model.SideLong, PlanGeneration: 1,
+		ProtectedQty: decimal.NewFromFloat(2.0), SLOrderID: 8101, SLClientAlgoID: "SL_INIT",
+		SLStatus: model.ProtectionAcked, SLPrice: decimal.NewFromFloat(101.0),
+	}
+	b.Mu.Unlock()
+
+	var slPlaceCalls atomic.Int32
+	b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
+		slPlaceCalls.Add(1)
+		return 0, fmt.Errorf("exchange: API returned HTTP 400 (code=-2021, msg=Order would immediately trigger.)")
+	}
+	var emgCalls atomic.Int32
+	var recordedReason string
+	b.EmergencyMarketCloseFn = func(ctx context.Context, symbol string, side model.Side, qty decimal.Decimal, reason string) error {
+		emgCalls.Add(1)
+		b.Mu.Lock()
+		recordedReason = b.ClosingReason[symbol]
+		b.Mu.Unlock()
+		return nil
+	}
+
+	b.OnRealtimeTick("SOLUSDT", 104.9, 105.1, 105.0, 0, 0, false, now)
+	b.Close()
+
+	if slPlaceCalls.Load() != 1 {
+		t.Fatalf("expected 1 PlaceAlgoOrder call, got %d", slPlaceCalls.Load())
+	}
+	if emgCalls.Load() != 1 {
+		t.Fatalf("expected immediate emergency market close on trailing -2021, got %d calls", emgCalls.Load())
+	}
+	if recordedReason != "TRAILING_STOP" {
+		t.Fatalf("expected ClosingReason=TRAILING_STOP when targetSL >= entry, got %q", recordedReason)
+	}
+}
+
+func TestLiveBroker_RepairSL2021ImmediateEmergencyClose(t *testing.T) {
+	b := NewBinanceLiveBroker(LiveBrokerConfig{
+		MaxSlots:        3,
+		AccountLeverage: 8.0,
+	})
+	now := time.Now().UTC()
+	b.Mu.Lock()
+	b.ActivePositions["ADAUSDT"] = decimal.NewFromFloat(100.0)
+	b.PositionSides["ADAUSDT"] = model.SideLong
+	b.PositionEntryPrices["ADAUSDT"] = decimal.NewFromFloat(1.0)
+	b.PositionOpenTimes["ADAUSDT"] = now.Add(-5 * time.Minute)
+	b.Protections["ADAUSDT"] = &model.LivePositionProtection{
+		Symbol: "ADAUSDT", Side: model.SideLong, PlanGeneration: 1,
+		ProtectedQty: decimal.NewFromFloat(100.0), SLPrice: decimal.NewFromFloat(0.95),
+		SLStatus: model.ProtectionFailed, SLRetryCount: 0,
+	}
+	b.Mu.Unlock()
+
+	b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
+		return 0, fmt.Errorf("exchange: API returned HTTP 400 (code=-2021, msg=Order would immediately trigger.)")
+	}
+	var emgCalls atomic.Int32
+	b.EmergencyMarketCloseFn = func(ctx context.Context, symbol string, side model.Side, qty decimal.Decimal, reason string) error {
+		emgCalls.Add(1)
+		return nil
+	}
+
+	b.RepairFailedProtections(now)
+	b.Close()
+
+	if emgCalls.Load() != 1 {
+		t.Fatalf("expected RepairFailedProtections to immediately dispatch emergency close on -2021, got %d calls", emgCalls.Load())
+	}
+}
+
+func TestLiveBroker_OfflineClosedRecoversTradeLedgerAndStoplossCooldown(t *testing.T) {
+	b := NewBinanceLiveBroker(LiveBrokerConfig{
+		MaxSlots:        3,
+		AccountLeverage: 8.0,
+		TakerFeeRate:    0.0005,
+	})
+	openAt := time.Now().UTC().Add(-2 * time.Hour)
+	closeAt := openAt.Add(30 * time.Minute)
+
+	b.Mu.Lock()
+	b.ActivePositions["BTCUSDT"] = decimal.NewFromFloat(0.5)
+	b.InitialQtys["BTCUSDT"] = decimal.NewFromFloat(0.5)
+	b.PositionSides["BTCUSDT"] = model.SideLong
+	b.PositionStrategyIDs["BTCUSDT"] = "SLV3_TREND2H_S"
+	b.PositionClientOrderIDs["BTCUSDT"] = "BOT_BTCUSDT_LONG_1"
+	b.PositionEntryPrices["BTCUSDT"] = decimal.NewFromFloat(100.0)
+	b.InitialSLPrices["BTCUSDT"] = decimal.NewFromFloat(95.0)
+	b.PositionOpenTimes["BTCUSDT"] = openAt
+	b.EntryFeesUSDT["BTCUSDT"] = decimal.NewFromFloat(0.025)
+	b.Protections["BTCUSDT"] = &model.LivePositionProtection{
+		Symbol: "BTCUSDT", Side: model.SideLong, PlanGeneration: 1,
+		SLOrderID: 111, SLPrice: decimal.NewFromFloat(95.0), TPPrice: decimal.NewFromFloat(110.0),
+		SLStatus: model.ProtectionAcked, TPStatus: model.ProtectionAcked,
+	}
+	b.Mu.Unlock()
+
+	b.FetchUserTradesFn = func(ctx context.Context, symbol string, startTime time.Time, limit int) ([]model.LiveUserTrade, error) {
+		return []model.LiveUserTrade{
+			{
+				ID: 1, Symbol: "BTCUSDT", Side: "BUY",
+				Price: decimal.NewFromFloat(100.0), Qty: decimal.NewFromFloat(0.5),
+				Commission: decimal.NewFromFloat(0.025), CommissionAsset: "USDT",
+				Time: openAt,
+			},
+			{
+				ID: 2, Symbol: "BTCUSDT", Side: "SELL",
+				Price: decimal.NewFromFloat(94.9), Qty: decimal.NewFromFloat(0.5),
+				RealizedPnL: decimal.NewFromFloat(-2.55), Commission: decimal.NewFromFloat(0.023725), CommissionAsset: "USDT",
+				Time: closeAt,
+			},
+		}, nil
+	}
+
+	var gotRecs []TradeClosedRecord
+	var gotCooldownReason string
+	var cbMu sync.Mutex
+	b.OnTradeClosedFn = func(rec TradeClosedRecord) {
+		cbMu.Lock()
+		gotRecs = append(gotRecs, rec)
+		cbMu.Unlock()
+	}
+	b.OnStrategyCooldownRecordedFn = func(symbol, strategyID string, closedAt time.Time, exitReason string) {
+		cbMu.Lock()
+		gotCooldownReason = exitReason
+		cbMu.Unlock()
+	}
+
+	b.reconcileAfterAccountSnapshot(map[string]model.LivePosition{}, time.Now().UTC())
+	b.Close()
+
+	cbMu.Lock()
+	defer cbMu.Unlock()
+	if len(gotRecs) != 1 {
+		t.Fatalf("expected 1 recovered TradeClosedRecord, got %d", len(gotRecs))
+	}
+	if gotRecs[0].ExitReason != "STOP_LOSS" || !gotRecs[0].ExitPrice.Equal(decimal.NewFromFloat(94.9)) {
+		t.Fatalf("unexpected recovered trade record: %+v", gotRecs[0])
+	}
+	if gotCooldownReason != "STOP_LOSS" {
+		t.Fatalf("expected cooldown reason=STOP_LOSS for StoplossGuard feed, got %q", gotCooldownReason)
+	}
+}

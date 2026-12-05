@@ -1025,3 +1025,40 @@ func TestBotEngine_StreamRestartUsesRootCtxInsteadOfCycleTimeout(t *testing.T) {
 	}
 	eng2.streamWg.Wait()
 }
+
+func TestBotEngine_UnfilledSLV3LimitDoesNotLockSLV5(t *testing.T) {
+	dry := broker.NewDryRunBroker(decimal.NewFromFloat(1000), broker.DryRunConfig{
+		MaxSlots:        6,
+		AccountLeverage: 8,
+		EntryOrderType:  "LIMIT",
+	})
+	defer dry.Close()
+
+	// Submit SLV3 LIMIT (pending, unfilled): GetLastBaseEntryFillTime must stay zero!
+	now := time.Now().UTC().Truncate(time.Hour)
+	ok, err := dry.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID:  "SLV3_PEND_1",
+		Symbol:         "SOLUSDT",
+		Side:           model.SideShort,
+		StrategyID:     strategy.StrategyIDSLV3Trend2hShort,
+		EntryOrderType: "LIMIT",
+		Qty:            decimal.NewFromFloat(1),
+		LimitPrice:     decimal.NewFromFloat(105),
+		SLPrice:        decimal.NewFromFloat(115),
+		CreatedAt:      now,
+		LimitTTL:       4 * time.Hour,
+	})
+	if !ok || err != nil {
+		t.Fatalf("expected pending SLV3 limit submit ok, got ok=%v err=%v", ok, err)
+	}
+	if fillT := dry.GetLastBaseEntryFillTime(); !fillT.IsZero() {
+		t.Fatalf("expected unfilled pending SLV3 limit NOT to set LastBaseEntryFillTime, got %v", fillT)
+	}
+
+	// Simulate fill on SLV3 LIMIT chunk -> stamps LastBaseEntryFillTime cleanly
+	fillAt := now.Add(15 * time.Minute)
+	dry.OnRealtimeTick("SOLUSDT", 104.9, 105.0, 105.0, 105.0, 5.0, false, fillAt)
+	if fillT := dry.GetLastBaseEntryFillTime(); !fillT.Equal(fillAt) {
+		t.Fatalf("expected filled SLV3 limit to set LastBaseEntryFillTime=%v, got %v", fillAt, fillT)
+	}
+}

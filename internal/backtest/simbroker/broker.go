@@ -79,6 +79,7 @@ type SimBroker struct {
 	CircuitBreakerTripped   bool
 	WeeklyBreakerTripped    bool
 	CurrentSimTime          time.Time
+	LastBaseEntryFillTime   time.Time
 
 	PendingOrders   map[string]*SimPendingOrder // symbol -> pending
 	OpenPositions   map[string]*SimPosition     // symbol -> open
@@ -778,11 +779,12 @@ func (s *SimBroker) calculateRealEffectiveEquityLocked() decimal.Decimal {
 }
 
 func (s *SimBroker) calculateEffectiveEquityLocked() decimal.Decimal {
-	// Mode fixed: equity sizing tidak compounding
-	if !s.Cfg.EquityModeCompounding {
-		return s.Cfg.InitialEquityUSDT
+	realEff := s.calculateRealEffectiveEquityLocked()
+	// Mode fixed: cap sizing di InitialEquityUSDT saat profit, namun tetap perkecil sizing bila equity sedang drawdown.
+	if !s.Cfg.EquityModeCompounding && s.Cfg.InitialEquityUSDT.GreaterThan(decimal.Zero) {
+		return decimal.Min(s.Cfg.InitialEquityUSDT, realEff)
 	}
-	return s.calculateRealEffectiveEquityLocked()
+	return realEff
 }
 
 func (s *SimBroker) isDailyDrawdownBreachedLocked() bool {
@@ -820,6 +822,18 @@ func (s *SimBroker) GetEffectiveTotalEquityUSDT() decimal.Decimal {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 	return s.calculateEffectiveEquityLocked()
+}
+
+// GetSizingEquityUSDT returns the equity basis used for position sizing (downside-capped initial equity in fixed mode).
+func (s *SimBroker) GetSizingEquityUSDT() decimal.Decimal {
+	return s.GetEffectiveTotalEquityUSDT()
+}
+
+// GetLastBaseEntryFillTime returns the timestamp of the most recent filled base sleeve entry (excluding SLV5).
+func (s *SimBroker) GetLastBaseEntryFillTime() time.Time {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	return s.LastBaseEntryFillTime
 }
 
 func (s *SimBroker) GetAvailableBalanceUSDT() decimal.Decimal {
@@ -1008,6 +1022,12 @@ func (s *SimBroker) newSimPositionLocked(
 	stratID := strings.TrimSpace(pending.Intent.StrategyID)
 	if stratID == "" {
 		stratID = "UNKNOWN"
+	}
+	normStrat := strings.ToUpper(stratID)
+	if normStrat == "SLV2_CTA4H_L_100M" || normStrat == "SLV3_TREND2H_S" || normStrat == "SLV4_CARRY4H_L" {
+		if c.OpenTime.After(s.LastBaseEntryFillTime) {
+			s.LastBaseEntryFillTime = c.OpenTime
+		}
 	}
 	return &SimPosition{
 		Symbol:         c.Symbol,

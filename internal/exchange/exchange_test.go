@@ -953,3 +953,36 @@ func TestEmergencyMarketClose_RejectsExpiredInMatchAndInvalidSide(t *testing.T) 
 		t.Fatalf("expected EmergencyMarketClose error when Binance returns EXPIRED_IN_MATCH / executedQty=0")
 	}
 }
+
+func TestFetchSymbolUserTrades(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/fapi/v1/userTrades" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Query().Get("symbol") != "SOLUSDT" {
+			t.Fatalf("expected symbol=SOLUSDT, got %q", r.URL.Query().Get("symbol"))
+		}
+		if r.URL.Query().Get("startTime") == "" {
+			t.Fatalf("expected startTime query param")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"id":20,"orderId":200,"symbol":"SOLUSDT","side":"SELL","price":"102.5","qty":"2.0","realizedPnl":"5.0","commission":"0.1025","commissionAsset":"USDT","time":1700000060000,"buyer":false,"maker":false},
+			{"id":10,"orderId":100,"symbol":"SOLUSDT","side":"BUY","price":"100.0","qty":"2.0","realizedPnl":"0","commission":"0.04","commissionAsset":"USDT","time":1700000000000,"buyer":true,"maker":true}
+		]`))
+	}))
+	defer ts.Close()
+
+	client := NewClient(ts.URL, "KEY", "SECRET")
+	trades, err := client.FetchSymbolUserTrades(context.Background(), "solusdt", time.UnixMilli(1699999900000).UTC(), 25)
+	if err != nil {
+		t.Fatalf("FetchSymbolUserTrades failed: %v", err)
+	}
+	if len(trades) != 2 || trades[0].ID != 10 || trades[1].ID != 20 {
+		t.Fatalf("expected sorted user trades [10, 20], got %+v", trades)
+	}
+	if !trades[1].RealizedPnL.Equal(decimal.NewFromFloat(5.0)) || !trades[1].Commission.Equal(decimal.NewFromFloat(0.1025)) {
+		t.Fatalf("unexpected decoded trade fields: %+v", trades[1])
+	}
+}

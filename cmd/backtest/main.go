@@ -248,6 +248,12 @@ func handleDataCommand(args []string) {
 	cfg, _ := runner.LoadConfigForBacktest(*envFlag)
 	interval, candleDur, _ := runner.ResolveBacktestUniverseConfig(cfg, *intervalFlag)
 	from, to := resolveDateRange(false, false, *pastMonthFlag, *fromFlag, *toFlag)
+	fetchFrom := from
+	if sub == "fetch" && !from.IsZero() {
+		if lead := runner.ComputePreFromWarmupLead(cfg, candleDur); lead > 0 {
+			fetchFrom = from.Add(-lead)
+		}
+	}
 
 	ctx := context.Background()
 	httpClient := data.NewBacktestHTTPClient(data.BacktestHTTPConfig{AllowRESTFallback: *allowRESTFlag})
@@ -276,8 +282,8 @@ func handleDataCommand(args []string) {
 		if workers < 1 {
 			workers = 1
 		}
-		fmt.Printf("Mengunduh candlestick %s dari data.binance.vision untuk %d simbol [%s s/d %s] (%d workers)...\n",
-			interval, len(symbols), from.Format("2006-01-02"), to.Format("2006-01-02"), workers)
+		fmt.Printf("Mengunduh candlestick %s dari data.binance.vision untuk %d simbol [%s s/d %s, warmup dari %s] (%d workers)...\n",
+			interval, len(symbols), from.Format("2006-01-02"), to.Format("2006-01-02"), fetchFrom.Format("2006-01-02"), workers)
 		execSubTF := strings.ToLower(strings.TrimSpace(*execTFFlag))
 
 		taskCh := make(chan string, len(symbols))
@@ -296,7 +302,7 @@ func handleDataCommand(args []string) {
 			go func() {
 				defer wg.Done()
 				for sym := range taskCh {
-					candles, err := dl.FetchCandleRange(ctx, sym, interval, from, to)
+					candles, err := dl.FetchCandleRange(ctx, sym, interval, fetchFrom, to)
 					curIdx := doneCount.Add(1)
 					if err != nil {
 						continue
@@ -304,7 +310,7 @@ func handleDataCommand(args []string) {
 					rep := data.ValidateCandles(sym, candles, candleDur)
 					extraMsg := ""
 					if execSubTF == "1m" && !strings.EqualFold(interval, "1m") {
-						if c1m, err1m := dl.FetchCandleRange(ctx, sym, "1m", from, to); err1m == nil {
+						if c1m, err1m := dl.FetchCandleRange(ctx, sym, "1m", fetchFrom, to); err1m == nil {
 							extraMsg += fmt.Sprintf(" | 1m: %d bars", len(c1m))
 						}
 					}
@@ -318,10 +324,10 @@ func handleDataCommand(args []string) {
 		wg.Wait()
 		if !*offlineFlag {
 			fmt.Printf("Mengunduh historical funding rate untuk %d simbol [%s s/d %s]...\n",
-				len(symbols), from.Format("2006-01-02"), to.Format("2006-01-02"))
+				len(symbols), fetchFrom.Format("2006-01-02"), to.Format("2006-01-02"))
 			fundingMgr := data.NewFundingManager(*cacheDirFlag)
 			fundingMgr.SetHTTPClient(httpClient)
-			if fErr := fundingMgr.LoadFundingRates(ctx, symbols, from, to); fErr != nil {
+			if fErr := fundingMgr.LoadFundingRates(ctx, symbols, fetchFrom, to); fErr != nil {
 				slog.Warn("Pengunduhan funding rate parsial", "err", fErr)
 			} else {
 				fmt.Printf("Funding rate selesai dimuat ke store untuk %d simbol.\n", len(symbols))

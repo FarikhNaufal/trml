@@ -384,8 +384,14 @@ func TestEvaluateSLV4Carry4hLongAndPortfolioProtections(t *testing.T) {
 	snap.FundingRate = -0.00025
 
 	cand := EvaluateSLV4Carry4hLongCandidate(snap, bars, BTCRegimeChop, true, matureList, false, false, cfg)
-	if !cand.Approved || cand.StrategyID != StrategyIDSLV4Carry4hLong || cand.Side != model.SideLong || cand.Score <= 0 {
-		t.Fatalf("expected SLV4 Carry Long approved, got %+v", cand)
+	if !cand.Approved || cand.StrategyID != StrategyIDSLV4Carry4hLong || cand.Side != model.SideLong || cand.Score < 8.0 {
+		t.Fatalf("expected SLV4 Carry Long approved with normalized score >= 8.0, got %+v", cand)
+	}
+	snapMin := snap
+	snapMin.FundingRate = -0.00010
+	candMin := EvaluateSLV4Carry4hLongCandidate(snapMin, bars, BTCRegimeChop, true, matureList, false, false, cfg)
+	if !candMin.Approved || candMin.Score < 8.0 || cand.Score <= candMin.Score {
+		t.Fatalf("expected SLV4 threshold score >= 8.0 and monotonic in negative carry: min=%.2f mid=%.2f", candMin.Score, cand.Score)
 	}
 
 	// Positive funding must reject cleanly
@@ -579,5 +585,13 @@ func TestEvaluateSLV5Pullback1hShortCandidate_And_StandbyGate(t *testing.T) {
 	nanSnap.FundingRate = math.NaN()
 	if nanCand := EvaluateSLV5Pullback1hShortCandidate(nanSnap, sym1h, sym4h, BTCRegimeChop, true, listTime, false, false, evalCfg); nanCand.Approved || nanCand.Reason != "INVALID_FUNDING_RATE" {
 		t.Fatalf("expected SLV5 NaN funding rejected with INVALID_FUNDING_RATE, got %+v", nanCand)
+	}
+
+	// Verify SLV5 respects custom SLATRMultiplier floor above 1.3.
+	highFloorCfg := evalCfg
+	highFloorCfg.SLV5.SLATRMultiplier = 2.4
+	floorCand := EvaluateSLV5Pullback1hShortCandidate(snap, sym1h, sym4h, BTCRegimeChop, true, listTime, false, false, highFloorCfg)
+	if !floorCand.Approved || floorCand.SLATRMultiplierOverride < 2.4 {
+		t.Fatalf("expected SLV5 SLATRMultiplierOverride >= 2.4 when configured, got %+v", floorCand)
 	}
 }

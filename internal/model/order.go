@@ -55,10 +55,10 @@ type OrderIntent struct {
 	StrategyID     string
 	EntryOrderType string
 	Qty            decimal.Decimal
-	LimitPrice    decimal.Decimal
-	SLPrice       decimal.Decimal
-	TPPrice       decimal.Decimal
-	TP1Price      decimal.Decimal
+	LimitPrice     decimal.Decimal
+	SLPrice        decimal.Decimal
+	TPPrice        decimal.Decimal
+	TP1Price       decimal.Decimal
 	ATRAtEntry     decimal.Decimal
 	LimitTTL       time.Duration
 	CreatedAt      time.Time
@@ -91,16 +91,16 @@ type LiveOrderRecord struct {
 }
 
 type LivePositionProtection struct {
-	Symbol          string
-	Side            Side
-	PlanGeneration  uint64
-	ProtectedQty    decimal.Decimal
-	InitialQty      decimal.Decimal
-	SLOrderID       int64
-	SLClientAlgoID  string
-	SLStatus        ProtectionOrderStatus
-	SLPrice         decimal.Decimal
-	InitialSLPrice  decimal.Decimal
+	Symbol           string
+	Side             Side
+	PlanGeneration   uint64
+	ProtectedQty     decimal.Decimal
+	InitialQty       decimal.Decimal
+	SLOrderID        int64
+	SLClientAlgoID   string
+	SLStatus         ProtectionOrderStatus
+	SLPrice          decimal.Decimal
+	InitialSLPrice   decimal.Decimal
 	TPOrderID        int64
 	TPClientAlgoID   string
 	TPStatus         ProtectionOrderStatus
@@ -109,12 +109,12 @@ type LivePositionProtection struct {
 	TP1OrderID       int64
 	TP1ClientOrderID string
 	IsTP1Hit         bool
-	LastAttemptTime time.Time
-	LastError       string
-	SLRetryCount    int
-	TPRetryCount    int
-	LastTPAttempt   time.Time
-	SignalAuditID   int64
+	LastAttemptTime  time.Time
+	LastError        string
+	SLRetryCount     int
+	TPRetryCount     int
+	LastTPAttempt    time.Time
+	SignalAuditID    int64
 }
 
 type ProtectionPlanAction struct {
@@ -181,6 +181,22 @@ type AlgoOrderUpdateEvent struct {
 	OrderType    string
 	AlgoStatus   string
 	TriggerPrice decimal.Decimal
+}
+
+// LiveUserTrade carries a single authenticated futures execution fill from GET /fapi/v1/userTrades.
+type LiveUserTrade struct {
+	ID              int64
+	OrderID         int64
+	Symbol          string
+	Side            string
+	Price           decimal.Decimal
+	Qty             decimal.Decimal
+	RealizedPnL     decimal.Decimal
+	Commission      decimal.Decimal
+	CommissionAsset string
+	Time            time.Time
+	Buyer           bool
+	Maker           bool
 }
 
 var clientOrderNonce uint64

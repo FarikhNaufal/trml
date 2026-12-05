@@ -154,6 +154,7 @@ type BinanceLiveBroker struct {
 	LastAccountPosPrevQty   map[string]decimal.Decimal // symbol -> pre-reduction position qty observed in ACCOUNT_UPDATE
 	LastWSCloseDetectedAt   map[string]time.Time       // symbol -> timestamp ACCOUNT_UPDATE first observed pa=0
 	LastSLVerifiedAt        map[string]time.Time       // symbol -> last periodic VerifyAlgoOrderDetails check timestamp
+	LastBaseEntryFillTime   time.Time                  // timestamp of most recent filled base sleeve entry (excluding SLV5)
 	ops                     brokerOpsState
 	lastAsyncRefresh        time.Time // debounce timestamp for background RefreshAccount
 	shuttingDown            atomic.Bool
@@ -180,6 +181,7 @@ type BinanceLiveBroker struct {
 	OnPositionSavedFn            func(pos LiveOpenPosition)
 	OnPositionDeletedFn          func(symbol string)
 	FetchAccountFn               func(ctx context.Context) (walletBal, unrealizedPnL, availBal decimal.Decimal, positions map[string]model.LivePosition, err error)
+	FetchUserTradesFn            func(ctx context.Context, symbol string, startTime time.Time, limit int) ([]model.LiveUserTrade, error)
 
 	eventQueue   []LivePositionEvent
 	eventCond    *sync.Cond

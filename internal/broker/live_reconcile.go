@@ -3,9 +3,11 @@ package broker
 import (
 	"context"
 	"fmt"
-	"github.com/shopspring/decimal"
 	"log/slog"
+	"strings"
 	"time"
+
+	"github.com/shopspring/decimal"
 	"trml/internal/model"
 )
 
@@ -119,9 +121,11 @@ func (b *BinanceLiveBroker) RestoreOpenPosition(pos *LiveOpenPosition) {
 
 	b.ActivePositions[pos.Symbol] = pos.Qty
 	b.PositionSides[pos.Symbol] = pos.Side
-	b.PositionStrategyIDs[pos.Symbol] = normalizeBrokerStrategyID(pos.StrategyID)
+	normStrat := normalizeBrokerStrategyID(pos.StrategyID)
+	b.PositionStrategyIDs[pos.Symbol] = normStrat
 	b.PositionEntryPrices[pos.Symbol] = pos.EntryPrice
 	b.PositionOpenTimes[pos.Symbol] = pos.OpenTime
+	b.recordBaseEntryFillLocked(normStrat, pos.OpenTime)
 	b.ActiveMAE[pos.Symbol] = pos.MaxMAE
 	b.ActiveMFE[pos.Symbol] = pos.MaxMFE
 	if pos.ProtectionTier > 0 {
@@ -246,17 +250,212 @@ func (b *BinanceLiveBroker) RefreshAccount(ctx context.Context) error {
 
 const offlineReconcileGrace = 15 * time.Second
 
+type offlineCloseCleanup struct {
+	symbol        string
+	side          model.Side
+	strategyID    string
+	clientOrderID string
+	qty           decimal.Decimal
+	entryPrice    decimal.Decimal
+	initialSL     decimal.Decimal
+	slPrice       decimal.Decimal
+	tpPrice       decimal.Decimal
+	openTime      time.Time
+	mae           float64
+	mfe           float64
+	signalAuditID int64
+	entryFees     decimal.Decimal
+	exitRealized  decimal.Decimal
+	exitFees      decimal.Decimal
+	slAlgoID      int64
+	tpAlgoID      int64
+	tp1OrderID    int64
+	entryOrders   []model.LiveOrderRecord
+}
+
+func (b *BinanceLiveBroker) buildOfflineCloseCleanupLocked(sym string) offlineCloseCleanup {
+	var slAlgoID, tpAlgoID, tp1OrderID int64
+	var slPrice, tpPrice decimal.Decimal
+	var sigAuditID int64
+	if prot := b.Protections[sym]; prot != nil {
+		slAlgoID = prot.SLOrderID
+		tpAlgoID = prot.TPOrderID
+		tp1OrderID = prot.TP1OrderID
+		slPrice = prot.SLPrice
+		tpPrice = prot.TPPrice
+		sigAuditID = prot.SignalAuditID
+	}
+	cl := offlineCloseCleanup{
+		symbol:        sym,
+		side:          b.PositionSides[sym],
+		strategyID:    b.PositionStrategyIDs[sym],
+		clientOrderID: b.PositionClientOrderIDs[sym],
+		qty:           b.ActivePositions[sym],
+		entryPrice:    b.PositionEntryPrices[sym],
+		initialSL:     b.InitialSLPrices[sym],
+		slPrice:       slPrice,
+		tpPrice:       tpPrice,
+		openTime:      b.PositionOpenTimes[sym],
+		mae:           b.ActiveMAE[sym],
+		mfe:           b.ActiveMFE[sym],
+		signalAuditID: sigAuditID,
+		entryFees:     b.EntryFeesUSDT[sym],
+		exitRealized:  b.ExitRealizedProfits[sym],
+		exitFees:      b.ExitFeesUSDT[sym],
+		slAlgoID:      slAlgoID,
+		tpAlgoID:      tpAlgoID,
+		tp1OrderID:    tp1OrderID,
+	}
+	cl.entryOrders = b.cleanupClosedPositionLocked(sym)
+	return cl
+}
+
+// RecoverOfflineClosedTrade queries recent symbol fills from Binance and reconstructs a TradeClosedRecord
+// when a position closed while WebSocket/bot was disconnected or offline.
+func RecoverOfflineClosedTrade(
+	ctx context.Context,
+	fetchFn func(ctx context.Context, symbol string, startTime time.Time, limit int) ([]model.LiveUserTrade, error),
+	symbol string,
+	side model.Side,
+	strategyID, clientOrderID string,
+	qty, entryPrice, initialSL, slPrice, tpPrice decimal.Decimal,
+	openTime time.Time,
+	mae, mfe float64,
+	signalAuditID int64,
+	priorEntryFees, priorExitRealized, priorExitFees decimal.Decimal,
+	takerFeeRate float64,
+) *TradeClosedRecord {
+	if fetchFn == nil || symbol == "" || (side != model.SideLong && side != model.SideShort) {
+		return nil
+	}
+	var since time.Time
+	if !openTime.IsZero() {
+		since = openTime.Add(-2 * time.Minute)
+	} else {
+		since = time.Now().UTC().Add(-7 * 24 * time.Hour)
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	trades, err := fetchFn(qCtx, symbol, since, 100)
+	cancel()
+	if err != nil || len(trades) == 0 {
+		return nil
+	}
+
+	exitSide := "SELL"
+	if side == model.SideShort {
+		exitSide = "BUY"
+	}
+
+	var closedQty, quoteSum, realizedSum, exitFeeSum decimal.Decimal
+	var closedAt time.Time
+	var matchingFills int
+	for _, tr := range trades {
+		if !openTime.IsZero() && tr.Time.Before(openTime.Add(-1*time.Minute)) {
+			continue
+		}
+		if !strings.EqualFold(tr.Side, exitSide) {
+			continue
+		}
+		if tr.Qty.LessThanOrEqual(decimal.Zero) || tr.Price.LessThanOrEqual(decimal.Zero) {
+			continue
+		}
+		matchingFills++
+		closedQty = closedQty.Add(tr.Qty)
+		quoteSum = quoteSum.Add(tr.Price.Mul(tr.Qty))
+		realizedSum = realizedSum.Add(tr.RealizedPnL)
+		if tr.Commission.GreaterThan(decimal.Zero) && isUSDCommissionAsset(tr.CommissionAsset) {
+			exitFeeSum = exitFeeSum.Add(tr.Commission)
+		} else if takerFeeRate > 0 {
+			exitFeeSum = exitFeeSum.Add(tr.Price.Mul(tr.Qty).Mul(decimal.NewFromFloat(takerFeeRate)))
+		}
+		if tr.Time.After(closedAt) {
+			closedAt = tr.Time
+		}
+	}
+	if matchingFills == 0 || closedQty.LessThanOrEqual(decimal.Zero) {
+		return nil
+	}
+	if !qty.IsZero() && closedQty.GreaterThan(qty) {
+		// Batasi qty yang dicatat maksimal sebesar ukuran posisi aktif bila ada noise trade lama,
+		// tetapi tetap jaga realizedSum/exitFee yang terbaca bila selisih minor.
+		closedQty = qty
+	}
+
+	exitPrice := quoteSum.Div(closedQty)
+	grossRP := priorExitRealized.Add(realizedSum)
+	if grossRP.IsZero() && entryPrice.GreaterThan(decimal.Zero) {
+		if side == model.SideLong {
+			grossRP = exitPrice.Sub(entryPrice).Mul(closedQty)
+		} else {
+			grossRP = entryPrice.Sub(exitPrice).Mul(closedQty)
+		}
+	}
+	entryFee := priorEntryFees
+	if entryFee.IsZero() && entryPrice.GreaterThan(decimal.Zero) && takerFeeRate > 0 {
+		entryFee = entryPrice.Mul(closedQty).Mul(decimal.NewFromFloat(takerFeeRate))
+	}
+	totalExitFee := priorExitFees.Add(exitFeeSum)
+	netPnL := grossRP.Sub(entryFee).Sub(totalExitFee)
+
+	exitReason := "OFFLINE_CLOSED"
+	if tpPrice.GreaterThan(decimal.Zero) &&
+		((side == model.SideLong && exitPrice.GreaterThanOrEqual(tpPrice.Mul(decimal.NewFromFloat(0.9985)))) ||
+			(side == model.SideShort && exitPrice.LessThanOrEqual(tpPrice.Mul(decimal.NewFromFloat(1.0015))))) {
+		exitReason = "TAKE_PROFIT"
+	} else if slPrice.GreaterThan(decimal.Zero) &&
+		((side == model.SideLong && exitPrice.LessThanOrEqual(slPrice.Mul(decimal.NewFromFloat(1.0015)))) ||
+			(side == model.SideShort && exitPrice.GreaterThanOrEqual(slPrice.Mul(decimal.NewFromFloat(0.9985))))) {
+		if entryPrice.GreaterThan(decimal.Zero) &&
+			((side == model.SideLong && slPrice.GreaterThanOrEqual(entryPrice)) ||
+				(side == model.SideShort && slPrice.LessThanOrEqual(entryPrice))) {
+			exitReason = "TRAILING_STOP"
+		} else {
+			exitReason = "STOP_LOSS"
+		}
+	} else if netPnL.IsNegative() {
+		exitReason = "STOP_LOSS"
+	}
+
+	slToLog := initialSL
+	if slToLog.IsZero() {
+		slToLog = slPrice
+	}
+	if clientOrderID == "" {
+		ts := openTime.UTC().Unix()
+		if ts <= 0 {
+			ts = closedAt.UTC().Unix()
+		}
+		clientOrderID = fmt.Sprintf("OFFLINE_%s_%d", model.SanitizeClientIDPart(symbol), ts)
+	}
+	if closedAt.IsZero() {
+		closedAt = time.Now().UTC()
+	}
+	return &TradeClosedRecord{
+		ClientOrderID: clientOrderID,
+		Symbol:        symbol,
+		Side:          string(side),
+		StrategyID:    normalizeBrokerStrategyID(strategyID),
+		Qty:           closedQty,
+		EntryPrice:    entryPrice,
+		ExitPrice:     exitPrice,
+		SLPrice:       slToLog,
+		TPPrice:       tpPrice,
+		NetPnL:        netPnL,
+		MAE:           mae,
+		MFE:           mfe,
+		ExitReason:    exitReason,
+		OpenedAt:      openTime,
+		ClosedAt:      closedAt,
+		SignalAuditID: signalAuditID,
+	}
+}
+
 func (b *BinanceLiveBroker) reconcileAfterAccountSnapshot(positions map[string]model.LivePosition, now time.Time) {
 	var plans []model.ProtectionPlanAction
-	type offlineCloseCleanup struct {
-		symbol      string
-		strategyID  string
-		slAlgoID    int64
-		tpAlgoID    int64
-		tp1OrderID  int64
-		entryOrders []model.LiveOrderRecord
-	}
 	var closedCleanups []offlineCloseCleanup
+	fetchTradesFn := b.FetchUserTradesFn
+	takerFeeRate := b.effectiveFeeRate(false)
+	onTradeClosedFn := b.OnTradeClosedFn
 
 	b.Mu.Lock()
 	// 1. Posisi terbuka di Binance yang belum punya SL/TP lokal (miss ORDER_TRADE_UPDATE saat WS/internet mati)
@@ -340,22 +539,7 @@ func (b *BinanceLiveBroker) reconcileAfterAccountSnapshot(positions map[string]m
 			missingCandidates = append(missingCandidates, sym)
 			continue
 		}
-		var slAlgoID, tpAlgoID, tp1OrderID int64
-		if prot := b.Protections[sym]; prot != nil {
-			slAlgoID = prot.SLOrderID
-			tpAlgoID = prot.TPOrderID
-			tp1OrderID = prot.TP1OrderID
-		}
-		stratID := b.PositionStrategyIDs[sym]
-		entryOrdersToCancel := b.cleanupClosedPositionLocked(sym)
-		closedCleanups = append(closedCleanups, offlineCloseCleanup{
-			symbol:      sym,
-			strategyID:  stratID,
-			slAlgoID:    slAlgoID,
-			tpAlgoID:    tpAlgoID,
-			tp1OrderID:  tp1OrderID,
-			entryOrders: entryOrdersToCancel,
-		})
+		closedCleanups = append(closedCleanups, b.buildOfflineCloseCleanupLocked(sym))
 	}
 	b.Mu.Unlock()
 
@@ -389,22 +573,7 @@ func (b *BinanceLiveBroker) reconcileAfterAccountSnapshot(positions map[string]m
 				if !hasActive && !hasProt {
 					continue
 				}
-				var slAlgoID, tpAlgoID, tp1OrderID int64
-				if prot := b.Protections[sym]; prot != nil {
-					slAlgoID = prot.SLOrderID
-					tpAlgoID = prot.TPOrderID
-					tp1OrderID = prot.TP1OrderID
-				}
-				stratID := b.PositionStrategyIDs[sym]
-				entryOrdersToCancel := b.cleanupClosedPositionLocked(sym)
-				closedCleanups = append(closedCleanups, offlineCloseCleanup{
-					symbol:      sym,
-					strategyID:  stratID,
-					slAlgoID:    slAlgoID,
-					tpAlgoID:    tpAlgoID,
-					tp1OrderID:  tp1OrderID,
-					entryOrders: entryOrdersToCancel,
-				})
+				closedCleanups = append(closedCleanups, b.buildOfflineCloseCleanupLocked(sym))
 			}
 			b.Mu.Unlock()
 		}
@@ -416,14 +585,48 @@ func (b *BinanceLiveBroker) reconcileAfterAccountSnapshot(positions map[string]m
 	}
 
 	for _, cl := range closedCleanups {
-		slog.Warn("live: reconciled offline-closed position from full account snapshot; cleaning stale local state",
-			"symbol", cl.symbol, "slAlgoID", cl.slAlgoID, "tpAlgoID", cl.tpAlgoID)
+		exitReason := "OFFLINE_CLOSED"
+		closedAt := now
+		if rec := RecoverOfflineClosedTrade(
+			context.Background(),
+			fetchTradesFn,
+			cl.symbol,
+			cl.side,
+			cl.strategyID,
+			cl.clientOrderID,
+			cl.qty,
+			cl.entryPrice,
+			cl.initialSL,
+			cl.slPrice,
+			cl.tpPrice,
+			cl.openTime,
+			cl.mae,
+			cl.mfe,
+			cl.signalAuditID,
+			cl.entryFees,
+			cl.exitRealized,
+			cl.exitFees,
+			takerFeeRate,
+		); rec != nil {
+			exitReason = rec.ExitReason
+			closedAt = rec.ClosedAt
+			if onTradeClosedFn != nil {
+				recCopy := *rec
+				cb := onTradeClosedFn
+				b.goAsync(func() { cb(recCopy) })
+			}
+			slog.Info("live: recovered offline-closed trade ledger from userTrades",
+				"symbol", cl.symbol, "exitPrice", rec.ExitPrice, "netPnL", rec.NetPnL, "exitReason", rec.ExitReason)
+		} else {
+			slog.Warn("live: reconciled offline-closed position from full account snapshot; cleaning stale local state",
+				"symbol", cl.symbol, "slAlgoID", cl.slAlgoID, "tpAlgoID", cl.tpAlgoID)
+		}
 		b.notifyPositionDeleted(cl.symbol)
 		if b.OnStrategyCooldownRecordedFn != nil {
-			b.OnStrategyCooldownRecordedFn(cl.symbol, cl.strategyID, now, "OFFLINE_CLOSED")
+			b.OnStrategyCooldownRecordedFn(cl.symbol, cl.strategyID, closedAt, exitReason)
 		}
 		if b.OnCooldownRecordedFn != nil {
-			b.OnCooldownRecordedFn(cl.symbol, now, "OFFLINE_CLOSED")
+			b.OnCooldownRecordedFn(cl.symbol, closedAt, exitReason)
 		}
 		for _, algoID := range []int64{cl.slAlgoID, cl.tpAlgoID} {
 			if algoID != 0 && b.CancelAlgoOrderFn != nil {
@@ -471,6 +674,7 @@ func (b *BinanceLiveBroker) applyEntryFillLocked(
 	}
 	if _, hasOpenTime := b.PositionOpenTimes[symbol]; !hasOpenTime {
 		b.PositionOpenTimes[symbol] = now
+		b.recordBaseEntryFillLocked(b.PositionStrategyIDs[symbol], now)
 	}
 	if !b.IsTP1Hits[symbol] && filledQty.GreaterThan(b.InitialQtys[symbol]) {
 		b.InitialQtys[symbol] = filledQty
@@ -491,4 +695,17 @@ func (b *BinanceLiveBroker) applyEntryFillLocked(
 		b.ATRAtEntry[symbol] = rec.ATRAtEntry
 	}
 	return b.planProtectionSyncLocked(rec)
+}
+
+// GetLastBaseEntryFillTime returns the timestamp of the most recent filled base sleeve entry.
+func (b *BinanceLiveBroker) GetLastBaseEntryFillTime() time.Time {
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	return b.LastBaseEntryFillTime
+}
+
+func (b *BinanceLiveBroker) recordBaseEntryFillLocked(strategyID string, fillAt time.Time) {
+	if isBaseBrokerStrategyID(strategyID) && !fillAt.IsZero() && fillAt.After(b.LastBaseEntryFillTime) {
+		b.LastBaseEntryFillTime = fillAt
+	}
 }

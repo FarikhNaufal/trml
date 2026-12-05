@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -36,7 +37,7 @@ func (m *mockBroker) GetDrawdownFromPeakPct() float64             { return 0.0 }
 func (m *mockBroker) IsCircuitBreakerTripped() bool               { return false }
 func (m *mockBroker) GetActiveSlotCount() int                     { return 1 }
 func (m *mockBroker) HasActiveOrderOrPosition(symbol string) bool { return symbol == "BTCUSDT" }
-func (m *mockBroker) GetMonitoredSymbols() []string                 { return []string{"BTCUSDT"} }
+func (m *mockBroker) GetMonitoredSymbols() []string               { return []string{"BTCUSDT"} }
 func (m *mockBroker) CheckTimeouts(now time.Time)                 {}
 func (m *mockBroker) GetActivePositions() []broker.ActivePositionDTO {
 	if len(m.positions) > 0 {
@@ -161,7 +162,7 @@ func TestServerEndpoints(t *testing.T) {
 		MaxDailyDrawdown:  -0.03,
 		MaxWeeklyDrawdown: -0.10,
 		Reader:            reader,
-		Broker:   b,
+		Broker:            b,
 		GetScannerCoinsFn: func() []ScannerCoinDTO {
 			return []ScannerCoinDTO{
 				{
@@ -1491,3 +1492,96 @@ func TestWebReader_ModeSignalIsolation_OutcomeAndFilterEdgeCases(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestSecurity_DockerBridgeProxyHeadersAndValidPINNotLockedOut(t *testing.T) {
+	db, cleanup := setupTestDB(t)
+	defer cleanup()
+
+	reader := &WebReader{db: db, leverage: 8.0}
+	server, err := NewServer(ServerConfig{
+		Port:              ":2020",
+		Env:               "DRY-RUN",
+		Reader:            reader,
+		Broker:            &mockBroker{},
+		DashboardPIN:      "123456",
+		TrustProxyHeaders: true,
+	})
+	if err != nil {
+		t.Fatalf("failed create server: %v", err)
+	}
+
+	// 1. Docker bridge proxy peer (172.18.0.1) forwards real client IP; 5 bad guesses lock out attacker only
+	bridgePeer := "172.18.0.1:44444"
+	for i := 0; i < 5; i++ {
+		req := httptest.NewRequest("POST", "/api/auth/verify", strings.NewReader(`{"pin":"000000"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("CF-Connecting-IP", "198.51.100.10")
+		req.RemoteAddr = bridgePeer
+		rec := httptest.NewRecorder()
+		server.httpServer.Handler.ServeHTTP(rec, req)
+		expectedCode := http.StatusUnauthorized
+		if i == 4 {
+			expectedCode = http.StatusTooManyRequests
+		}
+		if rec.Code != expectedCode {
+			t.Fatalf("attempt %d expected %d, got %d", i+1, expectedCode, rec.Code)
+		}
+	}
+
+	// Different real client behind the same Docker bridge proxy is NOT locked out
+	otherClient := httptest.NewRequest("POST", "/api/auth/verify", strings.NewReader(`{"pin":"123456"}`))
+	otherClient.Header.Set("Content-Type", "application/json")
+	otherClient.Header.Set("CF-Connecting-IP", "198.51.100.20")
+	otherClient.RemoteAddr = bridgePeer
+	recOther := httptest.NewRecorder()
+	server.httpServer.Handler.ServeHTTP(recOther, otherClient)
+	if recOther.Code != http.StatusOK {
+		t.Fatalf("expected distinct proxied client 200 OK, got %d", recOther.Code)
+	}
+
+	// 2. Public peer spoofing CF-Connecting-IP STILL cannot bypass lockout even when TrustProxyHeaders=true
+	publicAttacker := "203.0.113.55:51000"
+	for i := 0; i < 5; i++ {
+		req := httptest.NewRequest("POST", "/api/auth/verify", strings.NewReader(`{"pin":"000000"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("CF-Connecting-IP", fmt.Sprintf("198.51.100.%d", 100+i))
+		req.RemoteAddr = publicAttacker
+		rec := httptest.NewRecorder()
+		server.httpServer.Handler.ServeHTTP(rec, req)
+		if i == 4 && rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 on public peer spoofing headers, got %d", rec.Code)
+		}
+	}
+
+	// 3. Shared-IP attacker locks out 198.51.100.10 via /api/auth/verify, yet valid cookie/header PIN on /api/summary still works!
+	// Re-lock 198.51.100.10 first, then probe both invalid (429) and valid (200).
+	reqLock := httptest.NewRequest("POST", "/api/auth/verify", strings.NewReader(`{"pin":"000000"}`))
+	reqLock.Header.Set("Content-Type", "application/json")
+	reqLock.Header.Set("CF-Connecting-IP", "198.51.100.10")
+	reqLock.RemoteAddr = bridgePeer
+	recLock := httptest.NewRecorder()
+	server.httpServer.Handler.ServeHTTP(recLock, reqLock)
+	if recLock.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected locked out attacker IP to stay 429, got %d", recLock.Code)
+	}
+
+	reqWrongHeader := httptest.NewRequest("GET", "/api/summary", nil)
+	reqWrongHeader.Header.Set("X-TRML-PIN", "999999")
+	reqWrongHeader.Header.Set("CF-Connecting-IP", "198.51.100.10")
+	reqWrongHeader.RemoteAddr = bridgePeer
+	recWrong := httptest.NewRecorder()
+	server.httpServer.Handler.ServeHTTP(recWrong, reqWrongHeader)
+	if recWrong.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected wrong header PIN on locked IP to get 429, got %d", recWrong.Code)
+	}
+
+	reqValidOwner := httptest.NewRequest("GET", "/api/summary", nil)
+	reqValidOwner.Header.Set("X-TRML-PIN", "123456")
+	reqValidOwner.Header.Set("CF-Connecting-IP", "198.51.100.10")
+	reqValidOwner.RemoteAddr = bridgePeer
+	recOwner := httptest.NewRecorder()
+	server.httpServer.Handler.ServeHTTP(recOwner, reqValidOwner)
+	if recOwner.Code != http.StatusOK {
+		t.Fatalf("expected valid owner PIN on shared locked proxy IP to still succeed (200), got %d", recOwner.Code)
+	}
+}

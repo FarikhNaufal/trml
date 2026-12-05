@@ -809,7 +809,12 @@ func EvaluateSLV4Carry4hLongCandidate(
 		return cand
 	}
 
-	cand.Score = (-fr8h * 10000.0) * math.Max(1.0, rvol20)
+	carryBps := math.Max(0.0, -fr8h*10000.0)
+	carryBonus := carryBps * 1.5
+	if carryBps > 8.0 {
+		carryBonus = 12.0 + (carryBps-8.0)*0.25
+	}
+	cand.Score = (7.5 + carryBonus) * math.Max(1.0, rvol20)
 	cand.Approved = true
 	cand.Reason = "SIGNAL_APPROVED"
 	cand.SubReason = fmt.Sprintf("4H_CARRY_SQUEEZE_FR8H_%.5f_SCORE_%.2f", fr8h, cand.Score)
@@ -985,7 +990,11 @@ func EvaluateSLV5Pullback1hShortCandidate(
 		return cand
 	}
 
-	slDist := math.Max(1.3*atr14, math.Min(3.0*atr14, (maxHi-b.Close)+0.4*atr14))
+	slFloorATR := slv.SLATRMultiplier
+	if slFloorATR <= 0 {
+		slFloorATR = 1.3
+	}
+	slDist := math.Max(slFloorATR*atr14, math.Min(3.0*atr14, (maxHi-b.Close)+0.4*atr14))
 	cand.SLATRMultiplierOverride = slDist / atr14
 	cand.Score = er20_4h * rvol20
 	cand.Approved = true
