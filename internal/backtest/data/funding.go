@@ -109,7 +109,7 @@ func (fm *FundingManager) LoadFundingRates(ctx context.Context, symbols []string
 	}
 	wg.Wait()
 	if missingSymbols > 0 {
-		slog.Warn("historical funding data incomplete; affected symbols use synthetic +0.01%/8h fallback",
+		slog.Warn("historical funding data incomplete; affected symbols use 0% neutral funding settlement (no synthetic fallback)",
 			"missingSymbols", missingSymbols, "totalSymbols", total, "from", from.Format("2006-01-02"), "to", to.Format("2006-01-02"))
 	}
 	return nil
@@ -187,9 +187,6 @@ func (fm *FundingManager) GetFundingRateStrictWithInterval(symbol string, simTim
 func (fm *FundingManager) CheckSettlement(symbol string, openTime, closeTime time.Time) (float64, bool) {
 	list, ok := fm.rates[symbol]
 	if !ok || len(list) == 0 {
-		if openTime.Minute() == 0 && (openTime.Hour()%8 == 0) {
-			return 0.0001, true
-		}
 		return 0, false
 	}
 

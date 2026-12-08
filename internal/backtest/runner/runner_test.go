@@ -221,6 +221,9 @@ func TestBuildEngineConfigs_PreservesAppCfgAndFractionalSpreadAndOverrideCompoun
 	if replayCfg.WarmupBars != 96 {
 		t.Fatalf("expected TodayMode WarmupBars=96 pre-today bars on 15m, got %d", replayCfg.WarmupBars)
 	}
+	if !replayCfg.SettleOpenPositionsAtEnd {
+		t.Fatalf("expected SettleOpenPositionsAtEnd=true in BuildEngineConfigs")
+	}
 }
 
 func TestRunner_RequestedFromWarmup_ForceMarket_Chandelier_And_InferListingTimes(t *testing.T) {

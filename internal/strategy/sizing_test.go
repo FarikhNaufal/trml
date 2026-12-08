@@ -117,8 +117,23 @@ func TestBuildSafeDecimalOrderIntent_StopDistanceFloorAndMaxGuard(t *testing.T) 
 	}
 
 	// Huge ATR (> 8% SL distance) must be rejected by MaxSLDistancePct=0.08 guard.
-	if _, okTooWide := BuildSafeDecimalOrderIntent(snap, equity, available, model.SideLong, 100.0, 3.2, cfg); okTooWide {
-		t.Fatalf("expected intent to be rejected when SL distance (%.2f%%) exceeds 8%% guard", 2.8*3.2)
+	if _, okTooWide, reasonTooWide := BuildSafeDecimalOrderIntentWithReason(snap, equity, available, model.SideLong, 100.0, 3.2, cfg); okTooWide || reasonTooWide != "SL_DISTANCE_CAP_EXCEEDED" {
+		t.Fatalf("expected SL_DISTANCE_CAP_EXCEEDED when SL distance (%.2f%%) exceeds 8%% guard, got ok=%v reason=%s", 2.8*3.2, okTooWide, reasonTooWide)
+	}
+
+	// Raising MaxSLDistancePct=0.14 with AccountLeverage=8 must hit LEVERAGE_SAFE_SL_GUARD (0.80/8 = 10%).
+	wideCapCfg := cfg
+	wideCapCfg.MaxSLDistancePct = 0.14
+	wideCapCfg.AccountLeverage = 8.0
+	if _, okLev, reasonLev := BuildSafeDecimalOrderIntentWithReason(snap, equity, available, model.SideLong, 100.0, 4.0, wideCapCfg); okLev || reasonLev != "LEVERAGE_SAFE_SL_GUARD" {
+		t.Fatalf("expected LEVERAGE_SAFE_SL_GUARD at 11.2%% SL & 8x lev, got ok=%v reason=%s", okLev, reasonLev)
+	}
+
+	// Low equity + high MinNotional must report MIN_NOTIONAL clearly.
+	highMinSnap := snap
+	highMinSnap.Filter.MinNotional = decimal.NewFromFloat(50.0)
+	if _, okMin, reasonMin := BuildSafeDecimalOrderIntentWithReason(highMinSnap, decimal.NewFromFloat(200.0), decimal.NewFromFloat(200.0), model.SideLong, 100.0, 3.0, wideCapCfg); okMin || reasonMin != "MIN_NOTIONAL" {
+		t.Fatalf("expected MIN_NOTIONAL for $2 risk & $50 min notional at 8.4%% SL, got ok=%v reason=%s", okMin, reasonMin)
 	}
 }
 

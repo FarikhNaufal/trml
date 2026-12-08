@@ -70,6 +70,12 @@ func TestFundingManager_LookupAndSettlement(t *testing.T) {
 	if !ok1h || iv1h != 1.0 || rate1h != -0.00008 {
 		t.Fatalf("expected 1h funding rate=-0.00008 interval=1.0, got rate=%v iv=%v ok=%v", rate1h, iv1h, ok1h)
 	}
+
+	// Test 7: CheckSettlement returns neutral (0, false) for symbols with missing funding history
+	missingRate, missingSettled := fm.CheckSettlement("MISSINGUSDT", cOpen, cClose)
+	if missingSettled || missingRate != 0 {
+		t.Fatalf("expected neutral (0, false) for missing symbol funding settlement, got settled=%v rate=%v", missingSettled, missingRate)
+	}
 }
 
 func TestFundingManager_FetchLiveAPIFundingRange(t *testing.T) {

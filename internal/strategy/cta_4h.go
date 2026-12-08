@@ -487,6 +487,57 @@ func calculateEMASeriesTail(candles []model.Candle, period, tail int) ([]float64
 	return out, true
 }
 
+func findCurrentEMAEpisodeOpenTime(candles []model.Candle, fastPeriod, slowPeriod int, bullish bool) (time.Time, bool) {
+	if fastPeriod <= 0 || slowPeriod <= fastPeriod || len(candles) <= slowPeriod {
+		return time.Time{}, false
+	}
+	sumFast := 0.0
+	for i := 0; i < fastPeriod; i++ {
+		c := candles[i].Close
+		if !isFinitePositive(c) {
+			return time.Time{}, false
+		}
+		sumFast += c
+	}
+	emaFast := sumFast / float64(fastPeriod)
+	kFast := 2.0 / float64(fastPeriod+1)
+	sumSlow := sumFast
+	for i := fastPeriod; i < slowPeriod; i++ {
+		c := candles[i].Close
+		if !isFinitePositive(c) {
+			return time.Time{}, false
+		}
+		emaFast = (c-emaFast)*kFast + emaFast
+		sumSlow += c
+	}
+	emaSlow := sumSlow / float64(slowPeriod)
+	kSlow := 2.0 / float64(slowPeriod+1)
+
+	var epStart time.Time
+	hasEpisode := false
+	for i := slowPeriod; i < len(candles); i++ {
+		prevAligned := (bullish && emaFast > emaSlow) || (!bullish && emaFast < emaSlow)
+		c := candles[i].Close
+		if !isFinitePositive(c) {
+			return time.Time{}, false
+		}
+		emaFast = (c-emaFast)*kFast + emaFast
+		emaSlow = (c-emaSlow)*kSlow + emaSlow
+		currAligned := (bullish && emaFast > emaSlow) || (!bullish && emaFast < emaSlow)
+		if !currAligned {
+			hasEpisode = false
+			epStart = time.Time{}
+		} else if !prevAligned {
+			hasEpisode = true
+			epStart = candles[i].OpenTime
+		}
+	}
+	if !hasEpisode {
+		return time.Time{}, false
+	}
+	return epStart, true
+}
+
 // EvaluateSLV2LongCandidate evaluates Sleeve 1 (SLV2_CTA4H_L_100M): 4h Long EMA12/36 cross above EMA200,
 // $100M+ 24h volume, 180d+ listing age, ER20 >= 0.20, non-BEAR BTC 4h regime, and SL <= 8% guard.
 func EvaluateSLV2LongCandidate(
@@ -574,9 +625,26 @@ func EvaluateSLV2LongCandidate(
 	cand.EMASlow = currS
 	cand.EMATrend = e200
 
-	if !(prevF <= prevS && currF > currS && cand.Close > e200) {
-		cand.Reason = "SLV2_NO_4H_EMA_CROSS"
-		return cand
+	crossed := prevF <= prevS && currF > currS && cand.Close > e200
+	isReentry := false
+	if !crossed {
+		if slv.ReentryExtremeBars > 0 && last >= slv.ReentryExtremeBars && currF > currS && cand.Close > e200 && !snap.LastExitTime.IsZero() {
+			if epStart, okEp := findCurrentEMAEpisodeOpenTime(sym4h, slv.EMAFast, slv.EMASlow, true); okEp && !snap.LastExitTime.Before(epStart) {
+				prevHi := 0.0
+				for k := last - slv.ReentryExtremeBars; k < last; k++ {
+					if sym4h[k].High > prevHi {
+						prevHi = sym4h[k].High
+					}
+				}
+				if prevHi > 0 && cand.Close > prevHi {
+					isReentry = true
+				}
+			}
+		}
+		if !isReentry {
+			cand.Reason = "SLV2_NO_4H_EMA_CROSS"
+			return cand
+		}
 	}
 	if !isFiniteFloat(snap.FundingRate) {
 		cand.Reason = "INVALID_FUNDING_RATE"
@@ -591,7 +659,11 @@ func EvaluateSLV2LongCandidate(
 	cand.Score = math.Log10(math.Max(1.0, vol24)) * math.Max(1.0, rvol20)
 	cand.Approved = true
 	cand.Reason = "SIGNAL_APPROVED"
-	cand.SubReason = fmt.Sprintf("4H_EMA_CROSS_LONG_SCORE_%.2f", cand.Score)
+	if isReentry {
+		cand.SubReason = fmt.Sprintf("4H_REENTRY_HIGH%d_SCORE_%.2f", slv.ReentryExtremeBars, cand.Score)
+	} else {
+		cand.SubReason = fmt.Sprintf("4H_EMA_CROSS_LONG_SCORE_%.2f", cand.Score)
+	}
 	return cand
 }
 
@@ -669,9 +741,26 @@ func EvaluateSLV3ShortCandidate(
 	cand.EMASlow = currS
 	cand.EMATrend = e200
 
-	if !(prevF >= prevS && currF < currS && cand.Close < e200) {
-		cand.Reason = "SLV3_NO_2H_EMA_CROSS"
-		return cand
+	crossed := prevF >= prevS && currF < currS && cand.Close < e200
+	isReentry := false
+	if !crossed {
+		if slv.ReentryExtremeBars > 0 && last >= slv.ReentryExtremeBars && currF < currS && cand.Close < e200 && !snap.LastExitTime.IsZero() {
+			if epStart, okEp := findCurrentEMAEpisodeOpenTime(sym2h, slv.EMAFast, slv.EMASlow, false); okEp && !snap.LastExitTime.Before(epStart) {
+				prevLo := math.Inf(1)
+				for k := last - slv.ReentryExtremeBars; k < last; k++ {
+					if sym2h[k].Low > 0 && sym2h[k].Low < prevLo {
+						prevLo = sym2h[k].Low
+					}
+				}
+				if !math.IsInf(prevLo, 1) && cand.Close < prevLo {
+					isReentry = true
+				}
+			}
+		}
+		if !isReentry {
+			cand.Reason = "SLV3_NO_2H_EMA_CROSS"
+			return cand
+		}
 	}
 	if !isFiniteFloat(snap.FundingRate) {
 		cand.Reason = "INVALID_FUNDING_RATE"
@@ -686,7 +775,11 @@ func EvaluateSLV3ShortCandidate(
 	cand.Score = math.Log10(math.Max(1.0, vol24)) * math.Max(1.0, rvol20)
 	cand.Approved = true
 	cand.Reason = "SIGNAL_APPROVED"
-	cand.SubReason = fmt.Sprintf("2H_EMA_CROSS_SHORT_SCORE_%.2f", cand.Score)
+	if isReentry {
+		cand.SubReason = fmt.Sprintf("2H_REENTRY_LOW%d_SCORE_%.2f", slv.ReentryExtremeBars, cand.Score)
+	} else {
+		cand.SubReason = fmt.Sprintf("2H_EMA_CROSS_SHORT_SCORE_%.2f", cand.Score)
+	}
 	return cand
 }
 
@@ -1011,8 +1104,19 @@ func BuildDuoOrderIntent(
 	effectiveEquity, availBal decimal.Decimal,
 	cfg EvaluatorConfig,
 ) (model.OrderIntent, bool, string) {
+	intent, ok, reason, _ := BuildDuoOrderIntentDetailed(cand, snap, effectiveEquity, availBal, cfg)
+	return intent, ok, reason
+}
+
+// BuildDuoOrderIntentDetailed also returns the granular sub-reason when sizing or SL guards reject an order intent.
+func BuildDuoOrderIntentDetailed(
+	cand DuoCandidate,
+	snap model.MarketSnapshot,
+	effectiveEquity, availBal decimal.Decimal,
+	cfg EvaluatorConfig,
+) (model.OrderIntent, bool, string, string) {
 	if !cand.Approved {
-		return model.OrderIntent{}, false, cand.Reason
+		return model.OrderIntent{}, false, cand.Reason, cand.SubReason
 	}
 
 	slv := cfg.SLV3
@@ -1092,16 +1196,16 @@ func BuildDuoOrderIntent(
 		DisableTakeProfit:              true,
 	}
 
-	intent, ok := BuildSafeDecimalOrderIntent(snap, effectiveEquity, availBal, cand.Side, rawEntry, cand.ATR14, sizingCfg)
+	intent, ok, sizingSubReason := BuildSafeDecimalOrderIntentWithReason(snap, effectiveEquity, availBal, cand.Side, rawEntry, cand.ATR14, sizingCfg)
 	if !ok {
-		return model.OrderIntent{}, false, "SIZING_OR_SL_GUARD_FAILED"
+		return model.OrderIntent{}, false, "SIZING_OR_SL_GUARD_FAILED", sizingSubReason
 	}
 	intent.StrategyID = NormalizeStrategyID(cand.StrategyID)
 	intent.EntryOrderType = entryType
 	if entryType == "LIMIT" && slv.LimitTTL > 0 {
 		intent.LimitTTL = slv.LimitTTL
 	}
-	return intent, true, "SIGNAL_APPROVED"
+	return intent, true, "SIGNAL_APPROVED", cand.SubReason
 }
 
 // BuildDuoExitProfiles constructs per-sleeve Chandelier exit profiles for ALL sleeves (SLV2, SLV3, SLV4) regardless of Enabled,
@@ -1190,6 +1294,42 @@ func CheckCycleSlotLimits(
 func CheckStandbyOwnSlotLimit(cand DuoCandidate, activeStandbySlots int, cfg EvaluatorConfig) (allowed bool, reason, subReason string) {
 	if IsSLV5Strategy(cand.StrategyID) && cfg.SLV5.StandbyMaxOwnSlots > 0 && activeStandbySlots >= cfg.SLV5.StandbyMaxOwnSlots {
 		return false, "STANDBY_MAX_OWN_SLOTS_REACHED", fmt.Sprintf("SLV5_%d_MAX_%d", activeStandbySlots, cfg.SLV5.StandbyMaxOwnSlots)
+	}
+	return true, "", ""
+}
+
+// SleeveSlotFilter returns a predicate matching active positions/orders belonging to the same sleeve as strategyID.
+func SleeveSlotFilter(strategyID string) func(string) bool {
+	switch {
+	case IsSLV2Strategy(strategyID):
+		return IsSLV2Strategy
+	case IsSLV3Strategy(strategyID):
+		return IsSLV3Strategy
+	case IsSLV4Strategy(strategyID):
+		return IsSLV4Strategy
+	case IsSLV5Strategy(strategyID):
+		return IsSLV5Strategy
+	default:
+		norm := NormalizeStrategyID(strategyID)
+		return func(id string) bool { return NormalizeStrategyID(id) == norm }
+	}
+}
+
+// CheckSleeveOwnSlotLimit enforces optional per-sleeve MaxOwnSlots caps across Replay Backtest, DryRun, and Live.
+func CheckSleeveOwnSlotLimit(cand DuoCandidate, activeOwnSlots int, cfg EvaluatorConfig) (allowed bool, reason, subReason string) {
+	var maxOwn int
+	switch {
+	case IsSLV2Strategy(cand.StrategyID):
+		maxOwn = cfg.SLV2.MaxOwnSlots
+	case IsSLV3Strategy(cand.StrategyID):
+		maxOwn = cfg.SLV3.MaxOwnSlots
+	case IsSLV4Strategy(cand.StrategyID):
+		maxOwn = cfg.SLV4.MaxOwnSlots
+	case IsSLV5Strategy(cand.StrategyID):
+		maxOwn = cfg.SLV5.MaxOwnSlots
+	}
+	if maxOwn > 0 && activeOwnSlots >= maxOwn {
+		return false, "SLEEVE_MAX_OWN_SLOTS_REACHED", fmt.Sprintf("%s_%d_MAX_%d", NormalizeStrategyID(cand.StrategyID), activeOwnSlots, maxOwn)
 	}
 	return true, "", ""
 }

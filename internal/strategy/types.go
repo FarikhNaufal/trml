@@ -81,6 +81,7 @@ type DuoSleeveConfig struct {
 	MaxHoldingDuration  time.Duration
 	LimitTTL            time.Duration
 	CooldownMinutes     int
+	ReentryExtremeBars  int
 	EntryOrderType      string
 	MaxLongFundingRate  float64
 	MinShortFundingRate float64
@@ -90,6 +91,7 @@ type DuoSleeveConfig struct {
 	StandbyMaxBaseSlots int
 	StandbyMinIdle      time.Duration
 	StandbyMaxOwnSlots  int
+	MaxOwnSlots         int
 }
 
 // StoplossGuardConfig mirrors Freqtrade StoplossGuard rolling lock parameters.
@@ -147,6 +149,7 @@ func FromAppConfig(cfg config.Config) EvaluatorConfig {
 			MaxHoldingDuration:  s.MaxHoldingDuration,
 			LimitTTL:            s.LimitTTL,
 			CooldownMinutes:     s.CooldownMinutes,
+			ReentryExtremeBars:  s.ReentryExtremeBars,
 			EntryOrderType:      s.EntryOrderType,
 			MaxLongFundingRate:  s.MaxLongFundingRate,
 			MinShortFundingRate: s.MinShortFundingRate,
@@ -156,6 +159,7 @@ func FromAppConfig(cfg config.Config) EvaluatorConfig {
 			StandbyMaxBaseSlots: s.StandbyMaxBaseSlots,
 			StandbyMinIdle:      s.StandbyMinIdle,
 			StandbyMaxOwnSlots:  s.StandbyMaxOwnSlots,
+			MaxOwnSlots:         s.MaxOwnSlots,
 		}
 	}
 

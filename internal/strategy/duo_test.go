@@ -3,6 +3,7 @@ package strategy
 import (
 	"math"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -611,5 +612,106 @@ func TestEvaluateSLV5Pullback1hShortCandidate_And_StandbyGate(t *testing.T) {
 	cappedRisk := cappedIntent.Qty.Mul(cappedIntent.SLPrice.Sub(cappedIntent.LimitPrice))
 	if cappedRisk.GreaterThan(decimal.NewFromFloat(15.5)) || cappedRisk.LessThan(decimal.NewFromFloat(12.0)) {
 		t.Fatalf("expected RiskScale=3.0 clamped to MaxEffectiveRiskPerTradePct (1.5%% = $15), got qty=%s risk=%s", cappedIntent.Qty, cappedRisk)
+	}
+}
+
+func TestEvaluateSLV2AndSLV3_ConditionalReentryExtremeBars(t *testing.T) {
+	// Build 220 4h bars trending gently down then crossing up around bar 200 and continuing higher to bar 219.
+	n := 220
+	bars := make([]model.Candle, n)
+	baseT := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < n; i++ {
+		var closePx float64
+		switch {
+		case i < 185:
+			closePx = 100.0 - float64(i)*0.02
+		case i < 205:
+			closePx = 96.0 + float64(i-185)*0.6
+		default:
+			// Consolidate briefly under peak then break out sharply on final bar.
+			closePx = 107.0 + float64(i-205)*0.05
+		}
+		if i == n-1 {
+			closePx = 115.0
+		}
+		bars[i] = model.Candle{
+			OpenTime:        baseT.Add(time.Duration(i) * 4 * time.Hour),
+			CloseTime:       baseT.Add(time.Duration(i+1)*4*time.Hour - time.Millisecond),
+			Open:            closePx - 0.1,
+			High:            closePx + 0.2,
+			Low:             closePx - 0.3,
+			Close:           closePx,
+			QuoteVolumeUSDT: 30_000_000,
+		}
+	}
+
+	epStart, okEp := findCurrentEMAEpisodeOpenTime(bars, 12, 36, true)
+	if !okEp || epStart.IsZero() {
+		t.Fatalf("expected valid bullish EMA12/36 episode start")
+	}
+
+	evalNow := bars[n-1].CloseTime.Add(time.Millisecond)
+	listTime := baseT.AddDate(-1, 0, 0)
+	cfg := EvaluatorConfig{
+		CandleDuration:    15 * time.Minute,
+		MaxBookStaleness:  30 * time.Second,
+		MaxMarkStaleness:  30 * time.Second,
+		MaxDataStaleness:  30 * time.Second,
+		MaxSpreadPct:      0.15,
+		MinListingAgeDays: 180,
+		SLV2: DuoSleeveConfig{
+			Enabled:            true,
+			MinVolume24hUSDT:   100_000_000,
+			MinER20:            0.15,
+			EMAFast:            12,
+			EMASlow:            36,
+			EMATrend:           200,
+			BlockBTC4hBear:     true,
+			SLATRMultiplier:    2.8,
+			MaxSLDistancePct:   0.12,
+			CooldownMinutes:    480,
+			ReentryExtremeBars: 20,
+			EntryOrderType:     "MARKET",
+		},
+	}
+
+	snap := makeReadySnap("SOLUSDT", evalNow, 115.0)
+	// 1. Prior exit BEFORE episode start -> must reject (not a re-entry in this episode)
+	snap.LastExitTime = epStart.Add(-8 * time.Hour)
+	cBefore := EvaluateSLV2LongCandidate(snap, bars, BTCRegimeChop, true, listTime, false, false, cfg)
+	if cBefore.Approved || cBefore.Reason != "SLV2_NO_4H_EMA_CROSS" {
+		t.Fatalf("expected SLV2_NO_4H_EMA_CROSS when LastExitTime preceded EMA episode, got %+v", cBefore)
+	}
+
+	// 2. Prior exit AFTER episode start (and past 8h cooldown) + new 20-bar high -> must approve as REENTRY
+	snap.LastExitTime = evalNow.Add(-12 * time.Hour)
+	if snap.LastExitTime.Before(epStart) {
+		snap.LastExitTime = epStart.Add(4 * time.Hour)
+	}
+	cAfter := EvaluateSLV2LongCandidate(snap, bars, BTCRegimeChop, true, listTime, false, false, cfg)
+	if !cAfter.Approved || !strings.Contains(cAfter.SubReason, "4H_REENTRY_HIGH20_") {
+		t.Fatalf("expected approved 4H_REENTRY_HIGH20_ candidate, got %+v", cAfter)
+	}
+
+	// 3. ReentryExtremeBars=0 (default event mode) must reject the same bar
+	cfgOff := cfg
+	cfgOff.SLV2.ReentryExtremeBars = 0
+	cOff := EvaluateSLV2LongCandidate(snap, bars, BTCRegimeChop, true, listTime, false, false, cfgOff)
+	if cOff.Approved || cOff.Reason != "SLV2_NO_4H_EMA_CROSS" {
+		t.Fatalf("expected default event mode (ReentryExtremeBars=0) to reject non-cross bar, got %+v", cOff)
+	}
+
+	// 4. Sleeve own-slot cap (e.g. SLV4_MAX_OWN_SLOTS=2) enforces limit without blocking other sleeves.
+	cfgCap := EvaluatorConfig{SLV4: DuoSleeveConfig{MaxOwnSlots: 2}}
+	slv4Cand := DuoCandidate{Symbol: "BTCUSDT", StrategyID: StrategyIDSLV4Carry4hLong}
+	slv2Cand := DuoCandidate{Symbol: "ETHUSDT", StrategyID: StrategyIDSLV2CTA4hLong}
+	if ok1, _, _ := CheckSleeveOwnSlotLimit(slv4Cand, 1, cfgCap); !ok1 {
+		t.Fatalf("expected SLV4 with 1 active slot under MaxOwnSlots=2 to be allowed")
+	}
+	if ok2, reason2, _ := CheckSleeveOwnSlotLimit(slv4Cand, 2, cfgCap); ok2 || reason2 != "SLEEVE_MAX_OWN_SLOTS_REACHED" {
+		t.Fatalf("expected SLEEVE_MAX_OWN_SLOTS_REACHED at active=2, got ok=%v reason=%s", ok2, reason2)
+	}
+	if okOther, _, _ := CheckSleeveOwnSlotLimit(slv2Cand, 2, cfgCap); !okOther {
+		t.Fatalf("expected SLV2 unaffected by SLV4 MaxOwnSlots=2")
 	}
 }

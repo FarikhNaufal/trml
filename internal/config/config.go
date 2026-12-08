@@ -40,6 +40,7 @@ type DuoSleeveConfig struct {
 	MaxHoldingDuration  time.Duration
 	LimitTTL            time.Duration
 	CooldownMinutes     int
+	ReentryExtremeBars  int
 	EntryOrderType      string
 	MaxLongFundingRate  float64
 	MinShortFundingRate float64
@@ -49,6 +50,7 @@ type DuoSleeveConfig struct {
 	StandbyMaxBaseSlots int
 	StandbyMinIdle      time.Duration
 	StandbyMaxOwnSlots  int
+	MaxOwnSlots         int
 }
 
 // StoplossGuardConfig mirrors Freqtrade's StoplossGuard protection (paused when TradeLimit <= 0).
@@ -784,6 +786,12 @@ func parseSleeveEnv(prefix string, def DuoSleeveConfig) (DuoSleeveConfig, error)
 	}
 	if out.StandbyMaxOwnSlots, err = parseIntEnvStrict(prefix+"_STANDBY_MAX_OWN_SLOTS", def.StandbyMaxOwnSlots); err != nil || out.StandbyMaxOwnSlots < 0 {
 		return out, fmt.Errorf("config: %s_STANDBY_MAX_OWN_SLOTS must be >= 0", prefix)
+	}
+	if out.ReentryExtremeBars, err = parseIntEnvStrict(prefix+"_REENTRY_EXTREME_BARS", def.ReentryExtremeBars); err != nil || out.ReentryExtremeBars < 0 {
+		return out, fmt.Errorf("config: %s_REENTRY_EXTREME_BARS must be >= 0", prefix)
+	}
+	if out.MaxOwnSlots, err = parseIntEnvStrict(prefix+"_MAX_OWN_SLOTS", def.MaxOwnSlots); err != nil || out.MaxOwnSlots < 0 {
+		return out, fmt.Errorf("config: %s_MAX_OWN_SLOTS must be >= 0", prefix)
 	}
 	return out, nil
 }

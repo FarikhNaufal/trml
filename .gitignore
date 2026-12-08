@@ -29,6 +29,10 @@ bin/
 # Backtest Archives & Artifacts
 backtest_archive/
 
+# Local Research & Audit Reports
+reports/
+research_notes/
+
 # Agent Skills (local only)
 .agents/
 .claude/

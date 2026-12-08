@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/shopspring/decimal"
@@ -61,6 +62,7 @@ type ReplayEngine struct {
 	SignalsApproved       int64
 	SignalsRejected       int64
 	RejectReasons         map[string]int64
+	DetailedRejectReasons map[string]int64
 	Stats                 ReplayStats
 }
 
@@ -85,18 +87,34 @@ func NewReplayEngine(
 	}
 
 	return &ReplayEngine{
-		cfg:           cfg,
-		evaluatorCfg:  evaluatorCfg,
-		broker:        broker,
-		candleMap:     candleMap,
-		filters:       filters,
-		fundingMgr:    cfg.FundingMgr,
-		lastSLV2Exits: make(map[string]lastExitInfo),
-		lastSLV3Exits: make(map[string]lastExitInfo),
-		lastSLV4Exits: make(map[string]lastExitInfo),
-		lastSLV5Exits: make(map[string]lastExitInfo),
-		slGuard:       strategy.NewStoplossGuard(evaluatorCfg.StoplossGuard),
-		RejectReasons: make(map[string]int64),
+		cfg:                   cfg,
+		evaluatorCfg:          evaluatorCfg,
+		broker:                broker,
+		candleMap:             candleMap,
+		filters:               filters,
+		fundingMgr:            cfg.FundingMgr,
+		lastSLV2Exits:         make(map[string]lastExitInfo),
+		lastSLV3Exits:         make(map[string]lastExitInfo),
+		lastSLV4Exits:         make(map[string]lastExitInfo),
+		lastSLV5Exits:         make(map[string]lastExitInfo),
+		slGuard:               strategy.NewStoplossGuard(evaluatorCfg.StoplossGuard),
+		RejectReasons:         make(map[string]int64),
+		DetailedRejectReasons: make(map[string]int64),
+	}
+}
+
+func sleeveDetailTag(strategyID string) string {
+	switch {
+	case strategy.IsSLV2Strategy(strategyID):
+		return "SLV2"
+	case strategy.IsSLV3Strategy(strategyID):
+		return "SLV3"
+	case strategy.IsSLV4Strategy(strategyID):
+		return "SLV4"
+	case strategy.IsSLV5Strategy(strategyID):
+		return "SLV5"
+	default:
+		return "OTHER"
 	}
 }
 
@@ -753,6 +771,12 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 	acceptedInCycle := 0
 
 	for _, item := range approved {
+		slvTag := sleeveDetailTag(item.cand.StrategyID)
+		isReentry := strings.Contains(item.cand.SubReason, "_REENTRY_")
+		r.DetailedRejectReasons["RAW_APPROVED:"+slvTag]++
+		if isReentry {
+			r.DetailedRejectReasons["REENTRY_RAW_APPROVED:"+slvTag]++
+		}
 		if !r.cfg.UnconstrainedMode {
 			if strategy.IsSLV5Strategy(item.cand.StrategyID) {
 				if fillT := r.broker.GetLastBaseEntryFillTime(); fillT.After(r.lastBaseEntryTime) {
@@ -761,13 +785,22 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 				if okSB, sbReason := strategy.CanEvaluateStandbySleeve(r.evaluatorCfg.SLV5, activeBaseSlots, r.lastBaseEntryTime, simClose); !okSB {
 					r.SignalsRejected++
 					r.RejectReasons[sbReason]++
+					r.DetailedRejectReasons[sbReason+":"+slvTag]++
 					continue
 				}
 				if okOwn, ownReason, _ := strategy.CheckStandbyOwnSlotLimit(item.cand, activeStandbySlots, r.evaluatorCfg); !okOwn {
 					r.SignalsRejected++
 					r.RejectReasons[ownReason]++
+					r.DetailedRejectReasons[ownReason+":"+slvTag]++
 					continue
 				}
+			}
+			activeOwnSlots := r.broker.GetActiveSlotCountByFilter(strategy.SleeveSlotFilter(item.cand.StrategyID))
+			if okSleeveOwn, ownReason, _ := strategy.CheckSleeveOwnSlotLimit(item.cand, activeOwnSlots, r.evaluatorCfg); !okSleeveOwn {
+				r.SignalsRejected++
+				r.RejectReasons[ownReason]++
+				r.DetailedRejectReasons[ownReason+":"+slvTag]++
+				continue
 			}
 			if allowed, reason, _ := strategy.CheckCycleSlotLimits(
 				item.cand,
@@ -778,18 +811,24 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 			); !allowed {
 				r.SignalsRejected++
 				r.RejectReasons[reason]++
+				r.DetailedRejectReasons[reason+":"+slvTag]++
 				continue
 			}
 		}
-		intent, okBuild, buildReason := strategy.BuildDuoOrderIntent(item.cand, item.snap, totEq, availBal, r.evaluatorCfg)
+		intent, okBuild, buildReason, buildSubReason := strategy.BuildDuoOrderIntentDetailed(item.cand, item.snap, totEq, availBal, r.evaluatorCfg)
 		if !okBuild {
 			r.SignalsRejected++
 			r.RejectReasons[buildReason]++
+			r.DetailedRejectReasons[buildReason+":"+slvTag+":"+buildSubReason]++
 			continue
 		}
 		if okSub, _ := r.broker.SubmitLimitEntry(intent); okSub {
 			r.SignalsApproved++
 			acceptedInCycle++
+			r.DetailedRejectReasons["ENTRY_SUBMITTED:"+slvTag]++
+			if isReentry {
+				r.DetailedRejectReasons["REENTRY_SUBMITTED:"+slvTag]++
+			}
 			if !r.cfg.UnconstrainedMode {
 				activeSlots = r.broker.GetActiveSlotCount()
 				activeLongSlots = r.broker.GetActiveSideSlotCount(model.SideLong)
@@ -803,6 +842,7 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 		} else {
 			r.SignalsRejected++
 			r.RejectReasons["BROKER_SUBMIT_REJECTED"]++
+			r.DetailedRejectReasons["BROKER_SUBMIT_REJECTED:"+slvTag]++
 		}
 	}
 }

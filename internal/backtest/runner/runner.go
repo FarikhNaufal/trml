@@ -120,15 +120,16 @@ func (d *LoadedDataset) Close() {
 
 // RunOutput holds results, metrics, Monte Carlo telemetry, DSR, and formatted markdown output.
 type RunOutput struct {
-	RunID          string
-	Summary        metrics.BacktestSummary
-	MonteCarlo     validation.MonteCarloResult
-	DeflatedSharpe *validation.DeflatedSharpeResult
-	RejectReasons  map[string]int64
-	Trades         []simbroker.SimTradeRecord
-	EquityCurve    []simbroker.EquityPoint
-	Markdown       string
-	Meta           report.ReportMeta
+	RunID                 string
+	Summary               metrics.BacktestSummary
+	MonteCarlo            validation.MonteCarloResult
+	DeflatedSharpe        *validation.DeflatedSharpeResult
+	RejectReasons         map[string]int64
+	DetailedRejectReasons map[string]int64
+	Trades                []simbroker.SimTradeRecord
+	EquityCurve           []simbroker.EquityPoint
+	Markdown              string
+	Meta                  report.ReportMeta
 }
 
 // PrepareDataset loads configuration, universe, klines, optional 1m execution bars, funding, and onboard listing times.
@@ -314,15 +315,16 @@ func ExecuteRun(ctx context.Context, ds *LoadedDataset, opts RunOptions) (*RunOu
 	md := report.GenerateMarkdownReport(summary, meta, eng.RejectReasons)
 
 	out := &RunOutput{
-		RunID:          runID,
-		Summary:        summary,
-		MonteCarlo:     mc,
-		DeflatedSharpe: &dsr,
-		RejectReasons:  eng.RejectReasons,
-		Trades:         sim.ClosedTrades,
-		EquityCurve:    equityCurve,
-		Markdown:       md,
-		Meta:           meta,
+		RunID:                 runID,
+		Summary:               summary,
+		MonteCarlo:            mc,
+		DeflatedSharpe:        &dsr,
+		RejectReasons:         eng.RejectReasons,
+		DetailedRejectReasons: eng.DetailedRejectReasons,
+		Trades:                sim.ClosedTrades,
+		EquityCurve:           equityCurve,
+		Markdown:              md,
+		Meta:                  meta,
 	}
 
 	if opts.SaveToDB && ds.Store != nil {
@@ -332,16 +334,17 @@ func ExecuteRun(ctx context.Context, ds *LoadedDataset, opts RunOptions) (*RunOu
 	}
 
 	if err := exportArtifacts(opts.CommonOptions, md, report.JSONReportPayload{
-		RunID:          runID,
-		CommitHash:     meta.CommitHash,
-		DataRangeFrom:  meta.DataRangeFrom,
-		DataRangeTo:    meta.DataRangeTo,
-		Summary:        summary,
-		RejectReasons:  eng.RejectReasons,
-		MonteCarlo:     &mc,
-		DeflatedSharpe: &dsr,
-		Trades:         sim.ClosedTrades,
-		EquityCurve:    equityCurve,
+		RunID:                 runID,
+		CommitHash:            meta.CommitHash,
+		DataRangeFrom:         meta.DataRangeFrom,
+		DataRangeTo:           meta.DataRangeTo,
+		Summary:               summary,
+		RejectReasons:         eng.RejectReasons,
+		DetailedRejectReasons: eng.DetailedRejectReasons,
+		MonteCarlo:            &mc,
+		DeflatedSharpe:        &dsr,
+		Trades:                sim.ClosedTrades,
+		EquityCurve:           equityCurve,
 	}, sim.ClosedTrades, equityCurve); err != nil {
 		return out, err
 	}
@@ -533,6 +536,10 @@ func BuildEngineConfigs(ds *LoadedDataset, opts RunOptions) (strategy.EvaluatorC
 		evalCfg.SLV5.StandbyMaxBaseSlots = 999
 		evalCfg.SLV5.StandbyMinIdle = 0
 		evalCfg.SLV5.StandbyMaxOwnSlots = 0
+		evalCfg.SLV2.MaxOwnSlots = 0
+		evalCfg.SLV3.MaxOwnSlots = 0
+		evalCfg.SLV4.MaxOwnSlots = 0
+		evalCfg.SLV5.MaxOwnSlots = 0
 		evalCfg.StoplossGuard.TradeLimit = 0
 	}
 
@@ -572,16 +579,17 @@ func BuildEngineConfigs(ds *LoadedDataset, opts RunOptions) (strategy.EvaluatorC
 	}
 
 	replayCfg := replay.ReplayConfig{
-		WarmupBars:            warmup,
-		SpreadPct:             spreadFrac,
-		FundingRate:           0.0001,
-		FundingMgr:            ds.FundingMgr,
-		ExecCandleMap:         ds.ExecCandles,
-		BenchmarkSym:          ds.getBenchmarkSym(opts.BenchmarkSym),
-		ListingTimes:          ds.ListingTimes,
-		UnconstrainedMode:     opts.Unconstrained,
-		DeductPendingMargin:   deductPending,
-		EquityModeCompounding: brokerCfg.EquityModeCompounding,
+		WarmupBars:               warmup,
+		SpreadPct:                spreadFrac,
+		FundingRate:              0.0001,
+		FundingMgr:               ds.FundingMgr,
+		ExecCandleMap:            ds.ExecCandles,
+		BenchmarkSym:             ds.getBenchmarkSym(opts.BenchmarkSym),
+		ListingTimes:             ds.ListingTimes,
+		UnconstrainedMode:        opts.Unconstrained,
+		DeductPendingMargin:      deductPending,
+		EquityModeCompounding:    brokerCfg.EquityModeCompounding,
+		SettleOpenPositionsAtEnd: true,
 	}
 	return evalCfg, brokerCfg, replayCfg
 }

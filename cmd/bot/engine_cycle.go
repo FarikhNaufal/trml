@@ -830,6 +830,16 @@ func (e *BotEngine) evaluateDuoBarWithData(
 				continue
 			}
 		}
+		if counter, okC := e.broker.(sleeveSlotCounter); okC {
+			activeOwn := counter.GetActiveSlotCountByFilter(strategy.SleeveSlotFilter(rec.cand.StrategyID))
+			if okSleeveOwn, ownReason, ownSub := strategy.CheckSleeveOwnSlotLimit(rec.cand, activeOwn, e.evaluatorCfg); !okSleeveOwn {
+				rec.decision = "REJECT"
+				rec.reason = ownReason
+				rec.subReason = ownSub
+				finalResults = append(finalResults, rec)
+				continue
+			}
+		}
 		if allowed, reason, subReason := strategy.CheckCycleSlotLimits(
 			rec.cand,
 			acceptedInCycle, maxEntriesPerCycle,
@@ -844,10 +854,13 @@ func (e *BotEngine) evaluateDuoBarWithData(
 			continue
 		}
 
-		intent, okBuild, buildReason := strategy.BuildDuoOrderIntent(rec.cand, rec.snap, sizingEquity, availBal, e.evaluatorCfg)
+		intent, okBuild, buildReason, buildSubReason := strategy.BuildDuoOrderIntentDetailed(rec.cand, rec.snap, sizingEquity, availBal, e.evaluatorCfg)
 		if !okBuild {
 			rec.decision = "REJECT"
 			rec.reason = buildReason
+			if buildSubReason != "" {
+				rec.subReason = buildSubReason
+			}
 			finalResults = append(finalResults, rec)
 			continue
 		}
