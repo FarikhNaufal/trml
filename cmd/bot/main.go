@@ -176,10 +176,7 @@ func main() {
 	}()
 	repo := storage.NewRepository(db)
 
-	stateMode := "LIVE"
-	if cfg.DryRun {
-		stateMode = "DRY_RUN"
-	}
+	stateMode := storageModeFromConfig(cfg)
 
 	webReader, err := web.OpenReadOnlyReader(cfg.DatabasePath, cfg.Leverage, stateMode)
 	if err != nil {
@@ -512,6 +509,14 @@ func main() {
 			for _, ao := range algoOrds {
 				if slAlgoID != 0 && (ao.AlgoID == slAlgoID || (clientSLID != "" && ao.ClientAlgoID == clientSLID)) {
 					res.SLAlive = true
+					res.SLAlgoID = ao.AlgoID
+					res.SLClosePosition = ao.ClosePosition
+					if q, qErr := decimal.NewFromString(strings.TrimSpace(ao.Quantity)); qErr == nil && q.GreaterThan(decimal.Zero) {
+						res.SLQty = q
+					}
+				} else if slAlgoID == 0 && clientSLID != "" && ao.ClientAlgoID == clientSLID {
+					res.SLAlive = true
+					res.SLAlgoID = ao.AlgoID
 					res.SLClosePosition = ao.ClosePosition
 					if q, qErr := decimal.NewFromString(strings.TrimSpace(ao.Quantity)); qErr == nil && q.GreaterThan(decimal.Zero) {
 						res.SLQty = q
@@ -519,17 +524,19 @@ func main() {
 				}
 				if tpAlgoID != 0 && (ao.AlgoID == tpAlgoID || (clientTPID != "" && ao.ClientAlgoID == clientTPID)) {
 					res.TPAlive = true
+					res.TPAlgoID = ao.AlgoID
 					res.TPClosePosition = ao.ClosePosition
 					if q, qErr := decimal.NewFromString(strings.TrimSpace(ao.Quantity)); qErr == nil && q.GreaterThan(decimal.Zero) {
 						res.TPQty = q
 					}
 				}
 			}
-			if slAlgoID != 0 && !res.SLAlive {
+			if !res.SLAlive && (slAlgoID != 0 || clientSLID != "") {
 				if openOrds, ordErr := client.GetOpenOrders(ctx, symbol); ordErr == nil {
 					for _, oo := range openOrds {
-						if oo.OrderID == slAlgoID || (clientSLID != "" && oo.ClientOrderID == clientSLID) {
+						if (slAlgoID != 0 && oo.OrderID == slAlgoID) || (clientSLID != "" && oo.ClientOrderID == clientSLID) {
 							res.SLAlive = true
+							res.SLAlgoID = oo.OrderID
 							res.SLClosePosition = oo.ClosePosition
 							origQ, errOrig := decimal.NewFromString(strings.TrimSpace(oo.OrigQty))
 							execQ, errExec := decimal.NewFromString(strings.TrimSpace(oo.ExecutedQty))
@@ -627,7 +634,9 @@ func main() {
 		}
 		engine.liveBroker.OnTradeClosedFn = func(rec broker.TradeClosedRecord) {
 			slog.Info("TRADE CLOSED (LIVE)", "symbol", rec.Symbol, "side", rec.Side, "strategyID", rec.StrategyID, "pnl", rec.NetPnL, "reason", rec.ExitReason, "maePct", rec.MAE, "mfePct", rec.MFE, "signalAuditID", rec.SignalAuditID)
-			_ = repo.LogTradeForMode(context.Background(), "LIVE", rec.ClientOrderID, rec.Symbol, rec.Side, rec.Qty, rec.EntryPrice, rec.ExitPrice, rec.SLPrice, rec.TPPrice, rec.NetPnL, rec.ExitReason, rec.OpenedAt, rec.ClosedAt, rec.MAE, rec.MFE, rec.SignalAuditID, rec.StrategyID)
+			if err := repo.LogTradeForMode(context.Background(), stateMode, rec.ClientOrderID, rec.Symbol, rec.Side, rec.Qty, rec.EntryPrice, rec.ExitPrice, rec.SLPrice, rec.TPPrice, rec.NetPnL, rec.ExitReason, rec.OpenedAt, rec.ClosedAt, rec.MAE, rec.MFE, rec.SignalAuditID, rec.StrategyID); err != nil {
+				slog.Error("failed to log LIVE closed trade", "symbol", rec.Symbol, "clientOrderID", rec.ClientOrderID, "err", err)
+			}
 		}
 		engine.broker = engine.liveBroker
 	}
@@ -731,7 +740,7 @@ func main() {
 			engine.liveBroker.WeekStartEquityUSDT = earliestEq
 			engine.liveBroker.WeeklyBreakerTripped = false
 			engine.liveBroker.Mu.Unlock()
-			_ = repo.SaveWeeklyStateForMode(ctx, "LIVE", weekStartEpochDay, earliestEq, earliestEq, false)
+			_ = repo.SaveWeeklyStateForMode(ctx, stateMode, weekStartEpochDay, earliestEq, earliestEq, false)
 		}
 	}
 
@@ -793,12 +802,15 @@ func main() {
 		}
 	}()
 
-	// Worker 3: Live User Data Stream & REST Balance Poller
+	// Worker 3 & 4 memakai workerCtx terpisah agar tetap aktif selama evalWg.Wait() + CancelAllPendingEntries() saat shutdown.
+	workerCtx, workerCancel := context.WithCancel(context.Background())
+
+	// Worker 3: Live User Data Stream & REST Balance Poller (+ periodic time offset sync)
 	if !cfg.DryRun && cfg.APIKey != "" {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			engine.runUserDataStreamSupervisor(ctx)
+			engine.runUserDataStreamSupervisor(workerCtx)
 		}()
 
 		wg.Add(1)
@@ -806,13 +818,22 @@ func main() {
 			defer wg.Done()
 			ticker := time.NewTicker(25 * time.Second)
 			defer ticker.Stop()
+			lastTimeSync := time.Now()
 			for {
 				select {
-				case <-ctx.Done():
+				case <-workerCtx.Done():
 					return
 				case <-ticker.C:
+					if time.Since(lastTimeSync) >= 30*time.Minute {
+						syncCtx, syncCancel := context.WithTimeout(workerCtx, 5*time.Second)
+						if err := engine.client.SyncServerTime(syncCtx); err != nil {
+							slog.Debug("periodic server time sync failed", "err", err)
+						}
+						syncCancel()
+						lastTimeSync = time.Now()
+					}
 					if engine.liveBroker != nil {
-						pollCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+						pollCtx, cancel := context.WithTimeout(workerCtx, 8*time.Second)
 						if err := engine.liveBroker.RefreshAccount(pollCtx); err != nil {
 							slog.Warn("periodic live account balance sync failed", "err", err)
 						} else {
@@ -826,10 +847,10 @@ func main() {
 							engine.liveBroker.Mu.Unlock()
 							effEq := engine.liveBroker.GetEffectiveTotalEquityUSDT()
 							if sDay > 0 && sEq.GreaterThan(decimal.Zero) {
-								_ = repo.SaveDailyStateForMode(ctx, "LIVE", sDay, sEq, effEq, breaker)
+								_ = repo.SaveDailyStateForMode(workerCtx, stateMode, sDay, sEq, effEq, breaker)
 							}
 							if wDay > 0 && wEq.GreaterThan(decimal.Zero) {
-								_ = repo.SaveWeeklyStateForMode(ctx, "LIVE", wDay, wEq, effEq, wBreaker)
+								_ = repo.SaveWeeklyStateForMode(workerCtx, stateMode, wDay, wEq, effEq, wBreaker)
 							}
 							if engine.liveBroker.GetActiveSlotCount() > 0 {
 								auditLiveLiquidationMargins(pollCtx, engine.client, engine.liveBroker)
@@ -855,7 +876,7 @@ func main() {
 		var lastSavedDryWeekBreaker bool
 		for {
 			select {
-			case <-ctx.Done():
+			case <-workerCtx.Done():
 				return
 			case <-ticker.C:
 				engine.broker.CheckTimeouts(engine.exchangeNow())
@@ -873,12 +894,12 @@ func main() {
 						(wDay > 0 && wEq.GreaterThan(decimal.Zero) && (wDay != lastSavedDryWeek || wBreaker != lastSavedDryWeekBreaker)) {
 						pureEq := engine.dryRunBroker.GetPureRealizedEquityClosedTradesUSDT()
 						if sDay > 0 && (sDay != lastSavedDryDay || breaker != lastSavedDryBreaker) {
-							_ = repo.SaveDailyStateForMode(ctx, "DRY_RUN", sDay, sEq, pureEq, breaker)
+							_ = repo.SaveDailyStateForMode(workerCtx, "DRY_RUN", sDay, sEq, pureEq, breaker)
 							lastSavedDryDay = sDay
 							lastSavedDryBreaker = breaker
 						}
 						if wDay > 0 && wEq.GreaterThan(decimal.Zero) && (wDay != lastSavedDryWeek || wBreaker != lastSavedDryWeekBreaker) {
-							_ = repo.SaveWeeklyStateForMode(ctx, "DRY_RUN", wDay, wEq, pureEq, wBreaker)
+							_ = repo.SaveWeeklyStateForMode(workerCtx, "DRY_RUN", wDay, wEq, pureEq, wBreaker)
 							lastSavedDryWeek = wDay
 							lastSavedDryWeekBreaker = wBreaker
 						}
@@ -916,6 +937,8 @@ func main() {
 	webEnv := "LIVE"
 	if cfg.DryRun {
 		webEnv = "DRY-RUN"
+	} else if cfg.Env == config.EnvTestnet {
+		webEnv = "LIVE-TESTNET"
 	}
 	var webServer *web.Server
 	if cfg.HTTPPort != "" {
@@ -978,6 +1001,8 @@ func main() {
 		cancelPending()
 	}
 
+	workerCancel()
+
 	if webServer != nil {
 		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = webServer.Shutdown(shutdownCtx)
@@ -993,6 +1018,23 @@ func main() {
 	wg.Wait()
 	engine.streamWg.Wait()
 	slog.Info("bot terminated gracefully")
+}
+
+func storageModeFromConfig(cfg *config.Config) string {
+	if cfg == nil || cfg.DryRun {
+		return "DRY_RUN"
+	}
+	if cfg.Env == config.EnvTestnet {
+		return "LIVE_TESTNET"
+	}
+	return "LIVE"
+}
+
+func (e *BotEngine) storageMode() string {
+	if e == nil {
+		return "DRY_RUN"
+	}
+	return storageModeFromConfig(e.cfg)
 }
 
 const liveVerifyTTL = 15 * time.Minute

@@ -2000,3 +2000,68 @@ func TestSimBroker_BaseFillTimeGatingAndFixedEquityDownsideCap(t *testing.T) {
 		t.Fatalf("expected fixed sizing equity shrunk to 720 during drawdown, got %s", eq)
 	}
 }
+
+func TestSimBroker_SignalDelayBarsAndUniqueTradeIDs(t *testing.T) {
+	// 1. SignalDelayBars=2 defers evaluation by 1 extra candle duration after PlacedTime.
+	cfg := SimBrokerConfig{
+		InitialEquityUSDT:   decimal.NewFromFloat(1000.0),
+		MaxDailyDrawdownPct: -0.50,
+		AccountLeverage:     5.0,
+		MaxSlots:            3,
+		CandleDuration:      15 * time.Minute,
+		LimitOrderTimeout:   2 * time.Hour,
+		SignalDelayBars:     2,
+		PenetrationTicks:    1,
+		PartialTP1Ratio:     0.5,
+		PartialTPEnabled:    true,
+		TrailingEnabled:     false,
+	}
+	sb := NewSimBroker(cfg)
+	sb.SetExchangeFilter("ETHUSDT", model.ExchangeFilter{
+		TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.1), MinQty: decimal.NewFromFloat(0.1), MinNotional: decimal.NewFromFloat(5),
+	})
+
+	t0 := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	_, err := sb.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID: "DELAY_TEST", Symbol: "ETHUSDT", Side: model.SideLong,
+		StrategyID: "SLV2_CTA4H_L", EntryOrderType: "LIMIT",
+		Qty: decimal.NewFromFloat(1.0), LimitPrice: decimal.NewFromFloat(100.0),
+		SLPrice: decimal.NewFromFloat(90.0), TP1Price: decimal.NewFromFloat(110.0), TPPrice: decimal.NewFromFloat(115.0),
+		CreatedAt: t0, LimitTTL: 2 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("SubmitLimitEntry error: %v", err)
+	}
+
+	// Bar 0 at OpenTime == t0 (delayDur = 15m -> t0+15m) must NOT fill yet even if Low penetrates LimitPrice.
+	sb.ProcessCandle(data.HistoricalCandle{
+		Symbol: "ETHUSDT", OpenTime: t0, CloseTime: t0.Add(15 * time.Minute),
+		Open: 102, High: 103, Low: 98, Close: 101, QuoteVolume: 1e6,
+	}, 0)
+	if len(sb.OpenPositions) != 0 {
+		t.Fatalf("expected SignalDelayBars=2 to hold pending order on bar 0, got %d open", len(sb.OpenPositions))
+	}
+
+	// Bar 1 at OpenTime == t0+15m satisfies delayDur and fills the LIMIT order.
+	b1Open := t0.Add(15 * time.Minute)
+	sb.ProcessCandle(data.HistoricalCandle{
+		Symbol: "ETHUSDT", OpenTime: b1Open, CloseTime: b1Open.Add(15 * time.Minute),
+		Open: 102, High: 103, Low: 98, Close: 102, QuoteVolume: 1e6,
+	}, 1)
+	if len(sb.OpenPositions) != 1 {
+		t.Fatalf("expected SignalDelayBars=2 to allow fill at t0+15m, got %d open", len(sb.OpenPositions))
+	}
+
+	// 2. Bar 2 hits both TP1 (110) and full TP (115) on the exact same candle; closed IDs must be unique.
+	b2Open := b1Open.Add(15 * time.Minute)
+	sb.ProcessCandle(data.HistoricalCandle{
+		Symbol: "ETHUSDT", OpenTime: b2Open, CloseTime: b2Open.Add(15 * time.Minute),
+		Open: 102, High: 116, Low: 101, Close: 115, QuoteVolume: 1e6,
+	}, 2)
+	if len(sb.ClosedTrades) != 2 {
+		t.Fatalf("expected 2 closed trades (TP1 + TP) on same bar, got %d (%+v)", len(sb.ClosedTrades), sb.ClosedTrades)
+	}
+	if sb.ClosedTrades[0].ID == sb.ClosedTrades[1].ID {
+		t.Fatalf("expected unique trade IDs for same-bar exits, both got %q", sb.ClosedTrades[0].ID)
+	}
+}

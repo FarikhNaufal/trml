@@ -18,8 +18,9 @@ import (
 )
 
 func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo storage.Repository) {
+	liveMode := e.storageMode()
 	if !e.cfg.ResetPeakEquityOnBoot {
-		if peakEq, okPeak, errPeak := repo.GetPeakEquityForMode(ctx, "LIVE"); errPeak == nil && okPeak {
+		if peakEq, okPeak, errPeak := repo.GetPeakEquityForMode(ctx, liveMode); errPeak == nil && okPeak {
 			e.liveBroker.SetPeakEffectiveEquityUSDT(peakEq)
 		}
 	}
@@ -34,7 +35,7 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 		breaker := e.liveBroker.CircuitBreakerTripped
 		e.liveBroker.Mu.Unlock()
 		if sDay > 0 && sEq.GreaterThan(decimal.Zero) {
-			_ = repo.SaveDailyStateForMode(ctx, "LIVE", sDay, sEq, effEq, breaker)
+			_ = repo.SaveDailyStateForMode(ctx, liveMode, sDay, sEq, effEq, breaker)
 		}
 	}
 	initCancel()
@@ -278,7 +279,9 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 			); rec != nil {
 				exitReason = rec.ExitReason
 				closedAt = rec.ClosedAt
-				_ = repo.LogTradeForMode(ctx, "LIVE", rec.ClientOrderID, rec.Symbol, rec.Side, rec.Qty, rec.EntryPrice, rec.ExitPrice, rec.SLPrice, rec.TPPrice, rec.NetPnL, rec.ExitReason, rec.OpenedAt, rec.ClosedAt, rec.MAE, rec.MFE, rec.SignalAuditID, rec.StrategyID)
+				if logErr := repo.LogTradeForMode(ctx, liveMode, rec.ClientOrderID, rec.Symbol, rec.Side, rec.Qty, rec.EntryPrice, rec.ExitPrice, rec.SLPrice, rec.TPPrice, rec.NetPnL, rec.ExitReason, rec.OpenedAt, rec.ClosedAt, rec.MAE, rec.MFE, rec.SignalAuditID, rec.StrategyID); logErr != nil {
+					slog.Warn("reconcile: failed to log recovered offline-closed LIVE trade", "symbol", sym, "err", logErr)
+				}
 				slog.Info("reconcile: recovered offline-closed LIVE trade from userTrades", "symbol", sym, "exitPrice", rec.ExitPrice, "netPnL", rec.NetPnL, "exitReason", rec.ExitReason)
 			}
 			e.recordSymbolExitForStrategy(sym, sp.StrategyID, closedAt, exitReason)

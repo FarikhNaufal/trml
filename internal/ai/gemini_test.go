@@ -144,6 +144,22 @@ func TestGeminiClientErrorClassification(t *testing.T) {
 	if r := c.GenerateContent(context.Background(), "test", "", "hi"); r.Error != "GEMINI_TIMEOUT" {
 		t.Fatalf("expected GEMINI_TIMEOUT, got %+v", r)
 	}
+
+	// 4. MAX_TOKENS finishReason marks response as Truncated without Error
+	truncSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"text":"partial autopsy"}]}}]}`))
+	}))
+	defer truncSrv.Close()
+	c.httpClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		mockReq, _ := http.NewRequestWithContext(req.Context(), req.Method, truncSrv.URL, req.Body)
+		return http.DefaultClient.Do(mockReq)
+	})
+	truncResp := c.GenerateContent(context.Background(), "test", "", "hi")
+	if truncResp.Error != "" || !truncResp.Truncated || truncResp.Text != "partial autopsy" {
+		t.Fatalf("expected Truncated=true and partial text with no Error, got %+v", truncResp)
+	}
 }
 
 type netTimeoutErr struct{ err error }

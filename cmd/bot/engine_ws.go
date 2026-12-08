@@ -355,15 +355,16 @@ func (e *BotEngine) runUserDataStreamSupervisor(ctx context.Context) {
 				if evtTime.IsZero() {
 					evtTime = time.Now().UTC()
 				}
+				liveMode := e.storageMode()
 				epochDay := evtTime.Unix() / 86400
 				if epochDay > 0 && startEquity.GreaterThan(decimal.Zero) {
-					_ = e.repo.SaveDailyStateForMode(ctx, "LIVE", epochDay, startEquity, effEq, breakerTripped)
+					_ = e.repo.SaveDailyStateForMode(ctx, liveMode, epochDay, startEquity, effEq, breakerTripped)
 				}
 				if weekStartEpoch <= 0 {
 					weekStartEpoch = strategy.UTCWeekStartEpochDay(evtTime)
 				}
 				if weekStartEpoch > 0 && weekStartEq.GreaterThan(decimal.Zero) {
-					_ = e.repo.SaveWeeklyStateForMode(ctx, "LIVE", weekStartEpoch, weekStartEq, effEq, weekBreakerTripped)
+					_ = e.repo.SaveWeeklyStateForMode(ctx, liveMode, weekStartEpoch, weekStartEq, effEq, weekBreakerTripped)
 				}
 			},
 			OnAlgoOrderUpdate: func(evt model.AlgoOrderUpdateEvent) {

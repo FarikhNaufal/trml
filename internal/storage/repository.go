@@ -224,10 +224,14 @@ func (r *SQLiteRepository) GetLatestDailyState(
 
 func normalizeDailyStateMode(mode string) string {
 	m := strings.ToUpper(strings.TrimSpace(mode))
-	if m == "LIVE" {
+	switch m {
+	case "LIVE", "LIVE_MAINNET":
 		return "LIVE"
+	case "LIVE_TESTNET":
+		return "LIVE_TESTNET"
+	default:
+		return "DRY_RUN"
 	}
-	return "DRY_RUN"
 }
 
 func (r *SQLiteRepository) SaveDailyStateForMode(

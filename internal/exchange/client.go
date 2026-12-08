@@ -432,6 +432,11 @@ func (c *Client) verifyPostOrderIdempotencyStatus(ctx context.Context, endpoint 
 	}
 
 	if strings.Contains(endpoint, "/order") {
+		if strings.EqualFold(params.Get("type"), "MARKET") {
+			// Order MARKET tidak berada di buku order terbuka dan dapat mengembalikan -2013 sesaat saat propagasi:
+			// tolak auto-retry pasca error jaringan/5xx agar tidak mengeksekusi close/entry ganda.
+			return nil, postIdempUnknown
+		}
 		clientOID := params.Get("newClientOrderId")
 		if clientOID == "" {
 			return nil, postIdempUnknown

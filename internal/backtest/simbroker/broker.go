@@ -87,6 +87,7 @@ type SimBroker struct {
 	EquityCurve     []EquityPoint
 	Stats           SimExecutionStats
 	ExchangeFilters map[string]model.ExchangeFilter
+	tradeSeq        uint64
 }
 
 func NewSimBroker(cfg SimBrokerConfig) *SimBroker {
@@ -290,7 +291,15 @@ func (s *SimBroker) ProcessCandle(c data.HistoricalCandle, barIndex int64) {
 	// 2. Evaluasi Pending Entry Order (LIMIT + GTX Repeg opsional / MARKET)
 	limitFilledOnThisBar := false
 	if pending, exists := s.PendingOrders[c.Symbol]; exists {
-		if c.OpenTime.After(pending.PlacedTime) || c.OpenTime.Equal(pending.PlacedTime) {
+		barDur := s.Cfg.CandleDuration
+		if barDur <= 0 {
+			barDur = 5 * time.Minute
+		}
+		var delayDur time.Duration
+		if s.Cfg.SignalDelayBars > 1 {
+			delayDur = time.Duration(s.Cfg.SignalDelayBars-1) * barDur
+		}
+		if !c.OpenTime.Before(pending.PlacedTime.Add(delayDur)) {
 			openDec := decimal.NewFromFloat(c.Open)
 			lowDec := decimal.NewFromFloat(c.Low)
 			highDec := decimal.NewFromFloat(c.High)
@@ -727,7 +736,8 @@ func (s *SimBroker) recordClosedTradeLocked(
 		stratID = "UNKNOWN"
 	}
 
-	tradeID := fmt.Sprintf("SIM_%s_%d", pos.Symbol, closedAt.UnixNano())
+	s.tradeSeq++
+	tradeID := fmt.Sprintf("SIM_%s_%d_%d", pos.Symbol, closedAt.UnixNano(), s.tradeSeq)
 	rec := SimTradeRecord{
 		ID:            tradeID,
 		Symbol:        pos.Symbol,

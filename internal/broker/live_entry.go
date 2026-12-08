@@ -757,13 +757,34 @@ func (b *BinanceLiveBroker) CancelAllPendingEntries(ctx context.Context) {
 	}
 	cancelWithResFn := b.CancelOrderWithResultFn
 	cancelFn := b.CancelOrderFn
+	queryFn := b.QueryOrderFn
 	b.Mu.Unlock()
+
+	reconcileFailedCancel := func(ord model.LiveOrderRecord) {
+		if queryFn == nil || ord.ClientOrderID == "" {
+			return
+		}
+		qCtx, qCancel := context.WithTimeout(ctx, 5*time.Second)
+		qRec, qErr := queryFn(qCtx, ord.Symbol, ord.ClientOrderID)
+		qCancel()
+		if qErr != nil || qRec == nil {
+			return
+		}
+		if qRec.CumulativeFilledQty.GreaterThan(decimal.Zero) {
+			b.HandleUserDataOrderUpdate(ord.ClientOrderID, qRec.ExchangeOrderID, ord.Symbol, qRec.Status, qRec.CumulativeFilledQty, qRec.AvgPrice, decimal.Zero)
+		} else if qRec.Status == model.StatusCanceled || qRec.Status == model.StatusExpired || qRec.Status == model.StatusRejected {
+			b.Mu.Lock()
+			b.rollbackReservedEntryLocked(ord.Symbol, ord.ClientOrderID)
+			b.Mu.Unlock()
+		}
+	}
 
 	for _, ord := range pending {
 		if cancelWithResFn != nil {
 			res, err := cancelWithResFn(ctx, ord.Symbol, ord.ExchangeOrderID, ord.ClientOrderID)
 			if err != nil {
-				slog.Warn("live shutdown: failed to cancel pending entry order", "symbol", ord.Symbol, "clientOrderID", ord.ClientOrderID, "err", err)
+				slog.Warn("live shutdown: failed to cancel pending entry order; querying order status", "symbol", ord.Symbol, "clientOrderID", ord.ClientOrderID, "err", err)
+				reconcileFailedCancel(ord)
 				continue
 			}
 			if res != nil && res.CumulativeFilledQty.GreaterThan(decimal.Zero) {
@@ -775,7 +796,8 @@ func (b *BinanceLiveBroker) CancelAllPendingEntries(ctx context.Context) {
 			}
 		} else if cancelFn != nil {
 			if err := cancelFn(ctx, ord.Symbol, ord.ExchangeOrderID, ord.ClientOrderID); err != nil {
-				slog.Warn("live shutdown: failed to cancel pending entry order", "symbol", ord.Symbol, "clientOrderID", ord.ClientOrderID, "err", err)
+				slog.Warn("live shutdown: failed to cancel pending entry order; querying order status", "symbol", ord.Symbol, "clientOrderID", ord.ClientOrderID, "err", err)
+				reconcileFailedCancel(ord)
 			}
 		}
 	}

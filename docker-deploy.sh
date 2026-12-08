@@ -369,19 +369,24 @@ fi
 # 3. Ensure persistent data directory exists on host
 mkdir -p ./data
 
-# 4. Gracefully stop existing container before DB reset / replacement
-if [ "$PREP_ONLY" -eq 0 ]; then
-  if docker ps -q --filter "name=^/${APP_NAME}$" | grep -q .; then
-    echo "🛑 Gracefully stopping previous container ($APP_NAME, timeout 15s)..."
-    docker stop --time 15 "$APP_NAME" >/dev/null 2>&1 || true
+# Resolve Docker host bind interface (default 127.0.0.1 when DASHBOARD_PIN is unset to avoid public unauth exposure)
+BIND_HOST="${WEB_BIND_HOST:-}"
+if [ -z "$BIND_HOST" ]; then
+  if ENV_BIND="$(get_env_val .env WEB_BIND_HOST)"; then
+    BIND_HOST="$(strip_quotes_and_cr "$ENV_BIND")"
   fi
-  echo "🧹 Removing previous container (if any)..."
-  docker rm -f "$APP_NAME" 2>/dev/null || true
 fi
-
-# 5. Reset SQLite DB if --fresh requested
-if [ "$FRESH_DB" -eq 1 ]; then
-  reset_fresh_db
+if [ -z "$BIND_HOST" ]; then
+  PIN_VAL=""
+  if ENV_PIN="$(get_env_val .env DASHBOARD_PIN)"; then
+    PIN_VAL="$(strip_quotes_and_cr "$ENV_PIN")"
+  fi
+  if [ -z "$PIN_VAL" ]; then
+    BIND_HOST="127.0.0.1"
+    echo "⚠️  DASHBOARD_PIN is empty; binding WebTUI strictly to 127.0.0.1:${PORT} for safety."
+  else
+    BIND_HOST="0.0.0.0"
+  fi
 fi
 
 print_safe_config_summary
@@ -391,16 +396,32 @@ if [ "$PREP_ONLY" -eq 1 ]; then
   exit 0
 fi
 
-# 6. Build Docker image
+# 4. Build new Docker image BEFORE stopping running bot (minimizes downtime & preserves running bot if build fails)
+if docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
+  docker tag "$IMAGE_NAME" "${APP_NAME}:prev" >/dev/null 2>&1 || true
+fi
 echo "🔨 Building Docker image ($IMAGE_NAME)..."
 docker build -t "$IMAGE_NAME" .
 
+# 5. Gracefully stop existing container before DB reset / replacement
+if docker ps -q --filter "name=^/${APP_NAME}$" | grep -q .; then
+  echo "🛑 Gracefully stopping previous container ($APP_NAME, timeout 15s)..."
+  docker stop --time 15 "$APP_NAME" >/dev/null 2>&1 || true
+fi
+echo "🧹 Removing previous container (if any)..."
+docker rm -f "$APP_NAME" 2>/dev/null || true
+
+# 6. Reset SQLite DB if --fresh requested
+if [ "$FRESH_DB" -eq 1 ]; then
+  reset_fresh_db
+fi
+
 # 7. Run new container with persistent volume and env file
-echo "▶️  Starting new container on port $PORT..."
+echo "▶️  Starting new container on ${BIND_HOST}:${PORT}..."
 docker run -d \
   --name "$APP_NAME" \
   --restart unless-stopped \
-  -p "$PORT:$PORT" \
+  -p "${BIND_HOST}:${PORT}:${PORT}" \
   --env-file .env \
   -v "$(pwd)/data:/app/data" \
   --stop-timeout 15 \

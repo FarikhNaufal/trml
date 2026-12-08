@@ -789,8 +789,8 @@ func (s *Server) handleAITradeAutopsy(w http.ResponseWriter, r *http.Request) {
 
 	aiResp := s.gemini.GenerateTradeAutopsy(ctx, payload)
 
-	// Simpan ke SQLite jika pemanggilan AI berhasil
-	if aiResp.Text != "" && s.cfg.Repo != nil {
+	// Simpan ke SQLite hanya jika pemanggilan AI berhasil dan output tidak terpotong (MAX_TOKENS)
+	if aiResp.Text != "" && !aiResp.Truncated && s.cfg.Repo != nil {
 		if err := s.cfg.Repo.UpdateTradeAutopsy(ctx, clientOrderID, aiResp.Text); err != nil {
 			slog.Warn("web server: failed to cache ai autopsy into sqlite", "clientOrderID", clientOrderID, "err", err)
 		}

@@ -994,10 +994,7 @@ func (e *BotEngine) evaluateDuoBarWithData(
 		if auditTime.IsZero() {
 			auditTime = barEndUTC
 		}
-		stateMode := "DRY_RUN"
-		if e.cfg != nil && !e.cfg.DryRun {
-			stateMode = "LIVE"
-		}
+		stateMode := e.storageMode()
 		if e.repo != nil {
 			sigID, logErr := e.repo.LogSignalAuditForMode(
 				context.Background(),
@@ -1290,7 +1287,7 @@ func (e *BotEngine) recordSymbolExitForStrategy(symbol, strategyID string, close
 	}
 	e.cooldownMu.Unlock()
 
-	if exitReason == "STOP_LOSS" && e.slGuard != nil {
+	if (exitReason == "STOP_LOSS" || exitReason == "EMERGENCY_CLOSE_SL_BREACHED") && e.slGuard != nil {
 		e.slGuard.RecordStopLoss(closedAt)
 	}
 }

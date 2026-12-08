@@ -17,10 +17,11 @@ import (
 const maxGeminiResponseBytes = 2 << 20 // 2 MB cap against oversized responses
 
 type AIResponse struct {
-	Text   string `json:"text,omitempty"`
-	Error  string `json:"error,omitempty"` // "GEMINI_UNAVAILABLE", "RATE_LIMITED", "INVALID_PIN", etc.
-	Source string `json:"source"`          // "live", "cache", "fallback"
-	Model  string `json:"model,omitempty"`
+	Text      string `json:"text,omitempty"`
+	Error     string `json:"error,omitempty"` // "GEMINI_UNAVAILABLE", "RATE_LIMITED", "INVALID_PIN", etc.
+	Source    string `json:"source"`          // "live", "cache", "fallback"
+	Model     string `json:"model,omitempty"`
+	Truncated bool   `json:"truncated,omitempty"`
 }
 
 type GeminiClient struct {
@@ -311,19 +312,22 @@ retryLoop:
 		tokensOut = gResp.UsageMetadata.CandidatesTokenCount
 	}
 
+	truncated := strings.EqualFold(strings.TrimSpace(gResp.Candidates[0].FinishReason), "MAX_TOKENS")
 	slog.Info("ai_call",
 		"endpoint", endpointName,
 		"model", c.model,
 		"latency_ms", elapsed.Milliseconds(),
 		"tokens_in", tokensIn,
 		"tokens_out", tokensOut,
+		"truncated", truncated,
 		"cached", false,
 		"status", "success",
 	)
 
 	return AIResponse{
-		Text:   outputText,
-		Source: "live",
-		Model:  c.Model(),
+		Text:      outputText,
+		Source:    "live",
+		Model:     c.Model(),
+		Truncated: truncated,
 	}
 }

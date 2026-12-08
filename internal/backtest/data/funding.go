@@ -83,6 +83,7 @@ func (fm *FundingManager) LoadFundingRates(ctx context.Context, symbols []string
 
 	var wg sync.WaitGroup
 	var mu sync.Mutex
+	var missingSymbols int
 
 	for i := 0; i < numWorkers; i++ {
 		wg.Add(1)
@@ -92,15 +93,25 @@ func (fm *FundingManager) LoadFundingRates(ctx context.Context, symbols []string
 				rates, err := fm.fetchSymbolFunding(ctx, sym, from, to)
 				if err != nil {
 					slog.Debug("Gagal memuat funding rate historis simbol, fallback default", "symbol", sym, "err", err)
+					mu.Lock()
+					missingSymbols++
+					mu.Unlock()
 					continue
 				}
 				mu.Lock()
+				if len(rates) == 0 {
+					missingSymbols++
+				}
 				fm.rates[sym] = rates
 				mu.Unlock()
 			}
 		}()
 	}
 	wg.Wait()
+	if missingSymbols > 0 {
+		slog.Warn("historical funding data incomplete; affected symbols use synthetic +0.01%/8h fallback",
+			"missingSymbols", missingSymbols, "totalSymbols", total, "from", from.Format("2006-01-02"), "to", to.Format("2006-01-02"))
+	}
 	return nil
 }
 

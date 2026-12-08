@@ -8210,3 +8210,200 @@ func TestLiveBroker_OfflineClosedRecoversTradeLedgerAndStoplossCooldown(t *testi
 		t.Fatalf("expected cooldown reason=STOP_LOSS for StoplossGuard feed, got %q", gotCooldownReason)
 	}
 }
+
+func TestLiveBroker_PartialSystemSLFillPreservesRemainingPositionAndRearmsSL(t *testing.T) {
+	b := NewBinanceLiveBroker(LiveBrokerConfig{
+		MaxSlots:        3,
+		AccountLeverage: 8.0,
+		TakerFeeRate:    0.0005,
+	})
+	defer b.Close()
+
+	now := time.Now().UTC()
+	b.Mu.Lock()
+	b.ActivePositions["SOLUSDT"] = decimal.NewFromFloat(2.5)
+	b.InitialQtys["SOLUSDT"] = decimal.NewFromFloat(2.5)
+	b.PositionSides["SOLUSDT"] = model.SideLong
+	b.PositionStrategyIDs["SOLUSDT"] = "SLV2_CTA4H_L_100M"
+	b.PositionClientOrderIDs["SOLUSDT"] = "BOT_SOLUSDT_LONG_1"
+	b.PositionEntryPrices["SOLUSDT"] = decimal.NewFromFloat(100.0)
+	b.PositionOpenTimes["SOLUSDT"] = now.Add(-5 * time.Minute)
+	b.Protections["SOLUSDT"] = &model.LivePositionProtection{
+		Symbol: "SOLUSDT", Side: model.SideLong, PlanGeneration: 2,
+		ProtectedQty: decimal.NewFromFloat(2.5),
+		SLOrderID:    9001, SLClientAlgoID: "ALGO_SL_SOLUSDT_1",
+		SLPrice: decimal.NewFromFloat(95.0), InitialSLPrice: decimal.NewFromFloat(95.0),
+		SLStatus: model.ProtectionAcked,
+	}
+	b.OrdersByClient["ALGO_SL_SOLUSDT_1"] = &model.LiveOrderRecord{
+		ClientOrderID: "ALGO_SL_SOLUSDT_1", ExchangeOrderID: 9001,
+		Symbol: "SOLUSDT", Side: model.SideShort, TargetQty: decimal.NewFromFloat(1.0),
+		SLPrice: decimal.NewFromFloat(95.0), Status: model.StatusNew, IsAlgo: true,
+	}
+	b.OrdersByExchangeID[9001] = b.OrdersByClient["ALGO_SL_SOLUSDT_1"]
+	b.Mu.Unlock()
+
+	var slReplacedQty decimal.Decimal
+	var canceledAlgoCalls atomic.Int32
+	b.CancelAlgoOrderFn = func(ctx context.Context, symbol string, algoID int64) error {
+		canceledAlgoCalls.Add(1)
+		return nil
+	}
+	b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
+		slReplacedQty = qty
+		return 9002, nil
+	}
+	var closedCalled atomic.Int32
+	b.OnTradeClosedFn = func(rec TradeClosedRecord) {
+		closedCalled.Add(1)
+	}
+
+	// Simulate old/smaller SL (1.0 out of 2.5) filling while 1.5 remains open
+	b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
+		ClientOrderID: "ALGO_SL_SOLUSDT_1", ExchangeOrderID: 9001,
+		Symbol: "SOLUSDT", Status: model.StatusFilled,
+		CumFilledQty: decimal.NewFromFloat(1.0), AvgPrice: decimal.NewFromFloat(95.0),
+		RealizedProfit: decimal.NewFromFloat(-5.0), HasFillMeta: true,
+	})
+
+	b.Mu.Lock()
+	remQty := b.ActivePositions["SOLUSDT"]
+	prot := b.Protections["SOLUSDT"]
+	b.Mu.Unlock()
+
+	if !remQty.Equal(decimal.NewFromFloat(1.5)) {
+		t.Fatalf("expected remaining active position 1.5 after partial SL fill, got %s", remQty)
+	}
+	if prot == nil || prot.SLStatus != model.ProtectionFailed || !prot.ProtectedQty.Equal(decimal.NewFromFloat(1.5)) {
+		t.Fatalf("expected protection retained & flagged ProtectionFailed for repair, got %+v", prot)
+	}
+	if closedCalled.Load() != 0 || canceledAlgoCalls.Load() != 0 {
+		t.Fatalf("expected no full close or algo cancel on partial SL fill, closed=%d canceled=%d", closedCalled.Load(), canceledAlgoCalls.Load())
+	}
+
+	// Watchdog RepairFailedProtections arms new SL for remaining 1.5 immediately
+	b.RepairFailedProtections(now.Add(1 * time.Second))
+	b.Mu.Lock()
+	repairedProt := b.Protections["SOLUSDT"]
+	b.Mu.Unlock()
+	if !slReplacedQty.Equal(decimal.NewFromFloat(1.5)) || repairedProt.SLStatus != model.ProtectionAcked || repairedProt.SLOrderID != 9002 {
+		t.Fatalf("expected repaired SL 9002 for remaining qty 1.5, got qty=%s prot=%+v", slReplacedQty, repairedProt)
+	}
+}
+
+func TestLiveBroker_RuntimeReconcileAdoptsUnprotectedPositionWithoutEntryRec(t *testing.T) {
+	b := NewBinanceLiveBroker(LiveBrokerConfig{
+		MaxSlots:        3,
+		AccountLeverage: 8.0,
+	})
+	defer b.Close()
+
+	var placedSLSym string
+	var placedSLQty decimal.Decimal
+	b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
+		placedSLSym = symbol
+		placedSLQty = qty
+		return 7001, nil
+	}
+
+	now := time.Now().UTC()
+	b.reconcileAfterAccountSnapshot(map[string]model.LivePosition{
+		"ETHUSDT": {
+			Symbol:     "ETHUSDT",
+			Side:       model.SideLong,
+			Qty:        decimal.NewFromFloat(1.2),
+			EntryPrice: decimal.NewFromFloat(2500.0),
+		},
+	}, now)
+
+	b.Mu.Lock()
+	prot := b.Protections["ETHUSDT"]
+	qty := b.ActivePositions["ETHUSDT"]
+	b.Mu.Unlock()
+
+	if !qty.Equal(decimal.NewFromFloat(1.2)) || prot == nil || prot.SLStatus != model.ProtectionFailed {
+		t.Fatalf("expected runtime reconcile to adopt ETHUSDT into ProtectionFailed, qty=%s prot=%+v", qty, prot)
+	}
+
+	b.RepairFailedProtections(now.Add(time.Second))
+	if placedSLSym != "ETHUSDT" || !placedSLQty.Equal(decimal.NewFromFloat(1.2)) {
+		t.Fatalf("expected RepairFailedProtections to arm SL for adopted ETHUSDT 1.2, got sym=%s qty=%s", placedSLSym, placedSLQty)
+	}
+}
+
+func TestLiveBroker_ShutdownCancelQueriesFilledEntryAndIdempotentAlgoRetry(t *testing.T) {
+	// 1. Shutdown CancelAllPendingEntries queries failed -2011 cancel and arms protective SL
+	b1 := NewBinanceLiveBroker(LiveBrokerConfig{
+		MaxSlots:        3,
+		AccountLeverage: 8.0,
+	})
+	now := time.Now().UTC()
+	b1.Mu.Lock()
+	b1.OrdersByClient["PEND_RACE_1"] = &model.LiveOrderRecord{
+		ClientOrderID: "PEND_RACE_1", ExchangeOrderID: 3001, Symbol: "AVAXUSDT",
+		Side: model.SideLong, StrategyID: "SLV3_TREND2H_S", TargetQty: decimal.NewFromFloat(5.0),
+		LimitPrice: decimal.NewFromFloat(25.0), SLPrice: decimal.NewFromFloat(23.0),
+		Status: model.StatusNew, IsEntry: true, CreatedAt: now,
+	}
+	b1.Mu.Unlock()
+
+	b1.CancelOrderWithResultFn = func(ctx context.Context, symbol string, exchangeOrderID int64, clientOrderID string) (*model.LiveOrderRecord, error) {
+		return nil, fmt.Errorf("code=-2011 msg=Unknown order sent.")
+	}
+	b1.QueryOrderFn = func(ctx context.Context, symbol string, clientOrderID string) (*model.LiveOrderRecord, error) {
+		return &model.LiveOrderRecord{
+			ClientOrderID: clientOrderID, ExchangeOrderID: 3001, Symbol: symbol,
+			Status: model.StatusFilled, CumulativeFilledQty: decimal.NewFromFloat(5.0), AvgPrice: decimal.NewFromFloat(25.0),
+		}, nil
+	}
+	var armedSL atomic.Int32
+	b1.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
+		armedSL.Add(1)
+		return 8801, nil
+	}
+
+	b1.CancelAllPendingEntries(context.Background())
+	b1.Close()
+
+	if armedSL.Load() != 1 {
+		t.Fatalf("expected failed shutdown cancel to query filled order and arm 1 protective SL, got %d", armedSL.Load())
+	}
+
+	// 2. executeProtectionPlan retry verifies existing algo order by clientSLAlgoID before re-placing
+	b2 := NewBinanceLiveBroker(LiveBrokerConfig{
+		MaxSlots:        3,
+		AccountLeverage: 8.0,
+	})
+	var slPlaceCalls atomic.Int32
+	b2.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
+		slPlaceCalls.Add(1)
+		return 0, context.DeadlineExceeded
+	}
+	b2.VerifyAlgoOrderDetailsFn = func(ctx context.Context, symbol string, slAlgoID, tpAlgoID int64, clientSLID, clientTPID string) (AlgoOrderVerifyResult, error) {
+		return AlgoOrderVerifyResult{SLAlive: true, SLAlgoID: 777999}, nil
+	}
+	b2.Mu.Lock()
+	b2.ActivePositions["NEARUSDT"] = decimal.NewFromFloat(10.0)
+	b2.PositionSides["NEARUSDT"] = model.SideLong
+	b2.Protections["NEARUSDT"] = &model.LivePositionProtection{
+		Symbol: "NEARUSDT", Side: model.SideLong, PlanGeneration: 1,
+		SLClientAlgoID: "ALGO_SL_NEAR_1", SLStatus: model.ProtectionPending, SLPrice: decimal.NewFromFloat(4.5),
+	}
+	b2.Mu.Unlock()
+
+	b2.executeProtectionPlan(model.ProtectionPlanAction{
+		Symbol: "NEARUSDT", ExitSide: model.SideShort, TargetQty: decimal.NewFromFloat(10.0),
+		SLPrice: decimal.NewFromFloat(4.5), ClientSLAlgoID: "ALGO_SL_NEAR_1", Generation: 1, NeedNewSL: true,
+	})
+	b2.Close()
+
+	if slPlaceCalls.Load() != 1 {
+		t.Fatalf("expected executeProtectionPlan retry to stop via VerifyAlgoOrderDetails after 1 ambiguous attempt, got %d", slPlaceCalls.Load())
+	}
+	b2.Mu.Lock()
+	prot := b2.Protections["NEARUSDT"]
+	b2.Mu.Unlock()
+	if prot.SLStatus != model.ProtectionAcked || prot.SLOrderID != 777999 {
+		t.Fatalf("expected SL acked with recovered algoID 777999, got %+v", prot)
+	}
+}

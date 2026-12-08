@@ -1062,3 +1062,15 @@ func TestBotEngine_UnfilledSLV3LimitDoesNotLockSLV5(t *testing.T) {
 		t.Fatalf("expected filled SLV3 limit to set LastBaseEntryFillTime=%v, got %v", fillAt, fillT)
 	}
 }
+
+func TestStorageModeFromConfig_IsolatesTestnetVsMainnet(t *testing.T) {
+	if got := storageModeFromConfig(&config.Config{DryRun: true, Env: config.EnvMainnet}); got != "DRY_RUN" {
+		t.Fatalf("expected DRY_RUN, got %s", got)
+	}
+	if got := storageModeFromConfig(&config.Config{DryRun: false, Env: config.EnvTestnet}); got != "LIVE_TESTNET" {
+		t.Fatalf("expected LIVE_TESTNET, got %s", got)
+	}
+	if got := storageModeFromConfig(&config.Config{DryRun: false, Env: config.EnvMainnet}); got != "LIVE" {
+		t.Fatalf("expected LIVE for mainnet, got %s", got)
+	}
+}

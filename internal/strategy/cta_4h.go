@@ -1057,6 +1057,12 @@ func BuildDuoOrderIntent(
 	riskPct := applyPortfolioDDThrottleAndCap(cfg.Sizing.RiskPerTradePct, snap, cfg)
 	if slv.RiskScale > 0 && slv.RiskScale != 1.0 {
 		riskPct = riskPct.Mul(decimal.NewFromFloat(slv.RiskScale))
+		if isFinitePositive(cfg.MaxEffectiveRiskPerTradePct) {
+			maxEff := decimal.NewFromFloat(cfg.MaxEffectiveRiskPerTradePct)
+			if riskPct.GreaterThan(maxEff) {
+				riskPct = maxEff
+			}
+		}
 	}
 	slMult := slv.SLATRMultiplier
 	if cand.SLATRMultiplierOverride > 0 {

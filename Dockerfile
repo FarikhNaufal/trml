@@ -41,5 +41,8 @@ EXPOSE 2020
 ENV HTTP_PORT=2020
 ENV SQLITE_DB_PATH=/app/data/trml.db
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD wget -qO- "http://127.0.0.1:${HTTP_PORT:-2020}/health" >/dev/null || exit 1
+
 # Run bot entrypoint
 ENTRYPOINT ["/app/bot"]

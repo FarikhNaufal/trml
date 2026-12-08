@@ -164,6 +164,31 @@ func (b *BinanceLiveBroker) executeProtectionPlan(action model.ProtectionPlanAct
 	var slErr error
 
 	for attempt := 1; attempt <= 3; attempt++ {
+		if attempt > 1 && action.ClientSLAlgoID != "" {
+			if b.VerifyAlgoOrderDetailsFn != nil {
+				vCtx, vCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				res, vErr := b.VerifyAlgoOrderDetailsFn(vCtx, action.Symbol, 0, 0, action.ClientSLAlgoID, "")
+				vCancel()
+				if vErr == nil && res.SLAlive {
+					if res.SLAlgoID != 0 {
+						newSLOrderID = res.SLAlgoID
+					} else {
+						newSLOrderID = 1
+					}
+					slErr = nil
+					break
+				}
+			} else if b.VerifyAlgoOrderFn != nil {
+				vCtx, vCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				slAlive, _, vErr := b.VerifyAlgoOrderFn(vCtx, action.Symbol, 0, 0, action.ClientSLAlgoID, "")
+				vCancel()
+				if vErr == nil && slAlive {
+					newSLOrderID = 1
+					slErr = nil
+					break
+				}
+			}
+		}
 		if b.PlaceAlgoOrderFn != nil && action.NeedNewSL {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			newSLOrderID, slErr = b.PlaceAlgoOrderFn(ctx, action.Symbol, action.ExitSide, "STOP_MARKET", action.TargetQty, action.SLPrice, action.ClientSLAlgoID)
@@ -1055,18 +1080,21 @@ func (b *BinanceLiveBroker) replaceStopLossAsync(req slReplaceRequest) {
 			b.Mu.Unlock()
 
 			if committed {
+				oldCanceledOrGone := true
 				if req.oldSLID != 0 && req.oldSLID != newID && b.CancelAlgoOrderFn != nil {
 					ctxC, cancelC := context.WithTimeout(context.Background(), 5*time.Second)
 					if cancelErr := b.CancelAlgoOrderFn(ctxC, req.symbol, req.oldSLID); cancelErr != nil &&
 						!strings.Contains(cancelErr.Error(), "Unknown order") &&
-						!strings.Contains(cancelErr.Error(), "Order does not exist") {
-						slog.Warn("live: failed to cancel superseded SL algo order; manual/reconcile check advised",
+						!strings.Contains(cancelErr.Error(), "Order does not exist") &&
+						!strings.Contains(cancelErr.Error(), "-2011") {
+						oldCanceledOrGone = false
+						slog.Warn("live: failed to cancel superseded SL algo order; retaining old order mapping to recognize any race fill",
 							"symbol", req.symbol, "oldSLID", req.oldSLID, "newSLID", newID, "err", cancelErr)
 					}
 					cancelC()
 				}
-				// Hapus SL lama dari tracking map HANYA SETELAH pembatalan selesai agar fill balapan tetap dikenali sebagai SL.
-				if (req.oldSLID != 0 && req.oldSLID != newID) || (req.oldClientSLID != "" && req.oldClientSLID != req.clientSLAlgoID) {
+				// Hapus SL lama dari tracking map HANYA SETELAH pembatalan dikonfirmasi selesai/tidak ada di buku agar fill balapan tetap dikenali sebagai SL.
+				if oldCanceledOrGone && ((req.oldSLID != 0 && req.oldSLID != newID) || (req.oldClientSLID != "" && req.oldClientSLID != req.clientSLAlgoID)) {
 					b.Mu.Lock()
 					if req.oldSLID != 0 && req.oldSLID != newID {
 						delete(b.OrdersByExchangeID, req.oldSLID)

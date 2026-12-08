@@ -80,9 +80,11 @@ type LiveOpenPosition struct {
 
 type AlgoOrderVerifyResult struct {
 	SLAlive         bool
+	SLAlgoID        int64
 	SLQty           decimal.Decimal
 	SLClosePosition bool
 	TPAlive         bool
+	TPAlgoID        int64
 	TPQty           decimal.Decimal
 	TPClosePosition bool
 }

@@ -489,6 +489,7 @@ func (b *BinanceLiveBroker) reconcileAfterAccountSnapshot(positions map[string]m
 			}
 		}
 		if entryRec == nil {
+			b.adoptMissingProtectionLocked(sym, pos, now)
 			continue
 		}
 		// Hindari race dengan SubmitLimitEntry yang baru beberapa milidetik berjalan sebelum ExchangeOrderID terisi
@@ -695,6 +696,103 @@ func (b *BinanceLiveBroker) applyEntryFillLocked(
 		b.ATRAtEntry[symbol] = rec.ATRAtEntry
 	}
 	return b.planProtectionSyncLocked(rec)
+}
+
+func (b *BinanceLiveBroker) adoptMissingProtectionLocked(sym string, pos model.LivePosition, now time.Time) {
+	if sym == "" || pos.Qty.LessThanOrEqual(decimal.Zero) {
+		return
+	}
+	if b.ActivePositions == nil {
+		b.ActivePositions = make(map[string]decimal.Decimal)
+	}
+	if b.PositionSides == nil {
+		b.PositionSides = make(map[string]model.Side)
+	}
+	if b.PositionEntryPrices == nil {
+		b.PositionEntryPrices = make(map[string]decimal.Decimal)
+	}
+	if b.PositionOpenTimes == nil {
+		b.PositionOpenTimes = make(map[string]time.Time)
+	}
+	if b.PositionStrategyIDs == nil {
+		b.PositionStrategyIDs = make(map[string]string)
+	}
+	if b.PositionUnrealizedPnLs == nil {
+		b.PositionUnrealizedPnLs = make(map[string]decimal.Decimal)
+	}
+	if b.InitialQtys == nil {
+		b.InitialQtys = make(map[string]decimal.Decimal)
+	}
+	if b.InitialSLPrices == nil {
+		b.InitialSLPrices = make(map[string]decimal.Decimal)
+	}
+	if b.PeakPrices == nil {
+		b.PeakPrices = make(map[string]decimal.Decimal)
+	}
+	if b.Protections == nil {
+		b.Protections = make(map[string]*model.LivePositionProtection)
+	}
+
+	b.ActivePositions[sym] = pos.Qty
+	b.PositionSides[sym] = pos.Side
+	if pos.EntryPrice.GreaterThan(decimal.Zero) {
+		b.PositionEntryPrices[sym] = pos.EntryPrice
+		if b.PeakPrices[sym].IsZero() {
+			b.PeakPrices[sym] = pos.EntryPrice
+		}
+	}
+	if _, hasOpen := b.PositionOpenTimes[sym]; !hasOpen {
+		b.PositionOpenTimes[sym] = now
+	}
+	if b.PositionStrategyIDs[sym] == "" {
+		b.PositionStrategyIDs[sym] = "UNKNOWN"
+	}
+	b.PositionUnrealizedPnLs[sym] = pos.UnrealizedPnL
+	if b.InitialQtys[sym].LessThan(pos.Qty) {
+		b.InitialQtys[sym] = pos.Qty
+	}
+
+	prot := b.Protections[sym]
+	if prot == nil {
+		var fallbackSL decimal.Decimal
+		if pos.EntryPrice.GreaterThan(decimal.Zero) {
+			minDist := decimal.NewFromFloat(0.015)
+			if pos.Side == model.SideLong {
+				fallbackSL = pos.EntryPrice.Mul(decimal.NewFromInt(1).Sub(minDist))
+			} else if pos.Side == model.SideShort {
+				fallbackSL = pos.EntryPrice.Mul(decimal.NewFromInt(1).Add(minDist))
+			}
+		}
+		if fallbackSL.GreaterThan(decimal.Zero) && b.InitialSLPrices[sym].IsZero() {
+			b.InitialSLPrices[sym] = fallbackSL
+		}
+		b.Protections[sym] = &model.LivePositionProtection{
+			Symbol:          sym,
+			Side:            pos.Side,
+			PlanGeneration:  1,
+			ProtectedQty:    decimal.Zero,
+			InitialQty:      pos.Qty,
+			SLStatus:        model.ProtectionFailed,
+			SLPrice:         fallbackSL,
+			InitialSLPrice:  fallbackSL,
+			TPStatus:        model.ProtectionAcked,
+			LastAttemptTime: time.Time{},
+			LastError:       "adopted active exchange position lacking local entry record",
+		}
+	} else {
+		prot.PlanGeneration++
+		prot.Side = pos.Side
+		prot.ProtectedQty = decimal.Zero
+		prot.SLOrderID = 0
+		prot.SLClientAlgoID = ""
+		prot.SLStatus = model.ProtectionFailed
+		prot.SLRetryCount = 0
+		prot.LastAttemptTime = time.Time{}
+		prot.LastError = "protection undersized/missing on active position without entry record; re-arming SL"
+	}
+	b.notifyPositionSavedLocked(sym)
+	slog.Warn("live: adopted unprotected/undersized exchange position without local entry record; flagged ProtectionFailed for immediate SL repair",
+		"symbol", sym, "side", pos.Side, "qty", pos.Qty, "entryPrice", pos.EntryPrice)
 }
 
 // GetLastBaseEntryFillTime returns the timestamp of the most recent filled base sleeve entry.

@@ -631,6 +631,20 @@ func TestDoRequest_PostOrderFailClosedOnAmbiguousNetworkAnd5xx(t *testing.T) {
 	if postAlgoAttempts.Load() != 1 {
 		t.Fatalf("expected fail-closed 1 POST /algoOrder attempt, got %d", postAlgoAttempts.Load())
 	}
+
+	// 5. POST /order type=MARKET with -2013 after 502 -> MUST NOT retry MARKET order (prevents double entry/close)
+	postOrderAttempts.Store(0)
+	getOrderMode.Store(1)
+	mktParams := url.Values{}
+	mktParams.Set("symbol", "BTCUSDT")
+	mktParams.Set("type", "MARKET")
+	mktParams.Set("newClientOrderId", "MKT_AMB")
+	if _, err := client.DoRequest(ctx, http.MethodPost, "/fapi/v1/order", mktParams, true); err == nil {
+		t.Fatalf("expected MARKET POST /order 502 + -2013 to abort fail-closed")
+	}
+	if postOrderAttempts.Load() != 1 {
+		t.Fatalf("expected fail-closed 1 attempt for MARKET POST /order even on -2013, got %d", postOrderAttempts.Load())
+	}
 }
 
 func TestPlaceLimitClose_GTXFallsBackToGTCAndReturnsActualClientOrderID(t *testing.T) {

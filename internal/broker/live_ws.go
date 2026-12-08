@@ -588,15 +588,63 @@ func (b *BinanceLiveBroker) HandleUserDataOrderUpdateDetailed(evt model.OrderTra
 		isSystemClose := isTrackedSL || isTrackedTP || b.ClosingInFlight[symbol] || strings.HasPrefix(clientOrderID, "live_emg_")
 		prevPosQty, hadPos := b.ActivePositions[symbol]
 
-		// Jika close eksternal (misal manual partial close di UI Binance), tangani ketiga kasus pengurutan event:
-		// 1) ACCOUNT_UPDATE tiba lebih dulu dengan pengurangan >50% atau <=50% sementara posisi tersisa > 0,
+		// Tangani ketiga kasus pengurutan event apabila penutupan ini hanya parsial (masih ada sisa posisi aktif),
+		// baik untuk close eksternal/manual maupun system exit (misal SL lama qty lebih kecil saat limit masih mengisi, atau partial emergency close):
+		// 1) ACCOUNT_UPDATE tiba lebih dulu dengan pengurangan sementara posisi tersisa > 0,
 		// 2) ORDER_TRADE_UPDATE tiba lebih dulu sehingga prevPosQty > deltaSub,
 		// 3) Ambigu (prevPosQty < deltaSub tanpa jejak LastAccountPosPrevQty) -> konfirmasi REST PositionRisk dulu sebelum membatalkan SL/TP.
-		if !isSystemClose && hadPos && cumFilledQty.GreaterThan(decimal.Zero) {
+		if hadPos && cumFilledQty.GreaterThan(decimal.Zero) {
 			deltaSub := deltaFilled
 			if deltaSub.LessThanOrEqual(decimal.Zero) {
 				deltaSub = cumFilledQty
 			}
+			applyPartialExitStateLocked := func(remQty decimal.Decimal) {
+				if realizedProfit.GreaterThan(decimal.Zero) || realizedProfit.IsNegative() {
+					if b.ExitRealizedProfits == nil {
+						b.ExitRealizedProfits = make(map[string]decimal.Decimal)
+					}
+					b.ExitRealizedProfits[symbol] = b.ExitRealizedProfits[symbol].Add(realizedProfit)
+				}
+				if evt.HasFillMeta && deltaSub.GreaterThan(decimal.Zero) {
+					if b.ExitFeesUSDT == nil {
+						b.ExitFeesUSDT = make(map[string]decimal.Decimal)
+					}
+					if evt.Commission.GreaterThan(decimal.Zero) && isUSDCommissionAsset(evt.CommissionAsset) {
+						b.ExitFeesUSDT[symbol] = b.ExitFeesUSDT[symbol].Add(evt.Commission)
+					} else if avgPrice.GreaterThan(decimal.Zero) {
+						rate := b.effectiveFeeRate(evt.IsMaker)
+						b.ExitFeesUSDT[symbol] = b.ExitFeesUSDT[symbol].Add(deltaSub.Mul(avgPrice).Mul(decimal.NewFromFloat(rate)))
+					}
+				}
+				if isSystemClose {
+					delete(b.ClosingInFlight, symbol)
+					delete(b.ClosingReason, symbol)
+				}
+				if hasProt && prot != nil {
+					prot.ProtectedQty = remQty
+					if isTrackedSL && ((exchangeOrderID != 0 && exchangeOrderID == prot.SLOrderID) || (clientOrderID != "" && clientOrderID == prot.SLClientAlgoID)) {
+						prot.SLOrderID = 0
+						prot.SLClientAlgoID = ""
+						prot.SLStatus = model.ProtectionFailed
+						prot.SLRetryCount = 0
+						prot.LastError = "partial SL filled while position remains open; re-arming SL for remaining qty"
+					}
+					if isTrackedTP && ((exchangeOrderID != 0 && exchangeOrderID == prot.TPOrderID) || (clientOrderID != "" && clientOrderID == prot.TPClientAlgoID)) {
+						hadTPTarget := prot.TPPrice.GreaterThan(decimal.Zero)
+						prot.TPOrderID = 0
+						prot.TPClientAlgoID = ""
+						if hadTPTarget {
+							prot.TPStatus = model.ProtectionFailed
+						}
+					}
+				}
+				delete(b.OrdersByClient, rec.ClientOrderID)
+				if exchangeOrderID != 0 {
+					delete(b.OrdersByExchangeID, exchangeOrderID)
+				}
+				b.notifyPositionSavedLocked(symbol)
+			}
+
 			lastPrev := b.LastAccountPosPrevQty[symbol]
 			if prevPosQty.GreaterThan(decimal.Zero) && lastPrev.GreaterThan(prevPosQty) && lastPrev.Sub(prevPosQty).GreaterThanOrEqual(deltaSub) {
 				newPrev := lastPrev.Sub(deltaSub)
@@ -605,29 +653,15 @@ func (b *BinanceLiveBroker) HandleUserDataOrderUpdateDetailed(evt model.OrderTra
 				} else {
 					delete(b.LastAccountPosPrevQty, symbol)
 				}
-				if hasProt && prot != nil {
-					prot.ProtectedQty = prevPosQty
-				}
-				delete(b.OrdersByClient, rec.ClientOrderID)
-				if exchangeOrderID != 0 {
-					delete(b.OrdersByExchangeID, exchangeOrderID)
-				}
-				b.notifyPositionSavedLocked(symbol)
+				applyPartialExitStateLocked(prevPosQty)
 				b.Mu.Unlock()
 				return
 			}
 			if prevPosQty.GreaterThan(deltaSub) {
-				remAfterManual := prevPosQty.Sub(deltaSub)
-				if remAfterManual.GreaterThan(decimal.Zero) {
-					b.ActivePositions[symbol] = remAfterManual
-					if hasProt && prot != nil {
-						prot.ProtectedQty = remAfterManual
-					}
-					delete(b.OrdersByClient, rec.ClientOrderID)
-					if exchangeOrderID != 0 {
-						delete(b.OrdersByExchangeID, exchangeOrderID)
-					}
-					b.notifyPositionSavedLocked(symbol)
+				remAfter := prevPosQty.Sub(deltaSub)
+				if remAfter.GreaterThan(decimal.Zero) {
+					b.ActivePositions[symbol] = remAfter
+					applyPartialExitStateLocked(remAfter)
 					b.Mu.Unlock()
 					return
 				}
@@ -642,13 +676,23 @@ func (b *BinanceLiveBroker) HandleUserDataOrderUpdateDetailed(evt model.OrderTra
 				isZero, cErr := confirmFn(cCtx, symbol)
 				cCancel()
 				if cErr != nil || !isZero {
-					slog.Warn("live: manual close size exceeded local qty; REST confirmation shows open/unknown position so retaining SL/TP",
-						"symbol", symbol, "prevPosQty", prevPosQty, "cumFilledQty", cumFilledQty, "isZero", isZero, "err", cErr)
+					slog.Warn("live: exit fill exceeded local qty; REST confirmation shows open/unknown position so retaining SL/TP",
+						"symbol", symbol, "prevPosQty", prevPosQty, "cumFilledQty", cumFilledQty, "isSystemClose", isSystemClose, "isZero", isZero, "err", cErr)
 					b.Mu.Lock()
+					prot, hasProt = b.Protections[symbol]
+					if pQty, okPos := b.ActivePositions[symbol]; okPos && pQty.GreaterThan(decimal.Zero) && hasProt && prot != nil {
+						if isTrackedSL && ((exchangeOrderID != 0 && exchangeOrderID == prot.SLOrderID) || (recClientID != "" && recClientID == prot.SLClientAlgoID)) {
+							prot.SLOrderID = 0
+							prot.SLClientAlgoID = ""
+							prot.SLStatus = model.ProtectionFailed
+							prot.SLRetryCount = 0
+						}
+					}
 					delete(b.OrdersByClient, recClientID)
 					if exchangeOrderID != 0 {
 						delete(b.OrdersByExchangeID, exchangeOrderID)
 					}
+					b.notifyPositionSavedLocked(symbol)
 					b.Mu.Unlock()
 					if fetchFn != nil {
 						b.goAsync(func() {
@@ -1679,6 +1723,31 @@ func (b *BinanceLiveBroker) OnRealtimeTick(symbol string, bestBid, bestAsk, mark
 				var execQty decimal.Decimal
 				var err error
 				for attempt := 1; attempt <= 3; attempt++ {
+					if attempt > 1 && b.QueryOrderFn != nil {
+						ctxQ, cancelQ := context.WithTimeout(context.Background(), 5*time.Second)
+						qRec, qErr := b.QueryOrderFn(ctxQ, symCopy, cID)
+						cancelQ()
+						if qErr == nil && qRec != nil {
+							if qRec.Status == model.StatusFilled || qRec.CumulativeFilledQty.GreaterThan(decimal.Zero) {
+								if qRec.ExchangeOrderID != 0 {
+									orderID = qRec.ExchangeOrderID
+								} else {
+									orderID = 1
+								}
+								execQty = qRec.CumulativeFilledQty
+								if qRec.AvgPrice.GreaterThan(decimal.Zero) {
+									fillPrice = qRec.AvgPrice
+								}
+								err = nil
+								break
+							}
+							if qRec.Status == model.StatusNew || qRec.Status == model.StatusPartiallyFilled {
+								slog.Warn("live: aborting TP1 market fallback retry because order already active on exchange",
+									"symbol", symCopy, "clientOrderID", cID, "status", qRec.Status)
+								return
+							}
+						}
+					}
 					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 					orderID, fillPrice, execQty, err = b.MarketCloseFn(ctx, symCopy, exitSide, cQty, cID)
 					cancel()

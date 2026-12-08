@@ -728,4 +728,19 @@ func TestSQLiteTimestampFixedWidthOrdering_ModeExits_AndLiveOpenedAtUpdate(t *te
 	if liveSigCnt != 1 || drySigCnt != 1 {
 		t.Fatalf("expected 1 LIVE and 1 DRY_RUN signal_audit_log row, got live=%d dry=%d", liveSigCnt, drySigCnt)
 	}
+
+	// 5. LIVE_TESTNET stays completely isolated from LIVE (mainnet) and DRY_RUN
+	_ = repo.SaveDailyStateForMode(ctx, "LIVE_TESTNET", 20750, decimal.NewFromFloat(1000.0), decimal.NewFromFloat(995.0), true)
+	_ = repo.SaveWeeklyStateForMode(ctx, "LIVE_TESTNET", 20748, decimal.NewFromFloat(1000.0), decimal.NewFromFloat(995.0), true)
+	_ = repo.LogTradeForMode(ctx, "LIVE_TESTNET", "TESTNET_1", "BTCUSDT", "LONG", qtyOne, decimal.NewFromInt(100), decimal.NewFromInt(95), decimal.NewFromInt(95), decimal.NewFromInt(110), decimal.NewFromInt(-5), "STOP_LOSS", baseSec, baseSec.Add(time.Minute), 0, 0, 13, "SLV2_CTA4H_L_100M")
+	if _, _, _, foundMain, _ := repo.GetDailyStateForMode(ctx, "LIVE", 20750); foundMain {
+		t.Fatalf("expected LIVE_TESTNET daily state isolated from LIVE")
+	}
+	if _, _, _, foundMainW, _ := repo.GetWeeklyStateForMode(ctx, "LIVE", 20748); foundMainW {
+		t.Fatalf("expected LIVE_TESTNET weekly state isolated from LIVE")
+	}
+	tStart, _, tHit, foundTN, err := repo.GetDailyStateForMode(ctx, "LIVE_TESTNET", 20750)
+	if err != nil || !foundTN || !tHit || !tStart.Equal(decimal.NewFromFloat(1000.0)) {
+		t.Fatalf("expected isolated LIVE_TESTNET daily state recovered, found=%v hit=%v start=%s err=%v", foundTN, tHit, tStart, err)
+	}
 }

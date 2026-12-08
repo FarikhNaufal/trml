@@ -938,6 +938,11 @@ func (m *StreamManager) ProcessMessage(msg []byte) {
 		return
 	}
 
+	eventTs := now
+	if baseEvent.EventTime > 0 {
+		eventTs = time.UnixMilli(baseEvent.EventTime).UTC()
+	}
+
 	switch baseEvent.EventType {
 	case "bookTicker":
 		var bk struct {
@@ -951,7 +956,7 @@ func (m *StreamManager) ProcessMessage(msg []byte) {
 			bid, err1 := strconv.ParseFloat(bk.BestBid, 64)
 			ask, err2 := strconv.ParseFloat(bk.BestAsk, 64)
 			if err1 == nil && err2 == nil && bid > 0 && ask > 0 && bid <= ask {
-				m.Handlers.OnBookTicker(bk.Symbol, bid, ask, now)
+				m.Handlers.OnBookTicker(bk.Symbol, bid, ask, eventTs)
 			}
 		}
 
@@ -966,7 +971,7 @@ func (m *StreamManager) ProcessMessage(msg []byte) {
 			p, err1 := strconv.ParseFloat(at.Price, 64)
 			q, err2 := strconv.ParseFloat(at.Qty, 64)
 			if err1 == nil && err2 == nil && p > 0 && q > 0 {
-				m.Handlers.OnAggTrade(at.Symbol, p, q, at.IsBuyerMaker, now)
+				m.Handlers.OnAggTrade(at.Symbol, p, q, at.IsBuyerMaker, eventTs)
 			}
 		}
 
@@ -981,7 +986,7 @@ func (m *StreamManager) ProcessMessage(msg []byte) {
 			p, err1 := strconv.ParseFloat(mp.MarkPrice, 64)
 			r, err2 := strconv.ParseFloat(mp.FundingRate, 64)
 			if err1 == nil && err2 == nil && p > 0 {
-				m.Handlers.OnMarkPrice(mp.Symbol, p, r, now)
+				m.Handlers.OnMarkPrice(mp.Symbol, p, r, eventTs)
 			}
 		}
 
@@ -1246,7 +1251,7 @@ func (m *StreamManager) ProcessMessage(msg []byte) {
 				bid, err1 := strconv.ParseFloat(bk.BestBid, 64)
 				ask, err2 := strconv.ParseFloat(bk.BestAsk, 64)
 				if err1 == nil && err2 == nil && bid > 0 && ask > 0 && bid <= ask {
-					m.Handlers.OnBookTicker(bk.Symbol, bid, ask, now)
+					m.Handlers.OnBookTicker(bk.Symbol, bid, ask, eventTs)
 				}
 			}
 		}

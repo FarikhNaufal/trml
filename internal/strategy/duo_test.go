@@ -594,4 +594,22 @@ func TestEvaluateSLV5Pullback1hShortCandidate_And_StandbyGate(t *testing.T) {
 	if !floorCand.Approved || floorCand.SLATRMultiplierOverride < 2.4 {
 		t.Fatalf("expected SLV5 SLATRMultiplierOverride >= 2.4 when configured, got %+v", floorCand)
 	}
+
+	// Verify RiskScale multiplication is clamped by MaxEffectiveRiskPerTradePct.
+	cappedCfg := evalCfg
+	cappedCfg.Sizing.RiskPerTradePct = decimal.NewFromFloat(0.01)
+	cappedCfg.MaxEffectiveRiskPerTradePct = 0.015
+	cappedCfg.SLV5.RiskScale = 3.0
+	cappedCand := EvaluateSLV5Pullback1hShortCandidate(snap, sym1h, sym4h, BTCRegimeChop, true, listTime, false, false, cappedCfg)
+	if !cappedCand.Approved {
+		t.Fatalf("expected cappedCand approved, got %+v", cappedCand)
+	}
+	cappedIntent, okCapped, cappedReason := BuildDuoOrderIntent(cappedCand, snap, decimal.NewFromInt(1000), decimal.NewFromInt(1000), cappedCfg)
+	if !okCapped {
+		t.Fatalf("BuildDuoOrderIntent failed for cappedCfg: %s", cappedReason)
+	}
+	cappedRisk := cappedIntent.Qty.Mul(cappedIntent.SLPrice.Sub(cappedIntent.LimitPrice))
+	if cappedRisk.GreaterThan(decimal.NewFromFloat(15.5)) || cappedRisk.LessThan(decimal.NewFromFloat(12.0)) {
+		t.Fatalf("expected RiskScale=3.0 clamped to MaxEffectiveRiskPerTradePct (1.5%% = $15), got qty=%s risk=%s", cappedIntent.Qty, cappedRisk)
+	}
 }

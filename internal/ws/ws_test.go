@@ -21,17 +21,17 @@ func TestWebSocketPayloadParsing(t *testing.T) {
 
 	handlers := EventHandlers{
 		OnBookTicker: func(symbol string, bestBid, bestAsk float64, now time.Time) {
-			if symbol == "BTCUSDT" && bestBid > 65000.0 && bestAsk > 65000.0 {
+			if symbol == "BTCUSDT" && bestBid > 65000.0 && bestAsk > 65000.0 && now.UnixMilli() == 1700000000000 {
 				atomic.AddInt32(&bookTickerParsed, 1)
 			}
 		},
 		OnAggTrade: func(symbol string, tradePrice, tradeQty float64, isBuyerMaker bool, now time.Time) {
-			if symbol == "BTCUSDT" && tradePrice == 65000.2 && isBuyerMaker {
+			if symbol == "BTCUSDT" && tradePrice == 65000.2 && isBuyerMaker && now.UnixMilli() == 1700000000000 {
 				atomic.AddInt32(&aggTradeParsed, 1)
 			}
 		},
 		OnMarkPrice: func(symbol string, markPrice, fundingRate float64, now time.Time) {
-			if symbol == "BTCUSDT" && markPrice == 65001.0 && fundingRate == 0.0001 {
+			if symbol == "BTCUSDT" && markPrice == 65001.0 && fundingRate == 0.0001 && now.UnixMilli() == 1700000000000 {
 				atomic.AddInt32(&markParsed, 1)
 			}
 		},
