@@ -14,10 +14,16 @@ import (
 type ReportMeta struct {
 	RunID              string
 	CommitHash         string
+	GitDirty           bool
+	ConfigHash         string
+	DataHash           string
+	HoldoutUnlocked    bool
+	OmitTimestamp      bool
 	DataRangeFrom      string
 	DataRangeTo        string
 	Symbols            []string
 	UniverseDisclosure string
+	DataIntegrity      string
 	ExecutionMode      string
 	FeeModel           string
 	FeaturesMode       string
@@ -47,11 +53,28 @@ func GenerateMarkdownReport(summary metrics.BacktestSummary, meta ReportMeta, re
 	if meta.RunID != "" {
 		fmt.Fprintf(&sb, "Run ID           : %s\n", meta.RunID)
 	}
-	fmt.Fprintf(&sb, "Waktu Eksekusi   : %s UTC\n", time.Now().UTC().Format(time.RFC3339))
-	fmt.Fprintf(&sb, "Commit Hash      : %s\n", meta.CommitHash)
+	if meta.OmitTimestamp {
+		sb.WriteString("Waktu Eksekusi   : deterministic (timestamp omitted)\n")
+	} else {
+		fmt.Fprintf(&sb, "Waktu Eksekusi   : %s UTC\n", time.Now().UTC().Format(time.RFC3339))
+	}
+	commitLabel := meta.CommitHash
+	if meta.GitDirty {
+		commitLabel += " (DIRTY)"
+	}
+	fmt.Fprintf(&sb, "Commit Hash      : %s\n", commitLabel)
+	if meta.ConfigHash != "" || meta.DataHash != "" {
+		fmt.Fprintf(&sb, "Artifact Hashes  : config=%s | data=%s\n", meta.ConfigHash, meta.DataHash)
+	}
+	if meta.HoldoutUnlocked {
+		sb.WriteString("Holdout Status   : UNLOCKED (>= 2026-07-01)\n")
+	}
 	fmt.Fprintf(&sb, "Rentang Data     : %s s/d %s UTC\n", meta.DataRangeFrom, meta.DataRangeTo)
 	if meta.UniverseDisclosure != "" {
 		fmt.Fprintf(&sb, "Semesta & Filter : %s\n", meta.UniverseDisclosure)
+	}
+	if meta.DataIntegrity != "" {
+		fmt.Fprintf(&sb, "Integritas Data  : %s\n", meta.DataIntegrity)
 	}
 	fmt.Fprintf(&sb, "Daftar Simbol    : %d simbol (%s)\n", len(meta.Symbols), truncateSymbolList(meta.Symbols, 12))
 	fmt.Fprintf(&sb, "Model Eksekusi   : %s\n", meta.ExecutionMode)
@@ -104,8 +127,14 @@ func renderCoreSummarySection(sb *strings.Builder, summary metrics.BacktestSumma
 	fmt.Fprintf(sb, "| **Fee & Friction Drag** | `%.2f%%` | Total fee ($%.2f) vs Profit Kotor |\n", summary.FeeDragPct, summary.TotalFees)
 	fmt.Fprintf(sb, "| **Net Funding Fee** | `%s USDT` | Total pendanaan Binance (+ diterima / - dibayar) |\n", formatSignedUSD(-summary.TotalFunding))
 	if mc != nil && mc.Iterations > 0 {
-		fmt.Fprintf(sb, "| **Monte Carlo p95 / p99 DD** | `-%.2f%% / -%.2f%%` | %d shuffles (Risk >=25%% DD: %.1f%%) |\n",
-			mc.P95MaxDDPct, mc.P99MaxDDPct, mc.Iterations, mc.RiskOfRuin25Pct)
+		mcDesc := fmt.Sprintf("%d shuffles", mc.Iterations)
+		if mc.BlockDays > 0 {
+			mcDesc = fmt.Sprintf("%d block-bootstrap (%dd blocks)", mc.Iterations, mc.BlockDays)
+		} else if mc.Method != "" {
+			mcDesc = fmt.Sprintf("%d %s", mc.Iterations, strings.ToLower(mc.Method))
+		}
+		fmt.Fprintf(sb, "| **Monte Carlo p95 / p99 DD** | `-%.2f%% / -%.2f%%` | %s (Risk >=25%% DD: %.1f%%) |\n",
+			mc.P95MaxDDPct, mc.P99MaxDDPct, mcDesc, mc.RiskOfRuin25Pct)
 	}
 	if dsr != nil && dsr.Observations >= 2 {
 		fmt.Fprintf(sb, "| **Deflated Sharpe (DSR)** | `%.1f%%` (`PSR %.1f%%`) | Trials=%d, SR0=%.2f, Skew=%.2f, Kurt=%.1f |\n",
@@ -149,7 +178,7 @@ func renderMicrostructureAndScannerSection(sb *strings.Builder, summary metrics.
 		sb.WriteString("| Telemetri Eksekusi | Nilai |\n| :--- | :--- |\n")
 		fmt.Fprintf(sb, "| Orders Submitted / Filled | %d / %d (Market=%d) |\n", ea.Submitted, ea.Filled, ea.MarketFilled)
 		fmt.Fprintf(sb, "| Timed Out / Limit Vol Reject / GTX Repeg / Aborted | %d / %d / %d / %d |\n", ea.TimedOut, ea.LimitVolRejected, ea.Repegged, ea.RepegAborted)
-		fmt.Fprintf(sb, "| Unsplittable TP1 / SL-First Conflict / Delist Settled | %d / %d / %d |\n", ea.UnsplittableTP1, ea.SLFirstConflicts, ea.DelistSettled)
+		fmt.Fprintf(sb, "| Unsplittable TP1 / SL-First Conflict / Delist Settled / Gap Holds | %d / %d / %d / %d |\n", ea.UnsplittableTP1, ea.SLFirstConflicts, ea.DelistSettled, ea.DataGapHoldBars)
 		fmt.Fprintf(sb, "| Sub-Bar 1m Steps | %d steps |\n\n", ea.SubBarExecCount)
 	}
 }
@@ -275,7 +304,8 @@ func renderRejectsAndValidationSection(
 	}
 
 	if wfa != nil && len(wfa.Folds) > 0 {
-		sb.WriteString("### 7B. Walk-Forward Validation (Rolling IS vs OOS)\n\n")
+		sb.WriteString("### 7B. Rolling Stability (Fixed-Parameter OOS Windows; WFA Alias)\n\n")
+		sb.WriteString("> Evaluasi konsistensi parameter tetap di jendela IS/OOS bergulir (tanpa re-optimasi per fold).\n\n")
 		sb.WriteString("| Fold | In-Sample Range | Out-of-Sample Range | IS Exp | OOS Trades | OOS Exp | Degradasi | Verdict |\n")
 		sb.WriteString("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n")
 		for _, f := range wfa.Folds {
@@ -311,10 +341,10 @@ func renderConclusionSection(sb *strings.Builder, summary metrics.BacktestSummar
 		sb.WriteString("> [!WARNING] **Sample Size Alert:** Total trade (< 200 setup) belum memenuhi syarat signifikansi statistik penuh. Perluas rentang tanggal pengujian.\n\n")
 	}
 
-	if summary.ExpectancyUSDT > 0 && summary.CI95LowerUSDT > 0 && summary.ProfitFactor >= 1.30 {
-		sb.WriteString("> [!TIP] **KESIMPULAN: STRATEGI VALID DENGAN EXPECTANCY POSITIF.**\n")
-		sb.WriteString("> Strategi terbukti memiliki edge statistik yang melampaui seluruh potongan fee dan slippage bursa.\n")
-	} else if summary.ExpectancyUSDT > 0 && summary.CI95LowerUSDT > 0 && summary.ProfitFactor >= 1.0 {
+	if summary.ExpectancyUSDT > 0 && summary.CI95LowerUSDT > 0 && summary.NetProfitFactor >= 1.30 {
+		sb.WriteString("> [!TIP] **KESIMPULAN: STRATEGI VALID DENGAN EXPECTANCY POSITIF (NET PF >= 1.30).**\n")
+		sb.WriteString("> Strategi terbukti memiliki edge statistik net yang melampaui seluruh potongan fee, slippage, dan funding.\n")
+	} else if summary.ExpectancyUSDT > 0 && summary.CI95LowerUSDT > 0 && summary.NetProfitFactor >= 1.0 {
 		sb.WriteString("> [!NOTE] **KESIMPULAN: EXPECTANCY POSITIF TERKONFIRMASI (PF MODERAT < 1.30).**\n")
 		sb.WriteString("> Interval kepercayaan 95% sudah sepenuhnya positif di atas nol, namun Profit Factor masih di bawah ambang ideal 1.30.\n")
 	} else if summary.ExpectancyUSDT > 0 && summary.ProfitFactor >= 1.0 {

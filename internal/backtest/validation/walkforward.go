@@ -259,6 +259,7 @@ func RunWalkForward(ctx context.Context, cfg WalkForwardConfig) (WalkForwardRepo
 			aggAudit.LiquidatedCount += ea.LiquidatedCount
 			aggAudit.SubBarExecCount += ea.SubBarExecCount
 			aggAudit.DelistForceClosed += ea.DelistForceClosed
+			aggAudit.DataGapHoldBars += ea.DataGapHoldBars
 		}
 
 		runtime.GC()

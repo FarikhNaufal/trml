@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/shopspring/decimal"
@@ -109,6 +110,28 @@ CREATE TABLE IF NOT EXISTS walkforward_folds (
 ) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS idx_run_trades_run_id ON run_trades(run_id);
+
+CREATE TABLE IF NOT EXISTS experiment_ledger (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id            TEXT NOT NULL,
+    trial_signature   TEXT NOT NULL,
+    commit_hash       TEXT NOT NULL,
+    git_dirty         INTEGER NOT NULL DEFAULT 0,
+    config_hash       TEXT NOT NULL,
+    data_hash         TEXT NOT NULL,
+    from_utc          TEXT NOT NULL,
+    to_utc            TEXT NOT NULL,
+    holdout_unlocked  INTEGER NOT NULL DEFAULT 0,
+    total_trades      INTEGER NOT NULL DEFAULT 0,
+    net_profit_factor REAL NOT NULL DEFAULT 0.0,
+    sharpe            REAL NOT NULL DEFAULT 0.0,
+    dsr_prob_pct      REAL NOT NULL DEFAULT 0.0,
+    note              TEXT NOT NULL DEFAULT '',
+    created_at_utc    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_experiment_ledger_sig ON experiment_ledger(trial_signature);
+CREATE INDEX IF NOT EXISTS idx_experiment_ledger_cfg ON experiment_ledger(config_hash);
 `
 
 // BacktestStore manages metadata, filter history, cache manifest, and experiment history in SQLite (backtest.db),
@@ -130,11 +153,74 @@ func OpenBacktestStore(dbPath string) (*BacktestStore, error) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	_, _ = conn.ExecContext(ctx, `PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;`)
 	if _, err := conn.ExecContext(ctx, backtestSchemaDDL); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("init backtest sqlite schema: %w", err)
 	}
+	if err := ensureBacktestSchemaMigrations(ctx, conn); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("migrate backtest sqlite schema: %w", err)
+	}
 	return &BacktestStore{conn: conn}, nil
+}
+
+func ensureBacktestSchemaMigrations(ctx context.Context, conn *sql.DB) error {
+	runCols := map[string]string{
+		"config_hash":       "TEXT NOT NULL DEFAULT ''",
+		"data_hash":         "TEXT NOT NULL DEFAULT ''",
+		"git_dirty":         "INTEGER NOT NULL DEFAULT 0",
+		"net_profit_factor": "REAL NOT NULL DEFAULT 0.0",
+		"dsr_trials_n":      "INTEGER NOT NULL DEFAULT 0",
+		"holdout_unlocked":  "INTEGER NOT NULL DEFAULT 0",
+	}
+	if err := addMissingTableColumns(ctx, conn, "backtest_runs", runCols); err != nil {
+		return err
+	}
+	tradeCols := map[string]string{
+		"trade_key":   "TEXT NOT NULL DEFAULT ''",
+		"strategy_id": "TEXT NOT NULL DEFAULT ''",
+		"sl_price":    "REAL NOT NULL DEFAULT 0.0",
+		"risk_usdt":   "REAL NOT NULL DEFAULT 0.0",
+		"r_multiple":  "REAL NOT NULL DEFAULT 0.0",
+		"regime":      "TEXT NOT NULL DEFAULT ''",
+	}
+	return addMissingTableColumns(ctx, conn, "run_trades", tradeCols)
+}
+
+func addMissingTableColumns(ctx context.Context, conn *sql.DB, table string, defs map[string]string) error {
+	rows, err := conn.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return err
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		existing[name] = true
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for col, spec := range defs {
+		if existing[col] {
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, col, spec)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *BacktestStore) Close() error {
@@ -347,9 +433,15 @@ type BacktestRunRecord struct {
 	ProfitFactor  float64
 	MTMMaxDDPct   float64
 	ExpectancyUSD float64
-	OICoveragePct float64
-	ConfigJSON    string
-	CreatedAtUTC  string
+	OICoveragePct   float64
+	ConfigJSON      string
+	ConfigHash      string
+	DataHash        string
+	GitDirty        bool
+	NetProfitFactor float64
+	DSRTrialsN      int
+	HoldoutUnlocked bool
+	CreatedAtUTC    string
 }
 
 // StoredRunTrade represents a serialized simulated trade leg row in backtest.db.
@@ -365,6 +457,39 @@ type StoredRunTrade struct {
 	FeeUSDT     float64
 	FundingUSDT float64
 	ExitReason  string
+	TradeKey    string
+	StrategyID  string
+	SLPrice     float64
+	RiskUSDT    float64
+	RMultiple   float64
+	Regime      string
+}
+
+// ExperimentLedgerEntry records a single historical strategy evaluation in backtest.db for DSR multiplicity accounting.
+type ExperimentLedgerEntry struct {
+	ID              int64
+	RunID           string
+	TrialSignature  string
+	CommitHash      string
+	GitDirty        bool
+	ConfigHash      string
+	DataHash        string
+	FromUTC         string
+	ToUTC           string
+	HoldoutUnlocked bool
+	TotalTrades     int
+	NetProfitFactor float64
+	Sharpe          float64
+	DSRProbPct      float64
+	Note            string
+	CreatedAtUTC    string
+}
+
+// ExperimentTrialCounts summarizes recorded experiment multiplicity in experiment_ledger.
+type ExperimentTrialCounts struct {
+	DistinctConfigs    int
+	DistinctSignatures int
+	TotalRows          int
 }
 
 // StoredEquityPoint represents a timeline mark-to-market equity point stored in backtest.db.
@@ -410,12 +535,21 @@ func (s *BacktestStore) SaveBacktestRun(
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	dirtyInt := 0
+	if run.GitDirty {
+		dirtyInt = 1
+	}
+	unlockedInt := 0
+	if run.HoldoutUnlocked {
+		unlockedInt = 1
+	}
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO backtest_runs (
 			run_id, commit_hash, mode, from_utc, to_utc, exec_tf, oi_mode, universe_mode,
 			total_trades, win_rate_pct, net_pnl_usdt, profit_factor, mtm_max_dd_pct,
-			expectancy_usdt, oi_coverage_pct, config_json, created_at_utc
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			expectancy_usdt, oi_coverage_pct, config_json, config_hash, data_hash,
+			git_dirty, net_profit_factor, dsr_trials_n, holdout_unlocked, created_at_utc
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(run_id) DO UPDATE SET
 			total_trades = excluded.total_trades,
 			win_rate_pct = excluded.win_rate_pct,
@@ -424,10 +558,17 @@ func (s *BacktestStore) SaveBacktestRun(
 			mtm_max_dd_pct = excluded.mtm_max_dd_pct,
 			expectancy_usdt = excluded.expectancy_usdt,
 			oi_coverage_pct = excluded.oi_coverage_pct,
-			config_json = excluded.config_json
+			config_json = excluded.config_json,
+			config_hash = excluded.config_hash,
+			data_hash = excluded.data_hash,
+			git_dirty = excluded.git_dirty,
+			net_profit_factor = excluded.net_profit_factor,
+			dsr_trials_n = excluded.dsr_trials_n,
+			holdout_unlocked = excluded.holdout_unlocked
 	`, run.RunID, run.CommitHash, run.Mode, run.FromUTC, run.ToUTC, run.ExecTF, run.OIMode, run.UniverseMode,
 		run.TotalTrades, run.WinRatePct, run.NetPnLUSDT, run.ProfitFactor, run.MTMMaxDDPct,
-		run.ExpectancyUSD, run.OICoveragePct, run.ConfigJSON, run.CreatedAtUTC)
+		run.ExpectancyUSD, run.OICoveragePct, run.ConfigJSON, run.ConfigHash, run.DataHash,
+		dirtyInt, run.NetProfitFactor, run.DSRTrialsN, unlockedInt, run.CreatedAtUTC)
 	if err != nil {
 		return err
 	}
@@ -439,15 +580,17 @@ func (s *BacktestStore) SaveBacktestRun(
 		stmt, err := tx.PrepareContext(ctx, `
 			INSERT INTO run_trades (
 				run_id, symbol, side, entry_time_ms, exit_time_ms,
-				entry_price, exit_price, qty, net_pnl_usdt, fee_usdt, funding_usdt, exit_reason
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				entry_price, exit_price, qty, net_pnl_usdt, fee_usdt, funding_usdt, exit_reason,
+				trade_key, strategy_id, sl_price, risk_usdt, r_multiple, regime
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`)
 		if err != nil {
 			return err
 		}
 		for _, t := range trades {
 			if _, err := stmt.ExecContext(ctx, run.RunID, t.Symbol, t.Side, t.EntryTimeMs, t.ExitTimeMs,
-				t.EntryPrice, t.ExitPrice, t.Qty, t.NetPnLUSDT, t.FeeUSDT, t.FundingUSDT, t.ExitReason); err != nil {
+				t.EntryPrice, t.ExitPrice, t.Qty, t.NetPnLUSDT, t.FeeUSDT, t.FundingUSDT, t.ExitReason,
+				t.TradeKey, t.StrategyID, t.SLPrice, t.RiskUSDT, t.RMultiple, t.Regime); err != nil {
 				_ = stmt.Close()
 				return err
 			}
@@ -463,6 +606,11 @@ func (s *BacktestStore) SaveBacktestRun(
 			INSERT INTO run_equity_curve (
 				run_id, time_ms, realized_equity, effective_equity, used_margin, open_positions
 			) VALUES (?, ?, ?, ?, ?, ?)
+			ON CONFLICT(run_id, time_ms) DO UPDATE SET
+				realized_equity = excluded.realized_equity,
+				effective_equity = excluded.effective_equity,
+				used_margin = excluded.used_margin,
+				open_positions = excluded.open_positions
 		`)
 		if err != nil {
 			return err
@@ -510,7 +658,8 @@ func (s *BacktestStore) ListRecentRuns(ctx context.Context, limit int) ([]Backte
 	rows, err := s.conn.QueryContext(ctx, `
 		SELECT run_id, commit_hash, mode, from_utc, to_utc, exec_tf, oi_mode, universe_mode,
 			total_trades, win_rate_pct, net_pnl_usdt, profit_factor, mtm_max_dd_pct,
-			expectancy_usdt, oi_coverage_pct, config_json, created_at_utc
+			expectancy_usdt, oi_coverage_pct, config_json, config_hash, data_hash,
+			git_dirty, net_profit_factor, dsr_trials_n, holdout_unlocked, created_at_utc
 		FROM backtest_runs
 		ORDER BY created_at_utc DESC
 		LIMIT ?
@@ -523,14 +672,110 @@ func (s *BacktestStore) ListRecentRuns(ctx context.Context, limit int) ([]Backte
 	var out []BacktestRunRecord
 	for rows.Next() {
 		var r BacktestRunRecord
+		var dirtyInt, unlockedInt int
 		if err := rows.Scan(
 			&r.RunID, &r.CommitHash, &r.Mode, &r.FromUTC, &r.ToUTC, &r.ExecTF, &r.OIMode, &r.UniverseMode,
 			&r.TotalTrades, &r.WinRatePct, &r.NetPnLUSDT, &r.ProfitFactor, &r.MTMMaxDDPct,
-			&r.ExpectancyUSD, &r.OICoveragePct, &r.ConfigJSON, &r.CreatedAtUTC,
+			&r.ExpectancyUSD, &r.OICoveragePct, &r.ConfigJSON, &r.ConfigHash, &r.DataHash,
+			&dirtyInt, &r.NetProfitFactor, &r.DSRTrialsN, &unlockedInt, &r.CreatedAtUTC,
 		); err != nil {
 			return nil, err
 		}
+		r.GitDirty = dirtyInt == 1
+		r.HoldoutUnlocked = unlockedInt == 1
 		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// RecordExperimentTrial appends one trial observation to experiment_ledger for multiplicity tracking.
+func (s *BacktestStore) RecordExperimentTrial(ctx context.Context, entry ExperimentLedgerEntry) error {
+	if s == nil || s.conn == nil || entry.RunID == "" {
+		return nil
+	}
+	if entry.CreatedAtUTC == "" {
+		entry.CreatedAtUTC = time.Now().UTC().Format(time.RFC3339)
+	}
+	dirtyInt := 0
+	if entry.GitDirty {
+		dirtyInt = 1
+	}
+	unlockedInt := 0
+	if entry.HoldoutUnlocked {
+		unlockedInt = 1
+	}
+	_, err := s.conn.ExecContext(ctx, `
+		INSERT INTO experiment_ledger (
+			run_id, trial_signature, commit_hash, git_dirty, config_hash, data_hash,
+			from_utc, to_utc, holdout_unlocked, total_trades, net_profit_factor,
+			sharpe, dsr_prob_pct, note, created_at_utc
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, entry.RunID, entry.TrialSignature, entry.CommitHash, dirtyInt, entry.ConfigHash, entry.DataHash,
+		entry.FromUTC, entry.ToUTC, unlockedInt, entry.TotalTrades, entry.NetProfitFactor,
+		entry.Sharpe, entry.DSRProbPct, entry.Note, entry.CreatedAtUTC)
+	return err
+}
+
+// CountExperimentTrials returns unique configuration and config×window trial counts from experiment_ledger.
+func (s *BacktestStore) CountExperimentTrials(ctx context.Context) (ExperimentTrialCounts, error) {
+	var counts ExperimentTrialCounts
+	if s == nil || s.conn == nil {
+		return counts, nil
+	}
+	err := s.conn.QueryRowContext(ctx, `
+		SELECT
+			COUNT(DISTINCT CASE WHEN config_hash != '' THEN config_hash END),
+			COUNT(DISTINCT CASE WHEN trial_signature != '' THEN trial_signature END),
+			COUNT(*)
+		FROM experiment_ledger
+	`).Scan(&counts.DistinctConfigs, &counts.DistinctSignatures, &counts.TotalRows)
+	return counts, err
+}
+
+// HasConfigHashInLedger checks whether configHash has already been recorded in experiment_ledger.
+func (s *BacktestStore) HasConfigHashInLedger(ctx context.Context, configHash string) (bool, error) {
+	if s == nil || s.conn == nil || strings.TrimSpace(configHash) == "" {
+		return false, nil
+	}
+	var exists int
+	err := s.conn.QueryRowContext(ctx, `
+		SELECT EXISTS(SELECT 1 FROM experiment_ledger WHERE config_hash = ? LIMIT 1)
+	`, strings.TrimSpace(configHash)).Scan(&exists)
+	return exists == 1, err
+}
+
+// ListExperimentTrials returns newest experiment ledger rows ordered descending by ID.
+func (s *BacktestStore) ListExperimentTrials(ctx context.Context, limit int) ([]ExperimentLedgerEntry, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	rows, err := s.conn.QueryContext(ctx, `
+		SELECT id, run_id, trial_signature, commit_hash, git_dirty, config_hash, data_hash,
+			from_utc, to_utc, holdout_unlocked, total_trades, net_profit_factor,
+			sharpe, dsr_prob_pct, note, created_at_utc
+		FROM experiment_ledger
+		ORDER BY id DESC
+		LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []ExperimentLedgerEntry
+	for rows.Next() {
+		var e ExperimentLedgerEntry
+		var dirtyInt, unlockedInt int
+		if err := rows.Scan(
+			&e.ID, &e.RunID, &e.TrialSignature, &e.CommitHash, &dirtyInt, &e.ConfigHash, &e.DataHash,
+			&e.FromUTC, &e.ToUTC, &unlockedInt, &e.TotalTrades, &e.NetProfitFactor,
+			&e.Sharpe, &e.DSRProbPct, &e.Note, &e.CreatedAtUTC,
+		); err != nil {
+			return nil, err
+		}
+		e.GitDirty = dirtyInt == 1
+		e.HoldoutUnlocked = unlockedInt == 1
+		out = append(out, e)
 	}
 	return out, rows.Err()
 }

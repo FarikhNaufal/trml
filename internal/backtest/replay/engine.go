@@ -33,6 +33,7 @@ type ReplayConfig struct {
 type ReplayStats struct {
 	SubBarExecCount   int64 `json:"sub_bar_exec_count"`
 	DelistForceClosed int64 `json:"delist_force_closed"`
+	DataGapHoldBars   int64 `json:"data_gap_hold_bars"`
 }
 
 type lastExitInfo struct {
@@ -265,6 +266,9 @@ func (r *ReplayEngine) Run(ctx context.Context) error {
 		if !r.broker.HasActiveOrderOrPosition(sym) {
 			continue
 		}
+		if candleIndices[sym] < len(r.candleMap[sym]) {
+			continue
+		}
 		lastSymTime := lastSeenBarTime[sym]
 		if !lastSymTime.IsZero() && lastTime.Sub(lastSymTime) >= 2*time.Hour {
 			if r.broker.ForceClosePosition(sym, decimal.NewFromFloat(lastSeenClose[sym]), "DELIST_OR_DATA_END_SETTLE", lastTime, lastBarIdx) {
@@ -351,8 +355,14 @@ func (r *ReplayEngine) stepSymbolAtTime(
 	if r.broker.HasActiveOrderOrPosition(sym) {
 		lastSym := lastSeenBarTime[sym]
 		if !lastSym.IsZero() && simTime.Sub(lastSym) >= 2*time.Hour {
-			if r.broker.ForceClosePosition(sym, decimal.NewFromFloat(lastSeenClose[sym]), "DELIST_OR_DATA_END_SETTLE", simTime, barIndex) {
-				r.Stats.DelistForceClosed++
+			// Distinguish temporary data gap (idx < len(candles): future bars still exist)
+			// from genuine delist/end-of-history (idx >= len(candles)).
+			if idx >= len(candles) {
+				if r.broker.ForceClosePosition(sym, decimal.NewFromFloat(lastSeenClose[sym]), "DELIST_OR_DATA_END_SETTLE", simTime, barIndex) {
+					r.Stats.DelistForceClosed++
+				}
+			} else {
+				r.Stats.DataGapHoldBars++
 			}
 		}
 	}
@@ -769,6 +779,7 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 
 	maxEntriesPerCycle := r.evaluatorCfg.MaxEntriesPerCycle
 	acceptedInCycle := 0
+	baseAcceptedInCycle := false
 
 	for _, item := range approved {
 		slvTag := sleeveDetailTag(item.cand.StrategyID)
@@ -779,6 +790,12 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 		}
 		if !r.cfg.UnconstrainedMode {
 			if strategy.IsSLV5Strategy(item.cand.StrategyID) {
+				if baseAcceptedInCycle {
+					r.SignalsRejected++
+					r.RejectReasons["STANDBY_IDLE_WINDOW_NOT_MET"]++
+					r.DetailedRejectReasons["STANDBY_IDLE_WINDOW_NOT_MET:"+slvTag]++
+					continue
+				}
 				if fillT := r.broker.GetLastBaseEntryFillTime(); fillT.After(r.lastBaseEntryTime) {
 					r.lastBaseEntryTime = fillT
 				}
@@ -825,6 +842,16 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 		if okSub, _ := r.broker.SubmitLimitEntry(intent); okSub {
 			r.SignalsApproved++
 			acceptedInCycle++
+			effOrderType := strings.TrimSpace(intent.EntryOrderType)
+			if effOrderType == "" {
+				effOrderType = r.broker.Cfg.EntryOrderType
+			}
+			if r.broker.Cfg.ForceMarketEntry {
+				effOrderType = "MARKET"
+			}
+			if !strategy.IsSLV5Strategy(intent.StrategyID) && strings.EqualFold(effOrderType, "MARKET") {
+				baseAcceptedInCycle = true
+			}
 			r.DetailedRejectReasons["ENTRY_SUBMITTED:"+slvTag]++
 			if isReentry {
 				r.DetailedRejectReasons["REENTRY_SUBMITTED:"+slvTag]++

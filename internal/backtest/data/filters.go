@@ -16,12 +16,34 @@ import (
 
 const exchangeInfoTTL = 24 * time.Hour
 
-// CatalogedExchangeInfo classifies Binance exchangeInfo symbols into active crypto perpetuals vs blocklisted non-perpetuals.
+// CatalogedExchangeInfo classifies Binance exchangeInfo symbols into active crypto perpetuals,
+// historical/settling delisted contracts, and blocklisted non-perpetuals.
 type CatalogedExchangeInfo struct {
-	ActiveFilters map[string]model.ExchangeFilter
-	OnboardDates  map[string]time.Time
-	Blocklisted   map[string]bool
-	ContractTypes map[string]string
+	ActiveFilters   map[string]model.ExchangeFilter
+	DelistedFilters map[string]model.ExchangeFilter
+	Statuses        map[string]string
+	OnboardDates    map[string]time.Time
+	Blocklisted     map[string]bool
+	ContractTypes   map[string]string
+}
+
+// FilterFor returns exchange filters from ActiveFilters or DelistedFilters when present.
+func (c CatalogedExchangeInfo) FilterFor(sym string) (model.ExchangeFilter, bool) {
+	if f, ok := c.ActiveFilters[sym]; ok {
+		return f, true
+	}
+	if f, ok := c.DelistedFilters[sym]; ok {
+		return f, true
+	}
+	return model.ExchangeFilter{}, false
+}
+
+// IsTrading reports whether the symbol is an active TRADING perpetual contract.
+func (c CatalogedExchangeInfo) IsTrading(sym string) bool {
+	if _, ok := c.ActiveFilters[sym]; ok {
+		return true
+	}
+	return strings.EqualFold(c.Statuses[sym], "TRADING")
 }
 
 // LoadExchangeFilters memuat metadata presisi dan filter bursa resmi Binance Futures.
@@ -150,10 +172,12 @@ func ParseExchangeInfoCatalog(raw []byte) (CatalogedExchangeInfo, error) {
 	}
 
 	out := CatalogedExchangeInfo{
-		ActiveFilters: make(map[string]model.ExchangeFilter, len(res.Symbols)),
-		OnboardDates:  make(map[string]time.Time, len(res.Symbols)),
-		Blocklisted:   make(map[string]bool),
-		ContractTypes: make(map[string]string, len(res.Symbols)),
+		ActiveFilters:   make(map[string]model.ExchangeFilter, len(res.Symbols)),
+		DelistedFilters: make(map[string]model.ExchangeFilter),
+		Statuses:        make(map[string]string, len(res.Symbols)),
+		OnboardDates:    make(map[string]time.Time, len(res.Symbols)),
+		Blocklisted:     make(map[string]bool),
+		ContractTypes:   make(map[string]string, len(res.Symbols)),
 	}
 
 	for _, s := range res.Symbols {
@@ -161,6 +185,11 @@ func ParseExchangeInfoCatalog(raw []byte) (CatalogedExchangeInfo, error) {
 		if !strings.HasSuffix(sym, "USDT") {
 			continue
 		}
+		status := strings.ToUpper(strings.TrimSpace(s.Status))
+		if status == "" {
+			status = "TRADING"
+		}
+		out.Statuses[sym] = status
 		out.ContractTypes[sym] = s.ContractType
 		if s.ContractType != "PERPETUAL" {
 			out.Blocklisted[sym] = true
@@ -194,7 +223,11 @@ func ParseExchangeInfoCatalog(raw []byte) (CatalogedExchangeInfo, error) {
 		}
 
 		if ef.TickSize.GreaterThan(decimal.Zero) && ef.StepSize.GreaterThan(decimal.Zero) {
-			out.ActiveFilters[sym] = ef
+			if status == "TRADING" {
+				out.ActiveFilters[sym] = ef
+			} else {
+				out.DelistedFilters[sym] = ef
+			}
 		}
 	}
 
@@ -239,15 +272,27 @@ func DiscoverPointInTimeUniverse(
 	}
 
 	// Offline mode: restrict universe candidates strictly to locally cached symbols (excluding TradFi blocklist)
-	// so offline runs never waste iterations scanning hundreds of uncached remote symbols.
+	// while preserving OnboardDates, Statuses, and DelistedFilters from local exchange_info.json.
 	offCat := CatalogedExchangeInfo{
-		ActiveFilters: make(map[string]model.ExchangeFilter, len(localSyms)),
-		Blocklisted:   cat.Blocklisted,
-		ContractTypes: cat.ContractTypes,
+		ActiveFilters:   make(map[string]model.ExchangeFilter, len(localSyms)),
+		DelistedFilters: make(map[string]model.ExchangeFilter),
+		Statuses:        make(map[string]string, len(localSyms)),
+		OnboardDates:    make(map[string]time.Time, len(localSyms)),
+		Blocklisted:     cat.Blocklisted,
+		ContractTypes:   cat.ContractTypes,
 	}
 	for _, sym := range localSyms {
 		if f, ok := cat.ActiveFilters[sym]; ok {
 			offCat.ActiveFilters[sym] = f
+		}
+		if f, ok := cat.DelistedFilters[sym]; ok {
+			offCat.DelistedFilters[sym] = f
+		}
+		if st, ok := cat.Statuses[sym]; ok {
+			offCat.Statuses[sym] = st
+		}
+		if ts, ok := cat.OnboardDates[sym]; ok {
+			offCat.OnboardDates[sym] = ts
 		}
 	}
 	res := ReconcileHistoricalUniverse(ctx, nil, offCat, localSyms, store)

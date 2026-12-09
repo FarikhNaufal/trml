@@ -1,0 +1,262 @@
+package main
+
+import (
+	"database/sql"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+	"trml/internal/backtest/data"
+	"trml/internal/backtest/metrics"
+	"trml/internal/backtest/report"
+)
+
+type liveSignalRow struct {
+	Mode              string
+	CandleOpenTimeUTC string
+	Symbol            string
+	Side              string
+	StrategyID        string
+	FundingRate       float64
+	ClosePrice        float64
+	Decision          string
+	RejectReason      string
+}
+
+type parityAuditReport struct {
+	LiveRowsScanned    int
+	LiveApprovals      int
+	BacktestSetups     int
+	ExactMatches       int
+	LiveOnlyApprovals  []liveSignalRow
+	BacktestOnlySetups []metrics.AggregatedTrade
+}
+
+func handleAuditParityCommand(args []string) {
+	fs := flag.NewFlagSet("audit-parity", flag.ExitOnError)
+	liveDB := fs.String("live-db", filepath.Join("data", "trml.db"), "Path to local live/dry-run trml.db")
+	setupsCSV := fs.String("setups", "", "Path to backtest setups.csv (or run dir containing setups.csv)")
+	mode := fs.String("mode", "", "Filter signal_audit_log by mode (e.g. DRY_RUN or LIVE; empty = all)")
+	fromStr := fs.String("from", "", "Optional start date filter (YYYY-MM-DD)")
+	toStr := fs.String("to", "", "Optional end date filter (YYYY-MM-DD)")
+	outMD := fs.String("out", "", "Optional Markdown parity report output path")
+	_ = fs.Parse(args)
+
+	if strings.TrimSpace(*setupsCSV) == "" {
+		fmt.Fprintln(os.Stderr, "Usage: backtest audit-parity --live-db <trml.db> --setups <setups.csv|run_dir> [--mode DRY_RUN] [--from YYYY-MM-DD] [--to YYYY-MM-DD]")
+		os.Exit(1)
+	}
+	setupsPath := *setupsCSV
+	if st, err := os.Stat(setupsPath); err == nil && st.IsDir() {
+		setupsPath = filepath.Join(setupsPath, "setups.csv")
+	}
+
+	var fromT, toT time.Time
+	if strings.TrimSpace(*fromStr) != "" {
+		t, err := time.Parse("2006-01-02", strings.TrimSpace(*fromStr))
+		if err != nil {
+			slog.Error("Invalid --from date", "err", err)
+			os.Exit(1)
+		}
+		fromT = t.UTC()
+	}
+	if strings.TrimSpace(*toStr) != "" {
+		t, err := time.Parse("2006-01-02", strings.TrimSpace(*toStr))
+		if err != nil {
+			slog.Error("Invalid --to date", "err", err)
+			os.Exit(1)
+		}
+		toT = t.UTC().Add(24*time.Hour - time.Nanosecond)
+	}
+
+	rep, err := runSignalAuditParity(*liveDB, setupsPath, strings.TrimSpace(*mode), fromT, toT)
+	if err != nil {
+		slog.Error("audit-parity failed", "err", err)
+		os.Exit(1)
+	}
+	md := formatParityAuditMarkdown(rep, *liveDB, setupsPath, *mode)
+	fmt.Println(md)
+	if *outMD != "" {
+		if err := os.MkdirAll(filepath.Dir(*outMD), 0755); err != nil {
+			slog.Error("failed creating parity output dir", "err", err)
+			os.Exit(1)
+		}
+		if err := data.WriteFileAtomic(*outMD, []byte(md), 0644); err != nil {
+			slog.Error("failed writing parity report", "err", err)
+			os.Exit(1)
+		}
+	}
+}
+
+func runSignalAuditParity(liveDBPath, setupsCSVPath, modeFilter string, from, to time.Time) (parityAuditReport, error) {
+	var rep parityAuditReport
+	if _, err := os.Stat(liveDBPath); err != nil {
+		return rep, fmt.Errorf("live db %s unavailable: %w", liveDBPath, err)
+	}
+
+	backtestTrades, err := report.ReadSetupsCSV(setupsCSVPath)
+	if err != nil {
+		return rep, fmt.Errorf("read setups %s: %w", setupsCSVPath, err)
+	}
+	var filteredBT []metrics.AggregatedTrade
+	for _, tr := range backtestTrades {
+		sig := tr.SignalTime
+		if sig.IsZero() {
+			sig = tr.EntryTime
+		}
+		if !from.IsZero() && sig.Before(from) {
+			continue
+		}
+		if !to.IsZero() && sig.After(to) {
+			continue
+		}
+		filteredBT = append(filteredBT, tr)
+	}
+	rep.BacktestSetups = len(filteredBT)
+
+	dsn := fmt.Sprintf("file:%s?mode=ro&_busy_timeout=3000", liveDBPath)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return rep, err
+	}
+	defer func() { _ = db.Close() }()
+
+	query := `SELECT mode, candle_open_time_utc, symbol, side, strategy_id, funding_rate, close_price, decision, reject_reason_code FROM signal_audit_log`
+	var qArgs []any
+	if modeFilter != "" {
+		query += ` WHERE mode = ?`
+		qArgs = append(qArgs, modeFilter)
+	}
+	rows, err := db.Query(query, qArgs...)
+	if err != nil {
+		return rep, fmt.Errorf("query signal_audit_log: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var liveApprovals []liveSignalRow
+	for rows.Next() {
+		var r liveSignalRow
+		if err := rows.Scan(&r.Mode, &r.CandleOpenTimeUTC, &r.Symbol, &r.Side, &r.StrategyID, &r.FundingRate, &r.ClosePrice, &r.Decision, &r.RejectReason); err != nil {
+			return rep, err
+		}
+		ts, okTS := parseFlexibleUTC(r.CandleOpenTimeUTC)
+		if okTS {
+			if !from.IsZero() && ts.Before(from) {
+				continue
+			}
+			if !to.IsZero() && ts.After(to) {
+				continue
+			}
+			r.CandleOpenTimeUTC = ts.Format(time.RFC3339)
+		}
+		rep.LiveRowsScanned++
+		if strings.EqualFold(r.Decision, "APPROVE") {
+			liveApprovals = append(liveApprovals, r)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return rep, err
+	}
+	rep.LiveApprovals = len(liveApprovals)
+
+	pairKey := func(sym, stratID, tsUTC string) string {
+		return strings.ToUpper(strings.TrimSpace(sym)) + "|" +
+			metrics.SleeveShortTag(stratID) + "|" +
+			strings.TrimSpace(tsUTC)
+	}
+
+	btByKey := make(map[string]metrics.AggregatedTrade, len(filteredBT))
+	for _, tr := range filteredBT {
+		sig := tr.SignalTime
+		if sig.IsZero() {
+			sig = tr.EntryTime
+		}
+		btByKey[pairKey(tr.Symbol, tr.StrategyID, sig.UTC().Format(time.RFC3339))] = tr
+	}
+
+	matchedBT := make(map[string]bool, len(liveApprovals))
+	for _, lr := range liveApprovals {
+		k := pairKey(lr.Symbol, lr.StrategyID, lr.CandleOpenTimeUTC)
+		if _, ok := btByKey[k]; ok {
+			rep.ExactMatches++
+			matchedBT[k] = true
+		} else {
+			rep.LiveOnlyApprovals = append(rep.LiveOnlyApprovals, lr)
+		}
+	}
+	for _, tr := range filteredBT {
+		sig := tr.SignalTime
+		if sig.IsZero() {
+			sig = tr.EntryTime
+		}
+		k := pairKey(tr.Symbol, tr.StrategyID, sig.UTC().Format(time.RFC3339))
+		if !matchedBT[k] {
+			rep.BacktestOnlySetups = append(rep.BacktestOnlySetups, tr)
+		}
+	}
+
+	sort.Slice(rep.LiveOnlyApprovals, func(i, j int) bool {
+		return rep.LiveOnlyApprovals[i].CandleOpenTimeUTC < rep.LiveOnlyApprovals[j].CandleOpenTimeUTC
+	})
+	sort.Slice(rep.BacktestOnlySetups, func(i, j int) bool {
+		return rep.BacktestOnlySetups[i].SignalTime.Before(rep.BacktestOnlySetups[j].SignalTime)
+	})
+	return rep, nil
+}
+
+func parseFlexibleUTC(s string) (time.Time, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{time.RFC3339, time.RFC3339Nano, "2006-01-02 15:04:05", "2006-01-02T15:04:05"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+func formatParityAuditMarkdown(rep parityAuditReport, liveDBPath, setupsPath, mode string) string {
+	var sb strings.Builder
+	sb.WriteString("# Signal Audit Log vs Backtest Parity Report\n\n")
+	fmt.Fprintf(&sb, "- **Live SQLite (`signal_audit_log`):** `%s` (mode filter: `%s`)\n", liveDBPath, mode)
+	fmt.Fprintf(&sb, "- **Backtest Setups:** `%s`\n", setupsPath)
+	fmt.Fprintf(&sb, "- **Live Rows Scanned:** `%d` | **Live Approved:** `%d` | **Backtest Setups:** `%d` | **Exact Matches:** `%d`\n",
+		rep.LiveRowsScanned, rep.LiveApprovals, rep.BacktestSetups, rep.ExactMatches)
+
+	union := rep.LiveApprovals + rep.BacktestSetups - rep.ExactMatches
+	jaccard := 100.0
+	if union > 0 {
+		jaccard = (float64(rep.ExactMatches) / float64(union)) * 100.0
+	}
+	fmt.Fprintf(&sb, "- **Signal Agreement (Jaccard):** `%.1f%%`\n\n", jaccard)
+
+	if len(rep.LiveOnlyApprovals) > 0 {
+		sb.WriteString("## Live-Only Approvals (Absent in Backtest Setups)\n\n")
+		sb.WriteString("| Signal UTC | Symbol | Sleeve | Side | Live Close | Live FundingRate |\n")
+		sb.WriteString("|---|---|---|---|---|---|\n")
+		for _, r := range rep.LiveOnlyApprovals {
+			fmt.Fprintf(&sb, "| %s | %s | %s | %s | %.6f | %.6f |\n",
+				r.CandleOpenTimeUTC, r.Symbol, metrics.SleeveShortTag(r.StrategyID), r.Side, r.ClosePrice, r.FundingRate)
+		}
+		sb.WriteString("\n")
+	}
+
+	if len(rep.BacktestOnlySetups) > 0 {
+		sb.WriteString("## Backtest-Only Setups (Absent in Live Approved Log)\n\n")
+		sb.WriteString("| Signal UTC | Symbol | Sleeve | Side | Entry Price | R-Multiple |\n")
+		sb.WriteString("|---|---|---|---|---|---|\n")
+		for _, tr := range rep.BacktestOnlySetups {
+			fmt.Fprintf(&sb, "| %s | %s | %s | %s | %.6f | %+.2fR |\n",
+				tr.SignalTime.UTC().Format(time.RFC3339), tr.Symbol, metrics.SleeveShortTag(tr.StrategyID), tr.Side, tr.EntryPrice, tr.RMultiple)
+		}
+	}
+	return sb.String()
+}

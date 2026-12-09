@@ -17,6 +17,7 @@ type JSONReportPayload struct {
 	CommitHash            string                           `json:"commit_hash,omitempty"`
 	DataRangeFrom         string                           `json:"data_range_from,omitempty"`
 	DataRangeTo           string                           `json:"data_range_to,omitempty"`
+	Manifest              *RunManifest                     `json:"manifest,omitempty"`
 	Summary               metrics.BacktestSummary          `json:"summary"`
 	RejectReasons         map[string]int64                 `json:"reject_reasons,omitempty"`
 	DetailedRejectReasons map[string]int64                 `json:"detailed_reject_reasons,omitempty"`

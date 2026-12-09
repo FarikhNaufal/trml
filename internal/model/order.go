@@ -60,9 +60,11 @@ type OrderIntent struct {
 	TPPrice        decimal.Decimal
 	TP1Price       decimal.Decimal
 	ATRAtEntry     decimal.Decimal
-	LimitTTL       time.Duration
-	CreatedAt      time.Time
-	SignalAuditID  int64
+	LimitTTL         time.Duration
+	CreatedAt        time.Time
+	SignalAuditID    int64
+	SubReason        string
+	EntryFundingRate float64
 }
 
 type LiveOrderRecord struct {

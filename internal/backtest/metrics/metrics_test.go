@@ -343,4 +343,71 @@ func TestClassifyBTCRegimes_4hEMAAndER20(t *testing.T) {
 	}
 }
 
+func TestCalculateMetricsV2_TradeKeySleeveRegime(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	bars := make([]data.HistoricalCandle, 220)
+	p := 80000.0
+	for i := range bars {
+		p -= 100.0
+		bars[i] = data.HistoricalCandle{
+			Symbol: "BTCUSDT", OpenTime: t0.Add(time.Duration(i) * 4 * time.Hour),
+			CloseTime: t0.Add(time.Duration(i+1)*4*time.Hour - time.Millisecond),
+			Open: p + 20, High: p + 40, Low: p - 40, Close: p, Volume: 100,
+		}
+	}
+	sigTime := bars[215].OpenTime
+	entryTime := bars[215].CloseTime.Add(time.Millisecond)
+	raw := []simbroker.SimTradeRecord{
+		{
+			ID:         "SETUP_1_TP1",
+			Symbol:     "SOLUSDT",
+			Side:       model.SideLong,
+			StrategyID: "DUO_SLV3_TREND",
+			SignalTime: sigTime,
+			EntryTime:  entryTime,
+			ExitTime:   entryTime.Add(1 * time.Hour),
+			EntryPrice: decimal.NewFromFloat(100.0),
+			SLPrice:    decimal.NewFromFloat(95.0),
+			InitialQty: decimal.NewFromFloat(1.0),
+			Qty:        decimal.NewFromFloat(0.5),
+			GrossPnL:   decimal.NewFromFloat(5.0),
+			NetPnL:     decimal.NewFromFloat(4.5),
+			FeeTotal:   decimal.NewFromFloat(0.5),
+			ExitReason: "PARTIAL_TAKE_PROFIT",
+		},
+		{
+			ID:         "SETUP_1_RUNNER",
+			Symbol:     "SOLUSDT",
+			Side:       model.SideLong,
+			StrategyID: "DUO_SLV3_TREND",
+			SignalTime: sigTime,
+			EntryTime:  entryTime,
+			ExitTime:   entryTime.Add(2 * time.Hour),
+			GrossPnL:   decimal.NewFromFloat(10.0),
+			NetPnL:     decimal.NewFromFloat(9.2),
+			FeeTotal:   decimal.NewFromFloat(0.8),
+			ExitReason: "TRAILING_STOP",
+		},
+	}
+	res := CalculateMetricsV2(raw, nil, 200.0, bars, nil)
+	if len(res.Trades) != 1 {
+		t.Fatalf("expected 1 aggregated trade, got %d", len(res.Trades))
+	}
+	tr := res.Trades[0]
+	wantKey := "SOLUSDT|LONG|DUO_SLV3_TREND|" + sigTime.UTC().Format(time.RFC3339)
+	if tr.TradeKey != wantKey {
+		t.Fatalf("TradeKey = %q, want %q", tr.TradeKey, wantKey)
+	}
+	if !tr.SignalTime.Equal(sigTime) {
+		t.Fatalf("SignalTime = %v, want %v", tr.SignalTime, sigTime)
+	}
+	if tr.Sleeve != "SLV3" {
+		t.Fatalf("Sleeve = %q, want SLV3", tr.Sleeve)
+	}
+	if tr.Regime != RegimeBTCBear {
+		t.Fatalf("Regime = %q, want %s", tr.Regime, RegimeBTCBear)
+	}
+}
+
+
 

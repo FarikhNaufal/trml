@@ -105,7 +105,7 @@ func ReconcileHistoricalUniverse(
 	localCached []string,
 	store *BacktestStore,
 ) UniverseResolution {
-	combined := make(map[string]struct{}, len(s3Symbols)+len(localCached)+len(exchangeInfo.ActiveFilters))
+	combined := make(map[string]struct{}, len(s3Symbols)+len(localCached)+len(exchangeInfo.ActiveFilters)+len(exchangeInfo.DelistedFilters))
 	for _, s := range s3Symbols {
 		combined[strings.ToUpper(s)] = struct{}{}
 	}
@@ -113,6 +113,9 @@ func ReconcileHistoricalUniverse(
 		combined[strings.ToUpper(s)] = struct{}{}
 	}
 	for sym := range exchangeInfo.ActiveFilters {
+		combined[sym] = struct{}{}
+	}
+	for sym := range exchangeInfo.DelistedFilters {
 		combined[sym] = struct{}{}
 	}
 	combined["BTCUSDT"] = struct{}{}
@@ -140,6 +143,13 @@ func ReconcileHistoricalUniverse(
 			metas = append(metas, UniverseSymbolMeta{
 				Symbol:        sym,
 				Status:        "TRADING",
+				ContractType:  "PERPETUAL",
+				IsBlocklisted: false,
+			})
+		} else if strings.EqualFold(exchangeInfo.Statuses[sym], "PENDING_TRADING") {
+			metas = append(metas, UniverseSymbolMeta{
+				Symbol:        sym,
+				Status:        "PENDING_TRADING",
 				ContractType:  "PERPETUAL",
 				IsBlocklisted: false,
 			})

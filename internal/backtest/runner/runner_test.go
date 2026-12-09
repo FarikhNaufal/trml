@@ -99,8 +99,22 @@ func TestRunner_ExecuteRunWalkForwardStressAndPersist(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExecuteWalkForward failed: %v", err)
 	}
-	if len(wfaRes.Folds) < 2 || !strings.Contains(wfaMD, "Walk-Forward Validation") {
-		t.Fatalf("unexpected WFA result: folds=%d", len(wfaRes.Folds))
+	if len(wfaRes.Folds) < 2 || !strings.Contains(wfaMD, "Rolling Stability (Fixed-Parameter OOS Windows") {
+		t.Fatalf("unexpected Rolling Stability result: folds=%d", len(wfaRes.Folds))
+	}
+
+	// Verify sibling manifest/setups/daily files and ledger entries were written cleanly
+	for _, p := range []string{
+		filepath.Join(outDir, "report_manifest.json"),
+		filepath.Join(outDir, "report_setups.csv"),
+		filepath.Join(outDir, "report_daily.csv"),
+	} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("expected auto sibling artifact %s: %v", p, err)
+		}
+	}
+	if counts, err := store.CountExperimentTrials(context.Background()); err != nil || counts.TotalRows != 2 {
+		t.Fatalf("expected 2 ledger entries, got %+v err=%v", counts, err)
 	}
 
 	// Verify both runs were persisted in backtest.db

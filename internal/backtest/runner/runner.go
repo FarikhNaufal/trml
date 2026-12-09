@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
@@ -54,12 +53,20 @@ type CommonOptions struct {
 	HonestMode          bool
 	ForceMarket         bool
 	DSRTrials           int
+	Deterministic       bool
+	UnlockHoldout       bool
+	TrialNote           string
+	Argv                []string
 
 	// Report export paths (optional)
+	OutDir       string
 	OutMarkdown  string
 	OutTradesCSV string
+	OutSetupsCSV string
+	OutDailyCSV  string
 	OutEquityCSV string
 	OutJSON      string
+	OutManifest  string
 }
 
 // RunOptions configures a single full backtest run.
@@ -106,6 +113,7 @@ type LoadedDataset struct {
 	ExecCandles   map[string][]data.HistoricalCandle
 	Filters       map[string]model.ExchangeFilter
 	FundingMgr    *data.FundingManager
+	DataIntegrity data.DataIntegritySummary
 	Store         *data.BacktestStore
 	HTTPClient    *data.BacktestHTTPClient
 }
@@ -124,6 +132,7 @@ type RunOutput struct {
 	Summary               metrics.BacktestSummary
 	MonteCarlo            validation.MonteCarloResult
 	DeflatedSharpe        *validation.DeflatedSharpeResult
+	Manifest              *report.RunManifest
 	RejectReasons         map[string]int64
 	DetailedRejectReasons map[string]int64
 	Trades                []simbroker.SimTradeRecord
@@ -134,6 +143,9 @@ type RunOutput struct {
 
 // PrepareDataset loads configuration, universe, klines, optional 1m execution bars, funding, and onboard listing times.
 func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, error) {
+	if err := CheckHoldoutGuard(opts.From, opts.To, opts.UnlockHoldout); err != nil {
+		return nil, err
+	}
 	if opts.CacheDir == "" {
 		opts.CacheDir = filepath.Join("data", "backtest", "cache")
 	}
@@ -211,6 +223,7 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 	dl := data.NewDownloader(opts.CacheDir)
 	dl.SetHTTPClient(httpClient)
 	dl.SetStore(store)
+	dl.SetOnboardDates(cat.OnboardDates)
 	if opts.Offline {
 		dl.SetOffline(true)
 	}
@@ -222,6 +235,22 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 			_ = store.Close()
 		}
 		return nil, fmt.Errorf("no candle data available in [%s..%s]", opts.From.Format("2006-01-02"), opts.To.Format("2006-01-02"))
+	}
+
+	integrity := data.ValidateCandleMap(candleMap, candleDur)
+	if integrity.TotalGaps > 0 || integrity.OHLCAnomalies > 0 {
+		sampleMsg := ""
+		if len(integrity.GapSamples) > 0 {
+			s0 := integrity.GapSamples[0]
+			sampleMsg = fmt.Sprintf("%s [%s..%s, -%d bars]", s0.Symbol, s0.PrevTime.Format("2006-01-02T15:04"), s0.NextTime.Format("2006-01-02T15:04"), s0.MissingBars)
+		}
+		slog.Warn("data integrity issues detected in loaded candles (run `backtest data fetch --repair`)",
+			"symbolsWithGaps", integrity.SymbolsWithGaps,
+			"totalGaps", integrity.TotalGaps,
+			"missingBars", integrity.TotalGapMissingBars,
+			"ohlcAnomalies", integrity.OHLCAnomalies,
+			"sampleGap", sampleMsg,
+		)
 	}
 
 	listingTimes := inferListingTimes(dirs, candleMap, cat, interval)
@@ -246,6 +275,7 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 
 	fundingMgr := data.NewFundingManager(opts.CacheDir)
 	fundingMgr.SetHTTPClient(httpClient)
+	fundingMgr.SetOnboardDates(cat.OnboardDates)
 	if opts.Offline {
 		fundingMgr.SetOffline(true)
 	}
@@ -268,6 +298,7 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 		ExecCandles:   execCandles,
 		Filters:       filters,
 		FundingMgr:    fundingMgr,
+		DataIntegrity: integrity,
 		Store:         store,
 		HTTPClient:    httpClient,
 	}, nil
@@ -277,6 +308,9 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 func ExecuteRun(ctx context.Context, ds *LoadedDataset, opts RunOptions) (*RunOutput, error) {
 	if ds == nil {
 		return nil, fmt.Errorf("nil dataset")
+	}
+	if err := CheckHoldoutGuard(opts.From, opts.To, opts.UnlockHoldout); err != nil {
+		return nil, err
 	}
 
 	evalCfg, brokerCfg, replayCfg := BuildEngineConfigs(ds, opts)
@@ -298,20 +332,25 @@ func ExecuteRun(ctx context.Context, ds *LoadedDataset, opts RunOptions) (*RunOu
 		ds.CandleMap[ds.getBenchmarkSym(opts.BenchmarkSym)], execAudit,
 	)
 
-	var mc validation.MonteCarloResult
-	if brokerCfg.EquityModeCompounding {
-		mc = validation.RunCompoundingMonteCarlo(summary.Trades, ds.InitialEquity, 1000, 42)
-	} else {
-		mc = validation.RunMonteCarlo(validation.ExtractAggregatedPnLs(summary), ds.InitialEquity, 1000, 42)
-	}
-	dsrTrials := opts.DSRTrials
-	if dsrTrials <= 0 {
-		dsrTrials = 50
-	}
-	dsr := validation.CalculateDeflatedSharpe(equityCurve, ds.InitialEquity, dsrTrials)
-	runID := generateRunID("run")
+	mc := validation.RunDailyBlockBootstrapMonteCarlo(summary.Trades, ds.InitialEquity, 1000, 5, 42, brokerCfg.EquityModeCompounding)
 
-	meta := buildReportMeta(runID, ds, opts.CommonOptions, brokerCfg, evalCfg, sim.ClosedTrades, &mc, &dsr, nil, nil)
+	cfgMap := SanitizedTradingConfig(ds.AppCfg, ds.Interval, ds.ExecTF, opts.UniverseMode, "none",
+		opts.HonestMode, opts.ForceMarket, brokerCfg.EquityModeCompounding, opts.Unconstrained,
+		brokerCfg.SLGapFillEnabled, replayCfg.DeductPendingMargin, opts.WarmupBars, ds.InitialEquity)
+	cfgHash, cfgJSON := HashConfigSnapshot(cfgMap)
+	dataHash := ComputeDatasetHash(ds)
+	commitHash, gitDirty := DetectGitProvenance(opts.CommitHash)
+	binPath, binHash := DetectBinaryProvenance()
+	opts.CommitHash = commitHash
+
+	dsrTrials, dsrSource := resolveDSRTrials(ctx, ds.Store, opts.DSRTrials, cfgHash)
+	dsr := validation.CalculateDeflatedSharpe(equityCurve, ds.InitialEquity, dsrTrials)
+	runID := generateRunID("run", opts.Deterministic, cfgHash, dataHash)
+
+	savedToDB := opts.SaveToDB && ds.Store != nil
+	manifest := buildRunManifest(ds, opts.CommonOptions, "run", runID, commitHash, gitDirty, binPath, binHash,
+		cfgHash, cfgMap, dataHash, dsrTrials, dsrSource, dsr.DSRPct, savedToDB, &summary)
+	meta := buildReportMeta(runID, ds, opts.CommonOptions, brokerCfg, evalCfg, sim.ClosedTrades, &mc, &dsr, nil, nil, cfgHash, dataHash, gitDirty)
 	md := report.GenerateMarkdownReport(summary, meta, eng.RejectReasons)
 
 	out := &RunOutput{
@@ -319,6 +358,7 @@ func ExecuteRun(ctx context.Context, ds *LoadedDataset, opts RunOptions) (*RunOu
 		Summary:               summary,
 		MonteCarlo:            mc,
 		DeflatedSharpe:        &dsr,
+		Manifest:              &manifest,
 		RejectReasons:         eng.RejectReasons,
 		DetailedRejectReasons: eng.DetailedRejectReasons,
 		Trades:                sim.ClosedTrades,
@@ -327,17 +367,19 @@ func ExecuteRun(ctx context.Context, ds *LoadedDataset, opts RunOptions) (*RunOu
 		Meta:                  meta,
 	}
 
-	if opts.SaveToDB && ds.Store != nil {
-		if err := persistRunResult(ctx, ds.Store, runID, "run", ds, opts.CommonOptions, brokerCfg.EquityModeCompounding, brokerCfg.SLGapFillEnabled, replayCfg.DeductPendingMargin, opts.HonestMode, summary, sim.ClosedTrades, equityCurve, nil); err != nil {
+	if savedToDB {
+		if err := persistRunResult(ctx, ds.Store, runID, "run", ds, opts.CommonOptions, cfgHash, dataHash, cfgJSON, gitDirty, dsrTrials, dsr.DSRPct, summary, sim.ClosedTrades, equityCurve, nil); err != nil {
 			slog.Warn("gagal menyimpan run ke backtest.db", "run_id", runID, "err", err)
 		}
 	}
 
-	if err := exportArtifacts(opts.CommonOptions, md, report.JSONReportPayload{
+	resolvedOpts := resolveOutputPaths(opts.CommonOptions)
+	if err := exportArtifacts(resolvedOpts, md, report.JSONReportPayload{
 		RunID:                 runID,
 		CommitHash:            meta.CommitHash,
 		DataRangeFrom:         meta.DataRangeFrom,
 		DataRangeTo:           meta.DataRangeTo,
+		Manifest:              &manifest,
 		Summary:               summary,
 		RejectReasons:         eng.RejectReasons,
 		DetailedRejectReasons: eng.DetailedRejectReasons,
@@ -345,16 +387,19 @@ func ExecuteRun(ctx context.Context, ds *LoadedDataset, opts RunOptions) (*RunOu
 		DeflatedSharpe:        &dsr,
 		Trades:                sim.ClosedTrades,
 		EquityCurve:           equityCurve,
-	}, sim.ClosedTrades, equityCurve); err != nil {
+	}, sim.ClosedTrades, summary.Trades, equityCurve, &manifest); err != nil {
 		return out, err
 	}
 	return out, nil
 }
 
-// ExecuteWalkForward runs rolling IS/OOS validation, saves folds to backtest.db, and exports reports.
+// ExecuteWalkForward runs fixed-parameter rolling IS/OOS stability evaluation, saves folds to backtest.db, and exports reports.
 func ExecuteWalkForward(ctx context.Context, ds *LoadedDataset, opts WalkForwardOptions) (*validation.WalkForwardReport, string, error) {
 	if ds == nil {
 		return nil, "", fmt.Errorf("nil dataset")
+	}
+	if err := CheckHoldoutGuard(opts.From, opts.To, opts.UnlockHoldout); err != nil {
+		return nil, "", err
 	}
 	runOpts := RunOptions{CommonOptions: opts.CommonOptions}
 	evalCfg, brokerCfg, replayCfg := BuildEngineConfigs(ds, runOpts)
@@ -378,13 +423,20 @@ func ExecuteWalkForward(ctx context.Context, ds *LoadedDataset, opts WalkForward
 		return nil, "", err
 	}
 
-	var mc validation.MonteCarloResult
-	if brokerCfg.EquityModeCompounding {
-		mc = validation.RunCompoundingMonteCarlo(wfaRes.StitchedOOSSummary.Trades, ds.InitialEquity, 1000, 42)
-	} else {
-		mc = validation.RunMonteCarlo(validation.ExtractAggregatedPnLs(wfaRes.StitchedOOSSummary), ds.InitialEquity, 1000, 42)
-	}
-	runID := generateRunID("wfa")
+	mc := validation.RunDailyBlockBootstrapMonteCarlo(wfaRes.StitchedOOSSummary.Trades, ds.InitialEquity, 1000, 5, 42, brokerCfg.EquityModeCompounding)
+
+	cfgMap := SanitizedTradingConfig(ds.AppCfg, ds.Interval, ds.ExecTF, opts.UniverseMode, "none",
+		opts.HonestMode, opts.ForceMarket, brokerCfg.EquityModeCompounding, opts.Unconstrained,
+		brokerCfg.SLGapFillEnabled, replayCfg.DeductPendingMargin, opts.WarmupBars, ds.InitialEquity)
+	cfgHash, cfgJSON := HashConfigSnapshot(cfgMap)
+	dataHash := ComputeDatasetHash(ds)
+	commitHash, gitDirty := DetectGitProvenance(opts.CommitHash)
+	binPath, binHash := DetectBinaryProvenance()
+	opts.CommitHash = commitHash
+
+	dsrTrials, dsrSource := resolveDSRTrials(ctx, ds.Store, opts.DSRTrials, cfgHash)
+	dsr := validation.CalculateDeflatedSharpe(wfaRes.StitchedOOSCurve, ds.InitialEquity, dsrTrials)
+	runID := generateRunID("wfa", opts.Deterministic, cfgHash, dataHash)
 
 	var storedFolds []data.WalkForwardFoldRecord
 	for _, f := range wfaRes.Folds {
@@ -400,32 +452,31 @@ func ExecuteWalkForward(ctx context.Context, ds *LoadedDataset, opts WalkForward
 			Verdict:        f.Verdict,
 		})
 	}
-	if opts.SaveToDB && ds.Store != nil {
-		if err := persistRunResult(ctx, ds.Store, runID, "walkforward", ds, opts.CommonOptions, brokerCfg.EquityModeCompounding, brokerCfg.SLGapFillEnabled, replayCfg.DeductPendingMargin, opts.HonestMode, wfaRes.StitchedOOSSummary, nil, wfaRes.StitchedOOSCurve, storedFolds); err != nil {
-			slog.Warn("gagal menyimpan walkforward run ke backtest.db", "run_id", runID, "err", err)
+	savedToDB := opts.SaveToDB && ds.Store != nil
+	if savedToDB {
+		if err := persistRunResult(ctx, ds.Store, runID, "rolling-stability", ds, opts.CommonOptions, cfgHash, dataHash, cfgJSON, gitDirty, dsrTrials, dsr.DSRPct, wfaRes.StitchedOOSSummary, nil, wfaRes.StitchedOOSCurve, storedFolds); err != nil {
+			slog.Warn("gagal menyimpan rolling-stability run ke backtest.db", "run_id", runID, "err", err)
 		}
 	}
 
-	dsrTrials := opts.DSRTrials
-	if dsrTrials <= 0 {
-		dsrTrials = 50
-	}
-	dsr := validation.CalculateDeflatedSharpe(wfaRes.StitchedOOSCurve, ds.InitialEquity, dsrTrials)
-
-	meta := buildReportMeta(runID, ds, opts.CommonOptions, brokerCfg, evalCfg, nil, &mc, &dsr, nil, &wfaRes)
+	manifest := buildRunManifest(ds, opts.CommonOptions, "rolling-stability", runID, commitHash, gitDirty, binPath, binHash,
+		cfgHash, cfgMap, dataHash, dsrTrials, dsrSource, dsr.DSRPct, savedToDB, &wfaRes.StitchedOOSSummary)
+	meta := buildReportMeta(runID, ds, opts.CommonOptions, brokerCfg, evalCfg, nil, &mc, &dsr, nil, &wfaRes, cfgHash, dataHash, gitDirty)
 	md := report.GenerateMarkdownReport(wfaRes.StitchedOOSSummary, meta, nil)
 
-	if err := exportArtifacts(opts.CommonOptions, md, report.JSONReportPayload{
+	resolvedOpts := resolveOutputPaths(opts.CommonOptions)
+	if err := exportArtifacts(resolvedOpts, md, report.JSONReportPayload{
 		RunID:          runID,
 		CommitHash:     meta.CommitHash,
 		DataRangeFrom:  meta.DataRangeFrom,
 		DataRangeTo:    meta.DataRangeTo,
+		Manifest:       &manifest,
 		Summary:        wfaRes.StitchedOOSSummary,
 		MonteCarlo:     &mc,
 		DeflatedSharpe: &dsr,
 		WalkForward:    &wfaRes,
 		EquityCurve:    wfaRes.StitchedOOSCurve,
-	}, nil, wfaRes.StitchedOOSCurve); err != nil {
+	}, nil, wfaRes.StitchedOOSSummary.Trades, wfaRes.StitchedOOSCurve, &manifest); err != nil {
 		return &wfaRes, md, err
 	}
 	return &wfaRes, md, nil
@@ -435,6 +486,9 @@ func ExecuteWalkForward(ctx context.Context, ds *LoadedDataset, opts WalkForward
 func ExecuteStress(ctx context.Context, ds *LoadedDataset, opts StressOptions) ([]validation.StressScenario, string, error) {
 	if ds == nil {
 		return nil, "", fmt.Errorf("nil dataset")
+	}
+	if err := CheckHoldoutGuard(opts.From, opts.To, opts.UnlockHoldout); err != nil {
+		return nil, "", err
 	}
 	runOpts := RunOptions{CommonOptions: opts.CommonOptions}
 	evalCfg, brokerCfg, replayCfg := BuildEngineConfigs(ds, runOpts)
@@ -459,18 +513,31 @@ func ExecuteStress(ctx context.Context, ds *LoadedDataset, opts StressOptions) (
 	if len(scenarios) > 0 {
 		baseSummary = scenarios[0].Summary
 	}
-	runID := generateRunID("stress")
-	meta := buildReportMeta(runID, ds, opts.CommonOptions, brokerCfg, evalCfg, nil, nil, nil, scenarios, nil)
+	cfgMap := SanitizedTradingConfig(ds.AppCfg, ds.Interval, ds.ExecTF, opts.UniverseMode, "none",
+		opts.HonestMode, opts.ForceMarket, brokerCfg.EquityModeCompounding, opts.Unconstrained,
+		brokerCfg.SLGapFillEnabled, replayCfg.DeductPendingMargin, opts.WarmupBars, ds.InitialEquity)
+	cfgHash, _ := HashConfigSnapshot(cfgMap)
+	dataHash := ComputeDatasetHash(ds)
+	commitHash, gitDirty := DetectGitProvenance(opts.CommitHash)
+	binPath, binHash := DetectBinaryProvenance()
+	opts.CommitHash = commitHash
+	runID := generateRunID("stress", opts.Deterministic, cfgHash, dataHash)
+
+	manifest := buildRunManifest(ds, opts.CommonOptions, "stress", runID, commitHash, gitDirty, binPath, binHash,
+		cfgHash, cfgMap, dataHash, 1, "stress_matrix", 0, false, &baseSummary)
+	meta := buildReportMeta(runID, ds, opts.CommonOptions, brokerCfg, evalCfg, nil, nil, nil, scenarios, nil, cfgHash, dataHash, gitDirty)
 	md := report.GenerateMarkdownReport(baseSummary, meta, nil)
 
-	if err := exportArtifacts(opts.CommonOptions, md, report.JSONReportPayload{
+	resolvedOpts := resolveOutputPaths(opts.CommonOptions)
+	if err := exportArtifacts(resolvedOpts, md, report.JSONReportPayload{
 		RunID:           runID,
 		CommitHash:      meta.CommitHash,
 		DataRangeFrom:   meta.DataRangeFrom,
 		DataRangeTo:     meta.DataRangeTo,
+		Manifest:        &manifest,
 		Summary:         baseSummary,
 		StressScenarios: scenarios,
-	}, nil, nil); err != nil {
+	}, nil, baseSummary.Trades, nil, &manifest); err != nil {
 		return scenarios, md, err
 	}
 	return scenarios, md, nil
@@ -600,6 +667,7 @@ func BuildExecutionAudit(bStats simbroker.SimExecutionStats, rStats replay.Repla
 		SimExecutionStats: bStats,
 		SubBarExecCount:   rStats.SubBarExecCount,
 		DelistForceClosed: rStats.DelistForceClosed,
+		DataGapHoldBars:   rStats.DataGapHoldBars,
 	}
 }
 
@@ -610,7 +678,21 @@ func (d *LoadedDataset) getBenchmarkSym(override string) string {
 	return scanner.BenchmarkSymbol
 }
 
-func generateRunID(prefix string) string {
+func shortHex(h string, n int) string {
+	h = strings.TrimSpace(h)
+	if len(h) <= n {
+		if h == "" {
+			return "none"
+		}
+		return h
+	}
+	return h[:n]
+}
+
+func generateRunID(prefix string, deterministic bool, cfgHash, dataHash string) string {
+	if deterministic {
+		return fmt.Sprintf("%s-det-%s-%s", prefix, shortHex(cfgHash, 8), shortHex(dataHash, 8))
+	}
 	var b [4]byte
 	_, _ = rand.Read(b[:])
 	return fmt.Sprintf("%s-%s-%s", prefix, time.Now().UTC().Format("20060102-150405"), hex.EncodeToString(b[:]))
@@ -627,6 +709,9 @@ func buildReportMeta(
 	dsr *validation.DeflatedSharpeResult,
 	stress []validation.StressScenario,
 	wfa *validation.WalkForwardReport,
+	cfgHash string,
+	dataHash string,
+	gitDirty bool,
 ) report.ReportMeta {
 	makerBps := evalCfg.Sizing.MakerFeeRate.Mul(decimal.NewFromFloat(10000)).InexactFloat64()
 	takerBps := evalCfg.Sizing.TakerFeeRate.Mul(decimal.NewFromFloat(10000)).InexactFloat64()
@@ -653,17 +738,30 @@ func buildReportMeta(
 
 	univInfo := fmt.Sprintf("mode=%s | %d loaded (%d active, %d delisted, %d TradFi blocklisted)",
 		opts.UniverseMode, len(ds.CandleMap), ds.UniverseRes.ActiveCryptoCount, ds.UniverseRes.DelistedCount, ds.UniverseRes.BlocklistedTradFi)
+	dataIntegrityInfo := fmt.Sprintf("clean (%d symbols, 0 gaps, 0 OHLC anomalies)", ds.DataIntegrity.SymbolsChecked)
+	if ds.DataIntegrity.SymbolsChecked > 0 && (ds.DataIntegrity.TotalGaps > 0 || ds.DataIntegrity.OHLCAnomalies > 0) {
+		dataIntegrityInfo = fmt.Sprintf("WARN: %d symbols with gaps (%d gaps / %d missing bars), %d OHLC anomalies",
+			ds.DataIntegrity.SymbolsWithGaps, ds.DataIntegrity.TotalGaps, ds.DataIntegrity.TotalGapMissingBars, ds.DataIntegrity.OHLCAnomalies)
+	} else if ds.DataIntegrity.SymbolsChecked == 0 {
+		dataIntegrityInfo = "not_checked"
+	}
 
 	return report.ReportMeta{
 		RunID:              runID,
 		CommitHash:         opts.CommitHash,
+		GitDirty:           gitDirty,
+		ConfigHash:         shortHex(cfgHash, 16),
+		DataHash:           shortHex(dataHash, 16),
+		HoldoutUnlocked:    opts.UnlockHoldout,
+		OmitTimestamp:      opts.Deterministic,
 		DataRangeFrom:      opts.From.UTC().Format("2006-01-02"),
 		DataRangeTo:        opts.To.UTC().Format("2006-01-02"),
 		Symbols:            ds.Symbols,
 		UniverseDisclosure: univInfo,
+		DataIntegrity:      dataIntegrityInfo,
 		ExecutionMode:      execMode,
 		FeeModel:           feeModel,
-		FeaturesMode:       fmt.Sprintf("D1_DUO_PURE (4h Long + 2h Short) | Kline %s (Exec %s) + Real Binance Filters, OnboardDate & Funding", ds.Interval, ds.ExecTF),
+		FeaturesMode:       fmt.Sprintf("D1_DUO_PURE (4h Long + 2h Short) | Kline %s (Exec %s) + Real Binance Filters, OnboardDate & Settled Funding (SLV4 live uses mark lastFundingRate)", ds.Interval, ds.ExecTF),
 		Trades:             trades,
 		MonteCarlo:         mc,
 		DeflatedSharpe:     dsr,
@@ -678,70 +776,81 @@ func persistRunResult(
 	runID, mode string,
 	ds *LoadedDataset,
 	opts CommonOptions,
-	compounding, slGapFill, deductPendingMargin, honestMode bool,
+	cfgHash string,
+	dataHash string,
+	cfgJSON string,
+	gitDirty bool,
+	dsrTrials int,
+	dsrProbPct float64,
 	summary metrics.BacktestSummary,
 	trades []simbroker.SimTradeRecord,
 	curve []simbroker.EquityPoint,
 	folds []data.WalkForwardFoldRecord,
 ) error {
-	maxSlots := 0
-	maxDirSlots := 0
-	maxEntriesPerCycle := 0
-	slv2Enabled := false
-	slv3Enabled := false
-	slv4Enabled := false
-	slv5Enabled := false
-	minAgeDays := 0
-	if ds.AppCfg != nil {
-		maxSlots = ds.AppCfg.MaxSlots
-		maxDirSlots = ds.AppCfg.MaxDirectionalSlots
-		maxEntriesPerCycle = ds.AppCfg.MaxEntriesPerCycle
-		slv2Enabled = ds.AppCfg.Duo.SLV2.Enabled
-		slv3Enabled = ds.AppCfg.Duo.SLV3.Enabled
-		slv4Enabled = ds.AppCfg.Duo.SLV4.Enabled
-		slv5Enabled = ds.AppCfg.Duo.SLV5.Enabled
-		minAgeDays = ds.AppCfg.Duo.MinListingAgeDays
+	fromUTC := opts.From.UTC().Format("2006-01-02")
+	toUTC := opts.To.UTC().Format("2006-01-02")
+	createdAt := time.Now().UTC().Format(time.RFC3339)
+	if opts.Deterministic {
+		createdAt = "deterministic"
 	}
-	cfgBytes, _ := json.Marshal(map[string]any{
-		"strategy":              "D1_DUO_PURE",
-		"interval":              ds.Interval,
-		"exec_tf":               ds.ExecTF,
-		"universe":              opts.UniverseMode,
-		"compounding":           compounding,
-		"symbols_cnt":           len(ds.Symbols),
-		"max_slots":             maxSlots,
-		"max_directional_slots": maxDirSlots,
-		"max_entries_per_cycle": maxEntriesPerCycle,
-		"slv2_enabled":          slv2Enabled,
-		"slv3_enabled":          slv3Enabled,
-		"slv4_enabled":          slv4Enabled,
-		"slv5_enabled":          slv5Enabled,
-		"min_listing_age_days":  minAgeDays,
-		"sl_gap_fill":           slGapFill,
-		"deduct_pending_margin": deductPendingMargin,
-		"honest_mode":           honestMode,
-	})
 	runRec := data.BacktestRunRecord{
-		RunID:         runID,
-		CommitHash:    opts.CommitHash,
-		Mode:          mode,
-		FromUTC:       opts.From.UTC().Format("2006-01-02"),
-		ToUTC:         opts.To.UTC().Format("2006-01-02"),
-		ExecTF:        ds.ExecTF,
-		OIMode:        "none",
-		UniverseMode:  opts.UniverseMode,
-		TotalTrades:   summary.TotalTrades,
-		WinRatePct:    summary.WinRatePct,
-		NetPnLUSDT:    summary.TotalNetPnL,
-		ProfitFactor:  summary.ProfitFactor,
-		MTMMaxDDPct:   summary.MTMMaxDrawdownPct,
-		ExpectancyUSD: summary.ExpectancyUSDT,
-		OICoveragePct: 0,
-		ConfigJSON:    string(cfgBytes),
+		RunID:           runID,
+		CommitHash:      opts.CommitHash,
+		Mode:            mode,
+		FromUTC:         fromUTC,
+		ToUTC:           toUTC,
+		ExecTF:          ds.ExecTF,
+		OIMode:          "none",
+		UniverseMode:    opts.UniverseMode,
+		TotalTrades:     summary.TotalTrades,
+		WinRatePct:      summary.WinRatePct,
+		NetPnLUSDT:      summary.TotalNetPnL,
+		ProfitFactor:    summary.ProfitFactor,
+		NetProfitFactor: summary.NetProfitFactor,
+		MTMMaxDDPct:     summary.MTMMaxDrawdownPct,
+		ExpectancyUSD:   summary.ExpectancyUSDT,
+		OICoveragePct:   0,
+		ConfigJSON:      cfgJSON,
+		ConfigHash:      cfgHash,
+		DataHash:        dataHash,
+		GitDirty:        gitDirty,
+		DSRTrialsN:      dsrTrials,
+		HoldoutUnlocked: opts.UnlockHoldout,
+		CreatedAtUTC:    createdAt,
+	}
+
+	type setupLookupKey struct {
+		symbol    string
+		entryNano int64
+	}
+	setupByKey := make(map[setupLookupKey]metrics.AggregatedTrade, len(summary.Trades))
+	for _, st := range summary.Trades {
+		setupByKey[setupLookupKey{symbol: st.Symbol, entryNano: st.EntryTime.UnixNano()}] = st
 	}
 
 	storedTrades := make([]data.StoredRunTrade, 0, len(trades))
 	for _, tr := range trades {
+		st, hasAgg := setupByKey[setupLookupKey{symbol: tr.Symbol, entryNano: tr.EntryTime.UnixNano()}]
+		tKey := strings.TrimSpace(tr.TradeKey)
+		stratID := strings.TrimSpace(tr.StrategyID)
+		slPrice := tr.SLPrice.InexactFloat64()
+		riskUSDT := 0.0
+		rMult := 0.0
+		regime := ""
+		if hasAgg {
+			if st.TradeKey != "" {
+				tKey = st.TradeKey
+			}
+			if st.StrategyID != "" {
+				stratID = st.StrategyID
+			}
+			if st.SLPrice > 0 {
+				slPrice = st.SLPrice
+			}
+			riskUSDT = st.RiskUSDT
+			rMult = st.RMultiple
+			regime = st.Regime
+		}
 		storedTrades = append(storedTrades, data.StoredRunTrade{
 			Symbol:      tr.Symbol,
 			Side:        string(tr.Side),
@@ -754,6 +863,12 @@ func persistRunResult(
 			FeeUSDT:     tr.FeeTotal.InexactFloat64(),
 			FundingUSDT: tr.FundingTotal.InexactFloat64(),
 			ExitReason:  tr.ExitReason,
+			TradeKey:    tKey,
+			StrategyID:  stratID,
+			SLPrice:     slPrice,
+			RiskUSDT:    riskUSDT,
+			RMultiple:   rMult,
+			Regime:      regime,
 		})
 	}
 	storedCurve := make([]data.StoredEquityPoint, 0, len(curve))
@@ -766,7 +881,72 @@ func persistRunResult(
 			OpenPositions:   pt.OpenPositions,
 		})
 	}
-	return store.SaveBacktestRun(ctx, runRec, storedTrades, storedCurve, folds)
+	if err := store.SaveBacktestRun(ctx, runRec, storedTrades, storedCurve, folds); err != nil {
+		return err
+	}
+	sig := ComputeTrialSignature(cfgHash, dataHash, fromUTC, toUTC, mode, ds.ExecTF)
+	return store.RecordExperimentTrial(ctx, data.ExperimentLedgerEntry{
+		RunID:           runID,
+		TrialSignature:  sig,
+		CommitHash:      opts.CommitHash,
+		GitDirty:        gitDirty,
+		ConfigHash:      cfgHash,
+		DataHash:        dataHash,
+		FromUTC:         fromUTC,
+		ToUTC:           toUTC,
+		HoldoutUnlocked: opts.UnlockHoldout,
+		TotalTrades:     summary.TotalTrades,
+		NetProfitFactor: summary.NetProfitFactor,
+		Sharpe:          summary.SharpeRatio,
+		DSRProbPct:      dsrProbPct,
+		Note:            opts.TrialNote,
+		CreatedAtUTC:    createdAt,
+	})
+}
+
+func resolveOutputPaths(opts CommonOptions) CommonOptions {
+	out := opts
+	if out.OutDir != "" {
+		if out.OutMarkdown == "" {
+			out.OutMarkdown = filepath.Join(out.OutDir, "report.md")
+		}
+		if out.OutJSON == "" {
+			out.OutJSON = filepath.Join(out.OutDir, "report.json")
+		}
+		if out.OutTradesCSV == "" {
+			out.OutTradesCSV = filepath.Join(out.OutDir, "trades.csv")
+		}
+		if out.OutSetupsCSV == "" {
+			out.OutSetupsCSV = filepath.Join(out.OutDir, "setups.csv")
+		}
+		if out.OutDailyCSV == "" {
+			out.OutDailyCSV = filepath.Join(out.OutDir, "daily.csv")
+		}
+		if out.OutEquityCSV == "" {
+			out.OutEquityCSV = filepath.Join(out.OutDir, "equity.csv")
+		}
+		if out.OutManifest == "" {
+			out.OutManifest = filepath.Join(out.OutDir, "manifest.json")
+		}
+		return out
+	}
+	anchor := out.OutJSON
+	if anchor == "" {
+		anchor = out.OutMarkdown
+	}
+	if anchor != "" {
+		stem := strings.TrimSuffix(anchor, filepath.Ext(anchor))
+		if out.OutManifest == "" {
+			out.OutManifest = stem + "_manifest.json"
+		}
+		if out.OutSetupsCSV == "" {
+			out.OutSetupsCSV = stem + "_setups.csv"
+		}
+		if out.OutDailyCSV == "" {
+			out.OutDailyCSV = stem + "_daily.csv"
+		}
+	}
+	return out
 }
 
 func exportArtifacts(
@@ -774,7 +954,9 @@ func exportArtifacts(
 	md string,
 	jsonPayload report.JSONReportPayload,
 	trades []simbroker.SimTradeRecord,
+	aggTrades []metrics.AggregatedTrade,
 	curve []simbroker.EquityPoint,
+	manifest *report.RunManifest,
 ) error {
 	if opts.OutMarkdown != "" {
 		if err := os.MkdirAll(filepath.Dir(opts.OutMarkdown), 0755); err != nil {
@@ -789,6 +971,16 @@ func exportArtifacts(
 			return err
 		}
 	}
+	if opts.OutSetupsCSV != "" {
+		if err := report.WriteSetupsCSV(opts.OutSetupsCSV, aggTrades); err != nil {
+			return err
+		}
+	}
+	if opts.OutDailyCSV != "" {
+		if err := report.WriteDailyCSV(opts.OutDailyCSV, aggTrades, opts.From, opts.To); err != nil {
+			return err
+		}
+	}
 	if opts.OutEquityCSV != "" {
 		if err := report.WriteEquityCurveCSV(opts.OutEquityCSV, curve); err != nil {
 			return err
@@ -796,6 +988,11 @@ func exportArtifacts(
 	}
 	if opts.OutJSON != "" {
 		if err := report.WriteJSONReport(opts.OutJSON, jsonPayload); err != nil {
+			return err
+		}
+	}
+	if opts.OutManifest != "" && manifest != nil {
+		if err := report.WriteManifestJSON(opts.OutManifest, *manifest); err != nil {
 			return err
 		}
 	}
@@ -1080,8 +1277,12 @@ func LoadCandlesParallelWithCatalog(
 					atomic.AddInt32(&completed, 1)
 					continue
 				}
-				_, hasActive := cat.ActiveFilters[sym]
-				if len(cat.ActiveFilters) > 0 && !hasActive && !allowInferredDelisted {
+				if strings.EqualFold(cat.Statuses[sym], "PENDING_TRADING") {
+					atomic.AddInt32(&completed, 1)
+					continue
+				}
+				catFilter, hasCatalogFilter := cat.FilterFor(sym)
+				if len(cat.ActiveFilters) > 0 && !hasCatalogFilter && !allowInferredDelisted {
 					atomic.AddInt32(&completed, 1)
 					continue
 				}
@@ -1092,11 +1293,22 @@ func LoadCandlesParallelWithCatalog(
 					continue
 				}
 
+				isTrading := (len(cat.ActiveFilters) == 0 && len(cat.DelistedFilters) == 0) || cat.IsTrading(sym)
+				if !isTrading {
+					candles = data.TrimSettlingPhantomTail(candles, 4)
+					if len(candles) == 0 {
+						continue
+					}
+				}
+
 				var ef model.ExchangeFilter
 				isInferred := false
 				src := "exchange_info"
-				if f, ok := cat.ActiveFilters[sym]; ok {
-					ef = f
+				if hasCatalogFilter {
+					ef = catFilter
+					if !isTrading {
+						src = "exchange_info_delisted"
+					}
 				} else if allowInferredDelisted {
 					ef = data.InferFilterFromCandles(candles)
 					isInferred = true

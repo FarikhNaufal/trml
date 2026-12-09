@@ -28,12 +28,13 @@ type HistoricalFundingRate struct {
 
 // FundingManager bertugas mengunduh, menyimpan cache, dan melayani data historical funding rate.
 type FundingManager struct {
-	dirs       BacktestDirs
-	cacheDir   string
-	apiBaseURL string
-	httpClient *BacktestHTTPClient
-	rates      map[string][]HistoricalFundingRate
-	offline    bool
+	dirs         BacktestDirs
+	cacheDir     string
+	apiBaseURL   string
+	httpClient   *BacktestHTTPClient
+	rates        map[string][]HistoricalFundingRate
+	onboardDates map[string]time.Time
+	offline      bool
 }
 
 func NewFundingManager(cacheDir string) *FundingManager {
@@ -49,6 +50,11 @@ func NewFundingManager(cacheDir string) *FundingManager {
 
 func (fm *FundingManager) SetOffline(offline bool) {
 	fm.offline = offline
+}
+
+// SetOnboardDates attaches symbol onboard timestamps to avoid probing pre-listing funding months.
+func (fm *FundingManager) SetOnboardDates(dates map[string]time.Time) {
+	fm.onboardDates = dates
 }
 
 func (fm *FundingManager) SetHTTPClient(client *BacktestHTTPClient) {
@@ -232,9 +238,19 @@ func (fm *FundingManager) fetchSymbolFunding(ctx context.Context, symbol string,
 
 	var allRates []HistoricalFundingRate
 
+	var onboard time.Time
+	if fm.onboardDates != nil {
+		onboard = fm.onboardDates[strings.ToUpper(strings.TrimSpace(symbol))]
+	}
+
 	for !cur.After(endMonth) {
 		year := cur.Year()
 		month := int(cur.Month())
+		monthEnd := time.Date(year, time.Month(month), 1, 0, 0, 0, 0, time.UTC).AddDate(0, 1, 0).Add(-time.Millisecond)
+		if !onboard.IsZero() && monthEnd.Before(onboard.Add(-24*time.Hour)) {
+			cur = cur.AddDate(0, 1, 0)
+			continue
+		}
 
 		rates, err := fm.fetchMonthlyFunding(ctx, symbol, year, month, fundingDir)
 		if err != nil && !fm.offline && fm.httpClient.AllowRESTFallback() {
@@ -516,4 +532,12 @@ func parseFundingCSV(r io.Reader) ([]HistoricalFundingRate, error) {
 	}
 
 	return res, nil
+}
+
+// FundingSampleCount returns the number of cached funding settlements loaded for symbol.
+func (fm *FundingManager) FundingSampleCount(symbol string) int {
+	if fm == nil || fm.rates == nil {
+		return 0
+	}
+	return len(fm.rates[strings.ToUpper(strings.TrimSpace(symbol))])
 }

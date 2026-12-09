@@ -7,4 +7,5 @@ type ExecutionAudit struct {
 	simbroker.SimExecutionStats
 	SubBarExecCount   int64 `json:"sub_bar_exec_count"`
 	DelistForceClosed int64 `json:"delist_force_closed"`
+	DataGapHoldBars   int64 `json:"data_gap_hold_bars"`
 }

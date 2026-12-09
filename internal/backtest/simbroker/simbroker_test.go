@@ -1,6 +1,7 @@
 package simbroker
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -2063,5 +2064,40 @@ func TestSimBroker_SignalDelayBarsAndUniqueTradeIDs(t *testing.T) {
 	}
 	if sb.ClosedTrades[0].ID == sb.ClosedTrades[1].ID {
 		t.Fatalf("expected unique trade IDs for same-bar exits, both got %q", sb.ClosedTrades[0].ID)
+	}
+}
+
+func TestSimBroker_DynamicSlippageSubBarSqrtScaling(t *testing.T) {
+	b := NewSimBroker(SimBrokerConfig{
+		InitialEquityUSDT:        decimal.NewFromFloat(1000.0),
+		CandleDuration:           15 * time.Minute,
+		SlippageRate:             decimal.Zero,
+		SlippageSet:              true,
+		DynamicSlippageRangeMult: 0.05,
+	})
+	t0 := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+
+	// 15m bar: 4% range -> 0.04 * 0.05 = 20 bps
+	r15m := b.effectiveSlippageRate(data.HistoricalCandle{
+		OpenTime:  t0,
+		CloseTime: t0.Add(15*time.Minute - time.Millisecond),
+		Open:      100.0,
+		High:      102.0,
+		Low:       98.0,
+	}, false).InexactFloat64()
+	if math.Abs(r15m-0.0020) > 1e-6 {
+		t.Fatalf("expected 15m bar dyn slippage 0.0020, got %.6f", r15m)
+	}
+
+	// 1m sub-bar with 4%/sqrt(15) = 1.0328% range should scale up by sqrt(15) to match 20 bps instead of shrinking to 5.16 bps!
+	r1m := b.effectiveSlippageRate(data.HistoricalCandle{
+		OpenTime:  t0,
+		CloseTime: t0.Add(1*time.Minute - time.Millisecond),
+		Open:      100.0,
+		High:      101.03279556,
+		Low:       100.0,
+	}, false).InexactFloat64()
+	if math.Abs(r1m-0.0020) > 1e-4 {
+		t.Fatalf("expected 1m sub-bar sqrt(15)-scaled dyn slippage ~0.0020 (20 bps), got %.6f", r1m)
 	}
 }

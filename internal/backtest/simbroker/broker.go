@@ -54,6 +54,12 @@ func (s *SimBroker) effectiveSlippageRate(c data.HistoricalCandle, includeLatenc
 	}
 	if s.Cfg.DynamicSlippageRangeMult > 0 && c.Open > 0 && c.High > c.Low {
 		dyn := ((c.High - c.Low) / c.Open) * s.Cfg.DynamicSlippageRangeMult
+		if s.Cfg.CandleDuration > 0 && !c.OpenTime.IsZero() && c.CloseTime.After(c.OpenTime) {
+			barDur := normalizeCloseTime(c.CloseTime).Sub(c.OpenTime)
+			if barDur > 0 && barDur*2 <= s.Cfg.CandleDuration {
+				dyn *= math.Sqrt(float64(s.Cfg.CandleDuration) / float64(barDur))
+			}
+		}
 		if dyn > 0.02 {
 			dyn = 0.02
 		}
@@ -738,11 +744,18 @@ func (s *SimBroker) recordClosedTradeLocked(
 
 	s.tradeSeq++
 	tradeID := fmt.Sprintf("SIM_%s_%d_%d", pos.Symbol, closedAt.UnixNano(), s.tradeSeq)
+	sigT := pos.SignalTime
+	if sigT.IsZero() {
+		sigT = pos.OpenTime
+	}
+	tradeKey := fmt.Sprintf("%s|%s|%s|%s", pos.Symbol, pos.Side, stratID, sigT.UTC().Format(time.RFC3339))
 	rec := SimTradeRecord{
 		ID:            tradeID,
+		TradeKey:      tradeKey,
 		Symbol:        pos.Symbol,
 		Side:          pos.Side,
 		StrategyID:    stratID,
+		SignalTime:    pos.SignalTime,
 		EntryTime:     pos.OpenTime,
 		ExitTime:      closedAt,
 		EntryPrice:    pos.EntryPrice,
@@ -762,9 +775,11 @@ func (s *SimBroker) recordClosedTradeLocked(
 		HoldingBars:   holdingBars,
 		SignalAuditID: pos.SignalAuditID,
 		ATRAtEntry:    pos.ATRAtEntry,
-		RepegCount:    pos.RepegCount,
-		EntryWasMaker: pos.EntryWasMaker,
-		EntryMode:     entryMode,
+		RepegCount:       pos.RepegCount,
+		EntryWasMaker:    pos.EntryWasMaker,
+		EntryMode:        entryMode,
+		SubReason:        pos.SubReason,
+		EntryFundingRate: pos.EntryFundingRate,
 	}
 
 	s.ClosedTrades = append(s.ClosedTrades, rec)
@@ -1043,6 +1058,7 @@ func (s *SimBroker) newSimPositionLocked(
 		Symbol:         c.Symbol,
 		Side:           pending.Intent.Side,
 		StrategyID:     stratID,
+		SignalTime:     pending.PlacedTime,
 		Qty:            pending.Intent.Qty,
 		InitialQty:     pending.Intent.Qty,
 		EntryPrice:     fillPrice,
@@ -1058,8 +1074,10 @@ func (s *SimBroker) newSimPositionLocked(
 		OpenTime:       c.OpenTime,
 		OpenBarIndex:   barIndex,
 		SignalAuditID:  pending.Intent.SignalAuditID,
-		LastClosePrice: decimal.NewFromFloat(c.Close),
-		RepegCount:     pending.RepegAttempts,
+		LastClosePrice:   decimal.NewFromFloat(c.Close),
+		RepegCount:       pending.RepegAttempts,
+		SubReason:        pending.Intent.SubReason,
+		EntryFundingRate: pending.Intent.EntryFundingRate,
 	}
 }
 

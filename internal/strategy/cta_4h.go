@@ -1202,6 +1202,12 @@ func BuildDuoOrderIntentDetailed(
 	}
 	intent.StrategyID = NormalizeStrategyID(cand.StrategyID)
 	intent.EntryOrderType = entryType
+	intent.SubReason = cand.SubReason
+	fr := cand.FundingRate
+	if fr == 0 {
+		fr = snap.FundingRate
+	}
+	intent.EntryFundingRate = fr
 	if entryType == "LIMIT" && slv.LimitTTL > 0 {
 		intent.LimitTTL = slv.LimitTTL
 	}

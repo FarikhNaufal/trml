@@ -2,6 +2,7 @@ package data
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"math"
 	"net/http"
@@ -267,6 +268,199 @@ func TestBacktestStore_SaveAndListRuns(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].RunID != run.RunID || got[0].MTMMaxDDPct != 4.2 {
 		t.Fatalf("unexpected persisted runs: %+v", got)
+	}
+}
+
+func TestExchangeCatalog_StatusAndPhantomTailValidation(t *testing.T) {
+	exchJSON := []byte(`{
+		"symbols": [
+			{"symbol":"BTCUSDT","contractType":"PERPETUAL","status":"TRADING","onboardDate":1569888000000,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"0.001"}]},
+			{"symbol":"OMGUSDT","contractType":"PERPETUAL","status":"SETTLING","onboardDate":1580000000000,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.0001"},{"filterType":"LOT_SIZE","stepSize":"0.1"}]},
+			{"symbol":"NEWUSDT","contractType":"PERPETUAL","status":"PENDING_TRADING","onboardDate":1796000000000,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.001"},{"filterType":"LOT_SIZE","stepSize":"1"}]},
+			{"symbol":"TSLAUSDT","contractType":"TRADIFI_PERPETUAL","status":"TRADING","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.01"},{"filterType":"LOT_SIZE","stepSize":"0.01"}]}
+		]
+	}`)
+	cat, err := ParseExchangeInfoCatalog(exchJSON)
+	if err != nil {
+		t.Fatalf("ParseExchangeInfoCatalog failed: %v", err)
+	}
+	if !cat.IsTrading("BTCUSDT") || cat.IsTrading("OMGUSDT") || cat.IsTrading("NEWUSDT") {
+		t.Fatalf("unexpected IsTrading states: BTC=%v OMG=%v NEW=%v", cat.IsTrading("BTCUSDT"), cat.IsTrading("OMGUSDT"), cat.IsTrading("NEWUSDT"))
+	}
+	if _, ok := cat.ActiveFilters["OMGUSDT"]; ok {
+		t.Fatalf("SETTLING symbol OMGUSDT must NOT be classified in ActiveFilters")
+	}
+	if f, ok := cat.FilterFor("OMGUSDT"); !ok || f.TickSize.String() != "0.0001" {
+		t.Fatalf("expected SETTLING filter preserved in DelistedFilters via FilterFor, got ok=%v f=%+v", ok, f)
+	}
+	if !cat.Blocklisted["TSLAUSDT"] {
+		t.Fatalf("expected TRADIFI_PERPETUAL blocklisted")
+	}
+
+	res := ReconcileHistoricalUniverse(context.Background(), []string{"BTCUSDT", "OMGUSDT", "S3VANISHEDUSDT", "TSLAUSDT"}, cat, nil, nil)
+	if res.ActiveCryptoCount != 1 || res.DelistedCount != 2 || res.BlocklistedTradFi != 1 {
+		t.Fatalf("unexpected universe counts (want 1 active, 2 delisted, 1 blocklisted), got %+v", res)
+	}
+
+	// TrimSettlingPhantomTail: keep active bars before permanent 0-vol delist tail
+	baseT := time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC)
+	var bars []HistoricalCandle
+	for i := 0; i < 10; i++ {
+		vol := 100.0
+		var cnt int64 = 10
+		if i == 2 { // mid-life 1-bar outage kept
+			vol = 0
+			cnt = 0
+		}
+		if i >= 5 { // post-delist flat zero-volume tail (5 bars >= 4)
+			vol = 0
+			cnt = 0
+		}
+		ot := baseT.Add(time.Duration(i) * 15 * time.Minute)
+		bars = append(bars, HistoricalCandle{
+			Symbol: "OMGUSDT", OpenTime: ot, CloseTime: ot.Add(15*time.Minute - time.Millisecond),
+			Open: 0.3, High: 0.31, Low: 0.29, Close: 0.3, Volume: vol, TradeCount: cnt,
+		})
+	}
+	trimmed := TrimSettlingPhantomTail(bars, 4)
+	if len(trimmed) != 5 {
+		t.Fatalf("expected 5 active bars before phantom tail, got %d", len(trimmed))
+	}
+
+	// ValidateCandleMap: catch 1 missing 15m bar gap cleanly
+	gapped := []HistoricalCandle{bars[0], bars[1], bars[3], bars[4]}
+	summary := ValidateCandleMap(map[string][]HistoricalCandle{"BTCUSDT": gapped}, 15*time.Minute)
+	if summary.SymbolsWithGaps != 1 || summary.TotalGaps != 1 || summary.TotalGapMissingBars != 1 {
+		t.Fatalf("unexpected gap summary: %+v", summary)
+	}
+}
+
+func TestBacktestStore_MigrationsAndExperimentLedger(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	// Simulate an older pre-P1 SQLite database without P1 columns.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open failed: %v", err)
+	}
+	legacyDDL := `
+	CREATE TABLE backtest_runs (
+		run_id TEXT PRIMARY KEY,
+		commit_hash TEXT NOT NULL,
+		mode TEXT NOT NULL,
+		from_utc TEXT NOT NULL,
+		to_utc TEXT NOT NULL,
+		exec_tf TEXT NOT NULL,
+		oi_mode TEXT NOT NULL,
+		universe_mode TEXT NOT NULL,
+		total_trades INTEGER NOT NULL,
+		win_rate_pct REAL NOT NULL,
+		net_pnl_usdt REAL NOT NULL,
+		profit_factor REAL NOT NULL,
+		mtm_max_dd_pct REAL NOT NULL,
+		expectancy_usdt REAL NOT NULL,
+		oi_coverage_pct REAL NOT NULL DEFAULT 0.0,
+		config_json TEXT NOT NULL DEFAULT '',
+		created_at_utc TEXT NOT NULL
+	);
+	CREATE TABLE run_trades (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		run_id TEXT NOT NULL,
+		symbol TEXT NOT NULL,
+		side TEXT NOT NULL,
+		entry_time_ms INTEGER NOT NULL,
+		exit_time_ms INTEGER NOT NULL,
+		entry_price REAL NOT NULL,
+		exit_price REAL NOT NULL,
+		qty REAL NOT NULL,
+		net_pnl_usdt REAL NOT NULL,
+		fee_usdt REAL NOT NULL,
+		funding_usdt REAL NOT NULL,
+		exit_reason TEXT NOT NULL
+	);`
+	if _, err := rawDB.Exec(legacyDDL); err != nil {
+		t.Fatalf("legacy DDL exec failed: %v", err)
+	}
+	_ = rawDB.Close()
+
+	store, err := OpenBacktestStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenBacktestStore migration failed: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	ctx := context.Background()
+	err = store.SaveBacktestRun(ctx, BacktestRunRecord{
+		RunID:           "run-p1-1",
+		CommitHash:      "abc999",
+		Mode:            "run",
+		FromUTC:         "2026-01-01",
+		ToUTC:           "2026-06-30",
+		ExecTF:          "15m",
+		OIMode:          "none",
+		UniverseMode:    "pit",
+		TotalTrades:     1,
+		WinRatePct:      100,
+		NetPnLUSDT:      10,
+		ProfitFactor:    2.0,
+		NetProfitFactor: 1.8,
+		MTMMaxDDPct:     1.5,
+		ExpectancyUSD:   10,
+		ConfigHash:      "cfg_aaa",
+		DataHash:        "data_111",
+		GitDirty:        true,
+		DSRTrialsN:      5,
+	}, []StoredRunTrade{{
+		Symbol: "SOLUSDT", Side: "LONG", EntryTimeMs: 1000, ExitTimeMs: 2000,
+		EntryPrice: 100, ExitPrice: 110, Qty: 1, NetPnLUSDT: 10, FeeUSDT: 0.2,
+		ExitReason: "TRAILING_STOP", TradeKey: "SOLUSDT|LONG|DUO_SLV3|2026-01-01T00:00:00Z",
+		StrategyID: "DUO_SLV3", SLPrice: 95, RiskUSDT: 5, RMultiple: 2.0, Regime: "BTC_BULL",
+	}}, []StoredEquityPoint{
+		{TimeMs: 1000, RealizedEquity: 200, EffectiveEquity: 200, UsedMargin: 0, OpenPositions: 0},
+		{TimeMs: 1000, RealizedEquity: 205, EffectiveEquity: 205, UsedMargin: 10, OpenPositions: 1},
+	}, nil)
+	if err != nil {
+		t.Fatalf("SaveBacktestRun after migration failed: %v", err)
+	}
+
+	runs, err := store.ListRecentRuns(ctx, 5)
+	if err != nil || len(runs) != 1 || runs[0].ConfigHash != "cfg_aaa" || !runs[0].GitDirty || runs[0].DSRTrialsN != 5 {
+		t.Fatalf("unexpected migrated runs: %+v err=%v", runs, err)
+	}
+
+	if err := store.RecordExperimentTrial(ctx, ExperimentLedgerEntry{
+		RunID: "run-p1-1", TrialSignature: "sig_1", CommitHash: "abc999", GitDirty: true,
+		ConfigHash: "cfg_aaa", DataHash: "data_111", FromUTC: "2026-01-01", ToUTC: "2026-06-30",
+		TotalTrades: 100, NetProfitFactor: 1.35, Sharpe: 1.4, DSRProbPct: 45.2, Note: "e0 baseline",
+	}); err != nil {
+		t.Fatalf("RecordExperimentTrial failed: %v", err)
+	}
+	// Duplicate config hash with different window increases TotalRows & DistinctSignatures, but keeps DistinctConfigs=1.
+	if err := store.RecordExperimentTrial(ctx, ExperimentLedgerEntry{
+		RunID: "run-p1-2", TrialSignature: "sig_2", CommitHash: "abc999",
+		ConfigHash: "cfg_aaa", DataHash: "data_111", FromUTC: "2025-01-01", ToUTC: "2025-12-31",
+		TotalTrades: 200, NetProfitFactor: 1.30, Sharpe: 1.5, DSRProbPct: 40.0,
+	}); err != nil {
+		t.Fatalf("RecordExperimentTrial 2 failed: %v", err)
+	}
+	// New config hash raises DistinctConfigs=2.
+	if err := store.RecordExperimentTrial(ctx, ExperimentLedgerEntry{
+		RunID: "run-p1-3", TrialSignature: "sig_3", CommitHash: "abc999",
+		ConfigHash: "cfg_bbb", DataHash: "data_111", FromUTC: "2025-01-01", ToUTC: "2025-12-31",
+		TotalTrades: 210, NetProfitFactor: 1.42, Sharpe: 1.7, DSRProbPct: 55.0,
+	}); err != nil {
+		t.Fatalf("RecordExperimentTrial 3 failed: %v", err)
+	}
+
+	counts, err := store.CountExperimentTrials(ctx)
+	if err != nil {
+		t.Fatalf("CountExperimentTrials failed: %v", err)
+	}
+	if counts.DistinctConfigs != 2 || counts.DistinctSignatures != 3 || counts.TotalRows != 3 {
+		t.Fatalf("unexpected ledger counts (want 2/3/3): %+v", counts)
+	}
+	entries, err := store.ListExperimentTrials(ctx, 10)
+	if err != nil || len(entries) != 3 || entries[0].RunID != "run-p1-3" {
+		t.Fatalf("unexpected ledger list: %+v err=%v", entries, err)
 	}
 }
 

@@ -39,10 +39,16 @@ func main() {
 		handleDataCommand(os.Args[2:])
 	case "run":
 		handleRunCommand(os.Args[2:])
-	case "walkforward":
+	case "rolling-stability", "walkforward":
 		handleWalkForwardCommand(os.Args[2:])
 	case "stress":
 		handleStressCommand(os.Args[2:])
+	case "compare":
+		handleCompareCommand(os.Args[2:])
+	case "audit-parity":
+		handleAuditParityCommand(os.Args[2:])
+	case "ledger":
+		handleLedgerCommand(os.Args[2:])
 	case "history":
 		handleHistoryCommand(os.Args[2:])
 	case "help", "--help", "-h":
@@ -58,16 +64,21 @@ func printHelp() {
 	fmt.Println("TRML Backtest v2.1 Engine - D1_DUO_PURE Point-in-Time Binance Ground Truth")
 	fmt.Println("\nSubcommands:")
 	fmt.Println("  data [fetch|verify|import-legacy]   Download, audit, or convert legacy CSV -> .bin + backtest.db")
-	fmt.Println("  run                                 Full single-window simulation + MTM/Regime/Monte Carlo/DSR report")
-	fmt.Println("  walkforward                         Rolling IS/OOS Walk-Forward Validation (--train-days=45 --test-days=15 --step-days=15)")
+	fmt.Println("  run                                 Full single-window simulation + MTM/Regime/Block-Bootstrap MC/DSR report")
+	fmt.Println("  rolling-stability                   Fixed-parameter rolling IS/OOS evaluation (alias: walkforward)")
 	fmt.Println("  stress                              Friction stress matrix across escalating slippage/penetration assumptions")
+	fmt.Println("  compare <A> <B>                     Paired TradeKey comparison + 10d daily-R MBB + CB-R + manifest diff")
+	fmt.Println("  audit-parity                        Compare live/dry-run SQLite signal_audit_log vs backtest setups.csv")
+	fmt.Println("  ledger                              Inspect experiment_ledger distinct trial counts (DSR N) & history")
 	fmt.Println("  history                             Inspect persisted backtest runs in data/backtest/backtest.db")
 	fmt.Println("\nOpsi Umum:")
-	fmt.Println("  --today / --past-week / --past-month / --from --to")
+	fmt.Println("  --today / --past-week / --past-month / --from 2026-01-01 --to 2026-06-30")
 	fmt.Println("  --interval=15m      --exec-tf=15m|1m     --universe=pit|cache|legacy-ticker")
-	fmt.Println("  --honest            --force-market       --dsr-trials=50   --compounding   --unconstrained")
-	fmt.Println("  --offline           --allow-rest-fallback --equity <USDT>  --env <file.env>")
-	fmt.Println("  --out <file.md>     --csv-out <trades.csv> --equity-csv-out <eq.csv> --json-out <file.json>")
+	fmt.Println("  --honest            --force-market       --dsr-trials=0 (auto) --compounding --unconstrained")
+	fmt.Println("  --no-save           --deterministic      --unlock-holdout      --note \"exp label\"")
+	fmt.Println("  --offline           --allow-rest-fallback --equity <USDT>      --env <file.env>")
+	fmt.Println("  --out-dir <dir>     --out <file.md>      --csv-out <trades.csv> --setups-csv-out <setups.csv>")
+	fmt.Println("  --daily-csv-out <daily.csv> --equity-csv-out <eq.csv> --json-out <file.json> --manifest-out <manifest.json>")
 }
 
 type commonFlagRefs struct {
@@ -91,10 +102,18 @@ type commonFlagRefs struct {
 	honest        *bool
 	forceMarket   *bool
 	dsrTrials     *int
+	noSave        *bool
+	deterministic *bool
+	unlockHoldout *bool
+	note          *string
+	outDir        *string
 	outMD         *string
 	csvOut        *string
+	setupsCSVOut  *string
+	dailyCSVOut   *string
 	eqCSVOut      *string
 	jsonOut       *string
+	manifestOut   *string
 }
 
 func registerCommonFlags(fs *flag.FlagSet, defaultUnconstrained bool) *commonFlagRefs {
@@ -102,8 +121,8 @@ func registerCommonFlags(fs *flag.FlagSet, defaultUnconstrained bool) *commonFla
 		symbols:       fs.String("symbols", "", "Comma-separated symbols (if omitted, resolves via --universe)"),
 		interval:      fs.String("interval", "", "Candle interval (e.g. 15m, 1h). Default from env or 15m"),
 		timeframe:     fs.String("timeframe", "", "Alias for --interval"),
-		from:          fs.String("from", "2026-10-01", "Start date (YYYY-MM-DD)"),
-		to:            fs.String("to", "2026-10-31", "End date (YYYY-MM-DD)"),
+		from:          fs.String("from", "2026-01-01", "Start date (YYYY-MM-DD)"),
+		to:            fs.String("to", "2026-06-30", "End date (YYYY-MM-DD; >= 2026-07-01 requires --unlock-holdout)"),
 		pastMonth:     fs.Bool("past-month", false, "Use past full calendar month"),
 		pastWeek:      fs.Bool("past-week", false, "Use latest 7 completed days"),
 		today:         fs.Bool("today", false, "Simulate today UTC (+warmup lookback)"),
@@ -118,11 +137,19 @@ func registerCommonFlags(fs *flag.FlagSet, defaultUnconstrained bool) *commonFla
 		unconstrained: fs.Bool("unconstrained", defaultUnconstrained, "Unconstrained evaluation (ignore slots/cooldown)"),
 		honest:        fs.Bool("honest", false, "Enable Backtest v2.1 Honest Execution preset (Pen>=4bps, Vol>=10x, DynSlip, Latency, GapFill)"),
 		forceMarket:   fs.Bool("force-market", false, "Force all entries as MARKET orders (zero limit-fill illusion test)"),
-		dsrTrials:     fs.Int("dsr-trials", 50, "Number of historical search trials N for Deflated Sharpe Ratio"),
+		dsrTrials:     fs.Int("dsr-trials", 0, "Number of trials N for DSR (0 = auto from experiment_ledger; >0 = override)"),
+		noSave:        fs.Bool("no-save", false, "Do not write run results or ledger entry into backtest.db"),
+		deterministic: fs.Bool("deterministic", false, "Omit wall-clock timestamps and use deterministic Run ID"),
+		unlockHoldout: fs.Bool("unlock-holdout", false, "Explicitly unlock >= 2026-07-01 holdout window"),
+		note:          fs.String("note", "", "Optional experiment note recorded in manifest and experiment_ledger"),
+		outDir:        fs.String("out-dir", "", "Output bundle directory (writes report, csvs, setups, daily, manifest)"),
 		outMD:         fs.String("out", "", "Output Markdown report path"),
-		csvOut:        fs.String("csv-out", "", "Output trades CSV path"),
+		csvOut:        fs.String("csv-out", "", "Output raw leg trades CSV path"),
+		setupsCSVOut:  fs.String("setups-csv-out", "", "Output setup-level setups.csv path"),
+		dailyCSVOut:   fs.String("daily-csv-out", "", "Output daily-R per-sleeve daily.csv path"),
 		eqCSVOut:      fs.String("equity-csv-out", "", "Output MTM equity curve CSV path"),
 		jsonOut:       fs.String("json-out", "", "Output full JSON report path"),
+		manifestOut:   fs.String("manifest-out", "", "Output manifest.json path"),
 	}
 }
 
@@ -170,14 +197,22 @@ func (f *commonFlagRefs) toRunnerOptions(visited map[string]bool) runner.CommonO
 		Compounding:         *f.compounding,
 		CommitHash:          getGitCommitHash(),
 		BenchmarkSym:        scanner.BenchmarkSymbol,
-		SaveToDB:            true,
+		SaveToDB:            !*f.noSave,
 		HonestMode:          *f.honest,
 		ForceMarket:         *f.forceMarket,
 		DSRTrials:           *f.dsrTrials,
+		Deterministic:       *f.deterministic,
+		UnlockHoldout:       *f.unlockHoldout,
+		TrialNote:           *f.note,
+		Argv:                append([]string(nil), os.Args...),
+		OutDir:              *f.outDir,
 		OutMarkdown:         *f.outMD,
 		OutTradesCSV:        *f.csvOut,
+		OutSetupsCSV:        *f.setupsCSVOut,
+		OutDailyCSV:         *f.dailyCSVOut,
 		OutEquityCSV:        *f.eqCSVOut,
 		OutJSON:             *f.jsonOut,
+		OutManifest:         *f.manifestOut,
 	}
 }
 
@@ -223,6 +258,7 @@ func handleDataCommand(args []string) {
 	execTFFlag := fs.String("exec-tf", "", "Optional execution sub-bar timeframe to also fetch (e.g. 1m)")
 	allowRESTFlag := fs.Bool("allow-rest-fallback", false, "Allow rate-limited REST fallback if Vision returns 404")
 	offlineFlag := fs.Bool("offline", false, "Strict offline mode: zero network requests")
+	repairFlag := fs.Bool("repair", false, "Re-download closed monthly archives when cached bars contain time gaps")
 	_ = fs.Parse(args[1:])
 
 	dirs := data.ResolveBacktestDirs(*cacheDirFlag)
@@ -257,7 +293,7 @@ func handleDataCommand(args []string) {
 
 	ctx := context.Background()
 	httpClient := data.NewBacktestHTTPClient(data.BacktestHTTPConfig{AllowRESTFallback: *allowRESTFlag})
-	symbols, _, univRes := runner.ResolveDatasetSymbols(ctx, *symbolsFlag, *universeFlag, true, *offlineFlag, *cacheDirFlag, 25_000_000.0, httpClient, store)
+	symbols, cat, univRes := runner.ResolveDatasetSymbols(ctx, *symbolsFlag, *universeFlag, true, *offlineFlag, *cacheDirFlag, 25_000_000.0, httpClient, store)
 	if univRes.DelistedCount > 0 || univRes.BlocklistedTradFi > 0 {
 		fmt.Printf("Universe (%s): %d simbol (%d active crypto, %d delisted/archived, %d TradFi blocklisted)\n",
 			*universeFlag, len(symbols), univRes.ActiveCryptoCount, univRes.DelistedCount, univRes.BlocklistedTradFi)
@@ -266,8 +302,12 @@ func handleDataCommand(args []string) {
 	dl := data.NewDownloader(*cacheDirFlag)
 	dl.SetHTTPClient(httpClient)
 	dl.SetStore(store)
+	dl.SetOnboardDates(cat.OnboardDates)
 	if *offlineFlag {
 		dl.SetOffline(true)
+	}
+	if *repairFlag {
+		dl.SetRepairGaps(true)
 	}
 
 	switch sub {
@@ -327,6 +367,7 @@ func handleDataCommand(args []string) {
 				len(symbols), fetchFrom.Format("2006-01-02"), to.Format("2006-01-02"))
 			fundingMgr := data.NewFundingManager(*cacheDirFlag)
 			fundingMgr.SetHTTPClient(httpClient)
+			fundingMgr.SetOnboardDates(cat.OnboardDates)
 			if fErr := fundingMgr.LoadFundingRates(ctx, symbols, fetchFrom, to); fErr != nil {
 				slog.Warn("Pengunduhan funding rate parsial", "err", fErr)
 			} else {
@@ -336,19 +377,30 @@ func handleDataCommand(args []string) {
 	case "verify":
 		fmt.Printf("Memverifikasi cache (%s) untuk %d simbol [%s s/d %s]...\n",
 			interval, len(symbols), from.Format("2006-01-02"), to.Format("2006-01-02"))
+		var okCount, failCount, totalGaps, gappedSyms, totalAnomalies int
 		for _, sym := range symbols {
 			candles, err := dl.FetchCandleRange(ctx, sym, interval, from, to)
 			if err != nil {
-				fmt.Printf("[GAGAL] %s: %v\n", sym, err)
+				failCount++
 				continue
 			}
+			okCount++
 			rep := data.ValidateCandles(sym, candles, candleDur)
-			fmt.Printf("[OK] %s: %d bars | Gaps: %d | Duplikat: %d | ZeroVol: %d | Anomali: %d\n",
-				sym, rep.TotalBars, rep.GapsCount, rep.Duplicates, rep.ZeroVolCount, rep.OHLCAnomalies)
-			for _, w := range rep.Warnings {
-				fmt.Printf("    * Peringatan: %s\n", w)
+			totalGaps += rep.GapsCount
+			totalAnomalies += rep.OHLCAnomalies
+			if rep.GapsCount > 0 || rep.OHLCAnomalies > 0 || len(rep.Warnings) > 0 {
+				if rep.GapsCount > 0 {
+					gappedSyms++
+				}
+				fmt.Printf("[WARN] %s: %d bars | Gaps: %d | Duplikat: %d | ZeroVol: %d | Anomali: %d\n",
+					sym, rep.TotalBars, rep.GapsCount, rep.Duplicates, rep.ZeroVolCount, rep.OHLCAnomalies)
+				for _, w := range rep.Warnings {
+					fmt.Printf("    * Peringatan: %s\n", w)
+				}
 			}
 		}
+		fmt.Printf("Ringkasan verify: ok=%d gagal=%d | simbol_gap=%d total_gap=%d anomali=%d\n",
+			okCount, failCount, gappedSyms, totalGaps, totalAnomalies)
 	default:
 		fmt.Fprintf(os.Stderr, "Unknown data subcommand: %s\n", sub)
 		os.Exit(1)
@@ -408,7 +460,7 @@ func handleRunCommand(args []string) {
 }
 
 func handleWalkForwardCommand(args []string) {
-	fs := flag.NewFlagSet("walkforward", flag.ExitOnError)
+	fs := flag.NewFlagSet("rolling-stability", flag.ExitOnError)
 	cf := registerCommonFlags(fs, false)
 	trainDays := fs.Int("train-days", 45, "In-Sample window length in days")
 	testDays := fs.Int("test-days", 15, "Out-of-Sample test window length in days")
@@ -420,7 +472,7 @@ func handleWalkForwardCommand(args []string) {
 	common := cf.toRunnerOptions(visited)
 	ds, err := runner.PrepareDataset(ctx, common)
 	if err != nil {
-		slog.Error("Gagal menyiapkan dataset WFA", "err", err)
+		slog.Error("Gagal menyiapkan dataset rolling stability", "err", err)
 		os.Exit(1)
 	}
 	defer ds.Close()
@@ -432,10 +484,10 @@ func handleWalkForwardCommand(args []string) {
 		StepDays:      *stepDays,
 	})
 	if err != nil {
-		slog.Error("Walk-Forward Validation gagal", "err", err)
+		slog.Error("Rolling Stability gagal", "err", err)
 		os.Exit(1)
 	}
-	fmt.Printf("Walk-Forward selesai: %d folds | Verdict: %s | OOS Net PnL: $%.2f\n\n",
+	fmt.Printf("Rolling Stability selesai: %d folds | Verdict: %s | OOS Net PnL: $%.2f\n\n",
 		len(wfaRes.Folds), wfaRes.OverallVerdict, wfaRes.StitchedOOSSummary.TotalNetPnL)
 	fmt.Println(md)
 }
@@ -511,6 +563,63 @@ func handleHistoryCommand(args []string) {
 		ddStr := fmt.Sprintf("-%.2f%%", r.MTMMaxDDPct)
 		fmt.Printf("| %-26s | %-11s | %s..%s | %-6d | %-8s | %-10s | %-8s |\n",
 			r.RunID, r.Mode, r.FromUTC, r.ToUTC, r.TotalTrades, wrStr, pnlStr, ddStr)
+	}
+}
+
+func handleLedgerCommand(args []string) {
+	fs := flag.NewFlagSet("ledger", flag.ExitOnError)
+	cacheDirFlag := fs.String("cache-dir", filepath.Join("data", "backtest", "cache"), "Cache directory")
+	limitFlag := fs.Int("limit", 30, "Number of recent ledger entries to show")
+	_ = fs.Parse(args)
+
+	dirs := data.ResolveBacktestDirs(*cacheDirFlag)
+	store, err := data.OpenBacktestStore(dirs.DBPath)
+	if err != nil {
+		slog.Error("Gagal membuka backtest.db", "err", err)
+		os.Exit(1)
+	}
+	defer func() { _ = store.Close() }()
+
+	ctx := context.Background()
+	counts, err := store.CountExperimentTrials(ctx)
+	if err != nil {
+		slog.Error("Gagal membaca experiment_ledger", "err", err)
+		os.Exit(1)
+	}
+	fmt.Printf("Experiment Ledger | Distinct Configs (DSR N): %d | Distinct ConfigxWindow Trials: %d | Total Rows: %d\n\n",
+		counts.DistinctConfigs, counts.DistinctSignatures, counts.TotalRows)
+
+	entries, err := store.ListExperimentTrials(ctx, *limitFlag)
+	if err != nil {
+		slog.Error("Gagal list experiment_ledger", "err", err)
+		os.Exit(1)
+	}
+	if len(entries) == 0 {
+		fmt.Println("Belum ada trial tercatat di experiment_ledger.")
+		return
+	}
+	fmt.Printf("| %-4s | %-24s | %-10s | %-12s | %-21s | %-6s | %-7s | %-7s | %-6s | %-20s |\n",
+		"ID", "Run ID", "Commit", "ConfigHash", "Window", "Trades", "NetPF", "Sharpe", "DSR%", "Note")
+	fmt.Println("|:-----|:-------------------------|:-----------|:-------------|:----------------------|:-------|:--------|:--------|:-------|:---------------------|")
+	for _, e := range entries {
+		commit := e.CommitHash
+		if e.GitDirty {
+			commit += "*"
+		}
+		cfgShort := e.ConfigHash
+		if len(cfgShort) > 12 {
+			cfgShort = cfgShort[:12]
+		}
+		note := e.Note
+		if e.HoldoutUnlocked {
+			if note != "" {
+				note = "[HOLDOUT] " + note
+			} else {
+				note = "[HOLDOUT]"
+			}
+		}
+		fmt.Printf("| %-4d | %-24s | %-10s | %-12s | %s..%s | %-6d | %-7.2f | %-7.2f | %-6.1f | %-20s |\n",
+			e.ID, e.RunID, commit, cfgShort, e.FromUTC, e.ToUTC, e.TotalTrades, e.NetProfitFactor, e.Sharpe, e.DSRProbPct, note)
 	}
 }
 

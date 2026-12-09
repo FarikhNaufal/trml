@@ -4,12 +4,15 @@ import (
 	"math"
 	"math/rand"
 	"sort"
+	"time"
 
 	"trml/internal/backtest/metrics"
 )
 
 // MonteCarloResult stores trade-sequence shuffling & bootstrap distribution statistics.
 type MonteCarloResult struct {
+	Method           string  `json:"method,omitempty"`
+	BlockDays        int     `json:"block_days,omitempty"`
 	Iterations       int     `json:"iterations"`
 	Seed             int64   `json:"seed"`
 	TradesCount      int     `json:"trades_count"`
@@ -236,4 +239,187 @@ func percentileSorted(sorted []float64, q float64) float64 {
 		idx = len(sorted) - 1
 	}
 	return sorted[idx]
+}
+
+// RunDailyBlockBootstrapMonteCarlo performs circular daily moving-block bootstrap
+// across calendar days so correlated same-day stops/clusters remain intact.
+func RunDailyBlockBootstrapMonteCarlo(
+	trades []metrics.AggregatedTrade,
+	initialEquity float64,
+	iterations int,
+	blockDays int,
+	seed int64,
+	compounding bool,
+) MonteCarloResult {
+	if blockDays <= 0 {
+		blockDays = 5
+	}
+	method := "DAILY_BLOCK_BOOTSTRAP_ADDITIVE"
+	if compounding {
+		method = "DAILY_BLOCK_BOOTSTRAP_COMPOUNDING"
+	}
+	n := len(trades)
+	res := MonteCarloResult{
+		Method:      method,
+		BlockDays:   blockDays,
+		Iterations:  iterations,
+		Seed:        seed,
+		TradesCount: n,
+	}
+	if n == 0 || initialEquity <= 0 || iterations <= 0 {
+		return res
+	}
+
+	type orderedTrade struct {
+		idx     int
+		exitDay time.Time
+		tr      metrics.AggregatedTrade
+	}
+	ordered := make([]orderedTrade, n)
+	for i, tr := range trades {
+		ref := tr.ExitTime.UTC()
+		if ref.IsZero() {
+			ref = tr.EntryTime.UTC()
+		}
+		day := time.Date(ref.Year(), ref.Month(), ref.Day(), 0, 0, 0, 0, time.UTC)
+		ordered[i] = orderedTrade{idx: i, exitDay: day, tr: tr}
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		if !ordered[i].tr.ExitTime.Equal(ordered[j].tr.ExitTime) {
+			return ordered[i].tr.ExitTime.Before(ordered[j].tr.ExitTime)
+		}
+		if ordered[i].tr.Symbol != ordered[j].tr.Symbol {
+			return ordered[i].tr.Symbol < ordered[j].tr.Symbol
+		}
+		return ordered[i].idx < ordered[j].idx
+	})
+
+	minDay := ordered[0].exitDay
+	maxDay := ordered[0].exitDay
+	for _, ot := range ordered {
+		if ot.exitDay.Before(minDay) {
+			minDay = ot.exitDay
+		}
+		if ot.exitDay.After(maxDay) {
+			maxDay = ot.exitDay
+		}
+	}
+	spanDays := int(maxDay.Sub(minDay)/(24*time.Hour)) + 1
+	if spanDays <= 0 {
+		spanDays = 1
+	}
+
+	type tradeSample struct {
+		pnl float64
+		ret float64
+	}
+	days := make([][]tradeSample, spanDays)
+	eq := initialEquity
+	for _, ot := range ordered {
+		pnl := ot.tr.NetPnL
+		ret := 0.0
+		if eq > 0 {
+			ret = pnl / eq
+			if ret < -1.0 {
+				ret = -1.0
+			}
+		} else if pnl < 0 {
+			ret = -1.0
+		}
+		if compounding {
+			eq += pnl
+		}
+		dIdx := int(ot.exitDay.Sub(minDay) / (24 * time.Hour))
+		if dIdx < 0 {
+			dIdx = 0
+		}
+		if dIdx >= spanDays {
+			dIdx = spanDays - 1
+		}
+		days[dIdx] = append(days[dIdx], tradeSample{pnl: pnl, ret: ret})
+	}
+
+	effBlock := blockDays
+	if effBlock > spanDays {
+		effBlock = spanDays
+	}
+	if effBlock < 1 {
+		effBlock = 1
+	}
+
+	rng := rand.New(rand.NewSource(seed))
+	ddSamples := make([]float64, iterations)
+	bootMeans := make([]float64, iterations)
+	var sumDD, sumExp float64
+	var ruin25Count, ruin50Count int
+
+	for it := 0; it < iterations; it++ {
+		simEq := initialEquity
+		peak := initialEquity
+		maxDDPct := 0.0
+		bootPnLSum := 0.0
+		bootTrades := 0
+
+		daysSimulated := 0
+		for daysSimulated < spanDays {
+			start := rng.Intn(spanDays)
+			for off := 0; off < effBlock && daysSimulated < spanDays; off++ {
+				d := days[(start+off)%spanDays]
+				for _, s := range d {
+					bootPnLSum += s.pnl
+					bootTrades++
+					if compounding {
+						simEq *= 1.0 + s.ret
+					} else {
+						simEq += s.pnl
+					}
+					if simEq < 0 {
+						simEq = 0
+					}
+					if simEq > peak {
+						peak = simEq
+					}
+					if peak > 0 {
+						ddPct := ((peak - simEq) / peak) * 100.0
+						if ddPct > 100.0 {
+							ddPct = 100.0
+						}
+						if ddPct > maxDDPct {
+							maxDDPct = ddPct
+						}
+					}
+				}
+				daysSimulated++
+			}
+		}
+
+		ddSamples[it] = maxDDPct
+		sumDD += maxDDPct
+		if maxDDPct >= 25.0 {
+			ruin25Count++
+		}
+		if maxDDPct >= 50.0 {
+			ruin50Count++
+		}
+		meanExp := 0.0
+		if bootTrades > 0 {
+			meanExp = bootPnLSum / float64(bootTrades)
+		}
+		bootMeans[it] = meanExp
+		sumExp += meanExp
+	}
+
+	sort.Float64s(ddSamples)
+	sort.Float64s(bootMeans)
+
+	res.MeanMaxDDPct = sumDD / float64(iterations)
+	res.P50MaxDDPct = percentileSorted(ddSamples, 0.50)
+	res.P95MaxDDPct = percentileSorted(ddSamples, 0.95)
+	res.P99MaxDDPct = percentileSorted(ddSamples, 0.99)
+	res.RiskOfRuin25Pct = (float64(ruin25Count) / float64(iterations)) * 100.0
+	res.RiskOfRuin50Pct = (float64(ruin50Count) / float64(iterations)) * 100.0
+	res.ExpectancyMean = sumExp / float64(iterations)
+	res.ExpectancyCI95Lo = percentileSorted(bootMeans, 0.025)
+	res.ExpectancyCI95Hi = percentileSorted(bootMeans, 0.975)
+	return res
 }

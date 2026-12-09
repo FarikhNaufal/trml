@@ -119,6 +119,7 @@ func RunFrictionStressMatrix(ctx context.Context, cfg StressConfig) ([]StressSce
 			SimExecutionStats: sim.Stats,
 			SubBarExecCount:   eng.Stats.SubBarExecCount,
 			DelistForceClosed: eng.Stats.DelistForceClosed,
+			DataGapHoldBars:   eng.Stats.DataGapHoldBars,
 		}
 		summary := metrics.CalculateMetricsV2(
 			sim.ClosedTrades, sim.EquityCurve, initEq,

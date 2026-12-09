@@ -31,13 +31,25 @@ func TestGenerateMarkdownReport_ConclusionBranches(t *testing.T) {
 			name: "strong positive edge",
 			summary: metrics.BacktestSummary{
 				TotalTrades:     250,
+				ProfitFactor:    1.45,
+				NetProfitFactor: 1.32,
+				ExpectancyUSDT:  0.12,
+				CI95LowerUSDT:   0.04,
+				CI95UpperUSDT:   0.20,
+			},
+			want: "[!TIP] **KESIMPULAN: STRATEGI VALID DENGAN EXPECTANCY POSITIF (NET PF >= 1.30).**",
+		},
+		{
+			name: "gross PF >= 1.30 but net PF < 1.30 downgraded",
+			summary: metrics.BacktestSummary{
+				TotalTrades:     250,
 				ProfitFactor:    1.35,
 				NetProfitFactor: 1.20,
 				ExpectancyUSDT:  0.12,
 				CI95LowerUSDT:   0.04,
 				CI95UpperUSDT:   0.20,
 			},
-			want: "[!TIP] **KESIMPULAN: STRATEGI VALID DENGAN EXPECTANCY POSITIF.**",
+			want: "[!NOTE] **KESIMPULAN: EXPECTANCY POSITIF TERKONFIRMASI (PF MODERAT < 1.30).**",
 		},
 		{
 			name: "moderate PF with positive 95pct CI",
@@ -132,10 +144,22 @@ func TestReportV2_MarkdownSectionsAndCSVJSONExporters(t *testing.T) {
 		},
 	}
 	md := GenerateMarkdownReport(summary, meta, map[string]int64{"LOW_OI_DELTA": 10})
-	for _, want := range []string{"MTM Max Drawdown", "Monte Carlo p95 / p99 DD", "Walk-Forward Validation", "Friction & Slippage Stress Matrix", "Audit Mikrostruktur Eksekusi", "Net PF (Gross)", "Total R (R/Slot-Day)", "1.70 (1.90)", "1.25 (1.40)", "+5.00R (0.200)"} {
+	for _, want := range []string{"MTM Max Drawdown", "Monte Carlo p95 / p99 DD", "Rolling Stability (Fixed-Parameter OOS Windows", "Friction & Slippage Stress Matrix", "Audit Mikrostruktur Eksekusi", "Net PF (Gross)", "Total R (R/Slot-Day)", "1.70 (1.90)", "1.25 (1.40)", "+5.00R (0.200)"} {
 		if !strings.Contains(md, want) {
 			t.Fatalf("expected %q in v2 markdown report", want)
 		}
+	}
+
+	metaDet := meta
+	metaDet.OmitTimestamp = true
+	metaDet.GitDirty = true
+	metaDet.HoldoutUnlocked = true
+	metaDet.ConfigHash = "cfg999"
+	metaDet.DataHash = "data888"
+	md1 := GenerateMarkdownReport(summary, metaDet, nil)
+	md2 := GenerateMarkdownReport(summary, metaDet, nil)
+	if md1 != md2 || !strings.Contains(md1, "deadbeef (DIRTY)") || !strings.Contains(md1, "UNLOCKED") || !strings.Contains(md1, "cfg999") {
+		t.Fatalf("expected deterministic markdown with dirty/holdout/hashes metadata:\n%s", md1)
 	}
 
 	dir := t.TempDir()

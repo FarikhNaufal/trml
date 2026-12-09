@@ -27,8 +27,9 @@ func ClassifyBTCRegimes(trades []AggregatedTrade, btcCandles []data.HistoricalCa
 	btc4h := resampleBTC4hCandles(btcCandles)
 	if len(btc4h) == 0 {
 		unknown := newSegment(RegimeUnknown)
-		for _, t := range trades {
-			unknown.addTrade(t)
+		for i := range trades {
+			trades[i].Regime = RegimeUnknown
+			unknown.addTrade(trades[i])
 		}
 		return []SegmentStats{
 			newSegment(RegimeBTCBull).finalize(),
@@ -43,29 +44,18 @@ func ClassifyBTCRegimes(trades []AggregatedTrade, btcCandles []data.HistoricalCa
 	chop := newSegment(RegimeBTCChopVol)
 	unknown := newSegment(RegimeUnknown)
 
-	for _, t := range trades {
-		idx := sort.Search(len(btc4h), func(i int) bool {
-			return normalizeRegimeCloseTime(btc4h[i].CloseTime).After(t.EntryTime)
-		})
-		if idx < 201 {
-			unknown.addTrade(t)
-			continue
-		}
-		start := idx - 600
-		if start < 0 {
-			start = 0
-		}
-		window := btc4h[start:idx]
-		regime := detectWindowRegime(window)
+	for i := range trades {
+		regime := ClassifyTradeRegimeAtTime(btc4h, trades[i].EntryTime)
+		trades[i].Regime = regime
 		switch regime {
 		case RegimeBTCBull:
-			bull.addTrade(t)
+			bull.addTrade(trades[i])
 		case RegimeBTCBear:
-			bear.addTrade(t)
+			bear.addTrade(trades[i])
 		case RegimeBTCChopVol:
-			chop.addTrade(t)
+			chop.addTrade(trades[i])
 		default:
-			unknown.addTrade(t)
+			unknown.addTrade(trades[i])
 		}
 	}
 
@@ -78,6 +68,21 @@ func ClassifyBTCRegimes(trades []AggregatedTrade, btcCandles []data.HistoricalCa
 		out = append(out, unknown.finalize())
 	}
 	return out
+}
+
+// ClassifyTradeRegimeAtTime classifies one timestamp against causal resampled 4h BTC candles.
+func ClassifyTradeRegimeAtTime(btc4h []model.Candle, entryTime time.Time) string {
+	idx := sort.Search(len(btc4h), func(i int) bool {
+		return normalizeRegimeCloseTime(btc4h[i].CloseTime).After(entryTime)
+	})
+	if idx < 201 {
+		return RegimeUnknown
+	}
+	start := idx - 600
+	if start < 0 {
+		start = 0
+	}
+	return detectWindowRegime(btc4h[start:idx])
 }
 
 func normalizeRegimeCloseTime(t time.Time) time.Time {

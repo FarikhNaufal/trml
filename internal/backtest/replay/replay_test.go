@@ -664,3 +664,80 @@ func TestSLV5Replay_RejectsStale4hBarsAfterMissing15mGapAndRespects1hTopN(t *tes
 		t.Fatalf("expected 1h volWindowBars=24 TopN to exclude lower-vol AUSDT and keep BUSDT, got %+v", excluded)
 	}
 }
+
+func TestReplayEngine_TemporaryDataGapDoesNotTriggerFalseDelist(t *testing.T) {
+	t0 := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)
+	var btcCandles, gapCandles []data.HistoricalCandle
+	// Create 40h of 15m bars (160 bars). BTC exists on all; GAPUSDT misses a 6h slice [10..33] then resumes and hits TP.
+	for i := 0; i < 60; i++ {
+		ot := t0.Add(time.Duration(i) * 15 * time.Minute)
+		ct := ot.Add(15*time.Minute - time.Millisecond)
+		btcCandles = append(btcCandles, data.HistoricalCandle{
+			Symbol: "BTCUSDT", OpenTime: ot, CloseTime: ct,
+			Open: 80000, High: 80100, Low: 79900, Close: 80050, Volume: 1000, QuoteVolume: 80_000_000,
+		})
+		if i >= 12 && i <= 35 {
+			continue // 6-hour data gap mid-window
+		}
+		price := 10.0
+		high := 10.2
+		if i == 40 {
+			high = 16.0 // hits TP=15 cleanly AFTER gap resumes
+			price = 15.5
+		}
+		gapCandles = append(gapCandles, data.HistoricalCandle{
+			Symbol: "GAPUSDT", OpenTime: ot, CloseTime: ct,
+			Open: 10.0, High: high, Low: 9.8, Close: price, Volume: 1000, QuoteVolume: 10000,
+		})
+	}
+
+	sim := simbroker.NewSimBroker(simbroker.SimBrokerConfig{
+		InitialEquityUSDT: decimal.NewFromFloat(1000),
+		MaxSlots:          3,
+		EntryOrderType:    "MARKET",
+		MakerFeeRate:      decimal.NewFromFloat(0.0002),
+		TakerFeeRate:      decimal.NewFromFloat(0.0005),
+	})
+	filter := model.ExchangeFilter{
+		TickSize:    decimal.NewFromFloat(0.01),
+		StepSize:    decimal.NewFromFloat(1.0),
+		MinNotional: decimal.NewFromFloat(5.0),
+	}
+	sim.SetExchangeFilter("GAPUSDT", filter)
+	_, _ = sim.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID: "GAP_TEST_POS",
+		Symbol:        "GAPUSDT",
+		Side:          model.SideLong,
+		LimitPrice:    decimal.NewFromFloat(10.0),
+		Qty:           decimal.NewFromFloat(5.0),
+		SLPrice:       decimal.NewFromFloat(8.0),
+		TPPrice:       decimal.NewFromFloat(15.0),
+		CreatedAt:     gapCandles[4].CloseTime,
+	})
+
+	eng := NewReplayEngine(ReplayConfig{
+		WarmupBars:   2,
+		BenchmarkSym: "BTCUSDT",
+	}, strategy.EvaluatorConfig{
+		CandleDuration:      15 * time.Minute,
+		MaxDailyDrawdownPct: -0.03,
+	}, sim, map[string][]data.HistoricalCandle{
+		"BTCUSDT": btcCandles,
+		"GAPUSDT": gapCandles,
+	}, map[string]model.ExchangeFilter{
+		"GAPUSDT": filter,
+	})
+
+	if err := eng.Run(context.Background()); err != nil {
+		t.Fatalf("replay failed: %v", err)
+	}
+	if eng.Stats.DelistForceClosed != 0 || sim.Stats.DelistSettled != 0 {
+		t.Fatalf("expected temporary data gap NOT to trigger DELIST_OR_DATA_END_SETTLE, replay=%+v sim=%+v", eng.Stats, sim.Stats)
+	}
+	if eng.Stats.DataGapHoldBars == 0 {
+		t.Fatalf("expected DataGapHoldBars > 0 across 6h data gap")
+	}
+	if len(sim.ClosedTrades) != 1 || sim.ClosedTrades[0].ExitReason == "DELIST_OR_DATA_END_SETTLE" {
+		t.Fatalf("expected position to resume and hit normal exit after gap, got %+v", sim.ClosedTrades)
+	}
+}

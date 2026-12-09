@@ -61,12 +61,50 @@ type BacktestSummary struct {
 	ExecutionAudit     *ExecutionAudit     `json:"execution_audit,omitempty"`
 }
 
+// SleeveShortTag maps a full strategy identifier (e.g. DUO_SLV3_...) to its canonical sleeve label.
+func SleeveShortTag(strategyID string) string {
+	upper := strings.ToUpper(strings.TrimSpace(strategyID))
+	switch {
+	case strings.Contains(upper, "SLV2"):
+		return "SLV2"
+	case strings.Contains(upper, "SLV3"):
+		return "SLV3"
+	case strings.Contains(upper, "SLV4"):
+		return "SLV4"
+	case strings.Contains(upper, "SLV5"):
+		return "SLV5"
+	case upper == "":
+		return "UNKNOWN"
+	default:
+		return upper
+	}
+}
+
+// StableTradeKey returns the canonical cross-run setup identifier: SYMBOL|SIDE|STRATEGY|SIGNAL_UTC.
+func StableTradeKey(symbol, side, strategyID string, signalTime, entryTime time.Time) string {
+	ref := signalTime.UTC()
+	if ref.IsZero() {
+		ref = entryTime.UTC()
+	}
+	strat := strings.TrimSpace(strategyID)
+	if strat == "" {
+		strat = "UNKNOWN"
+	}
+	return strings.ToUpper(strings.TrimSpace(symbol)) + "|" +
+		strings.ToUpper(strings.TrimSpace(side)) + "|" +
+		strat + "|" +
+		ref.Format(time.RFC3339)
+}
+
 // AggregatedTrade merepresentasikan 1 trade setup utuh (menggabungkan leg partial TP1 dan leg runner).
 type AggregatedTrade struct {
 	SetupID     string    `json:"setup_id"`
+	TradeKey    string    `json:"trade_key"`
 	Symbol      string    `json:"symbol"`
 	Side        string    `json:"side"`
 	StrategyID  string    `json:"strategy_id,omitempty"`
+	Sleeve      string    `json:"sleeve,omitempty"`
+	Regime      string    `json:"regime,omitempty"`
 	EntryPrice  float64   `json:"entry_price"`
 	InitialQty  float64   `json:"initial_qty"`
 	SLPrice     float64   `json:"sl_price"`
@@ -74,6 +112,7 @@ type AggregatedTrade struct {
 	RMultiple   float64   `json:"r_multiple"`
 	ATRAtEntry  float64   `json:"atr_at_entry"`
 	NATRPct     float64   `json:"natr_pct"`
+	SignalTime  time.Time `json:"signal_time"`
 	EntryTime   time.Time `json:"entry_time"`
 	ExitTime    time.Time `json:"exit_time"`
 	GrossPnL    float64   `json:"gross_pnl"`
@@ -82,8 +121,11 @@ type AggregatedTrade struct {
 	FundingPaid float64   `json:"funding_paid"`
 	ExitReasons []string  `json:"exit_reasons"`
 	HoldingBars int       `json:"holding_bars"`
-	RepegCount  int       `json:"repeg_count"`
-	EntryMode   string    `json:"entry_mode,omitempty"`
+	RepegCount       int       `json:"repeg_count"`
+	EntryMode        string    `json:"entry_mode,omitempty"`
+	SubReason        string    `json:"sub_reason,omitempty"`
+	SLDistancePct    float64   `json:"sl_distance_pct,omitempty"`
+	EntryFundingRate float64   `json:"entry_funding_rate,omitempty"`
 }
 
 // CalculateMetrics mengagregasikan seluruh record trade mentah menjadi metrik performa statistik standar.
@@ -289,22 +331,40 @@ func aggregateSetupTrades(rawTrades []simbroker.SimTradeRecord) []AggregatedTrad
 			if stratID == "" {
 				stratID = "UNKNOWN"
 			}
+			sigTime := tr.SignalTime
+			if sigTime.IsZero() {
+				sigTime = tr.EntryTime
+			}
+			tradeKey := strings.TrimSpace(tr.TradeKey)
+			if tradeKey == "" {
+				tradeKey = StableTradeKey(tr.Symbol, string(tr.Side), stratID, sigTime, tr.EntryTime)
+			}
+			slPct := 0.0
+			if ePrice > 0 && slPrice > 0 {
+				slPct = math.Abs(ePrice-slPrice) / ePrice
+			}
 			agg = &AggregatedTrade{
-				SetupID:     tr.ID,
-				Symbol:      tr.Symbol,
-				Side:        string(tr.Side),
-				StrategyID:  stratID,
-				EntryPrice:  ePrice,
-				InitialQty:  initQty,
-				SLPrice:     slPrice,
-				RiskUSDT:    riskUSDT,
-				ATRAtEntry:  atr,
-				NATRPct:     natr,
-				EntryTime:   tr.EntryTime,
-				ExitTime:    tr.ExitTime,
-				ExitReasons: make([]string, 0, 2),
-				RepegCount:  tr.RepegCount,
-				EntryMode:   tr.EntryMode,
+				SetupID:          tr.ID,
+				TradeKey:         tradeKey,
+				Symbol:           tr.Symbol,
+				Side:             string(tr.Side),
+				StrategyID:       stratID,
+				Sleeve:           SleeveShortTag(stratID),
+				EntryPrice:       ePrice,
+				InitialQty:       initQty,
+				SLPrice:          slPrice,
+				SLDistancePct:    slPct,
+				RiskUSDT:         riskUSDT,
+				ATRAtEntry:       atr,
+				NATRPct:          natr,
+				EntryFundingRate: tr.EntryFundingRate,
+				SubReason:        tr.SubReason,
+				SignalTime:       sigTime,
+				EntryTime:        tr.EntryTime,
+				ExitTime:         tr.ExitTime,
+				ExitReasons:      make([]string, 0, 2),
+				RepegCount:       tr.RepegCount,
+				EntryMode:        tr.EntryMode,
 			}
 			grouped[key] = agg
 			orderedKeys = append(orderedKeys, key)
