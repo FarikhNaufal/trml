@@ -2,6 +2,9 @@ package replay
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -10,6 +13,7 @@ import (
 	"trml/internal/backtest/metrics"
 	"trml/internal/backtest/simbroker"
 	"trml/internal/config"
+	"trml/internal/exchange"
 	"trml/internal/model"
 	"trml/internal/strategy"
 )
@@ -316,4 +320,81 @@ func resampleHistToModel4h(bars []data.HistoricalCandle) []model.Candle {
 		m[i] = c.ToModelCandle()
 	}
 	return strategy.ResampleCompleted4HourlyStrict(m, 15*time.Minute)
+}
+
+func TestSLV4FundingCutoffParity_ALLOUSDT_Dec9(t *testing.T) {
+	// Exact Dec 9 2026 16:00:00 UTC (23:00 WIB) ALLOUSDT scenario:
+	// Replay evaluates raw candle close simTime = 15:59:59.999 UTC, so 16:00:00.002 (-0.023553%)
+	// must NOT leak into the 12:00..16:00 UTC bar; both replay and bot must read 12:00:00 (+0.0050%).
+	barEndUTC := time.Date(2026, 12, 9, 16, 0, 0, 0, time.UTC)
+	simTime := barEndUTC.Add(-time.Millisecond)
+	t08 := time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC)
+	t12 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	t16Jitter := time.Date(2026, 12, 9, 16, 0, 0, 2_000_000, time.UTC)
+
+	fm := data.NewFundingManager("")
+	fm.SetRatesForTesting("ALLOUSDT", []data.HistoricalFundingRate{
+		{FundingTime: t08, FundingRate: 0.000050, IntervalHours: 4},
+		{FundingTime: t12, FundingRate: 0.000050, IntervalHours: 4},
+		{FundingTime: t16Jitter, FundingRate: -0.00023553, IntervalHours: 4},
+	})
+	replayFR, replayIV, replayOK := fm.GetFundingRateStrictWithInterval("ALLOUSDT", simTime, 10*time.Hour)
+	if !replayOK || replayFR != 0.000050 || replayIV != 4.0 {
+		t.Fatalf("unexpected replay funding: fr=%v iv=%v ok=%v", replayFR, replayIV, replayOK)
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `[
+			{"symbol":"ALLOUSDT","fundingTime":%d,"fundingRate":"0.00005000"},
+			{"symbol":"ALLOUSDT","fundingTime":%d,"fundingRate":"0.00005000"},
+			{"symbol":"ALLOUSDT","fundingTime":%d,"fundingRate":"-0.00023553"}
+		]`, t08.UnixMilli(), t12.UnixMilli(), t16Jitter.UnixMilli())
+	}))
+	defer ts.Close()
+
+	botRec, botOK, botErr := exchange.NewClient(ts.URL, "KEY", "SECRET").FetchLatestSettledFundingRate(context.Background(), "ALLOUSDT", barEndUTC)
+	if botErr != nil || !botOK {
+		t.Fatalf("bot FetchLatestSettledFundingRate failed: ok=%v err=%v", botOK, botErr)
+	}
+	if botRec.FundingRate != replayFR || botRec.IntervalHours != replayIV {
+		t.Fatalf("cutoff parity mismatch: replay=(fr=%v iv=%v) bot=(fr=%v iv=%v)", replayFR, replayIV, botRec.FundingRate, botRec.IntervalHours)
+	}
+
+	// Verify both feed values yield the identical SLV4 rejection decision.
+	tStart := barEndUTC.Add(-220 * 4 * time.Hour)
+	btcHist := make15mFor4hHistSeries("BTCUSDT", tStart, 220, func(b int) float64 {
+		return 60000.0 + float64(b)*30.0
+	})
+	alloHist := make15mFor4hHistSeries("ALLOUSDT", tStart, 220, func(b int) float64 {
+		if b < 219 {
+			return 100.0 + float64(b)*0.1
+		}
+		return 130.0
+	})
+	allo4h := resampleHistToModel4h(alloHist)
+	btc4h := resampleHistToModel4h(btcHist)
+	regime, regimeValid := strategy.ClassifyBTC4hRegime(btc4h)
+	appCfg, _ := config.LoadConfigFile("")
+	evalCfg := strategy.FromAppConfig(*appCfg)
+	evalCfg.SLV4.Enabled = true
+	evalCfg.SLV4.MinVolume24hUSDT = 0
+	evalCfg.SLV4.MinRVOL20 = 0
+	evalCfg.SLV4.MaxLongFundingRate = -0.0001
+	f := model.ExchangeFilter{TickSize: decimal.NewFromFloat(0.0001), StepSize: decimal.NewFromFloat(0.1), MinQty: decimal.NewFromFloat(0.1), MinNotional: decimal.NewFromFloat(5)}
+	mature := barEndUTC.AddDate(-1, 0, 0)
+
+	makeSnap := func(fr, iv float64) model.MarketSnapshot {
+		return model.MarketSnapshot{
+			Symbol: "ALLOUSDT", Filter: f, Now: barEndUTC,
+			BestBid: 129.98, BestAsk: 130.02, BookUpdatedAt: barEndUTC,
+			MarkPrice: 130.0, MarkPriceUpdatedAt: barEndUTC,
+			FundingRate: fr, FundingIntervalHours: iv, FundingUpdatedAt: barEndUTC,
+		}
+	}
+	candReplay := strategy.EvaluateSLV4Carry4hLongCandidate(makeSnap(replayFR, replayIV), allo4h, regime, regimeValid, mature, false, false, evalCfg)
+	candBot := strategy.EvaluateSLV4Carry4hLongCandidate(makeSnap(botRec.FundingRate, botRec.IntervalHours), allo4h, regime, regimeValid, mature, false, false, evalCfg)
+	if candReplay.Approved || candBot.Approved || candReplay.Reason != "SLV4_FUNDING_NOT_NEGATIVE_ENOUGH" || candBot.Reason != candReplay.Reason {
+		t.Fatalf("expected matching SLV4_FUNDING_NOT_NEGATIVE_ENOUGH rejection, got replay=%+v bot=%+v", candReplay, candBot)
+	}
 }

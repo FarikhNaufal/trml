@@ -1077,7 +1077,7 @@ func TestWeightBudgetAndRateLimitPrioritizeSLProtection(t *testing.T) {
 }
 
 func TestFetchLatestSettledFundingRate(t *testing.T) {
-	barEnd := time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC)
+	barEnd := time.Date(2026, 12, 9, 16, 0, 0, 0, time.UTC)
 	var scenario string
 	var gotEndTime string
 
@@ -1089,18 +1089,18 @@ func TestFetchLatestSettledFundingRate(t *testing.T) {
 		gotEndTime = r.URL.Query().Get("endTime")
 		w.Header().Set("Content-Type", "application/json")
 		switch scenario {
-		case "4h_with_jitter_and_future":
-			tPrev := barEnd.Add(-4 * time.Hour).UnixMilli()
-			tBoundary := barEnd.Add(3 * time.Millisecond).UnixMilli()
-			tFuture := barEnd.Add(4 * time.Hour).UnixMilli()
+		case "allo_dec9_boundary_excluded":
+			tPrev8h := barEnd.Add(-8 * time.Hour).UnixMilli()
+			tPrev4h := barEnd.Add(-4 * time.Hour).UnixMilli()
+			tBoundaryPostClose := barEnd.Add(2 * time.Millisecond).UnixMilli()
 			_, _ = fmt.Fprintf(w, `[
-				{"symbol":"ALLOUSDT","fundingTime":%d,"fundingRate":"-0.00010000"},
 				{"symbol":"ALLOUSDT","fundingTime":%d,"fundingRate":"0.00005000"},
-				{"symbol":"ALLOUSDT","fundingTime":%d,"fundingRate":"-0.00090000"}
-			]`, tPrev, tBoundary, tFuture)
+				{"symbol":"ALLOUSDT","fundingTime":%d,"fundingRate":"0.00005000"},
+				{"symbol":"ALLOUSDT","fundingTime":%d,"fundingRate":"-0.00023553"}
+			]`, tPrev8h, tPrev4h, tBoundaryPostClose)
 		case "1h_interval":
-			tPrev := barEnd.Add(-1 * time.Hour).UnixMilli()
-			tLatest := barEnd.UnixMilli()
+			tPrev := barEnd.Add(-2 * time.Hour).UnixMilli()
+			tLatest := barEnd.Add(-1 * time.Hour).UnixMilli()
 			_, _ = fmt.Fprintf(w, `[
 				{"symbol":"HYPEUSDT","fundingTime":%d,"fundingRate":"-0.0002"},
 				{"symbol":"HYPEUSDT","fundingTime":%d,"fundingRate":"-0.0003"}
@@ -1108,8 +1108,8 @@ func TestFetchLatestSettledFundingRate(t *testing.T) {
 		case "empty":
 			_, _ = w.Write([]byte(`[]`))
 		default:
-			tPrev := barEnd.Add(-8 * time.Hour).UnixMilli()
-			tLatest := barEnd.UnixMilli()
+			tPrev := barEnd.Add(-12 * time.Hour).UnixMilli()
+			tLatest := barEnd.Add(-4 * time.Hour).UnixMilli()
 			_, _ = fmt.Fprintf(w, `[
 				{"symbol":"ETHUSDT","fundingTime":%d,"fundingRate":"0.00010"},
 				{"symbol":"ETHUSDT","fundingTime":%d,"fundingRate":"-0.00025"}
@@ -1120,18 +1120,18 @@ func TestFetchLatestSettledFundingRate(t *testing.T) {
 
 	client := NewClient(ts.URL, "KEY", "SECRET")
 
-	// 1. 4h interval + 3ms boundary jitter included + future entry excluded
-	scenario = "4h_with_jitter_and_future"
+	// 1. Exact ALLOUSDT Dec 9 16:00 UTC case: 16:00:00.002 (-0.00023553) MUST be excluded; 12:00:00 (+0.000050, 4h) returned.
+	scenario = "allo_dec9_boundary_excluded"
 	got, ok, err := client.FetchLatestSettledFundingRate(context.Background(), "ALLOUSDT", barEnd)
 	if err != nil || !ok {
 		t.Fatalf("expected settled funding ok, got ok=%v err=%v", ok, err)
 	}
-	expectedEndMs := strconv.FormatInt(barEnd.Add(5*time.Second).UnixMilli(), 10)
+	expectedEndMs := strconv.FormatInt(barEnd.Add(-time.Millisecond).UnixMilli(), 10)
 	if gotEndTime != expectedEndMs {
-		t.Fatalf("expected endTime=%s (+5s jitter cap), got %s", expectedEndMs, gotEndTime)
+		t.Fatalf("expected endTime=%s (barEnd - 1ms matching replay), got %s", expectedEndMs, gotEndTime)
 	}
-	if got.FundingRate != 0.00005 || got.IntervalHours != 4.0 {
-		t.Fatalf("expected rate=+0.00005 and interval=4h, got %+v", got)
+	if got.FundingRate != 0.00005 || got.IntervalHours != 4.0 || !got.FundingTime.Equal(barEnd.Add(-4*time.Hour)) {
+		t.Fatalf("expected rate=+0.00005 at 12:00 UTC interval=4h, got %+v", got)
 	}
 
 	// 2. 1h interval inference

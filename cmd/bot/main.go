@@ -127,6 +127,8 @@ type BotEngine struct {
 	settledFundingMu      sync.RWMutex
 	settledFundingCache   map[string]exchange.SettledFundingRate
 	fetchSettledFundingFn func(ctx context.Context, symbol string, barEndUTC time.Time) (exchange.SettledFundingRate, bool, error)
+	slv4FundingTimeout    time.Duration
+	slv4CycleReserve      time.Duration
 	staleCandleRetryDelay time.Duration
 
 	lastEvalBarUnix          atomic.Int64

@@ -233,7 +233,7 @@ func inferSettledFundingIntervalHours(prev, curr time.Time) float64 {
 }
 
 // FetchLatestSettledFundingRate queries Binance /fapi/v1/fundingRate for the latest settled funding rate
-// up to barEndUTC (+5s jitter tolerance for boundary settlement timestamp millisecond offsets).
+// up to raw candle close time (barEndUTC - 1ms), matching backtest replay cutoff semantics.
 func (c *Client) FetchLatestSettledFundingRate(ctx context.Context, symbol string, barEndUTC time.Time) (SettledFundingRate, bool, error) {
 	sym := strings.ToUpper(strings.TrimSpace(symbol))
 	if sym == "" {
@@ -245,7 +245,7 @@ func (c *Client) FetchLatestSettledFundingRate(ctx context.Context, symbol strin
 	params.Set("limit", "3")
 	var endCap time.Time
 	if !barEndUTC.IsZero() {
-		endCap = barEndUTC.UTC().Add(5 * time.Second)
+		endCap = barEndUTC.UTC().Add(-time.Millisecond)
 		params.Set("endTime", strconv.FormatInt(endCap.UnixMilli(), 10))
 	}
 

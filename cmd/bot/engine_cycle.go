@@ -461,7 +461,11 @@ func (e *BotEngine) fetchAndMergeBarHistory(
 	return out
 }
 
-const slv4MaxSettledFundingAge = 10 * time.Hour
+const (
+	slv4MaxSettledFundingAge  = 10 * time.Hour
+	defaultSLV4FundingTimeout = 15 * time.Second
+	defaultSLV4CycleReserve   = 20 * time.Second
+)
 
 func (e *BotEngine) fetchSLV4SettledFunding(
 	ctx context.Context,
@@ -484,15 +488,19 @@ func (e *BotEngine) fetchSLV4SettledFunding(
 		return out, true
 	}
 
+	var cutoff time.Time
+	if !barEndUTC.IsZero() {
+		cutoff = barEndUTC.UTC().Add(-time.Millisecond)
+	}
 	isFresh := func(rec exchange.SettledFundingRate) bool {
 		if rec.FundingTime.IsZero() {
 			return false
 		}
-		if !barEndUTC.IsZero() {
-			if rec.FundingTime.After(barEndUTC.Add(5 * time.Second)) {
+		if !cutoff.IsZero() {
+			if rec.FundingTime.After(cutoff) {
 				return false
 			}
-			if barEndUTC.Sub(rec.FundingTime) > slv4MaxSettledFundingAge {
+			if cutoff.Sub(rec.FundingTime) > slv4MaxSettledFundingAge {
 				return false
 			}
 		}
@@ -501,7 +509,6 @@ func (e *BotEngine) fetchSLV4SettledFunding(
 
 	seen := make(map[string]bool, len(symbols))
 	toFetch := make([]string, 0, len(symbols))
-	expectedIntervals := make(map[string]time.Duration, len(symbols))
 
 	e.settledFundingMu.RLock()
 	for _, s := range symbols {
@@ -520,9 +527,8 @@ func (e *BotEngine) fetchSLV4SettledFunding(
 			intervalHours = math.Min(intervalHours, cached.IntervalHours)
 		}
 		intervalDur := time.Duration(intervalHours * float64(time.Hour))
-		expectedIntervals[sym] = intervalDur
 
-		if hasCached && isFresh(cached) && cached.FundingTime.Add(intervalDur).After(barEndUTC.Add(5*time.Second)) {
+		if hasCached && isFresh(cached) && (cutoff.IsZero() || cached.FundingTime.Add(intervalDur).After(cutoff)) {
 			out[sym] = cached
 			continue
 		}
@@ -533,6 +539,40 @@ func (e *BotEngine) fetchSLV4SettledFunding(
 	if len(toFetch) == 0 {
 		return out, true
 	}
+
+	parentCtx := ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if parentCtx.Err() != nil {
+		return out, true
+	}
+	timeout := e.slv4FundingTimeout
+	if timeout <= 0 {
+		timeout = defaultSLV4FundingTimeout
+	}
+	reserve := e.slv4CycleReserve
+	if reserve <= 0 {
+		reserve = defaultSLV4CycleReserve
+	}
+	if deadline, hasDeadline := parentCtx.Deadline(); hasDeadline {
+		remaining := time.Until(deadline)
+		budget := remaining - reserve
+		if budget <= 0 {
+			slog.Warn("duo cycle: skipping SLV4 settled funding REST to reserve cycle time for SLV2/SLV3",
+				"remaining", remaining.Round(time.Millisecond),
+				"reserve", reserve,
+				"cached", len(out),
+				"pending", len(toFetch),
+			)
+			return out, true
+		}
+		if budget < timeout {
+			timeout = budget
+		}
+	}
+	slv4Ctx, slv4Cancel := context.WithTimeout(parentCtx, timeout)
+	defer slv4Cancel()
 
 	workers := 4
 	if len(toFetch) < workers {
@@ -552,13 +592,13 @@ func (e *BotEngine) fetchSLV4SettledFunding(
 		go func() {
 			defer wg.Done()
 			for sym := range symCh {
-				if ctx != nil && ctx.Err() != nil {
+				if slv4Ctx.Err() != nil {
 					return
 				}
 				var gotRec exchange.SettledFundingRate
 				var gotOK bool
-				if _, err := retryOnceWithBackoff(ctx, time.Second, func() (struct{}, error) {
-					rec, ok, fErr := fetchFn(ctx, sym, barEndUTC)
+				if _, err := retryOnceWithBackoff(slv4Ctx, time.Second, func() (struct{}, error) {
+					rec, ok, fErr := fetchFn(slv4Ctx, sym, barEndUTC)
 					if fErr != nil {
 						return struct{}{}, fErr
 					}
@@ -570,23 +610,6 @@ func (e *BotEngine) fetchSLV4SettledFunding(
 					continue
 				}
 
-				if gotOK && !barEndUTC.IsZero() && barEndUTC.Sub(gotRec.FundingTime) >= expectedIntervals[sym]-time.Minute && (ctx == nil || ctx.Err() == nil) {
-					t := time.NewTimer(1500 * time.Millisecond)
-					var ctxDone <-chan struct{}
-					if ctx != nil {
-						ctxDone = ctx.Done()
-					}
-					select {
-					case <-ctxDone:
-						t.Stop()
-					case <-t.C:
-						if rec2, ok2, fErr2 := fetchFn(ctx, sym, barEndUTC); fErr2 == nil && ok2 && rec2.FundingTime.After(gotRec.FundingTime) {
-							gotRec = rec2
-							gotOK = true
-						}
-					}
-				}
-
 				if gotOK && isFresh(gotRec) {
 					mu.Lock()
 					fetched[sym] = gotRec
@@ -596,6 +619,14 @@ func (e *BotEngine) fetchSLV4SettledFunding(
 		}()
 	}
 	wg.Wait()
+
+	if slv4Ctx.Err() != nil && parentCtx.Err() == nil {
+		slog.Warn("duo cycle: SLV4 settled funding timed out; proceeding with SLV2/SLV3 and fail-closed SLV4",
+			"timeout", timeout.Round(time.Millisecond),
+			"fetched", len(fetched),
+			"requested", len(toFetch),
+		)
+	}
 
 	if len(fetched) > 0 {
 		e.settledFundingMu.Lock()
