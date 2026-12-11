@@ -741,3 +741,95 @@ func TestReplayEngine_TemporaryDataGapDoesNotTriggerFalseDelist(t *testing.T) {
 		t.Fatalf("expected position to resume and hit normal exit after gap, got %+v", sim.ClosedTrades)
 	}
 }
+
+func TestReplayEngine_Incomplete1mSubBarsFallbackToParent15mBar(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	step15m := 15 * time.Minute
+
+	btcCandles := make([]data.HistoricalCandle, 10)
+	mainCandles := make([]data.HistoricalCandle, 10)
+	for i := 0; i < 10; i++ {
+		op := t0.Add(time.Duration(i) * step15m)
+		cl := op.Add(step15m)
+		btcCandles[i] = data.HistoricalCandle{
+			OpenTime: op, CloseTime: cl, Symbol: "BTCUSDT",
+			Open: 50000, High: 50100, Low: 49900, Close: 50000, Volume: 100, QuoteVolume: 5000000,
+		}
+		lo := 99.0
+		closePx := 100.0
+		if i == 6 {
+			// Parent 15m bar clearly breaches SL=95 (Low=90).
+			lo = 90.0
+			closePx = 92.0
+		}
+		mainCandles[i] = data.HistoricalCandle{
+			OpenTime: op, CloseTime: cl, Symbol: "TESTUSDT",
+			Open: 100.0, High: 101.0, Low: lo, Close: closePx, Volume: 1000, QuoteVolume: 100000,
+		}
+	}
+
+	// Provide ONLY 1 of 15 1m candles inside bar 6 (with Low=99, hiding Low=90).
+	partial1m := []data.HistoricalCandle{
+		{
+			OpenTime:  mainCandles[6].OpenTime,
+			CloseTime: mainCandles[6].OpenTime.Add(time.Minute),
+			Symbol:    "TESTUSDT",
+			Open:      100.0,
+			High:      100.5,
+			Low:       99.0,
+			Close:     100.0,
+			Volume:    100,
+		},
+	}
+
+	sim := simbroker.NewSimBroker(simbroker.SimBrokerConfig{
+		InitialEquityUSDT: decimal.NewFromFloat(1000),
+		MaxSlots:          3,
+		EntryOrderType:    "MARKET",
+		MakerFeeRate:      decimal.NewFromFloat(0.0002),
+		TakerFeeRate:      decimal.NewFromFloat(0.0005),
+	})
+	filter := model.ExchangeFilter{
+		TickSize:    decimal.NewFromFloat(0.01),
+		StepSize:    decimal.NewFromFloat(1.0),
+		MinNotional: decimal.NewFromFloat(5.0),
+	}
+	sim.SetExchangeFilter("TESTUSDT", filter)
+	_, err := sim.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID: "LONG_FALLBACK_SL",
+		Symbol:        "TESTUSDT",
+		Side:          model.SideLong,
+		LimitPrice:    decimal.NewFromFloat(100.0),
+		Qty:           decimal.NewFromFloat(2.0),
+		SLPrice:       decimal.NewFromFloat(95.0),
+		TPPrice:       decimal.NewFromFloat(120.0),
+		CreatedAt:     mainCandles[3].CloseTime,
+	})
+	if err != nil {
+		t.Fatalf("SubmitLimitEntry failed: %v", err)
+	}
+
+	eng := NewReplayEngine(ReplayConfig{
+		WarmupBars:    2,
+		BenchmarkSym:  "BTCUSDT",
+		ExecCandleMap: map[string][]data.HistoricalCandle{"TESTUSDT": partial1m},
+	}, strategy.EvaluatorConfig{
+		CandleDuration:      15 * time.Minute,
+		MaxDailyDrawdownPct: -0.03,
+	}, sim, map[string][]data.HistoricalCandle{
+		"BTCUSDT":  btcCandles,
+		"TESTUSDT": mainCandles,
+	}, map[string]model.ExchangeFilter{
+		"TESTUSDT": filter,
+	})
+
+	if err := eng.Run(context.Background()); err != nil {
+		t.Fatalf("replay failed: %v", err)
+	}
+	if eng.Stats.SubBarFallbackCount == 0 {
+		t.Fatalf("expected SubBarFallbackCount > 0 on incomplete 1m window, got %+v", eng.Stats)
+	}
+	if len(sim.ClosedTrades) != 1 || sim.ClosedTrades[0].ExitReason != "STOP_LOSS" {
+		t.Fatalf("expected parent 15m bar fallback to trigger STOP_LOSS at 95, got trades=%+v", sim.ClosedTrades)
+	}
+}

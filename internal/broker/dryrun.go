@@ -152,9 +152,12 @@ type DryRunBroker struct {
 	GetExchangeFilterFn          func(symbol string) (model.ExchangeFilter, bool)
 	GetBestQuoteFn               func(symbol string) (bestBid, bestAsk float64, ok bool)
 	GetFundingIntervalHoursFn    func(symbol string) float64
+	FetchFundingHistoryFn        func(symbol string, startUTC, endUTC time.Time) ([]FundingSettlementRecord, error)
 	LastBaseEntryFillTime        time.Time
 
-	eventQueue       []PositionEvent
+	appliedFundingEpochs    map[string]map[int64]bool
+	fundingRecoveryInFlight map[string]bool
+	eventQueue              []PositionEvent
 	eventCond        *sync.Cond
 	eventWg          sync.WaitGroup
 	asyncWg          sync.WaitGroup
@@ -850,33 +853,26 @@ func (d *DryRunBroker) applyMarketExitSlippage(side model.Side, refPrice decimal
 	return refPrice.Mul(decimal.NewFromFloat(1.0 + d.Cfg.SlippageRate))
 }
 
-// ApplyFundingTick memproses settlement biaya pendanaan sesuai interval koin (1h/2h/4h/8h UTC).
-func (d *DryRunBroker) ApplyFundingTick(symbol string, markPrice, fundingRate float64, now time.Time) {
-	if markPrice <= 0 || math.IsNaN(markPrice) || math.IsNaN(fundingRate) || math.IsInf(fundingRate, 0) {
-		return
-	}
-	intervalSec := d.fundingEpochIntervalSec(symbol)
-	currEpoch := now.UTC().Unix() / intervalSec
+type FundingSettlementRecord struct {
+	FundingTime time.Time
+	FundingRate float64
+	MarkPrice   float64
+}
 
-	d.Mu.Lock()
-	defer d.Mu.Unlock()
-
-	pos, exists := d.OpenPositions[symbol]
-	if !exists || pos == nil || pos.Qty.LessThanOrEqual(decimal.Zero) {
-		return
+func (d *DryRunBroker) applyFundingSettlementLocked(pos *VirtualOpenPosition, epoch int64, markPrice, fundingRate float64) bool {
+	if pos == nil || pos.Qty.LessThanOrEqual(decimal.Zero) || markPrice <= 0 || math.IsNaN(fundingRate) || math.IsInf(fundingRate, 0) {
+		return false
 	}
-	if pos.LastFundingEpoch == 0 {
-		pos.LastFundingEpoch = currEpoch
-		return
+	if d.appliedFundingEpochs == nil {
+		d.appliedFundingEpochs = make(map[string]map[int64]bool)
 	}
-	// Guard upgrade bila LastFundingEpoch tersimpan memakai pembagi interval lama (mis. 8h vs 4h/1h):
-	// re-anchor ke epoch baru tanpa membebankan settlement palsu.
-	if currEpoch-pos.LastFundingEpoch > 48 || currEpoch < pos.LastFundingEpoch {
-		pos.LastFundingEpoch = currEpoch
-		return
+	symEpochs := d.appliedFundingEpochs[pos.Symbol]
+	if symEpochs == nil {
+		symEpochs = make(map[int64]bool)
+		d.appliedFundingEpochs[pos.Symbol] = symEpochs
 	}
-	if currEpoch == pos.LastFundingEpoch {
-		return
+	if symEpochs[epoch] || epoch <= pos.LastFundingEpoch {
+		return false
 	}
 
 	fundingFee := pos.Qty.Mul(decimal.NewFromFloat(markPrice)).Mul(decimal.NewFromFloat(fundingRate))
@@ -887,11 +883,156 @@ func (d *DryRunBroker) ApplyFundingTick(symbol string, markPrice, fundingRate fl
 		pos.FundingPaid = pos.FundingPaid.Sub(fundingFee)
 		d.RealizedEquityUSDT = d.RealizedEquityUSDT.Add(fundingFee)
 	}
-	pos.LastFundingEpoch = currEpoch
-	d.enqueuePositionEvent(PositionEvent{
-		Type: PositionEventSave,
-		Pos:  *pos,
+	symEpochs[epoch] = true
+	pos.LastFundingEpoch = epoch
+	return true
+}
+
+// ReconcileFundingHistory memulihkan settlement pendanaan yang terlewat dari riwayat secara idempoten (deduplikasi per simbol dan epoch).
+func (d *DryRunBroker) ReconcileFundingHistory(symbol string, records []FundingSettlementRecord, fallbackMarkPrice float64, now time.Time) int {
+	if len(records) == 0 {
+		return 0
+	}
+	intervalSec := d.fundingEpochIntervalSec(symbol)
+
+	sorted := make([]FundingSettlementRecord, len(records))
+	copy(sorted, records)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].FundingTime.Before(sorted[j].FundingTime)
 	})
+
+	d.Mu.Lock()
+	defer d.Mu.Unlock()
+
+	pos, exists := d.OpenPositions[symbol]
+	if !exists || pos == nil || pos.Qty.LessThanOrEqual(decimal.Zero) {
+		return 0
+	}
+	appliedCount := 0
+	for _, rec := range sorted {
+		if rec.FundingTime.IsZero() {
+			continue
+		}
+		if !pos.OpenTime.IsZero() && !rec.FundingTime.After(pos.OpenTime) {
+			continue
+		}
+		if !now.IsZero() && rec.FundingTime.After(now.Add(5*time.Second)) {
+			continue
+		}
+		ep := (rec.FundingTime.UTC().UnixMilli() + 5000) / 1000 / intervalSec
+		if ep <= 0 {
+			continue
+		}
+		mp := rec.MarkPrice
+		if mp <= 0 || math.IsNaN(mp) || math.IsInf(mp, 0) {
+			mp = fallbackMarkPrice
+		}
+		if mp <= 0 && pos.LastMarkPrice.GreaterThan(decimal.Zero) {
+			mp, _ = pos.LastMarkPrice.Float64()
+		}
+		if d.applyFundingSettlementLocked(pos, ep, mp, rec.FundingRate) {
+			appliedCount++
+		}
+	}
+	if appliedCount > 0 {
+		d.enqueuePositionEvent(PositionEvent{
+			Type: PositionEventSave,
+			Pos:  *pos,
+		})
+	}
+	return appliedCount
+}
+
+// ApplyFundingTick memproses settlement biaya pendanaan sesuai interval koin (1h/2h/4h/8h UTC).
+func (d *DryRunBroker) ApplyFundingTick(symbol string, markPrice, fundingRate float64, now time.Time) {
+	if markPrice <= 0 || math.IsNaN(markPrice) || math.IsNaN(fundingRate) || math.IsInf(fundingRate, 0) {
+		return
+	}
+	intervalSec := d.fundingEpochIntervalSec(symbol)
+	currEpoch := now.UTC().Unix() / intervalSec
+
+	d.Mu.Lock()
+	pos, exists := d.OpenPositions[symbol]
+	if !exists || pos == nil || pos.Qty.LessThanOrEqual(decimal.Zero) {
+		d.Mu.Unlock()
+		return
+	}
+	if pos.LastFundingEpoch == 0 {
+		pos.LastFundingEpoch = currEpoch
+		d.Mu.Unlock()
+		return
+	}
+	// Guard upgrade bila LastFundingEpoch tersimpan memakai pembagi interval lama (mis. 8h vs 4h/1h):
+	// re-anchor ke epoch baru tanpa membebankan settlement palsu.
+	if currEpoch-pos.LastFundingEpoch > 48 || currEpoch < pos.LastFundingEpoch {
+		pos.LastFundingEpoch = currEpoch
+		d.Mu.Unlock()
+		return
+	}
+	if currEpoch == pos.LastFundingEpoch {
+		d.Mu.Unlock()
+		return
+	}
+
+	if currEpoch-pos.LastFundingEpoch == 1 {
+		if d.applyFundingSettlementLocked(pos, currEpoch, markPrice, fundingRate) {
+			d.enqueuePositionEvent(PositionEvent{
+				Type: PositionEventSave,
+				Pos:  *pos,
+			})
+		}
+		d.Mu.Unlock()
+		return
+	}
+
+	if d.fundingRecoveryInFlight == nil {
+		d.fundingRecoveryInFlight = make(map[string]bool)
+	}
+	if d.fundingRecoveryInFlight[symbol] {
+		d.Mu.Unlock()
+		return
+	}
+	d.fundingRecoveryInFlight[symbol] = true
+	prevEpoch := pos.LastFundingEpoch
+	fetchFn := d.FetchFundingHistoryFn
+	d.Mu.Unlock()
+
+	defer func() {
+		d.Mu.Lock()
+		delete(d.fundingRecoveryInFlight, symbol)
+		d.Mu.Unlock()
+	}()
+
+	if fetchFn != nil {
+		startUTC := time.Unix((prevEpoch+1)*intervalSec, 0).UTC().Add(-time.Minute)
+		if recs, err := fetchFn(symbol, startUTC, now.UTC()); err == nil && len(recs) > 0 {
+			_ = d.ReconcileFundingHistory(symbol, recs, markPrice, now)
+		}
+	}
+
+	d.Mu.Lock()
+	pos, exists = d.OpenPositions[symbol]
+	if !exists || pos == nil || pos.Qty.LessThanOrEqual(decimal.Zero) {
+		d.Mu.Unlock()
+		return
+	}
+	if currEpoch <= pos.LastFundingEpoch || currEpoch-pos.LastFundingEpoch > 48 {
+		d.Mu.Unlock()
+		return
+	}
+	applied := false
+	for ep := pos.LastFundingEpoch + 1; ep <= currEpoch; ep++ {
+		if d.applyFundingSettlementLocked(pos, ep, markPrice, fundingRate) {
+			applied = true
+		}
+	}
+	if applied {
+		d.enqueuePositionEvent(PositionEvent{
+			Type: PositionEventSave,
+			Pos:  *pos,
+		})
+	}
+	d.Mu.Unlock()
 }
 
 func (d *DryRunBroker) syncPartialFillToOpenPositionLocked(ord *VirtualPendingOrder, fillChunk, chunkFee decimal.Decimal, now time.Time) {
@@ -1134,6 +1275,7 @@ func (d *DryRunBroker) closePositionAtLocked(pos *VirtualOpenPosition, exitPrice
 	}
 
 	delete(d.OpenPositions, pos.Symbol)
+	delete(d.appliedFundingEpochs, pos.Symbol)
 	d.PeakEffectiveEquityUSDT, _ = protection.UpdatePeakAndDrawdownPct(d.PeakEffectiveEquityUSDT, d.calculateEffectiveEquityLocked())
 	_ = d.isDailyDrawdownBreachedLocked()
 

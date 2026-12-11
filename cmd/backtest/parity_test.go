@@ -63,7 +63,7 @@ func TestRunSignalAuditParity_MatchesAndDetectsDivergence(t *testing.T) {
 			Side:       "LONG",
 			StrategyID: "DUO_SLV3_TREND",
 			Sleeve:     "SLV3",
-			SignalTime: time.Date(2026, 6, 1, 4, 0, 0, 0, time.UTC),
+			SignalTime: time.Date(2026, 6, 1, 6, 0, 0, 0, time.UTC), // open 04:00 + 2h
 			EntryTime:  time.Date(2026, 6, 1, 8, 0, 0, 0, time.UTC),
 			ExitTime:   time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC),
 			RMultiple:  1.4,
@@ -219,5 +219,108 @@ func TestRunSignalAuditParity_BarOpenToCloseOffsetAndEmptyMode(t *testing.T) {
 	}
 	if repInc.ExactMatches != 4 || repInc.LiveApprovals != 4 || len(repInc.LiveOnlyApprovals) != 0 || len(repInc.BacktestOnlySetups) != 0 {
 		t.Fatalf("expected 4/4 exact matches with includeEmptyMode=true, got %+v", repInc)
+	}
+}
+
+func TestRunSignalAuditParity_RejectsOpenTimeVsPrevCloseFalseMatchAndChecksStages(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "trml_stage.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`
+		CREATE TABLE signal_audit_log (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			mode TEXT NOT NULL DEFAULT '',
+			candle_open_time_utc TEXT NOT NULL,
+			symbol TEXT NOT NULL,
+			side TEXT NOT NULL DEFAULT 'NONE',
+			strategy_id TEXT NOT NULL DEFAULT 'UNKNOWN',
+			close_price REAL NOT NULL DEFAULT 0.0,
+			ema200 REAL NOT NULL DEFAULT 0.0,
+			session_vwap REAL NOT NULL DEFAULT 0.0,
+			atr14 REAL NOT NULL DEFAULT 0.0,
+			bar_delta_zscore REAL NOT NULL DEFAULT 0.0,
+			oi_delta_pct REAL NOT NULL DEFAULT 0.0,
+			funding_rate REAL NOT NULL DEFAULT 0.0,
+			spread_pct REAL NOT NULL DEFAULT 0.0,
+			rvol REAL NOT NULL DEFAULT 0.0,
+			impulse_atr_mult REAL NOT NULL DEFAULT 0.0,
+			limit_price REAL NOT NULL DEFAULT 0.0,
+			sl_price REAL NOT NULL DEFAULT 0.0,
+			tp_price REAL NOT NULL DEFAULT 0.0,
+			decision TEXT NOT NULL,
+			reject_reason_code TEXT NOT NULL,
+			reject_sub_reason TEXT NOT NULL DEFAULT '',
+			created_at_utc TEXT NOT NULL
+		);
+		CREATE TABLE trade_ledger (
+			client_order_id TEXT PRIMARY KEY,
+			mode TEXT NOT NULL DEFAULT '',
+			symbol TEXT NOT NULL,
+			signal_audit_id INTEGER NOT NULL DEFAULT 0
+		);
+		-- Case 1: SLV3 02:00-04:00 bar (open 02:00 -> normalized close 04:00) must NOT false-match replay close 02:00
+		INSERT INTO signal_audit_log (id, mode, candle_open_time_utc, symbol, side, strategy_id, close_price, decision, reject_reason_code, created_at_utc)
+		VALUES
+			(1, 'DRY_RUN', '2026-12-03T02:00:00Z', 'SOLUSDT', 'SHORT', 'SLV3_TREND2H_S', 100.0, 'APPROVE', 'SIGNAL_APPROVED', '2026-12-03T04:00:05Z'),
+			(2, 'DRY_RUN', '2026-12-02T22:00:00Z', 'ETHUSDT', 'SHORT', 'SLV3_TREND2H_S', 2000.0, 'APPROVE', 'SIGNAL_APPROVED', '2026-12-03T00:00:05Z'),
+			(3, 'DRY_RUN', '2026-12-03T04:00:00Z', 'AVAXUSDT', 'LONG', 'SLV2_CTA4H_L_100M', 25.0, 'APPROVE', 'SIGNAL_APPROVED', '2026-12-03T08:00:05Z');
+		-- Only ETHUSDT (audit id 2) actually filled into trade_ledger; AVAXUSDT remained unfilled limit
+		INSERT INTO trade_ledger (client_order_id, mode, symbol, signal_audit_id)
+		VALUES ('CID_ETH', 'DRY_RUN', 'ETHUSDT', 2);
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	// Replay has:
+	// - SOLUSDT close=02:00 (00:00-02:00 bar) -> must NOT match live SOLUSDT (02:00-04:00 bar, close=04:00)
+	// - ETHUSDT close=2026-12-03T00:00:00Z -> matches live ETHUSDT open=2026-12-02T22:00:00Z (+2h) under --from 2026-12-03!
+	setupsPath := filepath.Join(dir, "setups_stage.csv")
+	err = report.WriteSetupsCSV(setupsPath, []metrics.AggregatedTrade{
+		{
+			SetupID:    "S_SOL_PREV",
+			Symbol:     "SOLUSDT",
+			Side:       "SHORT",
+			StrategyID: "SLV3_TREND2H_S",
+			Sleeve:     "SLV3",
+			SignalTime: time.Date(2026, 12, 3, 2, 0, 0, 0, time.UTC),
+			EntryTime:  time.Date(2026, 12, 3, 2, 15, 0, 0, time.UTC),
+			ExitTime:   time.Date(2026, 12, 3, 6, 0, 0, 0, time.UTC),
+			RMultiple:  1.0,
+		},
+		{
+			SetupID:    "S_ETH_MIDNIGHT",
+			Symbol:     "ETHUSDT",
+			Side:       "SHORT",
+			StrategyID: "SLV3_TREND2H_S",
+			Sleeve:     "SLV3",
+			SignalTime: time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC),
+			EntryTime:  time.Date(2026, 12, 3, 0, 15, 0, 0, time.UTC),
+			ExitTime:   time.Date(2026, 12, 3, 3, 0, 0, 0, time.UTC),
+			RMultiple:  0.8,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fromT := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	rep, err := runSignalAuditParityWithOpts(dbPath, setupsPath, "DRY_RUN", false, fromT, time.Time{})
+	if err != nil {
+		t.Fatalf("runSignalAuditParityWithOpts failed: %v", err)
+	}
+	if rep.LiveApprovals != 3 {
+		t.Fatalf("expected normalized close-time --from to keep all 3 rows, got %d", rep.LiveApprovals)
+	}
+	// SOLUSDT 02:00-04:00 (close 04:00) must NOT match replay SOLUSDT (close 02:00); only ETHUSDT matches!
+	if rep.ExactMatches != 1 {
+		t.Fatalf("expected ExactMatches == 1 (only ETHUSDT, NOT SOLUSDT open=02:00 vs close=02:00), got %d", rep.ExactMatches)
+	}
+	if !rep.HasFillStageData || rep.LiveFilledCount != 1 || rep.LiveFilledMatches != 1 || rep.LiveApprovedUnfilled != 2 {
+		t.Fatalf("unexpected stage breakdown: %+v", rep)
 	}
 }

@@ -433,6 +433,22 @@ func main() {
 		}
 		engine.dryRunBroker.GetBestQuoteFn = engine.getBestQuote
 		engine.dryRunBroker.GetFundingIntervalHoursFn = engine.getFundingIntervalHours
+		engine.dryRunBroker.FetchFundingHistoryFn = func(symbol string, startUTC, endUTC time.Time) ([]broker.FundingSettlementRecord, error) {
+			fCtx, fCancel := context.WithTimeout(ctx, 5*time.Second)
+			defer fCancel()
+			hist, fErr := client.FetchSettledFundingHistory(fCtx, symbol, startUTC, endUTC)
+			if fErr != nil {
+				return nil, fErr
+			}
+			out := make([]broker.FundingSettlementRecord, 0, len(hist))
+			for _, h := range hist {
+				out = append(out, broker.FundingSettlementRecord{
+					FundingTime: h.FundingTime,
+					FundingRate: h.FundingRate,
+				})
+			}
+			return out, nil
+		}
 
 		if storedPositions, err := repo.GetAllDryRunPositions(ctx); err == nil && len(storedPositions) > 0 {
 			for _, sp := range storedPositions {

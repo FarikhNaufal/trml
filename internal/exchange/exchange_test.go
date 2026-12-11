@@ -2,6 +2,7 @@ package exchange
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -1152,5 +1153,36 @@ func TestFetchLatestSettledFundingRate(t *testing.T) {
 	scenario = "empty"
 	if _, okEmpty, errEmpty := client.FetchLatestSettledFundingRate(context.Background(), "NEWUSDT", barEnd); errEmpty != nil || okEmpty {
 		t.Fatalf("expected empty response -> ok=false err=nil, got ok=%v err=%v", okEmpty, errEmpty)
+	}
+}
+
+func TestFetchSettledFundingHistory(t *testing.T) {
+	t0 := time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/fapi/v1/fundingRate" {
+			http.NotFound(w, r)
+			return
+		}
+		// Unsorted + one out-of-window record
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{"symbol": "ETHUSDT", "fundingTime": t0.Add(16 * time.Hour).UnixMilli(), "fundingRate": "0.0003"},
+			{"symbol": "ETHUSDT", "fundingTime": t0.Add(8 * time.Hour).UnixMilli(), "fundingRate": "0.0002"},
+			{"symbol": "ETHUSDT", "fundingTime": t0.Add(-time.Hour).UnixMilli(), "fundingRate": "0.0009"},
+			{"symbol": "ETHUSDT", "fundingTime": t0.UnixMilli(), "fundingRate": "0.0001"},
+		})
+	}))
+	defer ts.Close()
+
+	client := NewClient(ts.URL, "", "")
+	hist, err := client.FetchSettledFundingHistory(context.Background(), "ETHUSDT", t0, t0.Add(12*time.Hour))
+	if err != nil {
+		t.Fatalf("FetchSettledFundingHistory failed: %v", err)
+	}
+	if len(hist) != 2 {
+		t.Fatalf("expected 2 records inside [08:00, 20:00], got %d (%+v)", len(hist), hist)
+	}
+	if !hist[0].FundingTime.Equal(t0) || hist[0].FundingRate != 0.0001 ||
+		!hist[1].FundingTime.Equal(t0.Add(8*time.Hour)) || hist[1].FundingRate != 0.0002 {
+		t.Fatalf("expected chronologically sorted filtered history, got %+v", hist)
 	}
 }

@@ -9017,3 +9017,92 @@ func TestLiveBroker_RefreshAccountRejectsStaleOverlappingRESTAndWS(t *testing.T)
 		}
 	})
 }
+
+func TestDryRunBroker_ApplyFundingTickRecoversSkippedSettlementsWithDedup(t *testing.T) {
+	openLong := func(t *testing.T, d *DryRunBroker, openAt time.Time) {
+		t.Helper()
+		ok, err := d.SubmitLimitEntry(model.OrderIntent{
+			ClientOrderID:  "BOT_ETHUSDT_LONG_FUND_1",
+			Symbol:         "ETHUSDT",
+			Side:           model.SideLong,
+			StrategyID:     "SLV2_CTA4H_L_100M",
+			EntryOrderType: "MARKET",
+			Qty:            decimal.NewFromFloat(1.0),
+			LimitPrice:     decimal.NewFromFloat(1000.0),
+			SLPrice:        decimal.NewFromFloat(900.0),
+			CreatedAt:      openAt,
+		})
+		if !ok || err != nil {
+			t.Fatalf("SubmitLimitEntry failed: ok=%v err=%v", ok, err)
+		}
+	}
+
+	// Open at 01:00 UTC (epoch 0), 8h funding interval -> settlements at 08:00 (epoch 1) and 16:00 (epoch 2).
+	// Qty=1.0, Mark=1000, Rate=+0.0001 -> $0.10 debit per settlement ($0.20 across 2 settlements).
+	openAt := time.Date(2026, 12, 11, 1, 0, 0, 0, time.UTC)
+	epoch1At := time.Date(2026, 12, 11, 8, 0, 5, 0, time.UTC)
+	epoch2At := time.Date(2026, 12, 11, 16, 0, 5, 0, time.UTC)
+
+	t.Run("continuous_two_settlements", func(t *testing.T) {
+		d := NewDryRunBroker(decimal.NewFromFloat(1000), DryRunConfig{MaxSlots: 6, AccountLeverage: 5.0, EntryOrderType: "MARKET"})
+		defer d.Close()
+		openLong(t, d, openAt)
+
+		d.ApplyFundingTick("ETHUSDT", 1000.0, 0.0001, epoch1At)
+		d.ApplyFundingTick("ETHUSDT", 1000.0, 0.0001, epoch2At)
+
+		d.Mu.Lock()
+		paid := d.OpenPositions["ETHUSDT"].FundingPaid
+		d.Mu.Unlock()
+		if !paid.Equal(decimal.NewFromFloat(0.20)) {
+			t.Fatalf("expected continuous two settlements debit $0.20, got %s", paid)
+		}
+	})
+
+	t.Run("reconnect_skips_first_recovers_via_history_with_dedup", func(t *testing.T) {
+		d := NewDryRunBroker(decimal.NewFromFloat(1000), DryRunConfig{MaxSlots: 6, AccountLeverage: 5.0, EntryOrderType: "MARKET"})
+		defer d.Close()
+		openLong(t, d, openAt)
+
+		s1 := time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC)
+		s2 := time.Date(2026, 12, 11, 16, 0, 0, 0, time.UTC)
+		d.FetchFundingHistoryFn = func(symbol string, startUTC, endUTC time.Time) ([]FundingSettlementRecord, error) {
+			return []FundingSettlementRecord{
+				{FundingTime: s1, FundingRate: 0.0001, MarkPrice: 1000.0},
+				{FundingTime: s1, FundingRate: 0.0001, MarkPrice: 1000.0}, // duplicate must be deduped
+				{FundingTime: s2, FundingRate: 0.0001, MarkPrice: 1000.0},
+			}, nil
+		}
+
+		// Jump straight to epoch 2 (skipping epoch 1 during WS outage), then duplicate ticks.
+		d.ApplyFundingTick("ETHUSDT", 1000.0, 0.0001, epoch2At)
+		d.ApplyFundingTick("ETHUSDT", 1000.0, 0.0001, epoch2At.Add(10*time.Second))
+		_ = d.ReconcileFundingHistory("ETHUSDT", []FundingSettlementRecord{
+			{FundingTime: s1, FundingRate: 0.0001, MarkPrice: 1000.0},
+			{FundingTime: s2, FundingRate: 0.0001, MarkPrice: 1000.0},
+		}, 1000.0, epoch2At)
+
+		d.Mu.Lock()
+		paid := d.OpenPositions["ETHUSDT"].FundingPaid
+		d.Mu.Unlock()
+		if !paid.Equal(decimal.NewFromFloat(0.20)) {
+			t.Fatalf("expected recovered funding debit $0.20 with zero duplication, got %s", paid)
+		}
+	})
+
+	t.Run("offline_fallback_without_history_recovers_missed_epochs", func(t *testing.T) {
+		d := NewDryRunBroker(decimal.NewFromFloat(1000), DryRunConfig{MaxSlots: 6, AccountLeverage: 5.0, EntryOrderType: "MARKET"})
+		defer d.Close()
+		openLong(t, d, openAt)
+
+		d.ApplyFundingTick("ETHUSDT", 1000.0, 0.0001, epoch2At)
+		d.ApplyFundingTick("ETHUSDT", 1000.0, 0.0001, epoch2At.Add(30*time.Second))
+
+		d.Mu.Lock()
+		paid := d.OpenPositions["ETHUSDT"].FundingPaid
+		d.Mu.Unlock()
+		if !paid.Equal(decimal.NewFromFloat(0.20)) {
+			t.Fatalf("expected offline fallback recovery debit $0.20, got %s", paid)
+		}
+	})
+}

@@ -18,20 +18,26 @@ import (
 )
 
 type liveSignalRow struct {
-	Mode              string
-	CandleOpenTimeUTC string
-	Symbol            string
-	Side              string
-	StrategyID        string
-	FundingRate       float64
-	ClosePrice        float64
-	Decision          string
-	RejectReason      string
+	ID                 int64
+	Mode               string
+	CandleOpenTimeUTC  string
+	SignalCloseTimeUTC string
+	Symbol             string
+	Side               string
+	StrategyID         string
+	FundingRate        float64
+	ClosePrice         float64
+	Decision           string
+	RejectReason       string
 }
 
 type parityAuditReport struct {
 	LiveRowsScanned           int
 	LiveApprovals             int
+	HasFillStageData          bool
+	LiveFilledCount           int
+	LiveFilledMatches         int
+	LiveApprovedUnfilled      int
 	EmptyModeApprovalsSkipped int
 	BacktestSetups            int
 	ExactMatches              int
@@ -146,7 +152,7 @@ func runSignalAuditParityWithOpts(liveDBPath, setupsCSVPath, modeFilter string, 
 	}
 	defer func() { _ = db.Close() }()
 
-	query := `SELECT mode, candle_open_time_utc, symbol, side, strategy_id, funding_rate, close_price, decision, reject_reason_code FROM signal_audit_log`
+	query := `SELECT id, mode, candle_open_time_utc, symbol, side, strategy_id, funding_rate, close_price, decision, reject_reason_code FROM signal_audit_log`
 	var qArgs []any
 	if modeFilter != "" {
 		if includeEmptyMode {
@@ -163,16 +169,20 @@ func runSignalAuditParityWithOpts(liveDBPath, setupsCSVPath, modeFilter string, 
 	defer func() { _ = rows.Close() }()
 
 	if modeFilter != "" && !includeEmptyMode {
-		emptyRows, emptyErr := db.Query(`SELECT candle_open_time_utc, decision FROM signal_audit_log WHERE mode = ''`)
+		emptyRows, emptyErr := db.Query(`SELECT candle_open_time_utc, strategy_id, decision FROM signal_audit_log WHERE mode = ''`)
 		if emptyErr == nil {
 			for emptyRows.Next() {
-				var tsRaw, decRaw string
-				if scanErr := emptyRows.Scan(&tsRaw, &decRaw); scanErr == nil && strings.EqualFold(decRaw, "APPROVE") {
+				var tsRaw, stratRaw, decRaw string
+				if scanErr := emptyRows.Scan(&tsRaw, &stratRaw, &decRaw); scanErr == nil && strings.EqualFold(decRaw, "APPROVE") {
 					if ts, okTS := parseFlexibleUTC(tsRaw); okTS {
-						if !from.IsZero() && ts.Before(from) {
+						normTS := ts
+						if dur := sleeveBarDuration(stratRaw); dur > 0 {
+							normTS = ts.Add(dur)
+						}
+						if !from.IsZero() && normTS.Before(from) {
 							continue
 						}
-						if !to.IsZero() && ts.After(to) {
+						if !to.IsZero() && normTS.After(to) {
 							continue
 						}
 					}
@@ -186,18 +196,25 @@ func runSignalAuditParityWithOpts(liveDBPath, setupsCSVPath, modeFilter string, 
 	var liveApprovals []liveSignalRow
 	for rows.Next() {
 		var r liveSignalRow
-		if err := rows.Scan(&r.Mode, &r.CandleOpenTimeUTC, &r.Symbol, &r.Side, &r.StrategyID, &r.FundingRate, &r.ClosePrice, &r.Decision, &r.RejectReason); err != nil {
+		if err := rows.Scan(&r.ID, &r.Mode, &r.CandleOpenTimeUTC, &r.Symbol, &r.Side, &r.StrategyID, &r.FundingRate, &r.ClosePrice, &r.Decision, &r.RejectReason); err != nil {
 			return rep, err
 		}
 		ts, okTS := parseFlexibleUTC(r.CandleOpenTimeUTC)
 		if okTS {
-			if !from.IsZero() && ts.Before(from) {
-				continue
-			}
-			if !to.IsZero() && ts.After(to) {
-				continue
-			}
 			r.CandleOpenTimeUTC = ts.Format(time.RFC3339)
+			closeTS := ts
+			if dur := sleeveBarDuration(r.StrategyID); dur > 0 {
+				closeTS = ts.Add(dur)
+			}
+			r.SignalCloseTimeUTC = closeTS.Format(time.RFC3339)
+			if !from.IsZero() && closeTS.Before(from) {
+				continue
+			}
+			if !to.IsZero() && closeTS.After(to) {
+				continue
+			}
+		} else {
+			r.SignalCloseTimeUTC = strings.TrimSpace(r.CandleOpenTimeUTC)
 		}
 		rep.LiveRowsScanned++
 		if strings.EqualFold(r.Decision, "APPROVE") {
@@ -208,6 +225,9 @@ func runSignalAuditParityWithOpts(liveDBPath, setupsCSVPath, modeFilter string, 
 		return rep, err
 	}
 	rep.LiveApprovals = len(liveApprovals)
+
+	filledAuditIDs, hasFillData := queryFilledSignalAuditIDs(db, modeFilter, includeEmptyMode)
+	rep.HasFillStageData = hasFillData
 
 	pairKey := func(sym, stratID, tsUTC string) string {
 		return strings.ToUpper(strings.TrimSpace(sym)) + "|" +
@@ -226,23 +246,26 @@ func runSignalAuditParityWithOpts(liveDBPath, setupsCSVPath, modeFilter string, 
 
 	matchedBT := make(map[string]bool, len(liveApprovals))
 	for _, lr := range liveApprovals {
-		matchedKey := ""
-		kExact := pairKey(lr.Symbol, lr.StrategyID, lr.CandleOpenTimeUTC)
-		if _, ok := btByKey[kExact]; ok && !matchedBT[kExact] {
-			matchedKey = kExact
-		} else if dur := sleeveBarDuration(lr.StrategyID); dur > 0 {
-			if openTS, okTS := parseFlexibleUTC(lr.CandleOpenTimeUTC); okTS {
-				kClose := pairKey(lr.Symbol, lr.StrategyID, openTS.Add(dur).Format(time.RFC3339))
-				if _, ok := btByKey[kClose]; ok && !matchedBT[kClose] {
-					matchedKey = kClose
-				}
-			}
-		}
-		if matchedKey != "" {
+		kNorm := pairKey(lr.Symbol, lr.StrategyID, lr.SignalCloseTimeUTC)
+		isMatch := false
+		if _, ok := btByKey[kNorm]; ok && !matchedBT[kNorm] {
+			isMatch = true
 			rep.ExactMatches++
-			matchedBT[matchedKey] = true
+			matchedBT[kNorm] = true
 		} else {
 			rep.LiveOnlyApprovals = append(rep.LiveOnlyApprovals, lr)
+		}
+		if rep.HasFillStageData && lr.ID > 0 && filledAuditIDs[lr.ID] {
+			rep.LiveFilledCount++
+			if isMatch {
+				rep.LiveFilledMatches++
+			}
+		}
+	}
+	if rep.HasFillStageData {
+		rep.LiveApprovedUnfilled = rep.LiveApprovals - rep.LiveFilledCount
+		if rep.LiveApprovedUnfilled < 0 {
+			rep.LiveApprovedUnfilled = 0
 		}
 	}
 	for _, tr := range filteredBT {
@@ -257,12 +280,71 @@ func runSignalAuditParityWithOpts(liveDBPath, setupsCSVPath, modeFilter string, 
 	}
 
 	sort.Slice(rep.LiveOnlyApprovals, func(i, j int) bool {
-		return rep.LiveOnlyApprovals[i].CandleOpenTimeUTC < rep.LiveOnlyApprovals[j].CandleOpenTimeUTC
+		return rep.LiveOnlyApprovals[i].SignalCloseTimeUTC < rep.LiveOnlyApprovals[j].SignalCloseTimeUTC
 	})
 	sort.Slice(rep.BacktestOnlySetups, func(i, j int) bool {
 		return rep.BacktestOnlySetups[i].SignalTime.Before(rep.BacktestOnlySetups[j].SignalTime)
 	})
 	return rep, nil
+}
+
+func sqliteTableExists(db *sql.DB, tableName string) bool {
+	var name string
+	err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, tableName).Scan(&name)
+	return err == nil && name == tableName
+}
+
+func queryFilledSignalAuditIDs(db *sql.DB, modeFilter string, includeEmptyMode bool) (map[int64]bool, bool) {
+	if !sqliteTableExists(db, "trade_ledger") {
+		return nil, false
+	}
+	ids := make(map[int64]bool)
+
+	qLedger := `SELECT signal_audit_id FROM trade_ledger WHERE signal_audit_id > 0`
+	var args []any
+	if modeFilter != "" {
+		if includeEmptyMode {
+			qLedger += ` AND (mode = ? OR mode = '')`
+		} else {
+			qLedger += ` AND mode = ?`
+		}
+		args = append(args, modeFilter)
+	}
+	if rows, err := db.Query(qLedger, args...); err == nil {
+		for rows.Next() {
+			var aid int64
+			if scanErr := rows.Scan(&aid); scanErr == nil && aid > 0 {
+				ids[aid] = true
+			}
+		}
+		_ = rows.Close()
+	}
+
+	if (modeFilter == "" || strings.EqualFold(modeFilter, "DRY_RUN")) && sqliteTableExists(db, "dryrun_open_positions") {
+		if rows, err := db.Query(`SELECT signal_audit_id FROM dryrun_open_positions WHERE signal_audit_id > 0`); err == nil {
+			for rows.Next() {
+				var aid int64
+				if scanErr := rows.Scan(&aid); scanErr == nil && aid > 0 {
+					ids[aid] = true
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+
+	if (modeFilter == "" || !strings.EqualFold(modeFilter, "DRY_RUN")) && sqliteTableExists(db, "live_open_positions") {
+		if rows, err := db.Query(`SELECT signal_audit_id FROM live_open_positions WHERE signal_audit_id > 0`); err == nil {
+			for rows.Next() {
+				var aid int64
+				if scanErr := rows.Scan(&aid); scanErr == nil && aid > 0 {
+					ids[aid] = true
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+
+	return ids, true
 }
 
 func parseFlexibleUTC(s string) (time.Time, bool) {
@@ -283,8 +365,12 @@ func formatParityAuditMarkdown(rep parityAuditReport, liveDBPath, setupsPath, mo
 	sb.WriteString("# Signal Audit Log vs Backtest Parity Report\n\n")
 	fmt.Fprintf(&sb, "- **Live SQLite (`signal_audit_log`):** `%s` (mode filter: `%s`)\n", liveDBPath, mode)
 	fmt.Fprintf(&sb, "- **Backtest Setups:** `%s`\n", setupsPath)
-	fmt.Fprintf(&sb, "- **Live Rows Scanned:** `%d` | **Live Approved:** `%d` | **Backtest Setups:** `%d` | **Exact Matches:** `%d`\n",
+	fmt.Fprintf(&sb, "- **Live Rows Scanned:** `%d` | **Live Approved:** `%d` | **Backtest Setups:** `%d` | **Exact Matches (Close-Time):** `%d`\n",
 		rep.LiveRowsScanned, rep.LiveApprovals, rep.BacktestSetups, rep.ExactMatches)
+	if rep.HasFillStageData {
+		fmt.Fprintf(&sb, "- **Stage Breakdown:** **Live Filled:** `%d` (Matches: `%d`) | **Live Approved Unfilled:** `%d`\n",
+			rep.LiveFilledCount, rep.LiveFilledMatches, rep.LiveApprovedUnfilled)
+	}
 	if rep.EmptyModeApprovalsSkipped > 0 {
 		fmt.Fprintf(&sb, "- **Note:** `%d` legacy `APPROVE` rows with `mode=''` were excluded by `--mode=%s` (pass `--include-empty-mode` to include them).\n",
 			rep.EmptyModeApprovalsSkipped, mode)
@@ -299,11 +385,15 @@ func formatParityAuditMarkdown(rep parityAuditReport, liveDBPath, setupsPath, mo
 
 	if len(rep.LiveOnlyApprovals) > 0 {
 		sb.WriteString("## Live-Only Approvals (Absent in Backtest Setups)\n\n")
-		sb.WriteString("| Signal UTC | Symbol | Sleeve | Side | Live Close | Live FundingRate |\n")
+		sb.WriteString("| Signal Close UTC | Symbol | Sleeve | Side | Live Close | Live FundingRate |\n")
 		sb.WriteString("|---|---|---|---|---|---|\n")
 		for _, r := range rep.LiveOnlyApprovals {
+			ts := r.SignalCloseTimeUTC
+			if ts == "" {
+				ts = r.CandleOpenTimeUTC
+			}
 			fmt.Fprintf(&sb, "| %s | %s | %s | %s | %.6f | %.6f |\n",
-				r.CandleOpenTimeUTC, r.Symbol, metrics.SleeveShortTag(r.StrategyID), r.Side, r.ClosePrice, r.FundingRate)
+				ts, r.Symbol, metrics.SleeveShortTag(r.StrategyID), r.Side, r.ClosePrice, r.FundingRate)
 		}
 		sb.WriteString("\n")
 	}

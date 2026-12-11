@@ -296,6 +296,66 @@ func (c *Client) FetchLatestSettledFundingRate(ctx context.Context, symbol strin
 	return last, true, nil
 }
 
+// FetchSettledFundingHistory fetches settled funding events for a symbol within [startUTC, endUTC],
+// sorted chronologically from oldest to newest.
+func (c *Client) FetchSettledFundingHistory(ctx context.Context, symbol string, startUTC, endUTC time.Time) ([]SettledFundingRate, error) {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	if sym == "" {
+		return nil, fmt.Errorf("fundingRate history: empty symbol")
+	}
+
+	params := url.Values{}
+	params.Set("symbol", sym)
+	params.Set("limit", "100")
+	if !startUTC.IsZero() {
+		params.Set("startTime", strconv.FormatInt(startUTC.UTC().UnixMilli(), 10))
+	}
+	if !endUTC.IsZero() {
+		params.Set("endTime", strconv.FormatInt(endUTC.UTC().UnixMilli(), 10))
+	}
+
+	respBytes, err := c.DoRequest(ctx, http.MethodGet, "/fapi/v1/fundingRate", params, false)
+	if err != nil {
+		return nil, fmt.Errorf("fundingRate history %s: %w", sym, err)
+	}
+
+	var list []struct {
+		Symbol      string `json:"symbol"`
+		FundingTime int64  `json:"fundingTime"`
+		FundingRate string `json:"fundingRate"`
+	}
+	if err := sonic.Unmarshal(respBytes, &list); err != nil {
+		return nil, fmt.Errorf("decode fundingRate history %s: %w", sym, err)
+	}
+
+	out := make([]SettledFundingRate, 0, len(list))
+	for _, item := range list {
+		if item.FundingTime <= 0 {
+			continue
+		}
+		ft := time.UnixMilli(item.FundingTime).UTC()
+		if !startUTC.IsZero() && ft.Before(startUTC.UTC()) {
+			continue
+		}
+		if !endUTC.IsZero() && ft.After(endUTC.UTC()) {
+			continue
+		}
+		fr, errF := strconv.ParseFloat(strings.TrimSpace(item.FundingRate), 64)
+		if errF != nil || math.IsNaN(fr) || math.IsInf(fr, 0) {
+			continue
+		}
+		out = append(out, SettledFundingRate{
+			Symbol:      sym,
+			FundingTime: ft,
+			FundingRate: fr,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].FundingTime.Before(out[j].FundingTime)
+	})
+	return out, nil
+}
+
 // FetchFundingIntervals fetches per-symbol funding settlement intervals (in hours, e.g. 1, 2, 4, 8)
 // from Binance USDⓈ-M /fapi/v1/fundingInfo. Symbols omitted by Binance use the standard 8h interval.
 func (c *Client) FetchFundingIntervals(ctx context.Context) (map[string]float64, error) {

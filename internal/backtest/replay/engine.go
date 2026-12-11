@@ -31,9 +31,10 @@ type ReplayConfig struct {
 
 // ReplayStats captures execution and delisting telemetry produced by a ReplayEngine run.
 type ReplayStats struct {
-	SubBarExecCount   int64 `json:"sub_bar_exec_count"`
-	DelistForceClosed int64 `json:"delist_force_closed"`
-	DataGapHoldBars   int64 `json:"data_gap_hold_bars"`
+	SubBarExecCount     int64 `json:"sub_bar_exec_count"`
+	SubBarFallbackCount int64 `json:"sub_bar_fallback_count"`
+	DelistForceClosed   int64 `json:"delist_force_closed"`
+	DataGapHoldBars     int64 `json:"data_gap_hold_bars"`
 }
 
 type lastExitInfo struct {
@@ -339,7 +340,7 @@ func (r *ReplayEngine) stepSymbolAtTime(
 			}
 		}
 
-		if !r.processExecSubBars(sym, simTime, prevSimTime, barIndex, execIndices) {
+		if !r.processExecSubBars(sym, c.OpenTime, simTime, prevSimTime, barIndex, execIndices) {
 			r.broker.ProcessCandle(c, barIndex)
 		}
 
@@ -351,7 +352,7 @@ func (r *ReplayEngine) stepSymbolAtTime(
 		return true
 	}
 
-	_ = r.processExecSubBars(sym, simTime, prevSimTime, barIndex, execIndices)
+	_ = r.processExecSubBars(sym, time.Time{}, simTime, prevSimTime, barIndex, execIndices)
 	if r.broker.HasActiveOrderOrPosition(sym) {
 		lastSym := lastSeenBarTime[sym]
 		if !lastSym.IsZero() && simTime.Sub(lastSym) >= 2*time.Hour {
@@ -369,9 +370,19 @@ func (r *ReplayEngine) stepSymbolAtTime(
 	return false
 }
 
+func normalizeBarSpan(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	if d%time.Minute >= 59*time.Second {
+		return d + time.Millisecond
+	}
+	return d
+}
+
 func (r *ReplayEngine) processExecSubBars(
 	sym string,
-	simTime, prevSimTime time.Time,
+	barOpenTime, simTime, prevSimTime time.Time,
 	barIndex int64,
 	execIndices map[string]int,
 ) bool {
@@ -390,16 +401,60 @@ func (r *ReplayEngine) processExecSubBars(
 		}
 	}
 
+	startIdx := idx
+	endIdx := idx
+	for endIdx < len(subCandles) && !subCandles[endIdx].CloseTime.After(simTime) {
+		endIdx++
+	}
+	execIndices[sym] = endIdx
+
+	if !barOpenTime.IsZero() && simTime.After(barOpenTime) {
+		barSpan := normalizeBarSpan(simTime.Sub(barOpenTime))
+		var window []data.HistoricalCandle
+		for i := startIdx; i < endIdx; i++ {
+			if !subCandles[i].OpenTime.Before(barOpenTime.Add(-time.Second)) {
+				window = append(window, subCandles[i])
+			}
+		}
+		subSpan := time.Minute
+		if len(window) > 0 {
+			if s := normalizeBarSpan(window[0].CloseTime.Sub(window[0].OpenTime)); s > 0 {
+				subSpan = s
+			}
+		}
+		expectedCount := int(barSpan / subSpan)
+		if expectedCount < 1 {
+			expectedCount = 1
+		}
+		complete := len(window) >= expectedCount
+		if complete {
+			first := window[0]
+			last := window[len(window)-1]
+			if first.OpenTime.Sub(barOpenTime) > subSpan || simTime.Sub(last.CloseTime) > subSpan+time.Second {
+				complete = false
+			}
+			for i := 1; i < len(window) && complete; i++ {
+				if window[i].OpenTime.Sub(window[i-1].OpenTime) > subSpan+time.Second {
+					complete = false
+				}
+			}
+		}
+		if !complete {
+			if r.broker.HasActiveOrderOrPosition(sym) {
+				r.Stats.SubBarFallbackCount++
+			}
+			return false
+		}
+	}
+
 	processed := false
-	for idx < len(subCandles) && !subCandles[idx].CloseTime.After(simTime) {
+	for i := startIdx; i < endIdx; i++ {
 		if r.broker.HasActiveOrderOrPosition(sym) {
-			r.broker.ProcessCandle(subCandles[idx], barIndex)
+			r.broker.ProcessCandle(subCandles[i], barIndex)
 			r.Stats.SubBarExecCount++
 			processed = true
 		}
-		idx++
 	}
-	execIndices[sym] = idx
 	return processed
 }
 
