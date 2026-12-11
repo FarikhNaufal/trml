@@ -1074,3 +1074,422 @@ func TestStorageModeFromConfig_IsolatesTestnetVsMainnet(t *testing.T) {
 		t.Fatalf("expected LIVE for mainnet, got %s", got)
 	}
 }
+
+func makeSLV4TestEngine(t *testing.T, equity float64) (*BotEngine, *storage.DB, time.Time, map[string]model.ExchangeFilter, map[string]float64, map[string]model.BookQuote, map[string]exchange.PremiumIndexQuote, func(sym, interval string, limit int) []model.Candle, float64) {
+	t.Helper()
+	db, err := storage.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	repo := storage.NewRepository(db)
+
+	barEndUTC := time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC)
+	bar4hOpen := barEndUTC.Add(-4 * time.Hour)
+
+	cfg := config.Config{
+		Env:                 config.EnvTestnet,
+		DryRun:              true,
+		Timeframe:           "15m",
+		ScannerInterval:     15 * time.Minute,
+		MaxSlots:            6,
+		MaxDailyDrawdown:    -0.10,
+		MaxSpreadPct:        0.25,
+		Leverage:            8.0,
+		InitialEquity:       decimal.NewFromFloat(equity),
+		RiskPerTradePct:     decimal.NewFromFloat(0.01),
+		MaxSlotMarginFrac:   decimal.NewFromFloat(0.50),
+		MaxMarginAvailFrac:  decimal.NewFromFloat(0.90),
+		MakerFeeRate:        decimal.NewFromFloat(0.0002),
+		TakerFeeRate:        decimal.NewFromFloat(0.0005),
+		SlippageRate:        decimal.NewFromFloat(0.0002),
+		EntryOrderType:      "MARKET",
+		LimitOrderTimeout:   4 * time.Hour,
+		MaxHoldingDuration:  168 * time.Hour,
+		SLATRMultiplier:     2.8,
+		MinSLDistancePct:    decimal.NewFromFloat(0.02),
+		MaxSLDistancePct:    0.08,
+		TrailingEnabled:     true,
+		ChandelierTrailing:  true,
+		TrailingDistanceATR: 2.8,
+		DeductPendingMargin: true,
+		Duo: config.DuoStrategyConfig{
+			MinListingAgeDays: 30,
+			SLV2:              config.DuoSleeveConfig{Enabled: false},
+			SLV3:              config.DuoSleeveConfig{Enabled: false},
+			SLV4: config.DuoSleeveConfig{
+				Enabled:            true,
+				TopN:               60,
+				MinVolume24hUSDT:   25_000_000,
+				MinRVOL20:          1.2,
+				EMATrend:           50,
+				HighLookback:       20,
+				MaxLongFundingRate: -0.0001,
+				SLATRMultiplier:    2.8,
+				MinSLDistancePct:   decimal.NewFromFloat(0.02),
+				MaxSLDistancePct:   0.08,
+				RiskScale:          0.5,
+				EntryOrderType:     "MARKET",
+			},
+			SLV5: config.DuoSleeveConfig{Enabled: false},
+		},
+	}
+	evalCfg := strategy.FromAppConfig(cfg)
+	dry := broker.NewDryRunBroker(decimal.NewFromFloat(equity), broker.DryRunConfig{
+		MaxSlots:             cfg.MaxSlots,
+		MaxDailyDrawdownPct:  cfg.MaxDailyDrawdown,
+		AccountLeverage:      cfg.Leverage,
+		TrailingEnabled:      true,
+		TrailingDistanceATR:  2.8,
+		MaxHoldingDuration:   168 * time.Hour,
+		StrategyExitProfiles: strategy.BuildDuoExitProfiles(&cfg),
+	})
+
+	eng := &BotEngine{
+		cfg:                 &cfg,
+		repo:                repo,
+		broker:              dry,
+		dryRunBroker:        dry,
+		activeStates:        make(map[string]*model.SymbolState),
+		duoQuoteCache:       make(map[string]duoCachedQuote),
+		exchangeFilters:     make(map[string]model.ExchangeFilter),
+		slv4CooldownExits:   make(map[string]storage.RecentExitRecord),
+		slGuard:             strategy.NewStoplossGuard(evalCfg.StoplossGuard),
+		candles1h:           make(map[string][]model.Candle),
+		candles2h:           make(map[string][]model.Candle),
+		candles4h:           make(map[string][]model.Candle),
+		settledFundingCache: make(map[string]exchange.SettledFundingRate),
+		evaluatorCfg:        evalCfg,
+		universeCfg:         scanner.FromAppConfig(&cfg),
+	}
+
+	matureDate := barEndUTC.AddDate(-1, 0, 0)
+	baseFilter := model.ExchangeFilter{
+		TickSize:    decimal.NewFromFloat(0.0001),
+		StepSize:    decimal.NewFromFloat(0.1),
+		MinQty:      decimal.NewFromFloat(0.1),
+		MinNotional: decimal.NewFromFloat(5.0),
+		OnboardDate: matureDate,
+	}
+	filters := map[string]model.ExchangeFilter{
+		"BTCUSDT":  baseFilter,
+		"ALLOUSDT": baseFilter,
+	}
+	volMap := map[string]float64{
+		"BTCUSDT":  2_000_000_000,
+		"ALLOUSDT": 80_000_000,
+	}
+	bookMap := map[string]model.BookQuote{
+		"BTCUSDT":  {BestBid: 80000, BestAsk: 80010},
+		"ALLOUSDT": {BestBid: 109.98, BestAsk: 110.02},
+	}
+	premMap := map[string]exchange.PremiumIndexQuote{
+		"BTCUSDT":  {MarkPrice: 80005, LastFundingRate: 0.0001},
+		"ALLOUSDT": {MarkPrice: 110.0, LastFundingRate: -0.000471},
+	}
+
+	buildBreakout4h := func(wickHalf float64, volLast float64) []model.Candle {
+		out := make([]model.Candle, 220)
+		for i := 0; i < 220; i++ {
+			openT := bar4hOpen.Add(time.Duration(i-219) * 4 * time.Hour)
+			px := 100.0 + float64(i)*0.02
+			qv := 5_000_000.0
+			if i >= 198 && i < 219 {
+				px = 104.0
+			}
+			op := px
+			if i == 219 {
+				px = 110.0
+				op = 104.2
+				qv = volLast
+			}
+			hi := max(op, px) + wickHalf
+			lo := min(op, px) - wickHalf
+			out[i] = model.Candle{
+				OpenTime:        openT,
+				CloseTime:       openT.Add(4*time.Hour - time.Millisecond),
+				Open:            op,
+				High:            hi,
+				Low:             lo,
+				Close:           px,
+				VolumeBase:      10000,
+				QuoteVolumeUSDT: qv,
+			}
+		}
+		return out
+	}
+
+	btc4h := buildBreakout4h(10.0, 500_000_000)
+	alloLowATR := buildBreakout4h(0.4, 25_000_000) // ~1.0% SL -> passes 8% guard
+	fetchFn := func(sym, interval string, limit int) []model.Candle {
+		if interval != "4h" {
+			return nil
+		}
+		if sym == "BTCUSDT" {
+			return btc4h
+		}
+		if sym == "ALLOUSDT" {
+			return alloLowATR
+		}
+		return nil
+	}
+	return eng, db, barEndUTC, filters, volMap, bookMap, premMap, fetchFn, 2.8
+}
+
+func TestEvaluateDuoBar_SLV4SettledFundingParity(t *testing.T) {
+	// 1. ALLOUSDT scenario: predictive LastFundingRate=-0.000471 vs settled +0.000050 -> REJECT!
+	eng, db, barEndUTC, filters, volMap, bookMap, premMap, fetchFn, _ := makeSLV4TestEngine(t, 1000.0)
+	defer func() {
+		eng.dryRunBroker.Close()
+		_ = db.Close()
+	}()
+	eng.fetchSettledFundingFn = func(ctx context.Context, symbol string, bEnd time.Time) (exchange.SettledFundingRate, bool, error) {
+		return exchange.SettledFundingRate{
+			Symbol:        symbol,
+			FundingTime:   bEnd,
+			FundingRate:   0.000050,
+			IntervalHours: 8.0,
+		}, true, nil
+	}
+	eng.evaluateDuoBarWithData(context.Background(), barEndUTC, filters, volMap, bookMap, premMap, fetchFn)
+	if eng.broker.HasActiveOrderOrPosition("ALLOUSDT") {
+		t.Fatalf("expected ALLOUSDT rejected when settled funding is +0.000050 despite predictive -0.000471")
+	}
+	var rejReason string
+	var loggedFR float64
+	_ = db.RawConn().QueryRow(`SELECT reject_reason_code, funding_rate FROM signal_audit_log WHERE symbol='ALLOUSDT' ORDER BY id DESC LIMIT 1`).Scan(&rejReason, &loggedFR)
+	if rejReason != "SLV4_FUNDING_NOT_NEGATIVE_ENOUGH" || loggedFR != 0.000050 {
+		t.Fatalf("expected SLV4_FUNDING_NOT_NEGATIVE_ENOUGH with settled fr=0.000050, got %s fr=%v", rejReason, loggedFR)
+	}
+
+	// 2. Settled funding negative (-0.0003 on 4h interval -> -0.0006 8h equiv) even when predictive is +0.0001 -> APPROVE!
+	eng2, db2, barEnd2, filters2, vol2, book2, prem2, fetch2, _ := makeSLV4TestEngine(t, 1000.0)
+	defer func() {
+		eng2.dryRunBroker.Close()
+		_ = db2.Close()
+	}()
+	prem2["ALLOUSDT"] = exchange.PremiumIndexQuote{MarkPrice: 110.0, LastFundingRate: 0.0001}
+	var fetchCalls int
+	eng2.fetchSettledFundingFn = func(ctx context.Context, symbol string, bEnd time.Time) (exchange.SettledFundingRate, bool, error) {
+		fetchCalls++
+		return exchange.SettledFundingRate{
+			Symbol:        symbol,
+			FundingTime:   bEnd.Add(-4 * time.Hour), // 04:00 UTC on 8h interval -> next settlement at 12:00 UTC
+			FundingRate:   -0.0003,
+			IntervalHours: 8.0,
+		}, true, nil
+	}
+	eng2.evaluateDuoBarWithData(context.Background(), barEnd2, filters2, vol2, book2, prem2, fetch2)
+	if !eng2.broker.HasActiveOrderOrPosition("ALLOUSDT") {
+		t.Fatalf("expected ALLOUSDT approved when settled funding is -0.0003 despite positive predictive rate")
+	}
+	if fetchCalls != 1 {
+		t.Fatalf("expected 1 settled funding fetch call, got %d", fetchCalls)
+	}
+
+	// 3. Cache hit check: next 4h bar still before next settlement (12:00 UTC) must make 0 additional fetch calls!
+	// Close ALLOUSDT position first so SLV4 re-evaluates it at 08:00 UTC (with cached 04:00 settlement still valid for 8h interval -> wait: cached FundingTime=04:00 + 8h = 12:00 > 08:00+5s!).
+	eng2.dryRunBroker.Mu.Lock()
+	delete(eng2.dryRunBroker.OpenPositions, "ALLOUSDT")
+	eng2.dryRunBroker.Mu.Unlock()
+	eng2.evaluateDuoBarWithData(context.Background(), barEnd2, filters2, vol2, book2, prem2, fetch2)
+	if fetchCalls != 1 {
+		t.Fatalf("expected cache hit with 0 extra fetch calls, got fetchCalls=%d", fetchCalls)
+	}
+
+	// 4. Fail-closed check: fetch error must reject STALE_FUNDING_FEED and NEVER fall back to predictive -0.000471!
+	eng3, db3, barEnd3, filters3, vol3, book3, prem3, fetch3, _ := makeSLV4TestEngine(t, 1000.0)
+	defer func() {
+		eng3.dryRunBroker.Close()
+		_ = db3.Close()
+	}()
+	eng3.fetchSettledFundingFn = func(ctx context.Context, symbol string, bEnd time.Time) (exchange.SettledFundingRate, bool, error) {
+		return exchange.SettledFundingRate{}, false, errors.New("api timeout")
+	}
+	eng3.evaluateDuoBarWithData(context.Background(), barEnd3, filters3, vol3, book3, prem3, fetch3)
+	if eng3.broker.HasActiveOrderOrPosition("ALLOUSDT") {
+		t.Fatalf("expected ALLOUSDT NOT approved when settled funding fetch fails")
+	}
+	var rej3 string
+	_ = db3.RawConn().QueryRow(`SELECT reject_reason_code FROM signal_audit_log WHERE symbol='ALLOUSDT' ORDER BY id DESC LIMIT 1`).Scan(&rej3)
+	if rej3 != "STALE_FUNDING_FEED" {
+		t.Fatalf("expected STALE_FUNDING_FEED fail-closed when settled funding unavailable, got %q", rej3)
+	}
+}
+
+func TestEvaluateDuoBar_PreSizingSLSubReasonDiagnostics(t *testing.T) {
+	eng, db, barEndUTC, filters, volMap, bookMap, premMap, _, _ := makeSLV4TestEngine(t, 1000.0)
+	defer func() {
+		eng.dryRunBroker.Close()
+		_ = db.Close()
+	}()
+	eng.fetchSettledFundingFn = func(ctx context.Context, symbol string, bEnd time.Time) (exchange.SettledFundingRate, bool, error) {
+		return exchange.SettledFundingRate{
+			Symbol:        symbol,
+			FundingTime:   bEnd,
+			FundingRate:   -0.0005,
+			IntervalHours: 8.0,
+		}, true, nil
+	}
+
+	bar4hOpen := barEndUTC.Add(-4 * time.Hour)
+	makeHighATR4h := func(wickHalf, lastVol float64) []model.Candle {
+		out := make([]model.Candle, 220)
+		for i := 0; i < 220; i++ {
+			openT := bar4hOpen.Add(time.Duration(i-219) * 4 * time.Hour)
+			px := 100.0 + float64(i)*0.02
+			qv := 5_000_000.0
+			if i >= 198 && i < 219 {
+				px = 104.0
+			}
+			op := px
+			if i == 219 {
+				px = 110.0
+				op = 104.2
+				qv = lastVol
+			}
+			hi := max(op, px) + wickHalf
+			lo := min(op, px) - wickHalf
+			out[i] = model.Candle{
+				OpenTime:        openT,
+				CloseTime:       openT.Add(4*time.Hour - time.Millisecond),
+				Open:            op,
+				High:            hi,
+				Low:             lo,
+				Close:           px,
+				VolumeBase:      10000,
+				QuoteVolumeUSDT: qv,
+			}
+		}
+		return out
+	}
+	btc4h := makeHighATR4h(10.0, 500_000_000)
+	alloHighATR := makeHighATR4h(2.2, 25_000_000) // ATR ~4.4 => 2.8*4.4 = ~11.2% > 8% cap
+
+	eng.evaluateDuoBarWithData(context.Background(), barEndUTC, filters, volMap, bookMap, premMap, func(sym, interval string, limit int) []model.Candle {
+		if sym == "BTCUSDT" && interval == "4h" {
+			return btc4h
+		}
+		if sym == "ALLOUSDT" && interval == "4h" {
+			return alloHighATR
+		}
+		return nil
+	})
+
+	var dec, reason, subReason string
+	_ = db.RawConn().QueryRow(`SELECT decision, reject_reason_code, reject_sub_reason FROM signal_audit_log WHERE symbol='ALLOUSDT' ORDER BY id DESC LIMIT 1`).Scan(&dec, &reason, &subReason)
+	if dec != "REJECT" || reason != "SIZING_OR_SL_GUARD_FAILED" {
+		t.Fatalf("expected REJECT SIZING_OR_SL_GUARD_FAILED, got %s %s (%s)", dec, reason, subReason)
+	}
+	if !strings.HasPrefix(subReason, "SL_DISTANCE_CAP_EXCEEDED|SL_DIST_") || !strings.Contains(subReason, "|MAX_8.00%|SCORE_") || !strings.Contains(subReason, "|QTY10_OK=false(OVER_10P)") {
+		t.Fatalf("expected enriched SL_DIST + QTY10_OK=false(OVER_10P) diagnostic in reject_sub_reason, got %q", subReason)
+	}
+
+	// Case B1: ~9.0% SL (inside 8%..10% shadow band) on $1000 equity & $5 minNotional -> QTY10_OK=true, still REJECT!
+	alloShadowBand := makeHighATR4h(1.75, 25_000_000) // ATR ~3.52 -> ~8.96% SL
+	eng.evaluateDuoBarWithData(context.Background(), barEndUTC, filters, volMap, bookMap, premMap, func(sym, interval string, limit int) []model.Candle {
+		if sym == "BTCUSDT" && interval == "4h" {
+			return btc4h
+		}
+		if sym == "ALLOUSDT" && interval == "4h" {
+			return alloShadowBand
+		}
+		return nil
+	})
+	if eng.broker.HasActiveOrderOrPosition("ALLOUSDT") {
+		t.Fatalf("expected baseline 8%% cap to keep rejecting ALLOUSDT during shadow check")
+	}
+	_ = db.RawConn().QueryRow(`SELECT decision, reject_reason_code, reject_sub_reason FROM signal_audit_log WHERE symbol='ALLOUSDT' ORDER BY id DESC LIMIT 1`).Scan(&dec, &reason, &subReason)
+	if dec != "REJECT" || reason != "SIZING_OR_SL_GUARD_FAILED" || !strings.Contains(subReason, "|QTY10_OK=true|QTY10=") {
+		t.Fatalf("expected REJECT with |QTY10_OK=true|QTY10=..., got %s %s (%q)", dec, reason, subReason)
+	}
+
+	// Case B2: ~9.0% SL on $200 equity & $20 minNotional (RiskScale=0.5 -> $1 risk -> ~$11 notional < $20) -> QTY10_OK=false(MIN_NOTIONAL)!
+	engSmall, dbSmall, barEndSmall, filtersSmall, volSmall, bookSmall, premSmall, _, _ := makeSLV4TestEngine(t, 200.0)
+	defer func() {
+		engSmall.dryRunBroker.Close()
+		_ = dbSmall.Close()
+	}()
+	engSmall.fetchSettledFundingFn = eng.fetchSettledFundingFn
+	fAllo := filtersSmall["ALLOUSDT"]
+	fAllo.StepSize = decimal.NewFromFloat(0.01)
+	fAllo.MinQty = decimal.NewFromFloat(0.01)
+	fAllo.MinNotional = decimal.NewFromFloat(20.0)
+	filtersSmall["ALLOUSDT"] = fAllo
+	engSmall.evaluateDuoBarWithData(context.Background(), barEndSmall, filtersSmall, volSmall, bookSmall, premSmall, func(sym, interval string, limit int) []model.Candle {
+		if sym == "BTCUSDT" && interval == "4h" {
+			return btc4h
+		}
+		if sym == "ALLOUSDT" && interval == "4h" {
+			return alloShadowBand
+		}
+		return nil
+	})
+	_ = dbSmall.RawConn().QueryRow(`SELECT decision, reject_reason_code, reject_sub_reason FROM signal_audit_log WHERE symbol='ALLOUSDT' ORDER BY id DESC LIMIT 1`).Scan(&dec, &reason, &subReason)
+	if dec != "REJECT" || reason != "SIZING_OR_SL_GUARD_FAILED" || !strings.Contains(subReason, "|QTY10_OK=false(MIN_NOTIONAL)") {
+		t.Fatalf("expected REJECT with |QTY10_OK=false(MIN_NOTIONAL), got %s %s (%q)", dec, reason, subReason)
+	}
+}
+
+func TestEvaluateDuoBar_StaleCandleMiniRetryRecoversWithoutDuplicateOrders(t *testing.T) {
+	eng, db, barEndUTC, filters, volMap, bookMap, premMap, fetchFull, _ := makeSLV4TestEngine(t, 1000.0)
+	defer func() {
+		eng.dryRunBroker.Close()
+		_ = db.Close()
+	}()
+	eng.staleCandleRetryDelay = 15 * time.Millisecond
+	eng.fetchSettledFundingFn = func(ctx context.Context, symbol string, bEnd time.Time) (exchange.SettledFundingRate, bool, error) {
+		return exchange.SettledFundingRate{
+			Symbol:        symbol,
+			FundingTime:   bEnd,
+			FundingRate:   -0.0005,
+			IntervalHours: 8.0,
+		}, true, nil
+	}
+
+	btcFull := fetchFull("BTCUSDT", "4h", 250)
+	alloFull := fetchFull("ALLOUSDT", "4h", 250)
+	alloMissingClosing := slices.Clone(alloFull[:len(alloFull)-1])
+
+	var mu sync.Mutex
+	calls := make(map[string]int)
+	fetchWithRetry := func(sym, interval string, limit int) []model.Candle {
+		if interval != "4h" {
+			return nil
+		}
+		mu.Lock()
+		calls[sym]++
+		n := calls[sym]
+		mu.Unlock()
+		if sym == "BTCUSDT" {
+			return btcFull
+		}
+		if sym == "ALLOUSDT" {
+			if n == 1 {
+				return alloMissingClosing // closing candle not yet published on pass 1
+			}
+			return alloFull // published by pass 2 mini-retry
+		}
+		return nil
+	}
+
+	eng.evaluateDuoBarWithData(context.Background(), barEndUTC, filters, volMap, bookMap, premMap, fetchWithRetry)
+
+	mu.Lock()
+	btcCalls := calls["BTCUSDT"]
+	alloCalls := calls["ALLOUSDT"]
+	mu.Unlock()
+	if btcCalls != 1 || alloCalls != 2 {
+		t.Fatalf("expected BTCUSDT fetched 1x and ALLOUSDT retried once (2x), got btc=%d allo=%d", btcCalls, alloCalls)
+	}
+	if !eng.broker.HasActiveOrderOrPosition("ALLOUSDT") {
+		t.Fatalf("expected ALLOUSDT recovered by mini-retry and opened")
+	}
+	if slots := eng.broker.GetActiveSlotCount(); slots != 1 {
+		t.Fatalf("expected exactly 1 active position (no duplicate orders), got %d", slots)
+	}
+	var approveCount int
+	_ = db.RawConn().QueryRow(`SELECT COUNT(*) FROM signal_audit_log WHERE symbol='ALLOUSDT' AND decision='APPROVE'`).Scan(&approveCount)
+	if approveCount != 1 {
+		t.Fatalf("expected exactly 1 APPROVE audit record for ALLOUSDT, got %d", approveCount)
+	}
+}

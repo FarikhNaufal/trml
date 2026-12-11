@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 	"trml/internal/model"
@@ -853,5 +854,64 @@ func TestStorage_PeakStateRoundTrip(t *testing.T) {
 	peak, hit, found, err = repo.GetPeakStateForMode(ctx, "LIVE")
 	if err != nil || !found || !hit || !peak.Equal(decimal.NewFromFloat(250.5)) {
 		t.Fatalf("expected latched peak state preserved, peak=%s hit=%v found=%v err=%v", peak, hit, found, err)
+	}
+}
+
+func TestStorage_PeakStateMonotonicAndExplicitReset(t *testing.T) {
+	db, err := OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	repo := NewRepository(db)
+	ctx := context.Background()
+
+	if err := repo.SavePeakStateForMode(ctx, "LIVE", decimal.NewFromFloat(250.5), true); err != nil {
+		t.Fatalf("initial SavePeakStateForMode failed: %v", err)
+	}
+
+	// Out-of-order stale downgrade attempt (lower peak & unlatched) must NEVER lower peak or unlatch breaker.
+	if err := repo.SavePeakStateForMode(ctx, "LIVE", decimal.NewFromFloat(200.0), false); err != nil {
+		t.Fatalf("stale downgrade SavePeakStateForMode failed: %v", err)
+	}
+	peak, hit, found, err := repo.GetPeakStateForMode(ctx, "LIVE")
+	if err != nil || !found || !hit || !peak.Equal(decimal.NewFromFloat(250.5)) {
+		t.Fatalf("expected monotonic guard to preserve peak=250.5 hit=true, got peak=%s hit=%v found=%v err=%v", peak, hit, found, err)
+	}
+
+	// Raising peak with breakerTripped=false must raise peak while still keeping hit=true latched.
+	if err := repo.SavePeakStateForMode(ctx, "LIVE", decimal.NewFromFloat(300.0), false); err != nil {
+		t.Fatalf("higher peak SavePeakStateForMode failed: %v", err)
+	}
+	peak, hit, found, err = repo.GetPeakStateForMode(ctx, "LIVE")
+	if err != nil || !found || !hit || !peak.Equal(decimal.NewFromFloat(300.0)) {
+		t.Fatalf("expected peak=300.0 hit=true, got peak=%s hit=%v found=%v err=%v", peak, hit, found, err)
+	}
+
+	// Concurrent writers under -race must end at max peak and latched=true.
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			p := decimal.NewFromFloat(280.0 + float64(idx)*5.0)
+			_ = repo.SavePeakStateForMode(ctx, "LIVE", p, idx%2 == 0)
+		}(i)
+	}
+	wg.Wait()
+	expectedMax := decimal.NewFromFloat(280.0 + 15.0*5.0)
+	peak, hit, found, err = repo.GetPeakStateForMode(ctx, "LIVE")
+	if err != nil || !found || !hit || !peak.Equal(expectedMax) {
+		t.Fatalf("expected concurrent writes peak=%s hit=true, got peak=%s hit=%v err=%v", expectedMax, peak, hit, err)
+	}
+
+	// Explicit ResetPeakStateForMode must clear both peak and latched flag.
+	if err := repo.ResetPeakStateForMode(ctx, "LIVE"); err != nil {
+		t.Fatalf("ResetPeakStateForMode failed: %v", err)
+	}
+	peak, hit, found, err = repo.GetPeakStateForMode(ctx, "LIVE")
+	if err != nil || !found || hit || !peak.IsZero() {
+		t.Fatalf("expected ResetPeakStateForMode to reset to 0/false, got peak=%s hit=%v found=%v err=%v", peak, hit, found, err)
 	}
 }

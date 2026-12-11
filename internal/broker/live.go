@@ -163,6 +163,7 @@ type BinanceLiveBroker struct {
 	LastBaseEntryFillTime   time.Time                  // timestamp of most recent filled base sleeve entry (excluding SLV5)
 	ops                     brokerOpsState
 	lastAsyncRefresh        time.Time // debounce timestamp for background RefreshAccount
+	peakNotifyMu            sync.Mutex
 	shuttingDown            atomic.Bool
 
 	PlaceEntryFn                 func(ctx context.Context, intent model.OrderIntent) (exchangeOrderID int64, err error)
@@ -716,7 +717,8 @@ func (b *BinanceLiveBroker) isDailyDrawdownBreachedLocked() bool {
 		return false
 	}
 	effectiveEquity := b.WalletBalanceUSDT.Add(b.UnrealizedPnLUSDT)
-	b.PeakEffectiveEquityUSDT, _ = protection.UpdatePeakAndDrawdownPct(b.PeakEffectiveEquityUSDT, effectiveEquity)
+	_, peakChanged, trippedChanged := b.evaluatePeakStateLocked()
+	b.notifyPeakStateChangedLocked(peakChanged, trippedChanged)
 	ddDec := effectiveEquity.Sub(b.SessionStartEquityUSDT).Div(b.SessionStartEquityUSDT)
 	ddFloat, _ := ddDec.Float64()
 	if ddFloat <= b.Cfg.MaxDailyDrawdownPct {
@@ -770,10 +772,20 @@ func (b *BinanceLiveBroker) notifyPeakStateChangedLocked(peakChanged, trippedCha
 	if (!peakChanged && !trippedChanged) || b.OnPeakStateChangedFn == nil {
 		return
 	}
-	peakCopy := b.PeakEffectiveEquityUSDT
-	trippedCopy := b.PeakBreakerTripped
 	cb := b.OnPeakStateChangedFn
-	b.goAsync(func() { cb(peakCopy, trippedCopy) })
+	b.goAsync(func() {
+		// Serialize async persistence and re-read latest monotonic broker state so out-of-order
+		// goroutines never overwrite a newer peak or latched kill-switch with stale values.
+		b.peakNotifyMu.Lock()
+		defer b.peakNotifyMu.Unlock()
+
+		b.Mu.Lock()
+		latestPeak := b.PeakEffectiveEquityUSDT
+		latestTripped := b.PeakBreakerTripped
+		b.Mu.Unlock()
+
+		cb(latestPeak, latestTripped)
+	})
 }
 
 func (b *BinanceLiveBroker) isPeakDrawdownBreachedLocked() bool {
@@ -809,7 +821,8 @@ func (b *BinanceLiveBroker) GetDailyTotalDrawdownPct() float64 {
 		return 0.0
 	}
 	effectiveEquity := b.WalletBalanceUSDT.Add(b.UnrealizedPnLUSDT)
-	b.PeakEffectiveEquityUSDT, _ = protection.UpdatePeakAndDrawdownPct(b.PeakEffectiveEquityUSDT, effectiveEquity)
+	_, peakChanged, trippedChanged := b.evaluatePeakStateLocked()
+	b.notifyPeakStateChangedLocked(peakChanged, trippedChanged)
 	ddDec := effectiveEquity.Sub(b.SessionStartEquityUSDT).Div(b.SessionStartEquityUSDT)
 	f, _ := ddDec.Float64()
 	return f

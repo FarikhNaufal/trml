@@ -122,7 +122,13 @@ type BotEngine struct {
 	barMu           sync.Mutex
 	candles1h       map[string][]model.Candle
 	candles2h       map[string][]model.Candle
-	candles4h                map[string][]model.Candle
+	candles4h       map[string][]model.Candle
+
+	settledFundingMu      sync.RWMutex
+	settledFundingCache   map[string]exchange.SettledFundingRate
+	fetchSettledFundingFn func(ctx context.Context, symbol string, barEndUTC time.Time) (exchange.SettledFundingRate, bool, error)
+	staleCandleRetryDelay time.Duration
+
 	lastEvalBarUnix          atomic.Int64
 	lastCycleCompletedAtUnix atomic.Int64
 

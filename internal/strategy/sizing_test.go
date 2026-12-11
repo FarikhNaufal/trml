@@ -183,3 +183,43 @@ func TestBuildSafeDecimalOrderIntent_MarketVsLimitFriction(t *testing.T) {
 		t.Errorf("market qty %s should be <= limit qty %s due to higher taker+slippage friction", intentMarket.Qty, intentLimit.Qty)
 	}
 }
+
+func TestEstimateDuoPreSizingSL(t *testing.T) {
+	cfg := EvaluatorConfig{
+		SLV4: DuoSleeveConfig{
+			Enabled:          true,
+			EntryOrderType:   "MARKET",
+			SLATRMultiplier:  2.8,
+			MinSLDistancePct: decimal.NewFromFloat(0.02),
+			MaxSLDistancePct: 0.08,
+		},
+	}
+	snap := model.MarketSnapshot{
+		Symbol:  "ALLOUSDT",
+		BestBid: 0.999,
+		BestAsk: 1.000,
+		Filter: model.ExchangeFilter{
+			TickSize: decimal.NewFromFloat(0.0001),
+		},
+	}
+	// ATR = 0.0393 * 2.8 = 0.11004 -> ~11.0% SL distance vs 8% cap.
+	cand := DuoCandidate{
+		Symbol:     "ALLOUSDT",
+		Side:       model.SideLong,
+		StrategyID: StrategyIDSLV4Carry4hLong,
+		ATR14:      0.0393,
+		Close:      1.000,
+		Score:      14.5,
+		Approved:   true,
+	}
+	rawEntry, slPx, slDistPct, maxSLPct, ok := EstimateDuoPreSizingSL(cand, snap, cfg)
+	if !ok {
+		t.Fatalf("expected EstimateDuoPreSizingSL ok")
+	}
+	if rawEntry != 1.0 || maxSLPct != 0.08 {
+		t.Fatalf("expected rawEntry=1.0 and maxSLPct=0.08, got entry=%v maxSL=%v", rawEntry, maxSLPct)
+	}
+	if slPx >= 0.90 || slDistPct < 0.109 || slDistPct > 0.111 {
+		t.Fatalf("expected ~11.0%% SL distance (~0.89 SL), got slPx=%.4f slDistPct=%.4f", slPx, slDistPct)
+	}
+}

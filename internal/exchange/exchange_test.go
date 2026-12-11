@@ -1075,3 +1075,82 @@ func TestWeightBudgetAndRateLimitPrioritizeSLProtection(t *testing.T) {
 		t.Fatalf("expected critical SL still allowed after 429 -1003, got %v", err)
 	}
 }
+
+func TestFetchLatestSettledFundingRate(t *testing.T) {
+	barEnd := time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC)
+	var scenario string
+	var gotEndTime string
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/fapi/v1/fundingRate" {
+			http.NotFound(w, r)
+			return
+		}
+		gotEndTime = r.URL.Query().Get("endTime")
+		w.Header().Set("Content-Type", "application/json")
+		switch scenario {
+		case "4h_with_jitter_and_future":
+			tPrev := barEnd.Add(-4 * time.Hour).UnixMilli()
+			tBoundary := barEnd.Add(3 * time.Millisecond).UnixMilli()
+			tFuture := barEnd.Add(4 * time.Hour).UnixMilli()
+			_, _ = fmt.Fprintf(w, `[
+				{"symbol":"ALLOUSDT","fundingTime":%d,"fundingRate":"-0.00010000"},
+				{"symbol":"ALLOUSDT","fundingTime":%d,"fundingRate":"0.00005000"},
+				{"symbol":"ALLOUSDT","fundingTime":%d,"fundingRate":"-0.00090000"}
+			]`, tPrev, tBoundary, tFuture)
+		case "1h_interval":
+			tPrev := barEnd.Add(-1 * time.Hour).UnixMilli()
+			tLatest := barEnd.UnixMilli()
+			_, _ = fmt.Fprintf(w, `[
+				{"symbol":"HYPEUSDT","fundingTime":%d,"fundingRate":"-0.0002"},
+				{"symbol":"HYPEUSDT","fundingTime":%d,"fundingRate":"-0.0003"}
+			]`, tPrev, tLatest)
+		case "empty":
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			tPrev := barEnd.Add(-8 * time.Hour).UnixMilli()
+			tLatest := barEnd.UnixMilli()
+			_, _ = fmt.Fprintf(w, `[
+				{"symbol":"ETHUSDT","fundingTime":%d,"fundingRate":"0.00010"},
+				{"symbol":"ETHUSDT","fundingTime":%d,"fundingRate":"-0.00025"}
+			]`, tPrev, tLatest)
+		}
+	}))
+	defer ts.Close()
+
+	client := NewClient(ts.URL, "KEY", "SECRET")
+
+	// 1. 4h interval + 3ms boundary jitter included + future entry excluded
+	scenario = "4h_with_jitter_and_future"
+	got, ok, err := client.FetchLatestSettledFundingRate(context.Background(), "ALLOUSDT", barEnd)
+	if err != nil || !ok {
+		t.Fatalf("expected settled funding ok, got ok=%v err=%v", ok, err)
+	}
+	expectedEndMs := strconv.FormatInt(barEnd.Add(5*time.Second).UnixMilli(), 10)
+	if gotEndTime != expectedEndMs {
+		t.Fatalf("expected endTime=%s (+5s jitter cap), got %s", expectedEndMs, gotEndTime)
+	}
+	if got.FundingRate != 0.00005 || got.IntervalHours != 4.0 {
+		t.Fatalf("expected rate=+0.00005 and interval=4h, got %+v", got)
+	}
+
+	// 2. 1h interval inference
+	scenario = "1h_interval"
+	got1h, ok1h, err1h := client.FetchLatestSettledFundingRate(context.Background(), "HYPEUSDT", barEnd)
+	if err1h != nil || !ok1h || got1h.IntervalHours != 1.0 || got1h.FundingRate != -0.0003 {
+		t.Fatalf("expected 1h rate=-0.0003 interval=1h, got ok=%v err=%v %+v", ok1h, err1h, got1h)
+	}
+
+	// 3. 8h interval inference
+	scenario = "8h"
+	got8h, ok8h, err8h := client.FetchLatestSettledFundingRate(context.Background(), "ETHUSDT", barEnd)
+	if err8h != nil || !ok8h || got8h.IntervalHours != 8.0 || got8h.FundingRate != -0.00025 {
+		t.Fatalf("expected 8h rate=-0.00025 interval=8h, got ok=%v err=%v %+v", ok8h, err8h, got8h)
+	}
+
+	// 4. Empty response returns (zero, false, nil)
+	scenario = "empty"
+	if _, okEmpty, errEmpty := client.FetchLatestSettledFundingRate(context.Background(), "NEWUSDT", barEnd); errEmpty != nil || okEmpty {
+		t.Fatalf("expected empty response -> ok=false err=nil, got ok=%v err=%v", okEmpty, errEmpty)
+	}
+}

@@ -207,6 +207,95 @@ func (c *Client) FetchPremiumIndexMap(ctx context.Context) (map[string]PremiumIn
 	return out, nil
 }
 
+// SettledFundingRate represents a settled USDⓈ-M funding payment fetched from /fapi/v1/fundingRate.
+type SettledFundingRate struct {
+	Symbol        string
+	FundingTime   time.Time
+	FundingRate   float64
+	IntervalHours float64
+}
+
+func inferSettledFundingIntervalHours(prev, curr time.Time) float64 {
+	if prev.IsZero() || curr.IsZero() || !curr.After(prev) {
+		return 8.0
+	}
+	dtH := curr.Sub(prev).Hours()
+	switch {
+	case dtH > 0.5 && dtH <= 1.5:
+		return 1.0
+	case dtH > 1.5 && dtH <= 3.0:
+		return 2.0
+	case dtH > 3.0 && dtH <= 6.0:
+		return 4.0
+	default:
+		return 8.0
+	}
+}
+
+// FetchLatestSettledFundingRate queries Binance /fapi/v1/fundingRate for the latest settled funding rate
+// up to barEndUTC (+5s jitter tolerance for boundary settlement timestamp millisecond offsets).
+func (c *Client) FetchLatestSettledFundingRate(ctx context.Context, symbol string, barEndUTC time.Time) (SettledFundingRate, bool, error) {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	if sym == "" {
+		return SettledFundingRate{}, false, fmt.Errorf("fundingRate: empty symbol")
+	}
+
+	params := url.Values{}
+	params.Set("symbol", sym)
+	params.Set("limit", "3")
+	var endCap time.Time
+	if !barEndUTC.IsZero() {
+		endCap = barEndUTC.UTC().Add(5 * time.Second)
+		params.Set("endTime", strconv.FormatInt(endCap.UnixMilli(), 10))
+	}
+
+	respBytes, err := c.DoRequest(ctx, http.MethodGet, "/fapi/v1/fundingRate", params, false)
+	if err != nil {
+		return SettledFundingRate{}, false, fmt.Errorf("fundingRate %s: %w", sym, err)
+	}
+
+	var list []struct {
+		Symbol      string `json:"symbol"`
+		FundingTime int64  `json:"fundingTime"`
+		FundingRate string `json:"fundingRate"`
+	}
+	if err := sonic.Unmarshal(respBytes, &list); err != nil {
+		return SettledFundingRate{}, false, fmt.Errorf("decode fundingRate %s: %w", sym, err)
+	}
+
+	valid := make([]SettledFundingRate, 0, len(list))
+	for _, item := range list {
+		if item.FundingTime <= 0 {
+			continue
+		}
+		ft := time.UnixMilli(item.FundingTime).UTC()
+		if !endCap.IsZero() && ft.After(endCap) {
+			continue
+		}
+		fr, errF := strconv.ParseFloat(strings.TrimSpace(item.FundingRate), 64)
+		if errF != nil || math.IsNaN(fr) || math.IsInf(fr, 0) {
+			continue
+		}
+		valid = append(valid, SettledFundingRate{
+			Symbol:      sym,
+			FundingTime: ft,
+			FundingRate: fr,
+		})
+	}
+	if len(valid) == 0 {
+		return SettledFundingRate{}, false, nil
+	}
+
+	sort.Slice(valid, func(i, j int) bool {
+		return valid[i].FundingTime.Before(valid[j].FundingTime)
+	})
+	last := valid[len(valid)-1]
+	if len(valid) >= 2 {
+		last.IntervalHours = inferSettledFundingIntervalHours(valid[len(valid)-2].FundingTime, last.FundingTime)
+	}
+	return last, true, nil
+}
+
 // FetchFundingIntervals fetches per-symbol funding settlement intervals (in hours, e.g. 1, 2, 4, 8)
 // from Binance USDⓈ-M /fapi/v1/fundingInfo. Symbols omitted by Binance use the standard 8h interval.
 func (c *Client) FetchFundingIntervals(ctx context.Context) (map[string]float64, error) {

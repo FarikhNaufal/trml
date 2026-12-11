@@ -8707,3 +8707,69 @@ func TestLiveBroker_LatchedPeakDrawdownKillSwitch(t *testing.T) {
 		t.Fatalf("expected OnPeakStateChangedFn persisted peak=200 & hit=true, got peaks=%v hits=%v", savedPeaks, savedHits)
 	}
 }
+
+func TestLiveBroker_PeakStatePersistsFromDailyDDAndStaysMonotonic(t *testing.T) {
+	b := NewBinanceLiveBroker(LiveBrokerConfig{
+		MaxSlots:             6,
+		AccountLeverage:      5.0,
+		MaxDailyDrawdownPct:  -0.50,
+		MaxWeeklyDrawdownPct: -0.50,
+		MaxPeakDrawdownPct:   -0.15,
+		EntryOrderType:       "MARKET",
+	})
+
+	var mu sync.Mutex
+	type obs struct {
+		peak decimal.Decimal
+		hit  bool
+	}
+	var events []obs
+	b.OnPeakStateChangedFn = func(peakEquity decimal.Decimal, breakerTripped bool) {
+		time.Sleep(15 * time.Millisecond)
+		mu.Lock()
+		events = append(events, obs{peak: peakEquity, hit: breakerTripped})
+		mu.Unlock()
+	}
+
+	b.Mu.Lock()
+	b.SessionStartEquityUSDT = decimal.NewFromFloat(200.0)
+	b.WalletBalanceUSDT = decimal.NewFromFloat(220.0)
+	b.AvailableBalanceUSDT = decimal.NewFromFloat(220.0)
+	b.PeakEffectiveEquityUSDT = decimal.NewFromFloat(200.0)
+	b.Mu.Unlock()
+
+	// Calling GetDailyTotalDrawdownPct raises peak from 200 -> 220 and MUST trigger OnPeakStateChangedFn.
+	_ = b.GetDailyTotalDrawdownPct()
+
+	// Immediately crash wallet to 180 (-18.18% from 220) and check IsCircuitBreakerTripped to latch kill-switch.
+	b.Mu.Lock()
+	b.WalletBalanceUSDT = decimal.NewFromFloat(180.0)
+	b.AvailableBalanceUSDT = decimal.NewFromFloat(180.0)
+	b.Mu.Unlock()
+	if !b.IsCircuitBreakerTripped() || !b.PeakBreakerTripped {
+		t.Fatalf("expected -18.18%% drawdown from peak 220 to latch peak breaker")
+	}
+
+	b.Close()
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) == 0 {
+		t.Fatalf("expected OnPeakStateChangedFn callbacks from GetDailyTotalDrawdownPct/IsCircuitBreakerTripped")
+	}
+	seenHit := false
+	for i, ev := range events {
+		if i > 0 && ev.peak.LessThan(events[i-1].peak) {
+			t.Fatalf("observed non-monotonic peak regression at idx %d: %s < %s", i, ev.peak, events[i-1].peak)
+		}
+		if seenHit && !ev.hit {
+			t.Fatalf("observed regressed breaker=false after breaker=true at idx %d", i)
+		}
+		if ev.hit {
+			seenHit = true
+		}
+	}
+	last := events[len(events)-1]
+	if !last.peak.Equal(decimal.NewFromFloat(220.0)) || !last.hit {
+		t.Fatalf("expected final persisted event peak=220 hit=true, got peak=%s hit=%v", last.peak, last.hit)
+	}
+}

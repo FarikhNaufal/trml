@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"trml/internal/model"
 
@@ -85,6 +86,7 @@ type Repository interface {
 	SaveWeeklyStateForMode(ctx context.Context, mode string, weekStartEpochDay int64, weekStartEquity, realizedEquity decimal.Decimal, breakerTripped bool) error
 	GetWeeklyStateForMode(ctx context.Context, mode string, weekStartEpochDay int64) (weekStartEquity, realizedEquity decimal.Decimal, breakerTripped bool, found bool, err error)
 	SavePeakStateForMode(ctx context.Context, mode string, peakEquity decimal.Decimal, breakerTripped bool) error
+	ResetPeakStateForMode(ctx context.Context, mode string) error
 	GetPeakStateForMode(ctx context.Context, mode string) (peakEquity decimal.Decimal, breakerTripped bool, found bool, err error)
 	GetEarliestDailyStartEquitySinceForMode(ctx context.Context, mode string, minEpochDay int64) (sessionStartEquity decimal.Decimal, found bool, err error)
 	LogTrade(ctx context.Context, clientOrderID, symbol, side string, qty, entryPrice, exitPrice, slPrice, tpPrice, netPnL decimal.Decimal, exitReason string, openedAt, closedAt time.Time, mae, mfe float64, signalAuditID int64, strategyID ...string) error
@@ -117,7 +119,8 @@ func formatSQLiteTime(t time.Time) string {
 }
 
 type SQLiteRepository struct {
-	db *DB
+	db     *DB
+	peakMu sync.Mutex
 }
 
 func NewRepository(db *DB) *SQLiteRepository {
@@ -316,18 +319,81 @@ func (r *SQLiteRepository) GetDailyStateForMode(
 	return startDec, realDec, breakerInt == 1, true, nil
 }
 
-// SavePeakStateForMode persists the running high-water mark equity and latched peak drawdown kill-switch state.
+// SavePeakStateForMode persists the running high-water mark equity and latched peak drawdown kill-switch state
+// monotonically so stale out-of-order writers can never lower peak_equity or unlatch peak_breaker_hit.
 func (r *SQLiteRepository) SavePeakStateForMode(
 	ctx context.Context,
 	mode string,
 	peakEquity decimal.Decimal,
 	breakerTripped bool,
 ) error {
+	r.peakMu.Lock()
+	defer r.peakMu.Unlock()
+
 	normMode := normalizeDailyStateMode(mode)
+	tx, err := r.db.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("storage: failed to begin peak state tx for mode %s: %w", normMode, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	finalPeak := peakEquity
+	finalHit := breakerTripped
+
+	var existingPeakStr string
+	var existingHitInt int
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT peak_equity, peak_breaker_hit FROM account_peak_state_by_mode WHERE mode = ?;`,
+		normMode,
+	).Scan(&existingPeakStr, &existingHitInt)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("storage: failed to query existing peak state for mode %s: %w", normMode, err)
+	}
+	if err == nil {
+		if existingPeak, parseErr := decimal.NewFromString(existingPeakStr); parseErr == nil && existingPeak.GreaterThan(finalPeak) {
+			finalPeak = existingPeak
+		}
+		if existingHitInt == 1 {
+			finalHit = true
+		}
+	}
+
 	breakerInt := 0
-	if breakerTripped {
+	if finalHit {
 		breakerInt = 1
 	}
+	query := `
+	INSERT INTO account_peak_state_by_mode (
+		mode, peak_equity, peak_breaker_hit, updated_at_utc
+	) VALUES (?, ?, ?, ?)
+	ON CONFLICT(mode) DO UPDATE SET
+		peak_equity = excluded.peak_equity,
+		peak_breaker_hit = excluded.peak_breaker_hit,
+		updated_at_utc = excluded.updated_at_utc;
+	`
+	if _, err := tx.ExecContext(
+		ctx, query,
+		normMode,
+		finalPeak.String(),
+		breakerInt,
+		time.Now().UTC().Format(time.RFC3339Nano),
+	); err != nil {
+		return fmt.Errorf("storage: failed to save peak state for mode %s: %w", normMode, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("storage: failed to commit peak state for mode %s: %w", normMode, err)
+	}
+	return nil
+}
+
+// ResetPeakStateForMode explicitly clears the persisted high-water mark equity and latched peak drawdown kill-switch
+// (intended strictly for manual RESET_PEAK_EQUITY_ON_BOOT=true operator resets).
+func (r *SQLiteRepository) ResetPeakStateForMode(ctx context.Context, mode string) error {
+	r.peakMu.Lock()
+	defer r.peakMu.Unlock()
+
+	normMode := normalizeDailyStateMode(mode)
 	query := `
 	INSERT INTO account_peak_state_by_mode (
 		mode, peak_equity, peak_breaker_hit, updated_at_utc
@@ -340,11 +406,11 @@ func (r *SQLiteRepository) SavePeakStateForMode(
 	if _, err := r.db.conn.ExecContext(
 		ctx, query,
 		normMode,
-		peakEquity.String(),
-		breakerInt,
+		decimal.Zero.String(),
+		0,
 		time.Now().UTC().Format(time.RFC3339Nano),
 	); err != nil {
-		return fmt.Errorf("storage: failed to save peak state for mode %s: %w", normMode, err)
+		return fmt.Errorf("storage: failed to reset peak state for mode %s: %w", normMode, err)
 	}
 	return nil
 }

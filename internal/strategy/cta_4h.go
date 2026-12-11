@@ -1108,18 +1108,10 @@ func BuildDuoOrderIntent(
 	return intent, ok, reason
 }
 
-// BuildDuoOrderIntentDetailed also returns the granular sub-reason when sizing or SL guards reject an order intent.
-func BuildDuoOrderIntentDetailed(
-	cand DuoCandidate,
-	snap model.MarketSnapshot,
-	effectiveEquity, availBal decimal.Decimal,
-	cfg EvaluatorConfig,
-) (model.OrderIntent, bool, string, string) {
-	if !cand.Approved {
-		return model.OrderIntent{}, false, cand.Reason, cand.SubReason
-	}
-
-	slv := cfg.SLV3
+// resolveDuoOrderSizingParams resolves sleeve sizing configuration, entry type, initial raw entry price,
+// SL ATR multiplier, and max SL distance cap for a DuoCandidate.
+func resolveDuoOrderSizingParams(cand DuoCandidate, snap model.MarketSnapshot, cfg EvaluatorConfig) (slv DuoSleeveConfig, entryType string, rawEntry, slMult, maxSL float64) {
+	slv = cfg.SLV3
 	if IsSLV2Strategy(cand.StrategyID) {
 		slv = cfg.SLV2
 	} else if IsSLV4Strategy(cand.StrategyID) {
@@ -1128,7 +1120,7 @@ func BuildDuoOrderIntentDetailed(
 		slv = cfg.SLV5
 	}
 
-	entryType := strings.ToUpper(strings.TrimSpace(slv.EntryOrderType))
+	entryType = strings.ToUpper(strings.TrimSpace(slv.EntryOrderType))
 	if entryType == "" {
 		if IsSLV2Strategy(cand.StrategyID) || IsSLV4Strategy(cand.StrategyID) || IsSLV5Strategy(cand.StrategyID) {
 			entryType = "MARKET"
@@ -1137,7 +1129,6 @@ func BuildDuoOrderIntentDetailed(
 		}
 	}
 
-	var rawEntry float64
 	if entryType == "MARKET" {
 		if cand.Side == model.SideLong {
 			rawEntry = snap.BestAsk
@@ -1158,6 +1149,80 @@ func BuildDuoOrderIntentDetailed(
 		}
 	}
 
+	slMult = slv.SLATRMultiplier
+	if cand.SLATRMultiplierOverride > 0 {
+		slMult = cand.SLATRMultiplierOverride
+	}
+	if slMult <= 0 {
+		slMult = 2.8
+	}
+	maxSL = slv.MaxSLDistancePct
+	if maxSL <= 0 {
+		maxSL = 0.08
+	}
+	return slv, entryType, rawEntry, slMult, maxSL
+}
+
+// EstimateDuoPreSizingSL computes pre-sizing entry, quantized SL price, relative SL distance fraction,
+// and configured max SL cap for audit diagnostics when sizing or SL guards reject a signal candidate.
+func EstimateDuoPreSizingSL(cand DuoCandidate, snap model.MarketSnapshot, cfg EvaluatorConfig) (rawEntry, slPrice, slDistPct, maxSLPct float64, ok bool) {
+	if !isFinitePositive(cand.ATR14) {
+		return 0, 0, 0, 0, false
+	}
+	slv, _, rawEntryVal, slMult, maxSL := resolveDuoOrderSizingParams(cand, snap, cfg)
+	if !isFinitePositive(rawEntryVal) || !isFinitePositive(slMult) {
+		return 0, 0, 0, 0, false
+	}
+
+	entryDec := decimal.NewFromFloat(rawEntryVal)
+	if qEntry, err := model.QuantizePrice(entryDec, snap.Filter.TickSize, cand.Side == model.SideShort); err == nil && qEntry.GreaterThan(decimal.Zero) {
+		entryDec = qEntry
+	}
+
+	slDist := decimal.NewFromFloat(cand.ATR14).Mul(decimal.NewFromFloat(slMult))
+	if slv.MinSLDistancePct.GreaterThan(decimal.Zero) {
+		minSLDist := entryDec.Mul(slv.MinSLDistancePct)
+		if slDist.LessThan(minSLDist) {
+			slDist = minSLDist
+		}
+	}
+
+	var slTarget decimal.Decimal
+	if cand.Side == model.SideLong {
+		slTarget = entryDec.Sub(slDist)
+	} else {
+		slTarget = entryDec.Add(slDist)
+	}
+	slDec := slTarget
+	if qSL, err := model.QuantizePrice(slTarget, snap.Filter.TickSize, cand.Side == model.SideShort); err == nil && qSL.GreaterThan(decimal.Zero) {
+		slDec = qSL
+	}
+
+	entryF, _ := entryDec.Float64()
+	slF, _ := slDec.Float64()
+	if !isFinitePositive(entryF) || slDec.LessThanOrEqual(decimal.Zero) {
+		return 0, 0, 0, 0, false
+	}
+	distF, _ := entryDec.Sub(slDec).Abs().Div(entryDec).Float64()
+	if !isFinitePositive(distF) {
+		return 0, 0, 0, 0, false
+	}
+	return entryF, slF, distF, maxSL, true
+}
+
+// BuildDuoOrderIntentDetailed also returns the granular sub-reason when sizing or SL guards reject an order intent.
+func BuildDuoOrderIntentDetailed(
+	cand DuoCandidate,
+	snap model.MarketSnapshot,
+	effectiveEquity, availBal decimal.Decimal,
+	cfg EvaluatorConfig,
+) (model.OrderIntent, bool, string, string) {
+	if !cand.Approved {
+		return model.OrderIntent{}, false, cand.Reason, cand.SubReason
+	}
+
+	slv, entryType, rawEntry, slMult, maxSL := resolveDuoOrderSizingParams(cand, snap, cfg)
+
 	riskPct := applyPortfolioDDThrottleAndCap(cfg.Sizing.RiskPerTradePct, snap, cfg)
 	if slv.RiskScale > 0 && slv.RiskScale != 1.0 {
 		riskPct = riskPct.Mul(decimal.NewFromFloat(slv.RiskScale))
@@ -1167,17 +1232,6 @@ func BuildDuoOrderIntentDetailed(
 				riskPct = maxEff
 			}
 		}
-	}
-	slMult := slv.SLATRMultiplier
-	if cand.SLATRMultiplierOverride > 0 {
-		slMult = cand.SLATRMultiplierOverride
-	}
-	if slMult <= 0 {
-		slMult = 2.8
-	}
-	maxSL := slv.MaxSLDistancePct
-	if maxSL <= 0 {
-		maxSL = 0.08
 	}
 
 	sizingCfg := SizingConfig{

@@ -39,7 +39,9 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 		e.liveBroker.Mu.Lock()
 		e.liveBroker.PeakBreakerTripped = false
 		e.liveBroker.Mu.Unlock()
-		_ = repo.SavePeakStateForMode(ctx, liveMode, decimal.Zero, false)
+		if errReset := repo.ResetPeakStateForMode(ctx, liveMode); errReset != nil {
+			slog.Warn("failed to reset LIVE peak drawdown kill-switch state in database", "mode", liveMode, "err", errReset)
+		}
 	}
 	initCtx, initCancel := context.WithTimeout(ctx, 10*time.Second)
 	if err := e.liveBroker.RefreshAccount(initCtx); err != nil {

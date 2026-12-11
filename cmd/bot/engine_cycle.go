@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"math"
 	"slices"
@@ -352,16 +353,199 @@ func (e *BotEngine) fetchAndMergeBarHistory(
 	}
 	barOpenUTC := barEndUTC.Add(-barDur)
 	var mu sync.Mutex
-	workers := 6
-	if len(symbols) < workers {
-		workers = len(symbols)
+
+	fetchBatch := func(batchSyms []string) []string {
+		if len(batchSyms) == 0 {
+			return nil
+		}
+		workers := 6
+		if len(batchSyms) < workers {
+			workers = len(batchSyms)
+		}
+		symCh := make(chan string, len(batchSyms))
+		for _, s := range batchSyms {
+			symCh <- s
+		}
+		close(symCh)
+
+		var stale []string
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for sym := range symCh {
+					if ctx != nil && ctx.Err() != nil {
+						return
+					}
+					e.barMu.Lock()
+					existing := slices.Clone(storeMap[sym])
+					e.barMu.Unlock()
+
+					needFull := len(existing) < capBars-20
+					if !needFull && len(existing) > 0 {
+						lastOpen := existing[len(existing)-1].OpenTime
+						if barOpenUTC.Sub(lastOpen) > 12*barDur {
+							needFull = true
+						}
+					}
+					limit := 24
+					if needFull {
+						limit = capBars
+					}
+
+					var merged []model.Candle
+					if len(existing) > 0 && existing[len(existing)-1].OpenTime.Equal(barOpenUTC) && len(existing) >= capBars-20 {
+						merged = existing
+					} else {
+						raw := fetchKlinesFn(sym, interval, limit)
+						if valid, vErr := model.ValidateAndFilterCandles(raw, barEndUTC, barDur); vErr == nil && len(valid) > 0 {
+							merged = mergeSortedCandles(existing, valid, capBars)
+							e.barMu.Lock()
+							storeMap[sym] = merged
+							e.barMu.Unlock()
+						} else {
+							merged = existing
+						}
+					}
+					hasClosingBar := len(merged) > 0 && merged[len(merged)-1].OpenTime.Equal(barOpenUTC)
+					mu.Lock()
+					if len(merged) > 0 {
+						out[sym] = merged
+					}
+					if !hasClosingBar {
+						stale = append(stale, sym)
+					}
+					mu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+		return stale
 	}
-	symCh := make(chan string, len(symbols))
+
+	staleSyms := fetchBatch(symbols)
+	retryDelay := e.staleCandleRetryDelay
+	if retryDelay == 0 && e.client != nil {
+		retryDelay = 10 * time.Second
+	}
+	if len(staleSyms) > 0 && retryDelay > 0 && (ctx == nil || ctx.Err() == nil) {
+		t := time.NewTimer(retryDelay)
+		var ctxDone <-chan struct{}
+		if ctx != nil {
+			ctxDone = ctx.Done()
+		}
+		select {
+		case <-ctxDone:
+			t.Stop()
+		case <-t.C:
+			stillStale := fetchBatch(staleSyms)
+			recovered := len(staleSyms) - len(stillStale)
+			if len(stillStale) > 0 {
+				slog.Warn("duo cycle: stale candle mini-retry incomplete",
+					"interval", interval,
+					"barOpenUTC", barOpenUTC.UTC().Format(time.RFC3339),
+					"retried", len(staleSyms),
+					"recovered", recovered,
+					"stillStale", len(stillStale),
+				)
+			} else {
+				slog.Info("duo cycle: stale candle mini-retry recovered all closing bars",
+					"interval", interval,
+					"barOpenUTC", barOpenUTC.UTC().Format(time.RFC3339),
+					"recovered", recovered,
+				)
+			}
+		}
+	}
+	return out
+}
+
+const slv4MaxSettledFundingAge = 10 * time.Hour
+
+func (e *BotEngine) fetchSLV4SettledFunding(
+	ctx context.Context,
+	symbols []string,
+	barEndUTC time.Time,
+) (map[string]exchange.SettledFundingRate, bool) {
+	if e == nil {
+		return nil, false
+	}
+	fetchFn := e.fetchSettledFundingFn
+	if fetchFn == nil && e.client != nil {
+		fetchFn = e.client.FetchLatestSettledFundingRate
+	}
+	if fetchFn == nil {
+		return nil, false
+	}
+
+	out := make(map[string]exchange.SettledFundingRate, len(symbols))
+	if len(symbols) == 0 {
+		return out, true
+	}
+
+	isFresh := func(rec exchange.SettledFundingRate) bool {
+		if rec.FundingTime.IsZero() {
+			return false
+		}
+		if !barEndUTC.IsZero() {
+			if rec.FundingTime.After(barEndUTC.Add(5 * time.Second)) {
+				return false
+			}
+			if barEndUTC.Sub(rec.FundingTime) > slv4MaxSettledFundingAge {
+				return false
+			}
+		}
+		return true
+	}
+
+	seen := make(map[string]bool, len(symbols))
+	toFetch := make([]string, 0, len(symbols))
+	expectedIntervals := make(map[string]time.Duration, len(symbols))
+
+	e.settledFundingMu.RLock()
 	for _, s := range symbols {
+		sym := strings.ToUpper(strings.TrimSpace(s))
+		if sym == "" || seen[sym] {
+			continue
+		}
+		seen[sym] = true
+
+		cached, hasCached := e.settledFundingCache[sym]
+		intervalHours := e.getFundingIntervalHours(sym)
+		if intervalHours <= 0 {
+			intervalHours = 8.0
+		}
+		if hasCached && cached.IntervalHours > 0 {
+			intervalHours = math.Min(intervalHours, cached.IntervalHours)
+		}
+		intervalDur := time.Duration(intervalHours * float64(time.Hour))
+		expectedIntervals[sym] = intervalDur
+
+		if hasCached && isFresh(cached) && cached.FundingTime.Add(intervalDur).After(barEndUTC.Add(5*time.Second)) {
+			out[sym] = cached
+			continue
+		}
+		toFetch = append(toFetch, sym)
+	}
+	e.settledFundingMu.RUnlock()
+
+	if len(toFetch) == 0 {
+		return out, true
+	}
+
+	workers := 4
+	if len(toFetch) < workers {
+		workers = len(toFetch)
+	}
+	symCh := make(chan string, len(toFetch))
+	for _, s := range toFetch {
 		symCh <- s
 	}
 	close(symCh)
 
+	var mu sync.Mutex
+	fetched := make(map[string]exchange.SettledFundingRate, len(toFetch))
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
@@ -371,46 +555,60 @@ func (e *BotEngine) fetchAndMergeBarHistory(
 				if ctx != nil && ctx.Err() != nil {
 					return
 				}
-				e.barMu.Lock()
-				existing := slices.Clone(storeMap[sym])
-				e.barMu.Unlock()
+				var gotRec exchange.SettledFundingRate
+				var gotOK bool
+				if _, err := retryOnceWithBackoff(ctx, time.Second, func() (struct{}, error) {
+					rec, ok, fErr := fetchFn(ctx, sym, barEndUTC)
+					if fErr != nil {
+						return struct{}{}, fErr
+					}
+					gotRec = rec
+					gotOK = ok
+					return struct{}{}, nil
+				}); err != nil {
+					slog.Warn("duo cycle: settled funding fetch failed", "symbol", sym, "err", err)
+					continue
+				}
 
-				needFull := len(existing) < capBars-20
-				if !needFull && len(existing) > 0 {
-					lastOpen := existing[len(existing)-1].OpenTime
-					if barOpenUTC.Sub(lastOpen) > 12*barDur {
-						needFull = true
+				if gotOK && !barEndUTC.IsZero() && barEndUTC.Sub(gotRec.FundingTime) >= expectedIntervals[sym]-time.Minute && (ctx == nil || ctx.Err() == nil) {
+					t := time.NewTimer(1500 * time.Millisecond)
+					var ctxDone <-chan struct{}
+					if ctx != nil {
+						ctxDone = ctx.Done()
+					}
+					select {
+					case <-ctxDone:
+						t.Stop()
+					case <-t.C:
+						if rec2, ok2, fErr2 := fetchFn(ctx, sym, barEndUTC); fErr2 == nil && ok2 && rec2.FundingTime.After(gotRec.FundingTime) {
+							gotRec = rec2
+							gotOK = true
+						}
 					}
 				}
-				limit := 24
-				if needFull {
-					limit = capBars
-				}
 
-				var merged []model.Candle
-				if len(existing) > 0 && existing[len(existing)-1].OpenTime.Equal(barOpenUTC) && len(existing) >= capBars-20 {
-					merged = existing
-				} else {
-					raw := fetchKlinesFn(sym, interval, limit)
-					if valid, vErr := model.ValidateAndFilterCandles(raw, barEndUTC, barDur); vErr == nil && len(valid) > 0 {
-						merged = mergeSortedCandles(existing, valid, capBars)
-						e.barMu.Lock()
-						storeMap[sym] = merged
-						e.barMu.Unlock()
-					} else {
-						merged = existing
-					}
-				}
-				if len(merged) > 0 {
+				if gotOK && isFresh(gotRec) {
 					mu.Lock()
-					out[sym] = merged
+					fetched[sym] = gotRec
 					mu.Unlock()
 				}
 			}
 		}()
 	}
 	wg.Wait()
-	return out
+
+	if len(fetched) > 0 {
+		e.settledFundingMu.Lock()
+		if e.settledFundingCache == nil {
+			e.settledFundingCache = make(map[string]exchange.SettledFundingRate, len(fetched))
+		}
+		for sym, rec := range fetched {
+			e.settledFundingCache[sym] = rec
+			out[sym] = rec
+		}
+		e.settledFundingMu.Unlock()
+	}
+	return out, true
 }
 
 type quoteRefreshFunc func(context.Context) (map[string]model.BookQuote, map[string]exchange.PremiumIndexQuote, time.Time, time.Time)
@@ -485,7 +683,15 @@ func (e *BotEngine) evaluateDuoBarWithData(
 	if counter, okC := e.broker.(sleeveSlotCounter); okC {
 		activeBaseSlotsAtStart = counter.GetActiveSlotCountByFilter(func(id string) bool { return !strategy.IsSLV5Strategy(id) })
 	}
-	okStandbyEval, _ := strategy.CanEvaluateStandbySleeve(e.evaluatorCfg.SLV5, activeBaseSlotsAtStart, lastBaseAt, now)
+	okStandbyEval, standbyGateReason := strategy.CanEvaluateStandbySleeve(e.evaluatorCfg.SLV5, activeBaseSlotsAtStart, lastBaseAt, now)
+	slv5EvaluatedCount := 0
+	if is1hClose && okStandbyEval && e.evaluatorCfg.SLV5.Enabled {
+		slv5EvaluatedCount = len(scanRes.SLV5Symbols)
+	}
+	slv5GateLabel := "OPEN"
+	if !okStandbyEval {
+		slv5GateLabel = standbyGateReason
+	}
 	if is1hClose && okStandbyEval && len(scanRes.SLV5Symbols) > 0 {
 		data1h = e.fetchAndMergeBarHistory(ctx, scanRes.SLV5Symbols, "1h", time.Hour, barEndUTC, strategy.SLV5HistoryCap, e.candles1h, fetchKlinesFn)
 		if !is4hClose {
@@ -553,6 +759,12 @@ func (e *BotEngine) evaluateDuoBarWithData(
 		if !btcRegimeValid {
 			slog.Warn("duo cycle: BTC 4h regime classification invalid/stale; blocking regime-dependent entries and preserving telemetry")
 		}
+	}
+
+	var slv4SettledMap map[string]exchange.SettledFundingRate
+	var useSettledSLV4 bool
+	if is4hClose && e.evaluatorCfg.SLV4.Enabled && len(scanRes.SLV4Symbols) > 0 {
+		slv4SettledMap, useSettledSLV4 = e.fetchSLV4SettledFunding(ctx, scanRes.SLV4Symbols, barEndUTC)
 	}
 
 	bookFetchedAt := now
@@ -685,6 +897,18 @@ func (e *BotEngine) evaluateDuoBarWithData(
 		if is4hClose && e.evaluatorCfg.SLV4.Enabled {
 			for _, sym := range scanRes.SLV4Symbols {
 				snap := buildSnap(sym, evalNow, portDD, e.slv4CooldownExits)
+				if useSettledSLV4 {
+					if sf, okSF := slv4SettledMap[sym]; okSF {
+						snap.FundingRate = sf.FundingRate
+						snap.FundingUpdatedAt = evalNow
+						if sf.IntervalHours > 0 {
+							snap.FundingIntervalHours = sf.IntervalHours
+						}
+					} else {
+						snap.FundingRate = 0
+						snap.FundingUpdatedAt = time.Time{}
+					}
+				}
 				c4h := data4h[sym]
 				var cand strategy.DuoCandidate
 				switch {
@@ -861,6 +1085,35 @@ func (e *BotEngine) evaluateDuoBarWithData(
 			rec.reason = buildReason
 			if buildSubReason != "" {
 				rec.subReason = buildSubReason
+			}
+			if buildReason == "SIZING_OR_SL_GUARD_FAILED" {
+				if _, _, slDistPct, maxSLPct, okEst := strategy.EstimateDuoPreSizingSL(rec.cand, rec.snap, e.evaluatorCfg); okEst {
+					baseSub := rec.subReason
+					if baseSub == "" {
+						baseSub = "SIZING_FAILED"
+					}
+					rec.subReason = fmt.Sprintf("%s|SL_DIST_%.2f%%|MAX_%.2f%%|SCORE_%.2f", baseSub, slDistPct*100.0, maxSLPct*100.0, rec.cand.Score)
+					if buildSubReason == "SL_DISTANCE_CAP_EXCEEDED" {
+						if slDistPct > 0.10 {
+							rec.subReason += "|QTY10_OK=false(OVER_10P)"
+						} else {
+							shadowCfg := e.evaluatorCfg
+							shadowCfg.SLV2.MaxSLDistancePct = math.Max(shadowCfg.SLV2.MaxSLDistancePct, 0.10)
+							shadowCfg.SLV3.MaxSLDistancePct = math.Max(shadowCfg.SLV3.MaxSLDistancePct, 0.10)
+							shadowCfg.SLV4.MaxSLDistancePct = math.Max(shadowCfg.SLV4.MaxSLDistancePct, 0.10)
+							shadowCfg.SLV5.MaxSLDistancePct = math.Max(shadowCfg.SLV5.MaxSLDistancePct, 0.10)
+							shadowIntent, ok10, _, sub10 := strategy.BuildDuoOrderIntentDetailed(rec.cand, rec.snap, sizingEquity, availBal, shadowCfg)
+							if ok10 {
+								rec.subReason += fmt.Sprintf("|QTY10_OK=true|QTY10=%s", shadowIntent.Qty.String())
+							} else {
+								if sub10 == "" {
+									sub10 = "SIZING_FAILED"
+								}
+								rec.subReason += fmt.Sprintf("|QTY10_OK=false(%s)", sub10)
+							}
+						}
+					}
+				}
 			}
 			finalResults = append(finalResults, rec)
 			continue
@@ -1049,7 +1302,9 @@ func (e *BotEngine) evaluateDuoBarWithData(
 		"slv3Eval", len(scanRes.SLV3Symbols),
 		"slv2Eval", len(scanRes.SLV2Symbols),
 		"slv4Eval", len(scanRes.SLV4Symbols),
-		"slv5Eval", len(scanRes.SLV5Symbols),
+		"slv5Eval", slv5EvaluatedCount,
+		"slv5Pool", len(scanRes.SLV5Symbols),
+		"slv5Gate", slv5GateLabel,
 		"approved", len(acceptedRecs),
 	)
 }
