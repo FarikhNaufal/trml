@@ -122,8 +122,9 @@ type BotEngine struct {
 	barMu           sync.Mutex
 	candles1h       map[string][]model.Candle
 	candles2h       map[string][]model.Candle
-	candles4h       map[string][]model.Candle
-	lastEvalBarUnix atomic.Int64
+	candles4h                map[string][]model.Candle
+	lastEvalBarUnix          atomic.Int64
+	lastCycleCompletedAtUnix atomic.Int64
 
 	shuttingDown atomic.Bool
 	evalSubmitMu sync.Mutex
@@ -468,6 +469,7 @@ func main() {
 			AccountLeverage:        cfg.Leverage,
 			MaxDailyDrawdownPct:    cfg.MaxDailyDrawdown,
 			MaxWeeklyDrawdownPct:   cfg.MaxWeeklyDrawdown,
+			MaxPeakDrawdownPct:     cfg.MaxPeakDrawdownPct,
 			MaxAccountStaleness:    cfg.MaxAccountStale,
 			LimitOrderTimeout:      cfg.LimitOrderTimeout,
 			MaxHoldingDuration:     cfg.MaxHoldingDuration,
@@ -638,6 +640,17 @@ func main() {
 				slog.Error("failed to log LIVE closed trade", "symbol", rec.Symbol, "clientOrderID", rec.ClientOrderID, "err", err)
 			}
 		}
+		engine.liveBroker.OnSlippageRecordedFn = func(rec model.ExecutionSlippageRecord) {
+			rec.Mode = stateMode
+			if err := repo.LogExecutionSlippage(context.Background(), rec); err != nil {
+				slog.Warn("failed to persist LIVE execution slippage log", "symbol", rec.Symbol, "kind", rec.Kind, "err", err)
+			}
+		}
+		engine.liveBroker.OnPeakStateChangedFn = func(peakEquity decimal.Decimal, breakerTripped bool) {
+			if err := repo.SavePeakStateForMode(context.Background(), stateMode, peakEquity, breakerTripped); err != nil {
+				slog.Warn("failed to persist LIVE peak drawdown kill-switch state", "err", err)
+			}
+		}
 		engine.broker = engine.liveBroker
 	}
 
@@ -751,6 +764,7 @@ func main() {
 
 	slog.Info("running initial D1_DUO_PURE universe scan & WS stream setup...")
 	engine.refreshMarketUniverse(ctx)
+	engine.lastCycleCompletedAtUnix.Store(time.Now().UTC().Unix())
 	engine.reconcileMarketStreams(ctx)
 
 	var wg sync.WaitGroup
@@ -962,8 +976,26 @@ func main() {
 				}
 				return false
 			},
-			Repo:              engine.repo,
-			DashboardPIN:      cfg.DashboardPIN,
+			Repo: engine.repo,
+			HealthCheckFn: func() (bool, string) {
+				if engine.client != nil {
+					if banned, _ := engine.client.IsIPBanned(); banned {
+						return false, "exchange_ip_banned"
+					}
+				}
+				lastUnix := engine.lastCycleCompletedAtUnix.Load()
+				if lastUnix > 0 {
+					stallLimit := 3 * cfg.ScannerInterval
+					if stallLimit < 10*time.Minute {
+						stallLimit = 10 * time.Minute
+					}
+					if time.Since(time.Unix(lastUnix, 0).UTC()) > stallLimit {
+						return false, "cycle_stalled"
+					}
+				}
+				return true, ""
+			},
+			DashboardPIN: cfg.DashboardPIN,
 			TrustProxyHeaders: cfg.TrustProxyHeaders,
 			GeminiAPIKey:      cfg.GeminiAPIKey,
 			GeminiModel:       cfg.GeminiModel,

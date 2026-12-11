@@ -15,9 +15,7 @@ import (
 func TestBuildSimBrokerConfig_FromEnvFile(t *testing.T) {
 	tmpDir := t.TempDir()
 	envFile := filepath.Join(tmpDir, "test_backtest.env")
-	content := `ENV=development
-TRADING_MODE=PAPER
-TIMEFRAME=15m
+	content := `TIMEFRAME=15m
 MAX_SLOTS=6
 MAX_DAILY_DRAWDOWN_PCT=-0.03
 ACCOUNT_LEVERAGE=8

@@ -28,14 +28,23 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("exchange: API returned HTTP %d (code=%d, msg=%s)", e.HTTPStatusCode, e.Code, e.Msg)
 }
 
+const (
+	// Reserve 600 weight/min exclusively for SL placement/verification and reduceOnly emergency closes.
+	nonCriticalWeightBudget1M int64 = 1800
+	weightWindowMillis        int64 = 60_000
+)
+
 type Client struct {
-	BaseURL     string
-	APIKey      string
-	SecretKey   string
-	HTTPClient  *http.Client
-	TimeOffset  int64
-	RecvWindow  int64
-	bannedUntil int64 // unix milli timestamp (circuit breaker untuk HTTP 418 / code -1003)
+	BaseURL               string
+	APIKey                string
+	SecretKey             string
+	HTTPClient            *http.Client
+	TimeOffset            int64
+	RecvWindow            int64
+	bannedUntil           int64 // unix milli timestamp (hard HTTP 418 IP ban circuit breaker)
+	softThrottleUntil     int64 // unix milli timestamp (429 / -1003 throttle pausing non-critical calls only)
+	usedWeight1M          int64 // latest X-MBX-USED-WEIGHT-1M from Binance response headers
+	usedWeightUpdatedAtMs int64 // local unix milli when usedWeight1M was recorded
 }
 
 func (c *Client) IsIPBanned() (bool, time.Time) {
@@ -52,6 +61,70 @@ func (c *Client) IsIPBanned() (bool, time.Time) {
 
 func (c *Client) SetBanUntil(untilMs int64) {
 	atomic.StoreInt64(&c.bannedUntil, untilMs)
+}
+
+func (c *Client) setSoftThrottleUntil(untilMs int64) {
+	atomic.StoreInt64(&c.softThrottleUntil, untilMs)
+}
+
+// UsedWeight1M returns the latest observed Binance 1-minute REST weight if recorded within the last 60s.
+func (c *Client) UsedWeight1M() int64 {
+	updated := atomic.LoadInt64(&c.usedWeightUpdatedAtMs)
+	if updated == 0 || (time.Now().UnixMilli()-updated) > weightWindowMillis {
+		return 0
+	}
+	return atomic.LoadInt64(&c.usedWeight1M)
+}
+
+// IsNonCriticalThrottled reports whether non-critical REST traffic (e.g. scanner klines/entries) is paused
+// so remaining weight budget stays reserved for SL placement, SL verification, and reduceOnly emergency closes.
+func (c *Client) IsNonCriticalThrottled() (bool, time.Time) {
+	nowMs := time.Now().UnixMilli() + atomic.LoadInt64(&c.TimeOffset)
+	if softUntil := atomic.LoadInt64(&c.softThrottleUntil); softUntil > nowMs {
+		return true, time.UnixMilli(softUntil)
+	}
+	updated := atomic.LoadInt64(&c.usedWeightUpdatedAtMs)
+	if updated > 0 && (time.Now().UnixMilli()-updated) <= weightWindowMillis {
+		if w := atomic.LoadInt64(&c.usedWeight1M); w >= nonCriticalWeightBudget1M {
+			return true, time.UnixMilli(updated + weightWindowMillis)
+		}
+	}
+	return false, time.Time{}
+}
+
+func (c *Client) recordResponseHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	if raw := strings.TrimSpace(h.Get("X-MBX-USED-WEIGHT-1M")); raw != "" {
+		if w, err := strconv.ParseInt(raw, 10, 64); err == nil && w >= 0 {
+			atomic.StoreInt64(&c.usedWeight1M, w)
+			atomic.StoreInt64(&c.usedWeightUpdatedAtMs, time.Now().UnixMilli())
+		}
+	}
+}
+
+func isCriticalProtectionRequest(method, endpoint string, params url.Values) bool {
+	switch endpoint {
+	case "/fapi/v1/algoOrder", "/fapi/v1/openAlgoOrders", "/fapi/v1/positionRisk":
+		return true
+	case "/fapi/v1/order":
+		return strings.EqualFold(method, http.MethodPost) && params != nil && strings.EqualFold(params.Get("reduceOnly"), "true")
+	default:
+		return false
+	}
+}
+
+func (c *Client) checkRequestGate(method, endpoint string, params url.Values) error {
+	if banned, until := c.IsIPBanned(); banned {
+		return fmt.Errorf("exchange: outgoing requests paused due to active Binance IP ban until %s", until.Format(time.RFC3339))
+	}
+	if !isCriticalProtectionRequest(method, endpoint, params) {
+		if throttled, until := c.IsNonCriticalThrottled(); throttled {
+			return fmt.Errorf("exchange: non-critical request %s %s paused by weight/rate guard until %s (SL protection prioritized)", method, endpoint, until.Format(time.RFC3339))
+		}
+	}
+	return nil
 }
 
 func parseBanExpiry(header http.Header, msg string) int64 {
@@ -151,8 +224,8 @@ func (c *Client) buildEncodedParams(params url.Values, signed bool) string {
 }
 
 func (c *Client) DoRequest(ctx context.Context, method, endpoint string, params url.Values, signed bool) ([]byte, error) {
-	if banned, until := c.IsIPBanned(); banned {
-		return nil, fmt.Errorf("exchange: outgoing requests paused due to active Binance IP ban until %s", until.Format(time.RFC3339))
+	if err := c.checkRequestGate(method, endpoint, params); err != nil {
+		return nil, err
 	}
 
 	if params == nil {
@@ -225,6 +298,7 @@ func (c *Client) DoRequest(ctx context.Context, method, endpoint string, params 
 		}
 
 		// L3: Bounded reader 10MB untuk proteksi konsumsi memori
+		c.recordResponseHeaders(resp.Header)
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
 		_ = resp.Body.Close()
 		if readErr != nil {
@@ -242,13 +316,14 @@ func (c *Client) DoRequest(ctx context.Context, method, endpoint string, params 
 			return body, &apiErr
 		}
 
-		// Tangani Rate Limit (429) dengan memeriksa kode -1003 terlebih dahulu tanpa spam GET idempotency
+		// Tangani Rate Limit (429) dengan memeriksa kode -1003 terlebih dahulu tanpa spam GET idempotency.
+		// Gunakan softThrottleUntil agar permintaan proteksi SL/reduceOnly kritis tetap diprioritaskan.
 		if resp.StatusCode == http.StatusTooManyRequests {
 			var apiErr APIError
 			if jsonErr := json.Unmarshal(body, &apiErr); jsonErr == nil && apiErr.Code == -1003 {
 				apiErr.HTTPStatusCode = resp.StatusCode
 				expiry := parseBanExpiry(resp.Header, apiErr.Msg)
-				c.SetBanUntil(expiry)
+				c.setSoftThrottleUntil(expiry)
 				return body, &apiErr
 			}
 		}
@@ -287,7 +362,7 @@ func (c *Client) DoRequest(ctx context.Context, method, endpoint string, params 
 				apiErr.HTTPStatusCode = resp.StatusCode
 				if apiErr.Code == -1003 {
 					expiry := parseBanExpiry(resp.Header, apiErr.Msg)
-					c.SetBanUntil(expiry)
+					c.setSoftThrottleUntil(expiry)
 					return body, &apiErr
 				}
 				if signed && apiErr.Code == -1021 && attempt < maxRetries-1 {
@@ -309,8 +384,8 @@ func (c *Client) DoRequest(ctx context.Context, method, endpoint string, params 
 }
 
 func (c *Client) doRequestOnce(ctx context.Context, method, endpoint string, params url.Values, signed bool) ([]byte, error) {
-	if banned, until := c.IsIPBanned(); banned {
-		return nil, fmt.Errorf("exchange: outgoing requests paused due to active Binance IP ban until %s", until.Format(time.RFC3339))
+	if err := c.checkRequestGate(method, endpoint, params); err != nil {
+		return nil, err
 	}
 	if params == nil {
 		params = url.Values{}
@@ -344,6 +419,7 @@ func (c *Client) doRequestOnce(ctx context.Context, method, endpoint string, par
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	c.recordResponseHeaders(resp.Header)
 
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
 	if readErr != nil {
@@ -363,7 +439,7 @@ func (c *Client) doRequestOnce(ctx context.Context, method, endpoint string, par
 			apiErr.HTTPStatusCode = resp.StatusCode
 			if apiErr.Code == -1003 {
 				expiry := parseBanExpiry(resp.Header, apiErr.Msg)
-				c.SetBanUntil(expiry)
+				c.setSoftThrottleUntil(expiry)
 			}
 			return body, &apiErr
 		}

@@ -102,3 +102,122 @@ func TestRunSignalAuditParity_MatchesAndDetectsDivergence(t *testing.T) {
 		t.Fatalf("unexpected parity markdown:\n%s", md)
 	}
 }
+
+func TestRunSignalAuditParity_BarOpenToCloseOffsetAndEmptyMode(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "trml_offset.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`
+		CREATE TABLE signal_audit_log (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			mode TEXT NOT NULL DEFAULT '',
+			candle_open_time_utc TEXT NOT NULL,
+			symbol TEXT NOT NULL,
+			side TEXT NOT NULL DEFAULT 'NONE',
+			strategy_id TEXT NOT NULL DEFAULT 'UNKNOWN',
+			close_price REAL NOT NULL,
+			ema200 REAL NOT NULL,
+			session_vwap REAL NOT NULL,
+			atr14 REAL NOT NULL,
+			bar_delta_zscore REAL NOT NULL,
+			oi_delta_pct REAL NOT NULL,
+			funding_rate REAL NOT NULL,
+			spread_pct REAL NOT NULL DEFAULT 0.0,
+			rvol REAL NOT NULL DEFAULT 0.0,
+			impulse_atr_mult REAL NOT NULL DEFAULT 0.0,
+			limit_price REAL NOT NULL DEFAULT 0.0,
+			sl_price REAL NOT NULL DEFAULT 0.0,
+			tp_price REAL NOT NULL DEFAULT 0.0,
+			decision TEXT NOT NULL,
+			reject_reason_code TEXT NOT NULL,
+			reject_sub_reason TEXT NOT NULL DEFAULT '',
+			created_at_utc TEXT NOT NULL
+		);
+		INSERT INTO signal_audit_log (mode, candle_open_time_utc, symbol, side, strategy_id, close_price, ema200, session_vwap, atr14, bar_delta_zscore, oi_delta_pct, funding_rate, decision, reject_reason_code, created_at_utc)
+		VALUES
+			('DRY_RUN', '2026-12-03T04:00:00Z', 'SOLUSDT', 'SHORT', 'SLV3_TREND2H_S', 70.5, 72.0, 71.0, 1.0, 0.3, 0.0, 0.0001, 'APPROVE', 'SIGNAL_APPROVED', '2026-12-03T06:00:05Z'),
+			('DRY_RUN', '2026-12-03T04:00:00Z', 'BTCUSDT', 'LONG', 'SLV2_CTA4H_L_100M', 95000.0, 90000.0, 94000.0, 500.0, 0.3, 0.0, 0.0001, 'APPROVE', 'SIGNAL_APPROVED', '2026-12-03T08:00:05Z'),
+			('DRY_RUN', '2026-12-04T08:00:00Z', 'XMRUSDT', 'SHORT', 'SLV5_PULLBACK1H_S', 340.0, 345.0, 341.0, 3.0, 0.3, 0.0, 0.0001, 'APPROVE', 'SIGNAL_APPROVED', '2026-12-04T09:00:05Z'),
+			('', '2026-12-05T08:00:00Z', 'AVAXUSDT', 'LONG', 'SLV4_CARRY4H_L', 25.0, 24.0, 24.5, 0.5, 0.3, 0.0, -0.0002, 'APPROVE', 'SIGNAL_APPROVED', '2026-12-05T12:00:05Z');
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	setupsPath := filepath.Join(dir, "setups.csv")
+	err = report.WriteSetupsCSV(setupsPath, []metrics.AggregatedTrade{
+		{
+			SetupID:    "S_SLV3",
+			Symbol:     "SOLUSDT",
+			Side:       "SHORT",
+			StrategyID: "SLV3_TREND2H_S",
+			Sleeve:     "SLV3",
+			SignalTime: time.Date(2026, 12, 3, 6, 0, 0, 0, time.UTC), // open 04:00 + 2h
+			EntryTime:  time.Date(2026, 12, 3, 6, 15, 0, 0, time.UTC),
+			ExitTime:   time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC),
+			RMultiple:  1.2,
+		},
+		{
+			SetupID:    "S_SLV2",
+			Symbol:     "BTCUSDT",
+			Side:       "LONG",
+			StrategyID: "SLV2_CTA4H_L_100M",
+			Sleeve:     "SLV2",
+			SignalTime: time.Date(2026, 12, 3, 8, 0, 0, 0, time.UTC), // open 04:00 + 4h
+			EntryTime:  time.Date(2026, 12, 3, 8, 15, 0, 0, time.UTC),
+			ExitTime:   time.Date(2026, 12, 3, 16, 0, 0, 0, time.UTC),
+			RMultiple:  0.8,
+		},
+		{
+			SetupID:    "S_SLV5",
+			Symbol:     "XMRUSDT",
+			Side:       "SHORT",
+			StrategyID: "SLV5_PULLBACK1H_S",
+			Sleeve:     "SLV5",
+			SignalTime: time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC), // open 08:00 + 1h
+			EntryTime:  time.Date(2026, 12, 4, 9, 15, 0, 0, time.UTC),
+			ExitTime:   time.Date(2026, 12, 4, 15, 0, 0, 0, time.UTC),
+			RMultiple:  2.0,
+		},
+		{
+			SetupID:    "S_SLV4",
+			Symbol:     "AVAXUSDT",
+			Side:       "LONG",
+			StrategyID: "SLV4_CARRY4H_L",
+			Sleeve:     "SLV4",
+			SignalTime: time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC), // open 08:00 + 4h
+			EntryTime:  time.Date(2026, 12, 5, 12, 15, 0, 0, time.UTC),
+			ExitTime:   time.Date(2026, 12, 5, 20, 0, 0, 0, time.UTC),
+			RMultiple:  0.5,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Default (--mode=DRY_RUN, includeEmptyMode=false): matches the 3 DRY_RUN rows via open+dur offset and reports 1 skipped empty-mode row.
+	repStrict, err := runSignalAuditParityWithOpts(dbPath, setupsPath, "DRY_RUN", false, time.Time{}, time.Time{})
+	if err != nil {
+		t.Fatalf("runSignalAuditParityWithOpts strict failed: %v", err)
+	}
+	if repStrict.ExactMatches != 3 || repStrict.EmptyModeApprovalsSkipped != 1 || len(repStrict.BacktestOnlySetups) != 1 {
+		t.Fatalf("unexpected strict parity report: %+v", repStrict)
+	}
+	mdStrict := formatParityAuditMarkdown(repStrict, dbPath, setupsPath, "DRY_RUN")
+	if !strings.Contains(mdStrict, "mode=''") {
+		t.Fatalf("expected skipped empty-mode note in markdown:\n%s", mdStrict)
+	}
+
+	// With --include-empty-mode=true: all 4 rows match 100%.
+	repInc, err := runSignalAuditParityWithOpts(dbPath, setupsPath, "DRY_RUN", true, time.Time{}, time.Time{})
+	if err != nil {
+		t.Fatalf("runSignalAuditParityWithOpts include-empty failed: %v", err)
+	}
+	if repInc.ExactMatches != 4 || repInc.LiveApprovals != 4 || len(repInc.LiveOnlyApprovals) != 0 || len(repInc.BacktestOnlySetups) != 0 {
+		t.Fatalf("expected 4/4 exact matches with includeEmptyMode=true, got %+v", repInc)
+	}
+}

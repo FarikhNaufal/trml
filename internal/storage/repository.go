@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"trml/internal/model"
 
 	"github.com/shopspring/decimal"
 )
@@ -83,6 +84,8 @@ type Repository interface {
 	GetLatestDailyStateForMode(ctx context.Context, mode string) (sessionStartEquity, realizedEquity decimal.Decimal, breakerTripped bool, epochDay int64, found bool, err error)
 	SaveWeeklyStateForMode(ctx context.Context, mode string, weekStartEpochDay int64, weekStartEquity, realizedEquity decimal.Decimal, breakerTripped bool) error
 	GetWeeklyStateForMode(ctx context.Context, mode string, weekStartEpochDay int64) (weekStartEquity, realizedEquity decimal.Decimal, breakerTripped bool, found bool, err error)
+	SavePeakStateForMode(ctx context.Context, mode string, peakEquity decimal.Decimal, breakerTripped bool) error
+	GetPeakStateForMode(ctx context.Context, mode string) (peakEquity decimal.Decimal, breakerTripped bool, found bool, err error)
 	GetEarliestDailyStartEquitySinceForMode(ctx context.Context, mode string, minEpochDay int64) (sessionStartEquity decimal.Decimal, found bool, err error)
 	LogTrade(ctx context.Context, clientOrderID, symbol, side string, qty, entryPrice, exitPrice, slPrice, tpPrice, netPnL decimal.Decimal, exitReason string, openedAt, closedAt time.Time, mae, mfe float64, signalAuditID int64, strategyID ...string) error
 	LogTradeForMode(ctx context.Context, mode, clientOrderID, symbol, side string, qty, entryPrice, exitPrice, slPrice, tpPrice, netPnL decimal.Decimal, exitReason string, openedAt, closedAt time.Time, mae, mfe float64, signalAuditID int64, strategyID ...string) error
@@ -103,6 +106,8 @@ type Repository interface {
 	GetPeakEquityForMode(ctx context.Context, mode string) (decimal.Decimal, bool, error)
 	GetRecentStopLossTimes(ctx context.Context, since time.Time) ([]time.Time, error)
 	GetRecentStopLossTimesForMode(ctx context.Context, mode string, since time.Time) ([]time.Time, error)
+	LogExecutionSlippage(ctx context.Context, rec model.ExecutionSlippageRecord) error
+	GetExecutionSlippageLogs(ctx context.Context, mode string, limit int) ([]model.ExecutionSlippageRecord, error)
 }
 
 const sqliteTimeFormat = "2006-01-02T15:04:05.000000000Z"
@@ -309,6 +314,66 @@ func (r *SQLiteRepository) GetDailyStateForMode(
 		return decimal.Zero, decimal.Zero, false, false, fmt.Errorf("storage: corrupt realized equity: %w", err)
 	}
 	return startDec, realDec, breakerInt == 1, true, nil
+}
+
+// SavePeakStateForMode persists the running high-water mark equity and latched peak drawdown kill-switch state.
+func (r *SQLiteRepository) SavePeakStateForMode(
+	ctx context.Context,
+	mode string,
+	peakEquity decimal.Decimal,
+	breakerTripped bool,
+) error {
+	normMode := normalizeDailyStateMode(mode)
+	breakerInt := 0
+	if breakerTripped {
+		breakerInt = 1
+	}
+	query := `
+	INSERT INTO account_peak_state_by_mode (
+		mode, peak_equity, peak_breaker_hit, updated_at_utc
+	) VALUES (?, ?, ?, ?)
+	ON CONFLICT(mode) DO UPDATE SET
+		peak_equity = excluded.peak_equity,
+		peak_breaker_hit = excluded.peak_breaker_hit,
+		updated_at_utc = excluded.updated_at_utc;
+	`
+	if _, err := r.db.conn.ExecContext(
+		ctx, query,
+		normMode,
+		peakEquity.String(),
+		breakerInt,
+		time.Now().UTC().Format(time.RFC3339Nano),
+	); err != nil {
+		return fmt.Errorf("storage: failed to save peak state for mode %s: %w", normMode, err)
+	}
+	return nil
+}
+
+// GetPeakStateForMode recovers the persisted high-water mark equity and latched peak kill-switch flag.
+func (r *SQLiteRepository) GetPeakStateForMode(
+	ctx context.Context,
+	mode string,
+) (peakEquity decimal.Decimal, breakerTripped bool, found bool, err error) {
+	normMode := normalizeDailyStateMode(mode)
+	query := `
+	SELECT peak_equity, peak_breaker_hit
+	FROM account_peak_state_by_mode
+	WHERE mode = ?;
+	`
+	row := r.db.conn.QueryRowContext(ctx, query, normMode)
+	var peakStr string
+	var hitInt int
+	if err := row.Scan(&peakStr, &hitInt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return decimal.Zero, false, false, nil
+		}
+		return decimal.Zero, false, false, fmt.Errorf("storage: failed to query peak state for mode %s: %w", normMode, err)
+	}
+	peakDec, err := decimal.NewFromString(peakStr)
+	if err != nil {
+		return decimal.Zero, false, false, fmt.Errorf("storage: corrupt peak equity for mode %s: %w", normMode, err)
+	}
+	return peakDec, hitInt == 1, true, nil
 }
 
 func (r *SQLiteRepository) SaveWeeklyStateForMode(
@@ -1328,4 +1393,101 @@ func (r *SQLiteRepository) GetLatestBaseEntryTimeForMode(ctx context.Context, mo
 		return time.Time{}, fmt.Errorf("storage: invalid latest base entry timestamp %q: %w", tsStr, err)
 	}
 	return t.UTC(), nil
+}
+
+// LogExecutionSlippage inserts a single passive execution slippage telemetry row into execution_slippage_log.
+func (r *SQLiteRepository) LogExecutionSlippage(ctx context.Context, rec model.ExecutionSlippageRecord) error {
+	mode := normalizeDailyStateMode(rec.Mode)
+	strategyID := strings.TrimSpace(rec.StrategyID)
+	if strategyID == "" {
+		strategyID = "UNKNOWN"
+	}
+	sleeve := strings.TrimSpace(rec.Sleeve)
+	if sleeve == "" {
+		sleeve = model.SleeveFromStrategyID(strategyID)
+	}
+	executedAt := rec.ExecutedAt
+	if executedAt.IsZero() {
+		executedAt = time.Now().UTC()
+	}
+	notional := rec.NotionalUSDT
+	if notional.IsZero() && rec.FillPrice.GreaterThan(decimal.Zero) && rec.Qty.GreaterThan(decimal.Zero) {
+		notional = rec.FillPrice.Mul(rec.Qty)
+	}
+	query := `
+	INSERT INTO execution_slippage_log (
+		mode, client_order_id, exchange_order_id, symbol, strategy_id, sleeve,
+		position_side, exec_side, kind, exit_reason, order_type, ref_source,
+		ref_price, fill_price, qty, notional_usdt, slippage_bps, executed_at_utc
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+	`
+	_, err := r.db.conn.ExecContext(
+		ctx, query,
+		mode, rec.ClientOrderID, rec.ExchangeOrderID, rec.Symbol, strategyID, sleeve,
+		rec.PositionSide, rec.ExecSide, rec.Kind, rec.ExitReason, rec.OrderType, rec.RefSource,
+		rec.RefPrice.String(), rec.FillPrice.String(), rec.Qty.String(), notional.String(),
+		rec.SlippageBps, formatSQLiteTime(executedAt),
+	)
+	if err != nil {
+		return fmt.Errorf("storage: failed to insert execution slippage log: %w", err)
+	}
+	return nil
+}
+
+// GetExecutionSlippageLogs returns recent execution slippage records scoped by mode ordered newest first.
+func (r *SQLiteRepository) GetExecutionSlippageLogs(ctx context.Context, mode string, limit int) ([]model.ExecutionSlippageRecord, error) {
+	normMode := normalizeDailyStateMode(mode)
+	if limit <= 0 {
+		limit = 200
+	}
+	query := `
+	SELECT id, mode, client_order_id, exchange_order_id, symbol, strategy_id, sleeve,
+	       position_side, exec_side, kind, exit_reason, order_type, ref_source,
+	       ref_price, fill_price, qty, notional_usdt, slippage_bps, executed_at_utc
+	FROM execution_slippage_log
+	WHERE mode = ?
+	ORDER BY id DESC
+	LIMIT ?;
+	`
+	rows, err := r.db.conn.QueryContext(ctx, query, normMode, limit)
+	if err != nil {
+		return nil, fmt.Errorf("storage: failed to query execution slippage logs: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []model.ExecutionSlippageRecord
+	for rows.Next() {
+		var rec model.ExecutionSlippageRecord
+		var refStr, fillStr, qtyStr, notionalStr, execAtStr string
+		if err := rows.Scan(
+			&rec.ID, &rec.Mode, &rec.ClientOrderID, &rec.ExchangeOrderID, &rec.Symbol, &rec.StrategyID, &rec.Sleeve,
+			&rec.PositionSide, &rec.ExecSide, &rec.Kind, &rec.ExitReason, &rec.OrderType, &rec.RefSource,
+			&refStr, &fillStr, &qtyStr, &notionalStr, &rec.SlippageBps, &execAtStr,
+		); err != nil {
+			return nil, fmt.Errorf("storage: failed to scan execution slippage row: %w", err)
+		}
+		var parseErr error
+		if rec.RefPrice, parseErr = parseDecimalOptional(refStr, decimal.Zero, "RefPrice", rec.Symbol); parseErr != nil {
+			return nil, parseErr
+		}
+		if rec.FillPrice, parseErr = parseDecimalOptional(fillStr, decimal.Zero, "FillPrice", rec.Symbol); parseErr != nil {
+			return nil, parseErr
+		}
+		if rec.Qty, parseErr = parseDecimalOptional(qtyStr, decimal.Zero, "Qty", rec.Symbol); parseErr != nil {
+			return nil, parseErr
+		}
+		if rec.NotionalUSDT, parseErr = parseDecimalOptional(notionalStr, decimal.Zero, "NotionalUSDT", rec.Symbol); parseErr != nil {
+			return nil, parseErr
+		}
+		if t, err := time.Parse(time.RFC3339Nano, execAtStr); err == nil {
+			rec.ExecutedAt = t
+		} else if t, err := time.Parse(time.RFC3339, execAtStr); err == nil {
+			rec.ExecutedAt = t
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: error iterating execution slippage rows: %w", err)
+	}
+	return out, nil
 }

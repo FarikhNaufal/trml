@@ -2,6 +2,8 @@ package broker
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
 	"slices"
 	"sort"
 	"strings"
@@ -18,6 +20,7 @@ type LiveBrokerConfig struct {
 	MaxSlots                 int
 	MaxDailyDrawdownPct      float64
 	MaxWeeklyDrawdownPct     float64
+	MaxPeakDrawdownPct       float64
 	AccountLeverage          float64
 	MaxAccountStaleness      time.Duration
 	LimitOrderTimeout        time.Duration
@@ -109,6 +112,7 @@ type BinanceLiveBroker struct {
 	LastAccountUpdateTime   time.Time
 	CircuitBreakerTripped   bool
 	WeeklyBreakerTripped    bool
+	PeakBreakerTripped      bool
 
 	OrdersByClient      map[string]*model.LiveOrderRecord
 	OrdersByExchangeID  map[int64]*model.LiveOrderRecord
@@ -178,6 +182,8 @@ type BinanceLiveBroker struct {
 	GetExchangeFilterFn          func(symbol string) (model.ExchangeFilter, bool)
 	GetBestQuoteFn               func(symbol string) (bestBid, bestAsk float64, ok bool)
 	OnTradeClosedFn              func(rec TradeClosedRecord)
+	OnSlippageRecordedFn         func(rec model.ExecutionSlippageRecord)
+	OnPeakStateChangedFn         func(peakEquity decimal.Decimal, breakerTripped bool)
 	OnCooldownRecordedFn         func(symbol string, closedAt time.Time, exitReason string)
 	OnStrategyCooldownRecordedFn func(symbol, strategyID string, closedAt time.Time, exitReason string)
 	OnPositionSavedFn            func(pos LiveOpenPosition)
@@ -192,6 +198,40 @@ type BinanceLiveBroker struct {
 	eventMu      sync.Mutex
 	acceptClosed bool
 	eventClosed  bool
+}
+
+func (b *BinanceLiveBroker) emitSlippageRecord(rec model.ExecutionSlippageRecord) {
+	if rec.Mode == "" {
+		rec.Mode = "LIVE"
+	}
+	if rec.Sleeve == "" {
+		rec.Sleeve = model.SleeveFromStrategyID(rec.StrategyID)
+	}
+	if rec.ExecutedAt.IsZero() {
+		rec.ExecutedAt = time.Now().UTC()
+	}
+	if rec.NotionalUSDT.IsZero() && rec.FillPrice.GreaterThan(decimal.Zero) && rec.Qty.GreaterThan(decimal.Zero) {
+		rec.NotionalUSDT = rec.FillPrice.Mul(rec.Qty)
+	}
+	slog.Info("LIVE_SLIPPAGE",
+		"symbol", rec.Symbol,
+		"sleeve", rec.Sleeve,
+		"strategyID", rec.StrategyID,
+		"kind", rec.Kind,
+		"exitReason", rec.ExitReason,
+		"orderType", rec.OrderType,
+		"execSide", rec.ExecSide,
+		"refSource", rec.RefSource,
+		"refPrice", rec.RefPrice,
+		"fillPrice", rec.FillPrice,
+		"slippageBps", fmt.Sprintf("%.2f", rec.SlippageBps),
+		"notionalUSDT", rec.NotionalUSDT,
+		"clientOrderID", rec.ClientOrderID,
+	)
+	if cb := b.OnSlippageRecordedFn; cb != nil {
+		recCopy := rec
+		b.goAsync(func() { cb(recCopy) })
+	}
 }
 
 func (b *BinanceLiveBroker) goAsync(fn func()) {
@@ -700,6 +740,48 @@ func (b *BinanceLiveBroker) isWeeklyDrawdownBreachedLocked() bool {
 	return breached
 }
 
+func (b *BinanceLiveBroker) evaluatePeakStateLocked() (breached bool, peakChanged bool, trippedChanged bool) {
+	effectiveEquity := b.WalletBalanceUSDT.Add(b.UnrealizedPnLUSDT)
+	prevPeak := b.PeakEffectiveEquityUSDT
+	prevTripped := b.PeakBreakerTripped
+
+	newPeak, ddNonNeg := protection.UpdatePeakAndDrawdownPct(prevPeak, effectiveEquity)
+	b.PeakEffectiveEquityUSDT = newPeak
+	peakChanged = newPeak.GreaterThan(prevPeak)
+
+	if b.PeakBreakerTripped {
+		return true, peakChanged, false
+	}
+	if b.Cfg.MaxPeakDrawdownPct >= 0 || newPeak.LessThanOrEqual(decimal.Zero) {
+		return false, peakChanged, false
+	}
+	if -ddNonNeg <= b.Cfg.MaxPeakDrawdownPct {
+		b.PeakBreakerTripped = true
+		trippedChanged = !prevTripped
+		slog.Warn("LIVE PEAK DRAWDOWN KILL-SWITCH LATCHED",
+			"peakEquity", newPeak, "effectiveEquity", effectiveEquity,
+			"drawdownPct", -ddNonNeg, "limitPct", b.Cfg.MaxPeakDrawdownPct)
+		return true, peakChanged, trippedChanged
+	}
+	return false, peakChanged, false
+}
+
+func (b *BinanceLiveBroker) notifyPeakStateChangedLocked(peakChanged, trippedChanged bool) {
+	if (!peakChanged && !trippedChanged) || b.OnPeakStateChangedFn == nil {
+		return
+	}
+	peakCopy := b.PeakEffectiveEquityUSDT
+	trippedCopy := b.PeakBreakerTripped
+	cb := b.OnPeakStateChangedFn
+	b.goAsync(func() { cb(peakCopy, trippedCopy) })
+}
+
+func (b *BinanceLiveBroker) isPeakDrawdownBreachedLocked() bool {
+	breached, peakChanged, trippedChanged := b.evaluatePeakStateLocked()
+	b.notifyPeakStateChangedLocked(peakChanged, trippedChanged)
+	return breached
+}
+
 func (b *BinanceLiveBroker) GetEffectiveTotalEquityUSDT() decimal.Decimal {
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
@@ -750,16 +832,17 @@ func (b *BinanceLiveBroker) GetDrawdownFromPeakPct() float64 {
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
 
+	_, peakChanged, trippedChanged := b.evaluatePeakStateLocked()
+	b.notifyPeakStateChangedLocked(peakChanged, trippedChanged)
 	effectiveEquity := b.WalletBalanceUSDT.Add(b.UnrealizedPnLUSDT)
-	var dd float64
-	b.PeakEffectiveEquityUSDT, dd = protection.UpdatePeakAndDrawdownPct(b.PeakEffectiveEquityUSDT, effectiveEquity)
+	_, dd := protection.UpdatePeakAndDrawdownPct(b.PeakEffectiveEquityUSDT, effectiveEquity)
 	return dd
 }
 
 func (b *BinanceLiveBroker) IsCircuitBreakerTripped() bool {
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
-	return b.isDailyDrawdownBreachedLocked() || b.isWeeklyDrawdownBreachedLocked()
+	return b.isDailyDrawdownBreachedLocked() || b.isWeeklyDrawdownBreachedLocked() || b.isPeakDrawdownBreachedLocked()
 }
 
 // GetWeeklyTotalDrawdownPct returns current live equity return fraction vs Monday 00:00 UTC baseline.
@@ -814,9 +897,10 @@ func (b *BinanceLiveBroker) GetMonitoredSymbols() []string {
 }
 
 func (b *BinanceLiveBroker) CheckTimeouts(now time.Time) {
+	// Prioritize SL repair FIRST so it is never starved behind pending entry / holding timeout loops.
+	b.RepairFailedProtections(now)
 	b.CheckPendingEntryTimeouts(now)
 	b.CheckMaxHoldingTimeouts(now)
-	b.RepairFailedProtections(now)
 }
 
 func (b *BinanceLiveBroker) GetActivePositions() []ActivePositionDTO {

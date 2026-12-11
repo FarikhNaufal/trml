@@ -146,7 +146,6 @@ func (b *BinanceLiveBroker) HandleAccountUpdateEvent(evt model.AccountUpdateEven
 	}
 
 	effectiveEquity := b.WalletBalanceUSDT.Add(b.UnrealizedPnLUSDT)
-	b.PeakEffectiveEquityUSDT, _ = protection.UpdatePeakAndDrawdownPct(b.PeakEffectiveEquityUSDT, effectiveEquity)
 
 	epochDay := evt.EventTime.UTC().Unix() / 86400
 	if b.SessionStartEpochDay != epochDay || b.SessionStartEquityUSDT.LessThanOrEqual(decimal.Zero) {
@@ -176,6 +175,9 @@ func (b *BinanceLiveBroker) HandleAccountUpdateEvent(evt model.AccountUpdateEven
 		}
 	}
 	if b.isWeeklyDrawdownBreachedLocked() {
+		trippedNow = true
+	}
+	if b.isPeakDrawdownBreachedLocked() {
 		trippedNow = true
 	}
 	if trippedNow {
@@ -494,12 +496,73 @@ func (b *BinanceLiveBroker) HandleUserDataOrderUpdateDetailed(evt model.OrderTra
 			}
 		}
 
+		var entrySlipRec *model.ExecutionSlippageRecord
+		captureEntrySlippageLocked := func() {
+			if rec.SlippageLogged || avgPrice.LessThanOrEqual(decimal.Zero) {
+				return
+			}
+			refP := rec.RefPrice
+			refSrc := rec.RefSource
+			effType := effectiveEntryOrderType(rec.EntryOrderType, b.Cfg.EntryOrderType)
+			isMarket := strings.EqualFold(effType, "MARKET")
+			if refP.LessThanOrEqual(decimal.Zero) {
+				if !isMarket && rec.LimitPrice.GreaterThan(decimal.Zero) {
+					refP = rec.LimitPrice
+					refSrc = "LIMIT_PRICE"
+				} else if mark := b.LastMarkPrices[symbol]; mark.GreaterThan(decimal.Zero) {
+					refP = mark
+					refSrc = "MARK"
+				}
+			}
+			execSide := model.ExecSideForEntry(rec.Side)
+			bps, ok := model.ComputeSlippageBps(execSide, refP, avgPrice)
+			if !ok {
+				return
+			}
+			kind := "ENTRY_LIMIT"
+			orderType := "LIMIT"
+			if isMarket {
+				kind = "ENTRY_MARKET"
+				orderType = "MARKET"
+			}
+			stratID := normalizeBrokerStrategyID(rec.StrategyID)
+			posSide := "LONG"
+			if rec.Side == model.SideShort {
+				posSide = "SHORT"
+			}
+			qty := rec.CumulativeFilledQty
+			if qty.LessThanOrEqual(decimal.Zero) {
+				qty = cumFilledQty
+			}
+			rec.SlippageLogged = true
+			entrySlipRec = &model.ExecutionSlippageRecord{
+				Mode:            "LIVE",
+				ClientOrderID:   rec.ClientOrderID,
+				ExchangeOrderID: exchangeOrderID,
+				Symbol:          symbol,
+				StrategyID:      stratID,
+				Sleeve:          model.SleeveFromStrategyID(stratID),
+				PositionSide:    posSide,
+				ExecSide:        execSide,
+				Kind:            kind,
+				OrderType:       orderType,
+				RefSource:       refSrc,
+				RefPrice:        refP,
+				FillPrice:       avgPrice,
+				Qty:             qty,
+				NotionalUSDT:    avgPrice.Mul(qty),
+				SlippageBps:     bps,
+				ExecutedAt:      time.Now().UTC(),
+			}
+		}
+
 		switch status {
 		case model.StatusPartiallyFilled, model.StatusFilled:
 			if cumFilledQty.GreaterThan(decimal.Zero) {
 				recordEntryFeeLocked()
 				if status == model.StatusFilled {
 					delete(b.ReservedEntryMargins, rec.ClientOrderID)
+					captureEntrySlippageLocked()
 				} else {
 					lev := b.Cfg.AccountLeverage
 					if lev <= 0 {
@@ -524,6 +587,7 @@ func (b *BinanceLiveBroker) HandleUserDataOrderUpdateDetailed(evt model.OrderTra
 			if cumFilledQty.GreaterThan(decimal.Zero) {
 				recordEntryFeeLocked()
 				b.InitialQtys[symbol] = cumFilledQty
+				captureEntrySlippageLocked()
 				plan, needPlanExecution = b.applyEntryFillLocked(rec, cumFilledQty, avgPrice, time.Now().UTC())
 			} else {
 				delete(b.OrdersByExchangeID, exchangeOrderID)
@@ -536,6 +600,9 @@ func (b *BinanceLiveBroker) HandleUserDataOrderUpdateDetailed(evt model.OrderTra
 		}
 		b.Mu.Unlock()
 
+		if entrySlipRec != nil {
+			b.emitSlippageRecord(*entrySlipRec)
+		}
 		if needPlanExecution {
 			p := plan
 			b.goAsync(func() { b.executeProtectionPlan(p) })
@@ -567,6 +634,7 @@ func (b *BinanceLiveBroker) HandleUserDataOrderUpdateDetailed(evt model.OrderTra
 	}
 
 	var tradeRec *TradeClosedRecord
+	var exitSlipRec *model.ExecutionSlippageRecord
 	var fallbackClosedSymbol, fallbackClosedStrat, fallbackClosedReason string
 	var algoOrdersToCancel []int64
 	var cancelSymbol string
@@ -860,11 +928,68 @@ func (b *BinanceLiveBroker) HandleUserDataOrderUpdateDetailed(evt model.OrderTra
 				clientOrderIDForRec = rec.ClientOrderID
 			}
 
+			stratID := normalizeBrokerStrategyID(b.PositionStrategyIDs[symbol])
+			if avgPrice.GreaterThan(decimal.Zero) {
+				var slipKind, slipOrderType, slipRefSource string
+				var slipRefPrice decimal.Decimal
+				switch exitReason {
+				case "STOP_LOSS", "BREAK_EVEN", "PROFIT_LOCK", "TRAILING_STOP":
+					if exitReason == "STOP_LOSS" {
+						slipKind = "EXIT_SL"
+					} else {
+						slipKind = "EXIT_TRAILING"
+					}
+					slipOrderType = "STOP_MARKET"
+					slipRefSource = "STOP_TRIGGER"
+					slipRefPrice = prot.SLPrice
+					if slipRefPrice.LessThanOrEqual(decimal.Zero) {
+						slipRefPrice = b.LastSentSLPrices[symbol]
+					}
+				case "TAKE_PROFIT":
+					slipKind = "EXIT_TP"
+					slipOrderType = "TAKE_PROFIT_MARKET"
+					slipRefSource = "TP_TRIGGER"
+					slipRefPrice = prot.TPPrice
+				default:
+					slipKind = "EXIT_MARKET"
+					slipOrderType = "MARKET"
+					slipRefSource = "MARK"
+					slipRefPrice = b.LastMarkPrices[symbol]
+				}
+				execSide := model.ExecSideForExit(prot.Side)
+				if bps, ok := model.ComputeSlippageBps(execSide, slipRefPrice, avgPrice); ok {
+					posSide := "LONG"
+					if prot.Side == model.SideShort {
+						posSide = "SHORT"
+					}
+					exitSlipRec = &model.ExecutionSlippageRecord{
+						Mode:            "LIVE",
+						ClientOrderID:   clientOrderIDForRec,
+						ExchangeOrderID: exchangeOrderID,
+						Symbol:          symbol,
+						StrategyID:      stratID,
+						Sleeve:          model.SleeveFromStrategyID(stratID),
+						PositionSide:    posSide,
+						ExecSide:        execSide,
+						Kind:            slipKind,
+						ExitReason:      exitReason,
+						OrderType:       slipOrderType,
+						RefSource:       slipRefSource,
+						RefPrice:        slipRefPrice,
+						FillPrice:       avgPrice,
+						Qty:             closedQty,
+						NotionalUSDT:    avgPrice.Mul(closedQty),
+						SlippageBps:     bps,
+						ExecutedAt:      time.Now().UTC(),
+					}
+				}
+			}
+
 			tradeRec = &TradeClosedRecord{
 				ClientOrderID: clientOrderIDForRec,
 				Symbol:        symbol,
 				Side:          string(prot.Side),
-				StrategyID:    normalizeBrokerStrategyID(b.PositionStrategyIDs[symbol]),
+				StrategyID:    stratID,
 				Qty:           closedQty,
 				EntryPrice:    entryPrice,
 				ExitPrice:     exitPrice,
@@ -893,6 +1018,9 @@ func (b *BinanceLiveBroker) HandleUserDataOrderUpdateDetailed(evt model.OrderTra
 	}
 	b.Mu.Unlock()
 
+	if exitSlipRec != nil {
+		b.emitSlippageRecord(*exitSlipRec)
+	}
 	if tradeRec != nil {
 		b.notifyPositionDeleted(tradeRec.Symbol)
 		if b.OnStrategyCooldownRecordedFn != nil {

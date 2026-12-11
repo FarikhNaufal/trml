@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 	"time"
+	"trml/internal/model"
 
 	"github.com/shopspring/decimal"
 )
@@ -742,5 +743,115 @@ func TestSQLiteTimestampFixedWidthOrdering_ModeExits_AndLiveOpenedAtUpdate(t *te
 	tStart, _, tHit, foundTN, err := repo.GetDailyStateForMode(ctx, "LIVE_TESTNET", 20750)
 	if err != nil || !foundTN || !tHit || !tStart.Equal(decimal.NewFromFloat(1000.0)) {
 		t.Fatalf("expected isolated LIVE_TESTNET daily state recovered, found=%v hit=%v start=%s err=%v", foundTN, tHit, tStart, err)
+	}
+}
+
+func TestStorage_ExecutionSlippageLogRoundTrip(t *testing.T) {
+	db, err := OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	repo := NewRepository(db)
+	ctx := context.Background()
+	execAt := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+
+	in1 := model.ExecutionSlippageRecord{
+		Mode:            "LIVE",
+		ClientOrderID:   "LIVE_SLV2_BTC_1",
+		ExchangeOrderID: 12345,
+		Symbol:          "BTCUSDT",
+		StrategyID:      "SLV2_CTA4H_L_100M",
+		Sleeve:          "SLV2",
+		PositionSide:    "LONG",
+		ExecSide:        "BUY",
+		Kind:            "ENTRY_MARKET",
+		OrderType:       "MARKET",
+		RefSource:       "MID_BBO",
+		RefPrice:        decimal.NewFromFloat(50000.0),
+		FillPrice:       decimal.NewFromFloat(50050.0),
+		Qty:             decimal.NewFromFloat(0.01),
+		NotionalUSDT:    decimal.NewFromFloat(500.5),
+		SlippageBps:     10.0,
+		ExecutedAt:      execAt,
+	}
+	in2 := model.ExecutionSlippageRecord{
+		Mode:            "LIVE",
+		ClientOrderID:   "LIVE_SLV3_SOL_2",
+		ExchangeOrderID: 67890,
+		Symbol:          "SOLUSDT",
+		StrategyID:      "SLV3_TREND2H_S",
+		Sleeve:          "SLV3",
+		PositionSide:    "SHORT",
+		ExecSide:        "BUY",
+		Kind:            "EXIT_SL",
+		ExitReason:      "STOP_LOSS",
+		OrderType:       "STOP_MARKET",
+		RefSource:       "STOP_TRIGGER",
+		RefPrice:        decimal.NewFromFloat(100.0),
+		FillPrice:       decimal.NewFromFloat(100.25),
+		Qty:             decimal.NewFromFloat(1.5),
+		SlippageBps:     25.0,
+		ExecutedAt:      execAt.Add(time.Minute),
+	}
+	if err := repo.LogExecutionSlippage(ctx, in1); err != nil {
+		t.Fatalf("LogExecutionSlippage in1 failed: %v", err)
+	}
+	if err := repo.LogExecutionSlippage(ctx, in2); err != nil {
+		t.Fatalf("LogExecutionSlippage in2 failed: %v", err)
+	}
+
+	got, err := repo.GetExecutionSlippageLogs(ctx, "LIVE", 10)
+	if err != nil {
+		t.Fatalf("GetExecutionSlippageLogs failed: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 slippage rows, got %d", len(got))
+	}
+	// Ordered newest first (in2 then in1)
+	if got[0].Kind != "EXIT_SL" || got[0].Sleeve != "SLV3" || got[0].ExitReason != "STOP_LOSS" || got[0].SlippageBps != 25.0 {
+		t.Fatalf("unexpected newest slippage row: %+v", got[0])
+	}
+	if !got[0].NotionalUSDT.Equal(decimal.NewFromFloat(150.375)) {
+		t.Fatalf("expected auto-computed notional 150.375, got %s", got[0].NotionalUSDT)
+	}
+	if got[1].Kind != "ENTRY_MARKET" || got[1].Sleeve != "SLV2" || got[1].RefSource != "MID_BBO" || got[1].SlippageBps != 10.0 {
+		t.Fatalf("unexpected older slippage row: %+v", got[1])
+	}
+	if !got[1].ExecutedAt.Equal(execAt) {
+		t.Fatalf("expected ExecutedAt %v, got %v", execAt, got[1].ExecutedAt)
+	}
+}
+
+func TestStorage_PeakStateRoundTrip(t *testing.T) {
+	db, err := OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	repo := NewRepository(db)
+	ctx := context.Background()
+
+	_, _, found, err := repo.GetPeakStateForMode(ctx, "LIVE")
+	if err != nil || found {
+		t.Fatalf("expected empty initial peak state, found=%v err=%v", found, err)
+	}
+
+	if err := repo.SavePeakStateForMode(ctx, "LIVE", decimal.NewFromFloat(250.5), false); err != nil {
+		t.Fatalf("SavePeakStateForMode unlatched failed: %v", err)
+	}
+	peak, hit, found, err := repo.GetPeakStateForMode(ctx, "LIVE")
+	if err != nil || !found || hit || !peak.Equal(decimal.NewFromFloat(250.5)) {
+		t.Fatalf("unexpected unlatched peak state: peak=%s hit=%v found=%v err=%v", peak, hit, found, err)
+	}
+
+	if err := repo.SavePeakStateForMode(ctx, "LIVE", decimal.NewFromFloat(250.5), true); err != nil {
+		t.Fatalf("SavePeakStateForMode latched failed: %v", err)
+	}
+	peak, hit, found, err = repo.GetPeakStateForMode(ctx, "LIVE")
+	if err != nil || !found || !hit || !peak.Equal(decimal.NewFromFloat(250.5)) {
+		t.Fatalf("expected latched peak state preserved, peak=%s hit=%v found=%v err=%v", peak, hit, found, err)
 	}
 }

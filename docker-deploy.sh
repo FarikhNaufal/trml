@@ -405,8 +405,8 @@ docker build -t "$IMAGE_NAME" .
 
 # 5. Gracefully stop existing container before DB reset / replacement
 if docker ps -q --filter "name=^/${APP_NAME}$" | grep -q .; then
-  echo "🛑 Gracefully stopping previous container ($APP_NAME, timeout 15s)..."
-  docker stop --time 15 "$APP_NAME" >/dev/null 2>&1 || true
+  echo "🛑 Gracefully stopping previous container ($APP_NAME, timeout 120s)..."
+  docker stop --time 120 "$APP_NAME" >/dev/null 2>&1 || true
 fi
 echo "🧹 Removing previous container (if any)..."
 docker rm -f "$APP_NAME" 2>/dev/null || true
@@ -424,7 +424,7 @@ docker run -d \
   -p "${BIND_HOST}:${PORT}:${PORT}" \
   --env-file .env \
   -v "$(pwd)/data:/app/data" \
-  --stop-timeout 15 \
+  --stop-timeout 120 \
   "$IMAGE_NAME"
 
 # 8. Verification & Status

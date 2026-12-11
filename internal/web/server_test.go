@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1553,8 +1554,8 @@ func TestSecurity_DockerBridgeProxyHeadersAndValidPINNotLockedOut(t *testing.T) 
 		}
 	}
 
-	// 3. Shared-IP attacker locks out 198.51.100.10 via /api/auth/verify, yet valid cookie/header PIN on /api/summary still works!
-	// Re-lock 198.51.100.10 first, then probe both invalid (429) and valid (200).
+	// 3. Locked out attacker IP 198.51.100.10 MUST remain blocked (429) even if valid PIN is sent during lockout,
+	// while another unlocked IP (198.51.100.11) with valid PIN still succeeds (200).
 	reqLock := httptest.NewRequest("POST", "/api/auth/verify", strings.NewReader(`{"pin":"000000"}`))
 	reqLock.Header.Set("Content-Type", "application/json")
 	reqLock.Header.Set("CF-Connecting-IP", "198.51.100.10")
@@ -1575,13 +1576,58 @@ func TestSecurity_DockerBridgeProxyHeadersAndValidPINNotLockedOut(t *testing.T) 
 		t.Fatalf("expected wrong header PIN on locked IP to get 429, got %d", recWrong.Code)
 	}
 
+	reqValidOnLockedIP := httptest.NewRequest("GET", "/api/summary", nil)
+	reqValidOnLockedIP.Header.Set("X-TRML-PIN", "123456")
+	reqValidOnLockedIP.Header.Set("CF-Connecting-IP", "198.51.100.10")
+	reqValidOnLockedIP.RemoteAddr = bridgePeer
+	recLockedValid := httptest.NewRecorder()
+	server.httpServer.Handler.ServeHTTP(recLockedValid, reqValidOnLockedIP)
+	if recLockedValid.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected valid header PIN on locked IP to still get 429 during lockout, got %d", recLockedValid.Code)
+	}
+
 	reqValidOwner := httptest.NewRequest("GET", "/api/summary", nil)
 	reqValidOwner.Header.Set("X-TRML-PIN", "123456")
-	reqValidOwner.Header.Set("CF-Connecting-IP", "198.51.100.10")
+	reqValidOwner.Header.Set("CF-Connecting-IP", "198.51.100.11")
 	reqValidOwner.RemoteAddr = bridgePeer
 	recOwner := httptest.NewRecorder()
 	server.httpServer.Handler.ServeHTTP(recOwner, reqValidOwner)
 	if recOwner.Code != http.StatusOK {
-		t.Fatalf("expected valid owner PIN on shared locked proxy IP to still succeed (200), got %d", recOwner.Code)
+		t.Fatalf("expected valid owner PIN on unlocked IP to succeed (200), got %d", recOwner.Code)
+	}
+}
+
+func TestWebServer_HealthCheckDegraded503(t *testing.T) {
+	var healthy atomic.Bool
+	healthy.Store(true)
+	srv, err := NewServer(ServerConfig{
+		Port: "0",
+		HealthCheckFn: func() (bool, string) {
+			if !healthy.Load() {
+				return false, "cycle_stalled"
+			}
+			return true, ""
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+
+	reqOK := httptest.NewRequest("GET", "/health", nil)
+	recOK := httptest.NewRecorder()
+	srv.httpServer.Handler.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected /health 200 when healthy, got %d", recOK.Code)
+	}
+
+	healthy.Store(false)
+	reqFail := httptest.NewRequest("GET", "/health", nil)
+	recFail := httptest.NewRecorder()
+	srv.httpServer.Handler.ServeHTTP(recFail, reqFail)
+	if recFail.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected /health 503 when degraded, got %d", recFail.Code)
+	}
+	if !strings.Contains(recFail.Body.String(), "cycle_stalled") {
+		t.Fatalf("expected detail cycle_stalled in /health 503 body, got %s", recFail.Body.String())
 	}
 }

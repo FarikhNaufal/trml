@@ -260,3 +260,42 @@ func TestSLV4AndPortfolioProtectionConfig(t *testing.T) {
 		t.Fatalf("expected negative MAX_ENTRIES_PER_CYCLE to be rejected")
 	}
 }
+
+func TestConfig_RejectsUnknownEnvKeysAndValidatesRepoPresets(t *testing.T) {
+	savedEnv := os.Environ()
+	t.Cleanup(func() {
+		os.Clearenv()
+		for _, kv := range savedEnv {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				_ = os.Setenv(k, v)
+			}
+		}
+	})
+
+	for _, preset := range []string{"backtest.env", ".env.example"} {
+		os.Clearenv()
+		p := filepath.Join("..", "..", preset)
+		if _, err := LoadConfigFile(p); err != nil {
+			t.Fatalf("expected %s to pass unknown-key validation cleanly, got: %v", preset, err)
+		}
+	}
+
+	tmpDir := t.TempDir()
+	badEnv := filepath.Join(tmpDir, "bad.env")
+	content := strings.Join([]string{
+		"DRY_RUN_MODE=true",
+		"RISK_PER_TRADE_TYPO=0.01",
+		"OVERFLOW_RISK_SCALE=0.5",
+	}, "\n") + "\n"
+	if err := os.WriteFile(badEnv, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	os.Clearenv()
+	_, err := LoadConfigFile(badEnv)
+	if err == nil {
+		t.Fatalf("expected LoadConfigFile to fail on unknown env keys")
+	}
+	if !strings.Contains(err.Error(), "OVERFLOW_RISK_SCALE") || !strings.Contains(err.Error(), "RISK_PER_TRADE_TYPO") {
+		t.Fatalf("expected error to name both unknown keys, got: %v", err)
+	}
+}

@@ -39,6 +39,9 @@ func (b *BinanceLiveBroker) ReserveEntryIntent(intent model.OrderIntent) (bool, 
 	if b.WeeklyBreakerTripped || b.isWeeklyDrawdownBreachedLocked() {
 		return false, fmt.Errorf("weekly circuit breaker tripped")
 	}
+	if b.PeakBreakerTripped || b.isPeakDrawdownBreachedLocked() {
+		return false, fmt.Errorf("peak drawdown kill-switch latched")
+	}
 
 	if b.LastAccountUpdateTime.IsZero() || time.Since(b.LastAccountUpdateTime) > b.Cfg.MaxAccountStaleness {
 		return false, fmt.Errorf("account data is stale (> %v)", b.Cfg.MaxAccountStaleness)
@@ -219,6 +222,42 @@ func (b *BinanceLiveBroker) submitReservedEntryWithParams(intent model.OrderInte
 	var marketExecQty decimal.Decimal
 	var marketStatus model.OrderLifecycleStatus
 	var err error
+
+	// Capture causal reference price right before order dispatch for passive slippage telemetry.
+	var refPrice decimal.Decimal
+	var refSource string
+	if isLimit {
+		refPrice = currIntent.LimitPrice
+		refSource = "LIMIT_PRICE"
+	} else {
+		if b.GetBestQuoteFn != nil {
+			if bid, ask, ok := b.GetBestQuoteFn(currIntent.Symbol); ok && bid > 0 && ask > 0 {
+				refPrice = decimal.NewFromFloat((bid + ask) / 2.0)
+				refSource = "MID_BBO"
+			}
+		}
+		if refPrice.LessThanOrEqual(decimal.Zero) {
+			b.Mu.Lock()
+			if mark := b.LastMarkPrices[currIntent.Symbol]; mark.GreaterThan(decimal.Zero) {
+				refPrice = mark
+				refSource = "MARK"
+			}
+			b.Mu.Unlock()
+		}
+		if refPrice.LessThanOrEqual(decimal.Zero) && currIntent.LimitPrice.GreaterThan(decimal.Zero) {
+			refPrice = currIntent.LimitPrice
+			refSource = "SIGNAL_CLOSE"
+		}
+	}
+	if refPrice.GreaterThan(decimal.Zero) {
+		b.Mu.Lock()
+		if rec, exists := b.OrdersByClient[currIntent.ClientOrderID]; exists && rec != nil {
+			rec.RefPrice = refPrice
+			rec.RefSource = refSource
+		}
+		b.Mu.Unlock()
+	}
+
 	if b.shuttingDown.Load() {
 		b.Mu.Lock()
 		b.rollbackReservedEntryLocked(currIntent.Symbol, currIntent.ClientOrderID)
@@ -285,6 +324,8 @@ func (b *BinanceLiveBroker) submitReservedEntryWithParams(intent model.OrderInte
 			delete(b.OrdersByClient, oldClientID)
 			rec.ClientOrderID = updated.ClientOrderID
 			rec.LimitPrice = updated.LimitPrice
+			rec.RefPrice = updated.LimitPrice
+			rec.RefSource = "LIMIT_PRICE"
 			rec.SLPrice = updated.SLPrice
 			rec.InitialSLPrice = updated.SLPrice
 			rec.TPPrice = updated.TPPrice

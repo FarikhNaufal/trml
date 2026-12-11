@@ -82,6 +82,8 @@ type LiveOrderRecord struct {
 	CumulativeFilledQty decimal.Decimal
 	CumulativeFeeQty    decimal.Decimal
 	LimitPrice          decimal.Decimal
+	RefPrice            decimal.Decimal
+	RefSource           string
 	AvgPrice            decimal.Decimal
 	SLPrice             decimal.Decimal
 	InitialSLPrice      decimal.Decimal
@@ -90,6 +92,90 @@ type LiveOrderRecord struct {
 	ATRAtEntry          decimal.Decimal
 	CreatedAt           time.Time
 	SignalAuditID       int64
+	SlippageLogged      bool
+}
+
+// ExecutionSlippageRecord stores live fill execution quality vs causal reference price in bps.
+// Positive SlippageBps always indicates adverse execution cost; negative indicates price improvement.
+type ExecutionSlippageRecord struct {
+	ID              int64
+	Mode            string
+	ClientOrderID   string
+	ExchangeOrderID int64
+	Symbol          string
+	StrategyID      string
+	Sleeve          string
+	PositionSide    string
+	ExecSide        string
+	Kind            string
+	ExitReason      string
+	OrderType       string
+	RefSource       string
+	RefPrice        decimal.Decimal
+	FillPrice       decimal.Decimal
+	Qty             decimal.Decimal
+	NotionalUSDT    decimal.Decimal
+	SlippageBps     float64
+	ExecutedAt      time.Time
+}
+
+// ComputeSlippageBps returns adverse execution slippage in basis points relative to refPrice.
+// For BUY (long entry / short exit), paying above refPrice is positive (adverse).
+// For SELL (short entry / long exit), selling below refPrice is positive (adverse).
+func ComputeSlippageBps(execSide string, refPrice, fillPrice decimal.Decimal) (float64, bool) {
+	if refPrice.LessThanOrEqual(decimal.Zero) || fillPrice.LessThanOrEqual(decimal.Zero) {
+		return 0, false
+	}
+	var diff decimal.Decimal
+	switch strings.ToUpper(strings.TrimSpace(execSide)) {
+	case "BUY":
+		diff = fillPrice.Sub(refPrice)
+	case "SELL":
+		diff = refPrice.Sub(fillPrice)
+	default:
+		return 0, false
+	}
+	bps, _ := diff.Div(refPrice).Mul(decimal.NewFromInt(10000)).Float64()
+	return bps, true
+}
+
+// ExecSideForEntry returns Binance execution side ("BUY" or "SELL") for opening posSide.
+func ExecSideForEntry(posSide Side) string {
+	if posSide == SideShort {
+		return "SELL"
+	}
+	if posSide == SideLong {
+		return "BUY"
+	}
+	return ""
+}
+
+// ExecSideForExit returns Binance execution side ("SELL" or "BUY") for closing posSide.
+func ExecSideForExit(posSide Side) string {
+	if posSide == SideShort {
+		return "BUY"
+	}
+	if posSide == SideLong {
+		return "SELL"
+	}
+	return ""
+}
+
+// SleeveFromStrategyID maps canonical strategy IDs to concise sleeve tags.
+func SleeveFromStrategyID(strategyID string) string {
+	s := strings.ToUpper(strings.TrimSpace(strategyID))
+	switch {
+	case strings.HasPrefix(s, "SLV2"):
+		return "SLV2"
+	case strings.HasPrefix(s, "SLV3"):
+		return "SLV3"
+	case strings.HasPrefix(s, "SLV4"):
+		return "SLV4"
+	case strings.HasPrefix(s, "SLV5"):
+		return "SLV5"
+	default:
+		return "UNKNOWN"
+	}
 }
 
 type LivePositionProtection struct {

@@ -8407,3 +8407,303 @@ func TestLiveBroker_ShutdownCancelQueriesFilledEntryAndIdempotentAlgoRetry(t *te
 		t.Fatalf("expected SL acked with recovered algoID 777999, got %+v", prot)
 	}
 }
+
+func TestLiveBroker_ExecutionSlippageTelemetry(t *testing.T) {
+	now := time.Now().UTC()
+	approxEqual := func(got, want float64) bool {
+		diff := got - want
+		if diff < 0 {
+			diff = -diff
+		}
+		return diff < 1e-4
+	}
+
+	b := NewBinanceLiveBroker(LiveBrokerConfig{
+		MaxSlots:        6,
+		AccountLeverage: 5.0,
+		EntryOrderType:  "LIMIT",
+	})
+	b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
+		WalletBalance: decimal.NewFromFloat(1000.0), AvailableBalance: decimal.NewFromFloat(1000.0),
+		EventTime: now, IsFullSnapshot: true,
+	})
+
+	var mu sync.Mutex
+	var slLogs []model.ExecutionSlippageRecord
+	b.OnSlippageRecordedFn = func(rec model.ExecutionSlippageRecord) {
+		mu.Lock()
+		slLogs = append(slLogs, rec)
+		mu.Unlock()
+	}
+
+	var nextAlgoID atomic.Int64
+	slBySym := make(map[string]string)
+	b.GetBestQuoteFn = func(symbol string) (float64, float64, bool) {
+		switch symbol {
+		case "BTCUSDT":
+			return 99.95, 100.05, true // mid = 100.00
+		case "SOLUSDT":
+			return 199.90, 200.10, true // mid = 200.00
+		default:
+			return 0, 0, false
+		}
+	}
+	b.PlaceMarketEntryWithResultFn = func(ctx context.Context, intent model.OrderIntent) (int64, decimal.Decimal, decimal.Decimal, model.OrderLifecycleStatus, error) {
+		if intent.Symbol == "BTCUSDT" {
+			// LONG adverse: mid=100.00, fill=100.10 => +10.0 bps
+			return 1001, decimal.NewFromFloat(100.10), intent.Qty, model.StatusFilled, nil
+		}
+		// SHORT favorable: mid=200.00, fill=200.20 => (200.20-200.00)/200*10000 = -10.0 bps? Wait: SELL higher is favorable => (200.00 - 200.20)/200*10000 = -10.0 bps!
+		return 1002, decimal.NewFromFloat(200.20), intent.Qty, model.StatusFilled, nil
+	}
+	b.PlaceEntryFn = func(ctx context.Context, intent model.OrderIntent) (int64, error) {
+		return 1003, nil
+	}
+	b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
+		id := 5000 + nextAlgoID.Add(1)
+		if orderType == "STOP_MARKET" {
+			mu.Lock()
+			slBySym[symbol] = clientAlgoID
+			mu.Unlock()
+		}
+		return id, nil
+	}
+	b.CancelAlgoOrderFn = func(ctx context.Context, symbol string, algoID int64) error { return nil }
+	b.CancelOrderFn = func(ctx context.Context, symbol string, exchangeOrderID int64, clientOrderID string) error { return nil }
+
+	// 1. ENTRY_MARKET LONG (SLV2) via REST RESULT + duplicate WS FILLED -> should emit ONLY ONCE (+10.0 bps)
+	if ok, err := b.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID:  "MKT_LONG_1",
+		Symbol:         "BTCUSDT",
+		Side:           model.SideLong,
+		StrategyID:     "SLV2_CTA4H_L_100M",
+		EntryOrderType: "MARKET",
+		Qty:            decimal.NewFromFloat(1.0),
+		LimitPrice:     decimal.NewFromFloat(100.0),
+		SLPrice:        decimal.NewFromFloat(95.0),
+		ATRAtEntry:     decimal.NewFromFloat(1.5),
+		CreatedAt:      now,
+	}); !ok || err != nil {
+		t.Fatalf("SubmitLimitEntry BTCUSDT failed: ok=%v err=%v", ok, err)
+	}
+	// Duplicate WS FILLED arrives after REST RESULT: must NOT emit a second entry slippage log.
+	b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
+		ClientOrderID: "MKT_LONG_1", ExchangeOrderID: 1001, Symbol: "BTCUSDT",
+		Status: model.StatusFilled, CumFilledQty: decimal.NewFromFloat(1.0),
+		AvgPrice: decimal.NewFromFloat(100.10), HasFillMeta: true, IsMaker: false,
+	})
+
+	// Wait briefly for SL algo placement
+	deadline := time.Now().Add(2 * time.Second)
+	var btcSLCID string
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		btcSLCID = slBySym["BTCUSDT"]
+		mu.Unlock()
+		if btcSLCID != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if btcSLCID == "" {
+		t.Fatalf("timed out waiting for BTCUSDT SL algo placement")
+	}
+
+	// 2. EXIT_SL LONG (BTCUSDT): SL trigger = 95.0, fill = 94.81 =>SELL below 95.0 = (95.0-94.81)/95.0*10000 = +20.0 bps
+	b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
+		ClientOrderID: btcSLCID, Symbol: "BTCUSDT", Status: model.StatusFilled,
+		CumFilledQty: decimal.NewFromFloat(1.0), AvgPrice: decimal.NewFromFloat(94.81),
+		RealizedProfit: decimal.NewFromFloat(-5.29), HasFillMeta: true, IsMaker: false,
+	})
+
+	// 3. ENTRY_MARKET SHORT favorable (SLV5): mid = 200.00, fill = 200.20 => -10.0 bps, followed by EXIT_TRAILING SHORT
+	if ok, err := b.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID:  "MKT_SHORT_1",
+		Symbol:         "SOLUSDT",
+		Side:           model.SideShort,
+		StrategyID:     "SLV5_PULLBACK1H_S",
+		EntryOrderType: "MARKET",
+		Qty:            decimal.NewFromFloat(1.0),
+		LimitPrice:     decimal.NewFromFloat(200.0),
+		SLPrice:        decimal.NewFromFloat(208.0),
+		ATRAtEntry:     decimal.NewFromFloat(2.0),
+		CreatedAt:      now,
+	}); !ok || err != nil {
+		t.Fatalf("SubmitLimitEntry SOLUSDT failed: ok=%v err=%v", ok, err)
+	}
+	var solSLCID string
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		solSLCID = slBySym["SOLUSDT"]
+		mu.Unlock()
+		if solSLCID != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if solSLCID == "" {
+		t.Fatalf("timed out waiting for SOLUSDT SL algo placement")
+	}
+	// Mark position as trailing tier 3 with moved SL = 195.0, fill = 195.39 => BUY above 195.0 = +20.0 bps
+	b.Mu.Lock()
+	b.ProtectionTiers["SOLUSDT"] = 3
+	b.Protections["SOLUSDT"].SLPrice = decimal.NewFromFloat(195.0)
+	b.Mu.Unlock()
+	b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
+		ClientOrderID: solSLCID, Symbol: "SOLUSDT", Status: model.StatusFilled,
+		CumFilledQty: decimal.NewFromFloat(1.0), AvgPrice: decimal.NewFromFloat(195.39),
+		RealizedProfit: decimal.NewFromFloat(4.81), HasFillMeta: true, IsMaker: false,
+	})
+
+	// 4. ENTRY_LIMIT SHORT (SLV3): LimitPrice = 50.0, fill = 50.0 => 0.0 bps, then avgPrice == 0 exit -> NO exit slippage logged
+	if ok, err := b.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID:  "LMT_SHORT_1",
+		Symbol:         "ETHUSDT",
+		Side:           model.SideShort,
+		StrategyID:     "SLV3_TREND2H_S",
+		EntryOrderType: "LIMIT",
+		Qty:            decimal.NewFromFloat(2.0),
+		LimitPrice:     decimal.NewFromFloat(50.0),
+		SLPrice:        decimal.NewFromFloat(53.0),
+		ATRAtEntry:     decimal.NewFromFloat(1.0),
+		CreatedAt:      now,
+	}); !ok || err != nil {
+		t.Fatalf("SubmitLimitEntry ETHUSDT failed: ok=%v err=%v", ok, err)
+	}
+	b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
+		ClientOrderID: "LMT_SHORT_1", ExchangeOrderID: 1003, Symbol: "ETHUSDT",
+		Status: model.StatusFilled, CumFilledQty: decimal.NewFromFloat(2.0),
+		AvgPrice: decimal.NewFromFloat(50.0), HasFillMeta: true, IsMaker: true,
+	})
+	var ethSLCID string
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		ethSLCID = slBySym["ETHUSDT"]
+		mu.Unlock()
+		if ethSLCID != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Exit with avgPrice == 0: must NOT emit a synthetic 0-bps EXIT_SL log!
+	b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
+		ClientOrderID: ethSLCID, Symbol: "ETHUSDT", Status: model.StatusFilled,
+		CumFilledQty: decimal.NewFromFloat(2.0), AvgPrice: decimal.Zero,
+	})
+
+	b.Close()
+
+	// Expect exactly 5 records:
+	// 1) BTC ENTRY_MARKET (+10 bps, SLV2)
+	// 2) BTC EXIT_SL (+20 bps, SLV2)
+	// 3) SOL ENTRY_MARKET (-10 bps, SLV5)
+	// 4) SOL EXIT_TRAILING (+20 bps, SLV5)
+	// 5) ETH ENTRY_LIMIT (0 bps, SLV3) -- and NO exit record for ETH because avgPrice == 0
+	if len(slLogs) != 5 {
+		t.Fatalf("expected exactly 5 slippage records, got %d: %+v", len(slLogs), slLogs)
+	}
+	byKey := make(map[string]model.ExecutionSlippageRecord)
+	for _, r := range slLogs {
+		byKey[r.Symbol+"_"+r.Kind] = r
+	}
+	btcIn, ok := byKey["BTCUSDT_ENTRY_MARKET"]
+	if !ok || btcIn.Sleeve != "SLV2" || btcIn.RefSource != "MID_BBO" || btcIn.ExecSide != "BUY" || !approxEqual(btcIn.SlippageBps, 10.0) {
+		t.Fatalf("unexpected BTC ENTRY_MARKET slippage: %+v", btcIn)
+	}
+	btcOut, ok := byKey["BTCUSDT_EXIT_SL"]
+	if !ok || btcOut.Sleeve != "SLV2" || btcOut.RefSource != "STOP_TRIGGER" || btcOut.ExecSide != "SELL" || !approxEqual(btcOut.SlippageBps, 20.0) {
+		t.Fatalf("unexpected BTC EXIT_SL slippage: %+v", btcOut)
+	}
+	solIn, ok := byKey["SOLUSDT_ENTRY_MARKET"]
+	if !ok || solIn.Sleeve != "SLV5" || solIn.RefSource != "MID_BBO" || solIn.ExecSide != "SELL" || !approxEqual(solIn.SlippageBps, -10.0) {
+		t.Fatalf("unexpected SOL ENTRY_MARKET slippage: %+v", solIn)
+	}
+	solOut, ok := byKey["SOLUSDT_EXIT_TRAILING"]
+	if !ok || solOut.Sleeve != "SLV5" || solOut.RefSource != "STOP_TRIGGER" || solOut.ExecSide != "BUY" || !approxEqual(solOut.SlippageBps, 20.0) {
+		t.Fatalf("unexpected SOL EXIT_TRAILING slippage: %+v", solOut)
+	}
+	ethIn, ok := byKey["ETHUSDT_ENTRY_LIMIT"]
+	if !ok || ethIn.Sleeve != "SLV3" || ethIn.RefSource != "LIMIT_PRICE" || ethIn.ExecSide != "SELL" || !approxEqual(ethIn.SlippageBps, 0.0) {
+		t.Fatalf("unexpected ETH ENTRY_LIMIT slippage: %+v", ethIn)
+	}
+	if _, hasEthOut := byKey["ETHUSDT_EXIT_SL"]; hasEthOut {
+		t.Fatalf("expected no EXIT_SL record when avgPrice == 0")
+	}
+}
+
+func TestLiveBroker_LatchedPeakDrawdownKillSwitch(t *testing.T) {
+	now := time.Now().UTC()
+	b := NewBinanceLiveBroker(LiveBrokerConfig{
+		MaxSlots:             6,
+		AccountLeverage:      5.0,
+		MaxDailyDrawdownPct:  -0.50,
+		MaxWeeklyDrawdownPct: -0.50,
+		MaxPeakDrawdownPct:   -0.15, // -15% from HWM
+		EntryOrderType:       "MARKET",
+	})
+
+	var mu sync.Mutex
+	var savedPeaks []decimal.Decimal
+	var savedHits []bool
+	b.OnPeakStateChangedFn = func(peakEquity decimal.Decimal, breakerTripped bool) {
+		mu.Lock()
+		savedPeaks = append(savedPeaks, peakEquity)
+		savedHits = append(savedHits, breakerTripped)
+		mu.Unlock()
+	}
+
+	// 1. Track peak up to $200
+	b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
+		WalletBalance: decimal.NewFromFloat(200.0), AvailableBalance: decimal.NewFromFloat(200.0),
+		EventTime: now, IsFullSnapshot: true,
+	})
+	if b.IsCircuitBreakerTripped() {
+		t.Fatalf("expected breaker false at peak $200")
+	}
+
+	// 2. Mild pullback (-10% = $180): not breached
+	b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
+		WalletBalance: decimal.NewFromFloat(180.0), AvailableBalance: decimal.NewFromFloat(180.0),
+		EventTime: now.Add(time.Minute), IsFullSnapshot: true,
+	})
+	if b.IsCircuitBreakerTripped() || b.PeakBreakerTripped {
+		t.Fatalf("expected -10%% pullback not to latch -15%% kill-switch")
+	}
+
+	// 3. Drawdown hits -15% ($170 from $200): kill-switch latches!
+	b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
+		WalletBalance: decimal.NewFromFloat(170.0), AvailableBalance: decimal.NewFromFloat(170.0),
+		EventTime: now.Add(2 * time.Minute), IsFullSnapshot: true,
+	})
+	if !b.PeakBreakerTripped || !b.IsCircuitBreakerTripped() {
+		t.Fatalf("expected peak drawdown kill-switch to latch at -15%%")
+	}
+
+	// 4. Even if equity rebounds to $195 (-2.5% from peak), breaker MUST remain latched!
+	b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
+		WalletBalance: decimal.NewFromFloat(195.0), AvailableBalance: decimal.NewFromFloat(195.0),
+		EventTime: now.Add(3 * time.Minute), IsFullSnapshot: true,
+	})
+	if !b.PeakBreakerTripped || !b.IsCircuitBreakerTripped() {
+		t.Fatalf("expected latched peak kill-switch NOT to auto-reset on equity rebound")
+	}
+
+	// 5. New entries must be blocked with clear error
+	ok, err := b.ReserveEntryIntent(model.OrderIntent{
+		ClientOrderID: "BLOCKED_PEAK_1", Symbol: "BTCUSDT", Side: model.SideLong,
+		Qty: decimal.NewFromFloat(0.01), LimitPrice: decimal.NewFromFloat(50000),
+		SLPrice: decimal.NewFromFloat(48000), CreatedAt: now.Add(3 * time.Minute),
+	})
+	if ok || err == nil || !strings.Contains(err.Error(), "peak drawdown kill-switch") {
+		t.Fatalf("expected ReserveEntryIntent blocked by peak kill-switch, got ok=%v err=%v", ok, err)
+	}
+
+	b.Close()
+	mu.Lock()
+	defer mu.Unlock()
+	if len(savedHits) < 2 || !savedHits[len(savedHits)-1] || !savedPeaks[len(savedPeaks)-1].Equal(decimal.NewFromFloat(200.0)) {
+		t.Fatalf("expected OnPeakStateChangedFn persisted peak=200 & hit=true, got peaks=%v hits=%v", savedPeaks, savedHits)
+	}
+}

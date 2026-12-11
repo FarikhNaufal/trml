@@ -221,6 +221,7 @@ func (e *BotEngine) applyUniverseScan(
 	e.lastScanDiag = res.Diagnostics
 	e.lastScanAt = res.ScannedAtUTC
 	e.hasScanDiag = true
+	e.lastCycleCompletedAtUnix.Store(time.Now().UTC().Unix())
 	e.statesMu.Unlock()
 	return res
 }
@@ -1041,6 +1042,7 @@ func (e *BotEngine) evaluateDuoBarWithData(
 		}
 	}
 
+	e.lastCycleCompletedAtUnix.Store(time.Now().UTC().Unix())
 	slog.Info("D1_DUO cycle completed",
 		"barEndUTC", barEndUTC.UTC().Format(time.RFC3339),
 		"is4h", is4hClose,

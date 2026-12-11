@@ -49,6 +49,13 @@ CREATE TABLE IF NOT EXISTS account_weekly_state_by_mode (
     PRIMARY KEY (mode, week_start_epoch_day)
 );
 
+CREATE TABLE IF NOT EXISTS account_peak_state_by_mode (
+    mode                 TEXT PRIMARY KEY,
+    peak_equity          TEXT NOT NULL,
+    peak_breaker_hit     INTEGER NOT NULL DEFAULT 0,
+    updated_at_utc       TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS trade_ledger (
     client_order_id      TEXT PRIMARY KEY,
     mode                 TEXT NOT NULL DEFAULT '',
@@ -159,6 +166,31 @@ CREATE INDEX IF NOT EXISTS idx_signal_audit_log_created_at ON signal_audit_log (
 CREATE INDEX IF NOT EXISTS idx_signal_audit_log_decision_id ON signal_audit_log (decision, id DESC);
 CREATE INDEX IF NOT EXISTS idx_trade_ledger_symbol ON trade_ledger (symbol);
 CREATE INDEX IF NOT EXISTS idx_trade_ledger_closed_at ON trade_ledger (closed_at_utc);
+
+CREATE TABLE IF NOT EXISTS execution_slippage_log (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode              TEXT NOT NULL DEFAULT 'LIVE',
+    client_order_id   TEXT NOT NULL,
+    exchange_order_id INTEGER NOT NULL DEFAULT 0,
+    symbol            TEXT NOT NULL,
+    strategy_id       TEXT NOT NULL DEFAULT 'UNKNOWN',
+    sleeve            TEXT NOT NULL DEFAULT 'UNKNOWN',
+    position_side     TEXT NOT NULL,
+    exec_side         TEXT NOT NULL,
+    kind              TEXT NOT NULL,
+    exit_reason       TEXT NOT NULL DEFAULT '',
+    order_type        TEXT NOT NULL DEFAULT '',
+    ref_source        TEXT NOT NULL DEFAULT '',
+    ref_price         TEXT NOT NULL,
+    fill_price        TEXT NOT NULL,
+    qty               TEXT NOT NULL,
+    notional_usdt     TEXT NOT NULL,
+    slippage_bps      REAL NOT NULL,
+    executed_at_utc   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_execution_slippage_mode_kind_sleeve ON execution_slippage_log (mode, kind, sleeve);
+CREATE INDEX IF NOT EXISTS idx_execution_slippage_executed_at ON execution_slippage_log (executed_at_utc);
 `
 
 func OpenDB(dbPath string) (*DB, error) {

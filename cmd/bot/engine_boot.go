@@ -20,9 +20,26 @@ import (
 func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo storage.Repository) {
 	liveMode := e.storageMode()
 	if !e.cfg.ResetPeakEquityOnBoot {
+		if peakEq, peakHit, okState, errState := repo.GetPeakStateForMode(ctx, liveMode); errState == nil && okState {
+			if peakEq.GreaterThan(decimal.Zero) {
+				e.liveBroker.SetPeakEffectiveEquityUSDT(peakEq)
+			}
+			if peakHit {
+				e.liveBroker.Mu.Lock()
+				e.liveBroker.PeakBreakerTripped = true
+				e.liveBroker.Mu.Unlock()
+				slog.Warn("restored latched LIVE peak drawdown kill-switch from database (manual RESET_PEAK_EQUITY_ON_BOOT=true required to clear)",
+					"mode", liveMode, "peakEquity", peakEq)
+			}
+		}
 		if peakEq, okPeak, errPeak := repo.GetPeakEquityForMode(ctx, liveMode); errPeak == nil && okPeak {
 			e.liveBroker.SetPeakEffectiveEquityUSDT(peakEq)
 		}
+	} else {
+		e.liveBroker.Mu.Lock()
+		e.liveBroker.PeakBreakerTripped = false
+		e.liveBroker.Mu.Unlock()
+		_ = repo.SavePeakStateForMode(ctx, liveMode, decimal.Zero, false)
 	}
 	initCtx, initCancel := context.WithTimeout(ctx, 10*time.Second)
 	if err := e.liveBroker.RefreshAccount(initCtx); err != nil {

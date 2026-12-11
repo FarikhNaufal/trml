@@ -1000,3 +1000,78 @@ func TestFetchSymbolUserTrades(t *testing.T) {
 		t.Fatalf("unexpected decoded trade fields: %+v", trades[1])
 	}
 }
+
+func TestWeightBudgetAndRateLimitPrioritizeSLProtection(t *testing.T) {
+	var klineHits, algoHits, reduceOnlyHits int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/fapi/v1/klines":
+			klineHits++
+			if klineHits == 1 {
+				w.Header().Set("X-MBX-USED-WEIGHT-1M", "1850")
+				_, _ = w.Write([]byte(`[]`))
+				return
+			}
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"code":-1003,"msg":"Too many requests; please wait"}`))
+		case "/fapi/v1/algoOrder":
+			algoHits++
+			_, _ = w.Write([]byte(`{"algoId":999111}`))
+		case "/fapi/v1/order":
+			reduceOnlyHits++
+			_, _ = w.Write([]byte(`{"orderId":888222,"status":"FILLED","executedQty":"1.0","avgPrice":"100.0"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	client := NewClient(ts.URL, "KEY", "SECRET")
+
+	// 1. First klines call succeeds and reports X-MBX-USED-WEIGHT-1M = 1850 (>= 1800 budget)
+	if _, err := client.DoRequest(context.Background(), http.MethodGet, "/fapi/v1/klines", nil, false); err != nil {
+		t.Fatalf("first klines call failed: %v", err)
+	}
+	if client.UsedWeight1M() != 1850 {
+		t.Fatalf("expected UsedWeight1M=1850, got %d", client.UsedWeight1M())
+	}
+
+	// 2. Non-critical klines call must now be blocked by weight guard without hitting server
+	if _, err := client.DoRequest(context.Background(), http.MethodGet, "/fapi/v1/klines", nil, false); err == nil || !strings.Contains(err.Error(), "SL protection prioritized") {
+		t.Fatalf("expected non-critical klines blocked by weight guard, got err=%v", err)
+	}
+	if klineHits != 1 {
+		t.Fatalf("expected second klines call not to reach server, got klineHits=%d", klineHits)
+	}
+
+	// 3. Critical SL algo placement AND reduceOnly emergency close MUST still be allowed!
+	if _, err := client.PlaceAlgoOrder(context.Background(), "BTCUSDT", model.SideShort, "STOP_MARKET", decimal.NewFromFloat(1.0), decimal.NewFromFloat(50000), "SL_CRIT_1"); err != nil {
+		t.Fatalf("expected critical SL PlaceAlgoOrder allowed under high weight, got %v", err)
+	}
+	if _, _, _, err := client.PlaceMarketClose(context.Background(), "BTCUSDT", model.SideShort, decimal.NewFromFloat(1.0), "EMG_CRIT_1"); err != nil {
+		t.Fatalf("expected critical reduceOnly close allowed under high weight, got %v", err)
+	}
+	if algoHits != 1 || reduceOnlyHits != 1 {
+		t.Fatalf("expected algoHits=1 and reduceOnlyHits=1, got %d / %d", algoHits, reduceOnlyHits)
+	}
+
+	// 4. Simulate 429 -1003 soft throttle -> blocks non-critical while allowing critical SL/reduceOnly
+	client.setSoftThrottleUntil(0)
+	atomic.StoreInt64(&client.usedWeight1M, 0)
+	if _, err := client.DoRequest(context.Background(), http.MethodGet, "/fapi/v1/klines", nil, false); err == nil {
+		t.Fatalf("expected 429 -1003 error on klines")
+	}
+	if throttled, _ := client.IsNonCriticalThrottled(); !throttled {
+		t.Fatalf("expected IsNonCriticalThrottled=true after 429 -1003")
+	}
+	if banned, _ := client.IsIPBanned(); banned {
+		t.Fatalf("expected 429 -1003 NOT to trigger hard IsIPBanned")
+	}
+	if _, err := client.DoRequest(context.Background(), http.MethodGet, "/fapi/v1/klines", nil, false); err == nil || !strings.Contains(err.Error(), "SL protection prioritized") {
+		t.Fatalf("expected non-critical call blocked after 429 -1003, got %v", err)
+	}
+	if _, err := client.PlaceAlgoOrder(context.Background(), "BTCUSDT", model.SideShort, "STOP_MARKET", decimal.NewFromFloat(1.0), decimal.NewFromFloat(50000), "SL_CRIT_2"); err != nil {
+		t.Fatalf("expected critical SL still allowed after 429 -1003, got %v", err)
+	}
+}

@@ -90,6 +90,7 @@ type ServerConfig struct {
 	GetTelemetryFn       func() *TelemetryDTO
 	GetScanDiagnosticsFn func() *ScanDiagnosticsDTO
 	IsCircuitBreaker     func() bool
+	HealthCheckFn        func() (healthy bool, detail string)
 	Repo                 storage.Repository
 	DashboardPIN         string
 	TrustProxyHeaders    bool
@@ -408,6 +409,17 @@ func (s *Server) handleSignals(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.HealthCheckFn != nil {
+		if healthy, detail := s.cfg.HealthCheckFn(); !healthy {
+			resp := map[string]any{
+				"status":    "degraded",
+				"detail":    detail,
+				"timestamp": time.Now().UTC().Format(time.RFC3339),
+			}
+			writeJSON(w, http.StatusServiceUnavailable, resp)
+			return
+		}
+	}
 	resp := map[string]any{
 		"status":    "ok",
 		"timestamp": time.Now().UTC().Format(time.RFC3339),

@@ -30,12 +30,26 @@ type liveSignalRow struct {
 }
 
 type parityAuditReport struct {
-	LiveRowsScanned    int
-	LiveApprovals      int
-	BacktestSetups     int
-	ExactMatches       int
-	LiveOnlyApprovals  []liveSignalRow
-	BacktestOnlySetups []metrics.AggregatedTrade
+	LiveRowsScanned           int
+	LiveApprovals             int
+	EmptyModeApprovalsSkipped int
+	BacktestSetups            int
+	ExactMatches              int
+	LiveOnlyApprovals         []liveSignalRow
+	BacktestOnlySetups        []metrics.AggregatedTrade
+}
+
+func sleeveBarDuration(strategyID string) time.Duration {
+	switch metrics.SleeveShortTag(strategyID) {
+	case "SLV2", "SLV4":
+		return 4 * time.Hour
+	case "SLV3":
+		return 2 * time.Hour
+	case "SLV5":
+		return 1 * time.Hour
+	default:
+		return 0
+	}
 }
 
 func handleAuditParityCommand(args []string) {
@@ -43,13 +57,14 @@ func handleAuditParityCommand(args []string) {
 	liveDB := fs.String("live-db", filepath.Join("data", "trml.db"), "Path to local live/dry-run trml.db")
 	setupsCSV := fs.String("setups", "", "Path to backtest setups.csv (or run dir containing setups.csv)")
 	mode := fs.String("mode", "", "Filter signal_audit_log by mode (e.g. DRY_RUN or LIVE; empty = all)")
+	includeEmptyMode := fs.Bool("include-empty-mode", false, "When --mode is set, also include legacy signal_audit_log rows with empty mode=''")
 	fromStr := fs.String("from", "", "Optional start date filter (YYYY-MM-DD)")
 	toStr := fs.String("to", "", "Optional end date filter (YYYY-MM-DD)")
 	outMD := fs.String("out", "", "Optional Markdown parity report output path")
 	_ = fs.Parse(args)
 
 	if strings.TrimSpace(*setupsCSV) == "" {
-		fmt.Fprintln(os.Stderr, "Usage: backtest audit-parity --live-db <trml.db> --setups <setups.csv|run_dir> [--mode DRY_RUN] [--from YYYY-MM-DD] [--to YYYY-MM-DD]")
+		fmt.Fprintln(os.Stderr, "Usage: backtest audit-parity --live-db <trml.db> --setups <setups.csv|run_dir> [--mode DRY_RUN] [--include-empty-mode] [--from YYYY-MM-DD] [--to YYYY-MM-DD]")
 		os.Exit(1)
 	}
 	setupsPath := *setupsCSV
@@ -75,7 +90,7 @@ func handleAuditParityCommand(args []string) {
 		toT = t.UTC().Add(24*time.Hour - time.Nanosecond)
 	}
 
-	rep, err := runSignalAuditParity(*liveDB, setupsPath, strings.TrimSpace(*mode), fromT, toT)
+	rep, err := runSignalAuditParityWithOpts(*liveDB, setupsPath, strings.TrimSpace(*mode), *includeEmptyMode, fromT, toT)
 	if err != nil {
 		slog.Error("audit-parity failed", "err", err)
 		os.Exit(1)
@@ -95,6 +110,10 @@ func handleAuditParityCommand(args []string) {
 }
 
 func runSignalAuditParity(liveDBPath, setupsCSVPath, modeFilter string, from, to time.Time) (parityAuditReport, error) {
+	return runSignalAuditParityWithOpts(liveDBPath, setupsCSVPath, modeFilter, false, from, to)
+}
+
+func runSignalAuditParityWithOpts(liveDBPath, setupsCSVPath, modeFilter string, includeEmptyMode bool, from, to time.Time) (parityAuditReport, error) {
 	var rep parityAuditReport
 	if _, err := os.Stat(liveDBPath); err != nil {
 		return rep, fmt.Errorf("live db %s unavailable: %w", liveDBPath, err)
@@ -130,7 +149,11 @@ func runSignalAuditParity(liveDBPath, setupsCSVPath, modeFilter string, from, to
 	query := `SELECT mode, candle_open_time_utc, symbol, side, strategy_id, funding_rate, close_price, decision, reject_reason_code FROM signal_audit_log`
 	var qArgs []any
 	if modeFilter != "" {
-		query += ` WHERE mode = ?`
+		if includeEmptyMode {
+			query += ` WHERE (mode = ? OR mode = '')`
+		} else {
+			query += ` WHERE mode = ?`
+		}
 		qArgs = append(qArgs, modeFilter)
 	}
 	rows, err := db.Query(query, qArgs...)
@@ -138,6 +161,27 @@ func runSignalAuditParity(liveDBPath, setupsCSVPath, modeFilter string, from, to
 		return rep, fmt.Errorf("query signal_audit_log: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
+
+	if modeFilter != "" && !includeEmptyMode {
+		emptyRows, emptyErr := db.Query(`SELECT candle_open_time_utc, decision FROM signal_audit_log WHERE mode = ''`)
+		if emptyErr == nil {
+			for emptyRows.Next() {
+				var tsRaw, decRaw string
+				if scanErr := emptyRows.Scan(&tsRaw, &decRaw); scanErr == nil && strings.EqualFold(decRaw, "APPROVE") {
+					if ts, okTS := parseFlexibleUTC(tsRaw); okTS {
+						if !from.IsZero() && ts.Before(from) {
+							continue
+						}
+						if !to.IsZero() && ts.After(to) {
+							continue
+						}
+					}
+					rep.EmptyModeApprovalsSkipped++
+				}
+			}
+			_ = emptyRows.Close()
+		}
+	}
 
 	var liveApprovals []liveSignalRow
 	for rows.Next() {
@@ -182,10 +226,21 @@ func runSignalAuditParity(liveDBPath, setupsCSVPath, modeFilter string, from, to
 
 	matchedBT := make(map[string]bool, len(liveApprovals))
 	for _, lr := range liveApprovals {
-		k := pairKey(lr.Symbol, lr.StrategyID, lr.CandleOpenTimeUTC)
-		if _, ok := btByKey[k]; ok {
+		matchedKey := ""
+		kExact := pairKey(lr.Symbol, lr.StrategyID, lr.CandleOpenTimeUTC)
+		if _, ok := btByKey[kExact]; ok && !matchedBT[kExact] {
+			matchedKey = kExact
+		} else if dur := sleeveBarDuration(lr.StrategyID); dur > 0 {
+			if openTS, okTS := parseFlexibleUTC(lr.CandleOpenTimeUTC); okTS {
+				kClose := pairKey(lr.Symbol, lr.StrategyID, openTS.Add(dur).Format(time.RFC3339))
+				if _, ok := btByKey[kClose]; ok && !matchedBT[kClose] {
+					matchedKey = kClose
+				}
+			}
+		}
+		if matchedKey != "" {
 			rep.ExactMatches++
-			matchedBT[k] = true
+			matchedBT[matchedKey] = true
 		} else {
 			rep.LiveOnlyApprovals = append(rep.LiveOnlyApprovals, lr)
 		}
@@ -230,6 +285,10 @@ func formatParityAuditMarkdown(rep parityAuditReport, liveDBPath, setupsPath, mo
 	fmt.Fprintf(&sb, "- **Backtest Setups:** `%s`\n", setupsPath)
 	fmt.Fprintf(&sb, "- **Live Rows Scanned:** `%d` | **Live Approved:** `%d` | **Backtest Setups:** `%d` | **Exact Matches:** `%d`\n",
 		rep.LiveRowsScanned, rep.LiveApprovals, rep.BacktestSetups, rep.ExactMatches)
+	if rep.EmptyModeApprovalsSkipped > 0 {
+		fmt.Fprintf(&sb, "- **Note:** `%d` legacy `APPROVE` rows with `mode=''` were excluded by `--mode=%s` (pass `--include-empty-mode` to include them).\n",
+			rep.EmptyModeApprovalsSkipped, mode)
+	}
 
 	union := rep.LiveApprovals + rep.BacktestSetups - rep.ExactMatches
 	jaccard := 100.0

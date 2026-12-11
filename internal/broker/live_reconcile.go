@@ -285,6 +285,9 @@ func (b *BinanceLiveBroker) buildOfflineCloseCleanupLocked(sym string) offlineCl
 		tpPrice = prot.TPPrice
 		sigAuditID = prot.SignalAuditID
 	}
+	if slPrice.LessThanOrEqual(decimal.Zero) {
+		slPrice = b.LastSentSLPrices[sym]
+	}
 	cl := offlineCloseCleanup{
 		symbol:        sym,
 		side:          b.PositionSides[sym],
@@ -618,6 +621,55 @@ func (b *BinanceLiveBroker) reconcileAfterAccountSnapshot(positions map[string]m
 			}
 			slog.Info("live: recovered offline-closed trade ledger from userTrades",
 				"symbol", cl.symbol, "exitPrice", rec.ExitPrice, "netPnL", rec.NetPnL, "exitReason", rec.ExitReason)
+			if rec.ExitPrice.GreaterThan(decimal.Zero) {
+				var slipKind, slipOrderType, slipRefSource string
+				var slipRefPrice decimal.Decimal
+				switch rec.ExitReason {
+				case "STOP_LOSS", "TRAILING_STOP":
+					if rec.ExitReason == "STOP_LOSS" {
+						slipKind = "EXIT_SL"
+					} else {
+						slipKind = "EXIT_TRAILING"
+					}
+					slipOrderType = "STOP_MARKET"
+					slipRefSource = "STOP_TRIGGER_RECONCILE"
+					slipRefPrice = cl.slPrice
+				case "TAKE_PROFIT":
+					slipKind = "EXIT_TP"
+					slipOrderType = "TAKE_PROFIT_MARKET"
+					slipRefSource = "TP_TRIGGER_RECONCILE"
+					slipRefPrice = cl.tpPrice
+				}
+				execSide := model.ExecSideForExit(cl.side)
+				if slipKind != "" && slipRefPrice.GreaterThan(decimal.Zero) {
+					if bps, ok := model.ComputeSlippageBps(execSide, slipRefPrice, rec.ExitPrice); ok {
+						posSide := "LONG"
+						if cl.side == model.SideShort {
+							posSide = "SHORT"
+						}
+						stratID := normalizeBrokerStrategyID(rec.StrategyID)
+						b.emitSlippageRecord(model.ExecutionSlippageRecord{
+							Mode:          "LIVE",
+							ClientOrderID: rec.ClientOrderID,
+							Symbol:        rec.Symbol,
+							StrategyID:    stratID,
+							Sleeve:        model.SleeveFromStrategyID(stratID),
+							PositionSide:  posSide,
+							ExecSide:      execSide,
+							Kind:          slipKind,
+							ExitReason:    rec.ExitReason,
+							OrderType:     slipOrderType,
+							RefSource:     slipRefSource,
+							RefPrice:      slipRefPrice,
+							FillPrice:     rec.ExitPrice,
+							Qty:           rec.Qty,
+							NotionalUSDT:  rec.ExitPrice.Mul(rec.Qty),
+							SlippageBps:   bps,
+							ExecutedAt:    rec.ClosedAt,
+						})
+					}
+				}
+			}
 		} else {
 			slog.Warn("live: reconciled offline-closed position from full account snapshot; cleaning stale local state",
 				"symbol", cl.symbol, "slAlgoID", cl.slAlgoID, "tpAlgoID", cl.tpAlgoID)

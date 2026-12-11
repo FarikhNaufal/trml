@@ -232,15 +232,7 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			ip = s.rateLimiter.getClientIP(r)
 		}
 
-		// Jika request membawa PIN valid, jangan blokir oleh lockout IP akibat percobaan salah pihak lain di belakang reverse proxy bersama.
-		if s.validatePIN(pin) {
-			if s.rateLimiter != nil && ip != "" {
-				s.rateLimiter.ResetFailedPIN(ip)
-			}
-			next(w, r)
-			return
-		}
-
+		// Cek blokir lockout IP TERLEBIH DAHULU sebelum validasi PIN agar IP yang terkunci tidak bisa terus menebak PIN.
 		if s.rateLimiter != nil && ip != "" {
 			if blocked, wait := s.rateLimiter.IsBlocked(ip); blocked {
 				seconds := int(wait.Seconds())
@@ -256,6 +248,14 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 				})
 				return
 			}
+		}
+
+		if s.validatePIN(pin) {
+			if s.rateLimiter != nil && ip != "" {
+				s.rateLimiter.ResetFailedPIN(ip)
+			}
+			next(w, r)
+			return
 		}
 
 		if s.rateLimiter != nil && ip != "" && pin != "" {

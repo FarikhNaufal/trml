@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -105,6 +106,7 @@ type Config struct {
 	RiskPerTradePct             decimal.Decimal
 	MaxDailyDrawdown            float64
 	MaxWeeklyDrawdown           float64
+	MaxPeakDrawdownPct          float64
 	MaxSlots                    int
 	MaxDirectionalSlots         int
 	MaxEntriesPerCycle          int
@@ -159,6 +161,162 @@ type Config struct {
 	Duo DuoStrategyConfig
 }
 
+var knownDirectEnvKeys = map[string]bool{
+	"ACCOUNT_LEVERAGE":                 true,
+	"AI_RATE_LIMIT_RPM":                true,
+	"BINANCE_API_KEY":                  true,
+	"BINANCE_ENV":                      true,
+	"BINANCE_SECRET_KEY":               true,
+	"CHANDELIER_TRAILING":              true,
+	"DASHBOARD_PIN":                    true,
+	"DD_THROTTLE_RISK_MULT":            true,
+	"DD_THROTTLE_THRESHOLD_PCT":        true,
+	"DD_THROTTLE_TIER2_RISK_MULT":      true,
+	"DD_THROTTLE_TIER2_THRESHOLD_PCT":  true,
+	"DEDUCT_PENDING_MARGIN":            true,
+	"DRY_RUN_MODE":                     true,
+	"ENTRY_ORDER_TYPE":                 true,
+	"ENTRY_REPEG_MAX_ATTEMPTS":         true,
+	"ENTRY_REPEG_MAX_DRIFT_PCT":        true,
+	"EQUITY_MODE_COMPOUNDING":          true,
+	"FLAG_DEDUCT_PENDING_MARGIN":       true,
+	"FLAG_SL_GAP_FILL":                 true,
+	"GEMINI_API_KEY":                   true,
+	"GEMINI_MODEL":                     true,
+	"GEMINI_TIMEOUT_SEC":               true,
+	"HTTP_PORT":                        true,
+	"INITIAL_EQUITY":                   true,
+	"LIMIT_ORDER_TIMEOUT":              true,
+	"LOG_LEVEL":                        true,
+	"MAKER_FEE_RATE":                   true,
+	"MAX_ACCOUNT_STALENESS":            true,
+	"MAX_BOOK_STALENESS":               true,
+	"MAX_CONCURRENT_SLOTS":             true,
+	"MAX_DAILY_DRAWDOWN_PCT":           true,
+	"MAX_DATA_STALENESS":               true,
+	"MAX_DIRECTIONAL_SLOTS":            true,
+	"MAX_EFFECTIVE_RISK_PER_TRADE_PCT": true,
+	"MAX_ENTRIES_PER_CYCLE":            true,
+	"MAX_HOLDING_DURATION":             true,
+	"MAX_MARGIN_AVAILABLE_FRACTION":    true,
+	"MAX_MARGIN_AVAIL_FRAC":            true,
+	"MAX_MARK_STALENESS":               true,
+	"MAX_PEAK_DRAWDOWN_PCT":            true,
+	"MAX_SLOTS":                        true,
+	"MAX_SLOT_MARGIN_FRACTION":         true,
+	"MAX_SL_DISTANCE_PCT":              true,
+	"MAX_SPREAD_PCT":                   true,
+	"MAX_WEEKLY_DRAWDOWN_PCT":          true,
+	"MIN_LISTING_AGE_DAYS":             true,
+	"MIN_SL_DISTANCE_PCT":              true,
+	"MIN_VOLUME_24H_USDT":              true,
+	"ORPHAN_POSITION_POLICY":           true,
+	"RECV_WINDOW_MS":                   true,
+	"RESET_PEAK_EQUITY_ON_BOOT":        true,
+	"RISK_PER_TRADE_PCT":               true,
+	"SCANNER_INTERVAL":                 true,
+	"SLIPPAGE_RATE":                    true,
+	"SL_ATR_MULTIPLIER":                true,
+	"SL_GAP_FILL_ENABLED":              true,
+	"SQLITE_DB_PATH":                   true,
+	"STALE_LOSS_EXIT_DURATION":         true,
+	"STOPLOSS_GUARD_LOOKBACK":          true,
+	"STOPLOSS_GUARD_STOP_DURATION":     true,
+	"STOPLOSS_GUARD_TRADE_LIMIT":       true,
+	"TAKER_FEE_RATE":                   true,
+	"TIMEFRAME":                        true,
+	"TP_ATR_MULTIPLIER":                true,
+	"TRAILING_ACTIVATE_ATR":            true,
+	"TRAILING_DISTANCE_ATR":            true,
+	"TRAILING_ENABLED":                 true,
+	"TRUST_PROXY_HEADERS":              true,
+	"WEB_BIND_HOST":                    true,
+}
+
+var knownSleeveEnvSuffixes = map[string]bool{
+	"BLOCK_BTC_4H_BEAR":      true,
+	"CHANDELIER_TRAILING":    true,
+	"COOLDOWN_MINUTES":       true,
+	"EMA_FAST":               true,
+	"EMA_SLOW":               true,
+	"EMA_TREND":              true,
+	"ENABLED":                true,
+	"ENTRY_ORDER_TYPE":       true,
+	"HIGH_LOOKBACK":          true,
+	"LIMIT_TTL":              true,
+	"LONG_MAX_FUNDING_RATE":  true,
+	"MAX_HOLDING_DURATION":   true,
+	"MAX_OWN_SLOTS":          true,
+	"MAX_SL_DISTANCE_PCT":    true,
+	"MIN_ER20":               true,
+	"MIN_RVOL20":             true,
+	"MIN_SL_DISTANCE_PCT":    true,
+	"MIN_VOLUME_24H_USDT":    true,
+	"REENTRY_EXTREME_BARS":   true,
+	"RISK_SCALE":             true,
+	"SHORT_MIN_FUNDING_RATE": true,
+	"SL_ATR_MULTIPLIER":      true,
+	"STANDBY_MAX_BASE_SLOTS": true,
+	"STANDBY_MAX_OWN_SLOTS":  true,
+	"STANDBY_MIN_IDLE":       true,
+	"TOP_N":                  true,
+	"TRAILING_ACTIVATE_ATR":  true,
+	"TRAILING_DISTANCE_ATR":  true,
+	"TRAILING_ENABLED":       true,
+}
+
+func isKnownEnvKey(key string) bool {
+	if knownDirectEnvKeys[key] {
+		return true
+	}
+	for _, p := range []string{"SLV2_", "SLV3_", "SLV4_", "SLV5_"} {
+		if strings.HasPrefix(key, p) {
+			return knownSleeveEnvSuffixes[strings.TrimPrefix(key, p)]
+		}
+	}
+	return false
+}
+
+func validateEnvFileKeys(filepath string) error {
+	file, err := os.Open(filepath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("config: failed to open env file %s: %w", filepath, err)
+	}
+	defer func() { _ = file.Close() }()
+
+	unknownSet := make(map[string]bool)
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		parts := strings.SplitN(line, "=", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		key := strings.TrimSpace(parts[0])
+		if key != "" && !isKnownEnvKey(key) {
+			unknownSet[key] = true
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("config: failed reading env file %s: %w", filepath, err)
+	}
+	if len(unknownSet) > 0 {
+		unknown := make([]string, 0, len(unknownSet))
+		for k := range unknownSet {
+			unknown = append(unknown, k)
+		}
+		sort.Strings(unknown)
+		return fmt.Errorf("config: unknown environment key(s) in %s: %s", filepath, strings.Join(unknown, ", "))
+	}
+	return nil
+}
+
 func loadDotEnvWithOverwrite(filepath string, overwrite bool) {
 	file, err := os.Open(filepath)
 	if err != nil {
@@ -201,6 +359,9 @@ func LoadConfig() (*Config, error) {
 
 func LoadConfigFile(envPath string) (*Config, error) {
 	if envPath != "" {
+		if err := validateEnvFileKeys(envPath); err != nil {
+			return nil, err
+		}
 		if envPath == ".env" {
 			loadDotEnvWithOverwrite(envPath, false)
 		} else {
@@ -286,6 +447,13 @@ func LoadConfigFile(envPath string) (*Config, error) {
 	if !dryRun && maxWeeklyDD < -0.25 {
 		slog.Warn("clamping excessive MAX_WEEKLY_DRAWDOWN_PCT in live mode to -25%", "configured", maxWeeklyDD)
 		maxWeeklyDD = -0.25
+	}
+	maxPeakDD, err := parseFloatEnvStrict("MAX_PEAK_DRAWDOWN_PCT", 0.0)
+	if err != nil {
+		return nil, err
+	}
+	if maxPeakDD > 0 || maxPeakDD < -1.0 {
+		return nil, fmt.Errorf("config: MAX_PEAK_DRAWDOWN_PCT must be between [-1.0, 0]")
 	}
 
 	maxSlots, err := parseIntEnvStrictWithAlias("MAX_SLOTS", "MAX_CONCURRENT_SLOTS", 6)
@@ -504,6 +672,7 @@ func LoadConfigFile(envPath string) (*Config, error) {
 		RiskPerTradePct:             riskPct,
 		MaxDailyDrawdown:            maxDD,
 		MaxWeeklyDrawdown:           maxWeeklyDD,
+		MaxPeakDrawdownPct:          maxPeakDD,
 		MaxSlots:                    maxSlots,
 		MaxDirectionalSlots:         maxDirSlots,
 		MaxEntriesPerCycle:          maxEntriesPerCycle,
