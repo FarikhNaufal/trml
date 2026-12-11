@@ -161,10 +161,14 @@ type BinanceLiveBroker struct {
 	LastWSCloseDetectedAt   map[string]time.Time       // symbol -> timestamp ACCOUNT_UPDATE first observed pa=0
 	LastSLVerifiedAt        map[string]time.Time       // symbol -> last periodic VerifyAlgoOrderDetails check timestamp
 	LastBaseEntryFillTime   time.Time                  // timestamp of most recent filled base sleeve entry (excluding SLV5)
-	ops                     brokerOpsState
-	lastAsyncRefresh        time.Time // debounce timestamp for background RefreshAccount
-	peakNotifyMu            sync.Mutex
-	shuttingDown            atomic.Bool
+	ops                      brokerOpsState
+	lastAsyncRefresh         time.Time // debounce timestamp for background RefreshAccount
+	accountRefreshSeq        atomic.Uint64
+	wsAccountEventSeq        atomic.Uint64
+	appliedAccountRefreshSeq uint64
+	lastWSAccountEventTime   time.Time
+	peakNotifyMu             sync.Mutex
+	shuttingDown             atomic.Bool
 
 	PlaceEntryFn                 func(ctx context.Context, intent model.OrderIntent) (exchangeOrderID int64, err error)
 	PlaceMarketEntryFn           func(ctx context.Context, intent model.OrderIntent) (exchangeOrderID int64, err error)

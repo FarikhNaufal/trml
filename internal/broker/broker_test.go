@@ -8773,3 +8773,247 @@ func TestLiveBroker_PeakStatePersistsFromDailyDDAndStaysMonotonic(t *testing.T) 
 		t.Fatalf("expected final persisted event peak=220 hit=true, got peak=%s hit=%v", last.peak, last.hit)
 	}
 }
+
+func TestLiveBroker_DispatchReservedEntryAbortsWhenBreakerTripsAfterReservation(t *testing.T) {
+	t.Run("peak_breaker_trips_between_reserve_and_dispatch", func(t *testing.T) {
+		now := time.Now().UTC()
+		b := NewBinanceLiveBroker(LiveBrokerConfig{
+			MaxSlots:             6,
+			AccountLeverage:      5.0,
+			MaxAccountStaleness:  time.Minute,
+			MaxDailyDrawdownPct:  -0.50,
+			MaxWeeklyDrawdownPct: -0.50,
+			MaxPeakDrawdownPct:   -0.15,
+			EntryOrderType:       "MARKET",
+		})
+		defer b.Close()
+
+		b.HandleAccountUpdate(decimal.NewFromFloat(200), decimal.Zero, decimal.NewFromFloat(200), nil, now)
+
+		var placeCalls atomic.Int32
+		b.PlaceMarketEntryWithResultFn = func(ctx context.Context, intent model.OrderIntent) (int64, decimal.Decimal, decimal.Decimal, model.OrderLifecycleStatus, error) {
+			placeCalls.Add(1)
+			return 1001, intent.LimitPrice, intent.Qty, model.StatusFilled, nil
+		}
+
+		intent := model.OrderIntent{
+			ClientOrderID:  "BOT_ETHUSDT_LONG_1760000000_001",
+			Symbol:         "ETHUSDT",
+			Side:           model.SideLong,
+			StrategyID:     "SLV2_CTA4H_L_100M",
+			EntryOrderType: "MARKET",
+			Qty:            decimal.NewFromFloat(0.1),
+			LimitPrice:     decimal.NewFromFloat(2000),
+			SLPrice:        decimal.NewFromFloat(1900),
+		}
+		reserved, err := b.ReserveEntryIntent(intent)
+		if !reserved || err != nil {
+			t.Fatalf("expected reservation to succeed at $200 equity, got reserved=%v err=%v", reserved, err)
+		}
+
+		// Equity falls from $200 peak to $160 (-20% <= -15% peak limit) before dispatch runs.
+		b.HandleAccountUpdate(decimal.NewFromFloat(160), decimal.Zero, decimal.NewFromFloat(160), nil, now.Add(time.Second))
+
+		accepted, dispErr := b.SubmitReservedEntry(intent)
+		if accepted || dispErr == nil {
+			t.Fatalf("expected SubmitReservedEntry to abort when peak breaker tripped after reservation, got accepted=%v err=%v", accepted, dispErr)
+		}
+		if placeCalls.Load() != 0 {
+			t.Fatalf("expected 0 exchange place calls after breaker trip, got %d", placeCalls.Load())
+		}
+		if b.HasActiveOrderOrPosition("ETHUSDT") {
+			t.Fatalf("expected aborted reservation for ETHUSDT to be rolled back cleanly")
+		}
+	})
+
+	t.Run("breaker_trips_before_gtx_repeg_retry", func(t *testing.T) {
+		now := time.Now().UTC()
+		b := NewBinanceLiveBroker(LiveBrokerConfig{
+			MaxSlots:              6,
+			AccountLeverage:       5.0,
+			MaxAccountStaleness:   time.Minute,
+			MaxDailyDrawdownPct:   -0.50,
+			MaxWeeklyDrawdownPct:  -0.50,
+			MaxPeakDrawdownPct:    -0.15,
+			EntryOrderType:        "LIMIT",
+			MaxEntryRepegAttempts: 2,
+			MaxEntryRepegDriftPct: 0.01,
+		})
+		defer b.Close()
+
+		b.HandleAccountUpdate(decimal.NewFromFloat(200), decimal.Zero, decimal.NewFromFloat(200), nil, now)
+		b.GetExchangeFilterFn = func(symbol string) (model.ExchangeFilter, bool) {
+			return model.ExchangeFilter{
+				TickSize:    decimal.NewFromFloat(0.01),
+				StepSize:    decimal.NewFromFloat(0.1),
+				MinNotional: decimal.NewFromFloat(5.0),
+			}, true
+		}
+		b.GetBestQuoteFn = func(symbol string) (float64, float64, bool) {
+			return 100.00, 100.05, true
+		}
+
+		var placeCalls atomic.Int32
+		b.PlaceEntryFn = func(ctx context.Context, intent model.OrderIntent) (int64, error) {
+			call := placeCalls.Add(1)
+			if call == 1 {
+				// While first GTX attempt fails with -5022, an account update breaches the -15% peak breaker.
+				b.HandleAccountUpdate(decimal.NewFromFloat(160), decimal.Zero, decimal.NewFromFloat(160), nil, now.Add(2*time.Second))
+				return 0, fmt.Errorf("Binance API Error (-5022): Post Only order will be rejected")
+			}
+			return 2002, nil
+		}
+
+		intent := model.OrderIntent{
+			ClientOrderID:  "BOT_SOLUSDT_SHORT_1760000000_002",
+			Symbol:         "SOLUSDT",
+			Side:           model.SideShort,
+			StrategyID:     "SLV3_TREND2H_S",
+			EntryOrderType: "LIMIT",
+			Qty:            decimal.NewFromFloat(1.0),
+			LimitPrice:     decimal.NewFromFloat(100.05),
+			SLPrice:        decimal.NewFromFloat(105.0),
+		}
+		reserved, err := b.ReserveEntryIntent(intent)
+		if !reserved || err != nil {
+			t.Fatalf("expected reservation to succeed, got reserved=%v err=%v", reserved, err)
+		}
+
+		accepted, dispErr := b.SubmitReservedEntry(intent)
+		if accepted || dispErr == nil {
+			t.Fatalf("expected GTX repeg retry to abort when breaker tripped, got accepted=%v err=%v", accepted, dispErr)
+		}
+		if placeCalls.Load() != 1 {
+			t.Fatalf("expected exactly 1 place call (repeg retry aborted before dispatch), got %d", placeCalls.Load())
+		}
+		if b.HasActiveOrderOrPosition("SOLUSDT") {
+			t.Fatalf("expected aborted repeg reservation for SOLUSDT to be rolled back cleanly")
+		}
+	})
+}
+
+func TestLiveBroker_RefreshAccountRejectsStaleOverlappingRESTAndWS(t *testing.T) {
+	t.Run("overlapping_rest_older_completes_later", func(t *testing.T) {
+		b := NewBinanceLiveBroker(LiveBrokerConfig{
+			MaxSlots:             6,
+			AccountLeverage:      5.0,
+			MaxAccountStaleness:  time.Minute,
+			MaxDailyDrawdownPct:  -0.50,
+			MaxWeeklyDrawdownPct: -0.50,
+		})
+		defer b.Close()
+
+		req1Started := make(chan struct{})
+		releaseReq1 := make(chan struct{})
+		var reqNum atomic.Int32
+
+		b.FetchAccountFn = func(ctx context.Context) (decimal.Decimal, decimal.Decimal, decimal.Decimal, map[string]model.LivePosition, error) {
+			n := reqNum.Add(1)
+			if n == 1 {
+				close(req1Started)
+				<-releaseReq1
+				return decimal.NewFromFloat(1000), decimal.Zero, decimal.NewFromFloat(1000), nil, nil
+			}
+			return decimal.NewFromFloat(900), decimal.Zero, decimal.NewFromFloat(900), nil, nil
+		}
+
+		errCh1 := make(chan error, 1)
+		go func() {
+			errCh1 <- b.RefreshAccount(context.Background())
+		}()
+		<-req1Started
+
+		if err := b.RefreshAccount(context.Background()); err != nil {
+			t.Fatalf("req2 RefreshAccount failed: %v", err)
+		}
+		b.Mu.Lock()
+		tsAfterReq2 := b.LastAccountUpdateTime
+		b.Mu.Unlock()
+
+		// Let req1 return AFTER req2 completed (sleep slightly so req1's wall-clock finish time > tsAfterReq2).
+		time.Sleep(15 * time.Millisecond)
+		close(releaseReq1)
+		if err := <-errCh1; err != nil {
+			t.Fatalf("req1 RefreshAccount returned unexpected error: %v", err)
+		}
+
+		b.Mu.Lock()
+		wallet := b.WalletBalanceUSDT
+		avail := b.AvailableBalanceUSDT
+		lastTS := b.LastAccountUpdateTime
+		b.Mu.Unlock()
+
+		if !wallet.Equal(decimal.NewFromFloat(900)) || !avail.Equal(decimal.NewFromFloat(900)) {
+			t.Fatalf("expected req2 equity $900 preserved against stale req1 ($1000), got wallet=%s avail=%s", wallet, avail)
+		}
+		if !lastTS.Equal(tsAfterReq2) {
+			t.Fatalf("expected LastAccountUpdateTime=%v preserved, got %v", tsAfterReq2, lastTS)
+		}
+	})
+
+	t.Run("inflight_rest_superseded_by_ws_account_update", func(t *testing.T) {
+		b := NewBinanceLiveBroker(LiveBrokerConfig{
+			MaxSlots:             6,
+			AccountLeverage:      5.0,
+			MaxAccountStaleness:  time.Minute,
+			MaxDailyDrawdownPct:  -0.50,
+			MaxWeeklyDrawdownPct: -0.50,
+		})
+		defer b.Close()
+
+		reqStarted := make(chan struct{})
+		releaseReq := make(chan struct{})
+		t0 := time.Now().UTC()
+
+		// Seed initial ETHUSDT position matching REST in-flight view.
+		b.HandleAccountUpdate(decimal.NewFromFloat(1000), decimal.Zero, decimal.NewFromFloat(950), map[string]model.LivePosition{
+			"ETHUSDT": {Symbol: "ETHUSDT", Side: model.SideLong, Qty: decimal.NewFromFloat(1.0), EntryPrice: decimal.NewFromFloat(2000)},
+		}, t0)
+
+		var callN atomic.Int32
+		b.FetchAccountFn = func(ctx context.Context) (decimal.Decimal, decimal.Decimal, decimal.Decimal, map[string]model.LivePosition, error) {
+			if callN.Add(1) == 1 {
+				close(reqStarted)
+				<-releaseReq
+				return decimal.NewFromFloat(1000), decimal.Zero, decimal.NewFromFloat(950), map[string]model.LivePosition{
+					"ETHUSDT": {Symbol: "ETHUSDT", Side: model.SideLong, Qty: decimal.NewFromFloat(1.0), EntryPrice: decimal.NewFromFloat(2000)},
+				}, nil
+			}
+			return decimal.NewFromFloat(900), decimal.Zero, decimal.NewFromFloat(900), nil, nil
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- b.RefreshAccount(context.Background())
+		}()
+		<-reqStarted
+
+		// While REST is in-flight, WS delivers newer ACCOUNT_UPDATE closing ETHUSDT and updating wallet to $900.
+		wsTime := time.Now().UTC().Add(20 * time.Millisecond)
+		b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
+			WalletBalance: decimal.NewFromFloat(900),
+			Positions: map[string]model.LivePosition{
+				"ETHUSDT": {Symbol: "ETHUSDT", Side: model.SideLong, Qty: decimal.Zero},
+			},
+			EventTime:      wsTime,
+			IsFullSnapshot: false,
+		})
+
+		close(releaseReq)
+		if err := <-errCh; err != nil {
+			t.Fatalf("RefreshAccount returned unexpected error: %v", err)
+		}
+
+		b.Mu.Lock()
+		wallet := b.WalletBalanceUSDT
+		ethQty := b.ActivePositions["ETHUSDT"]
+		b.Mu.Unlock()
+
+		if !wallet.Equal(decimal.NewFromFloat(900)) {
+			t.Fatalf("expected WS wallet $900 preserved over stale REST ($1000), got %s", wallet)
+		}
+		if ethQty.GreaterThan(decimal.Zero) {
+			t.Fatalf("expected ETHUSDT closed qty=0 from WS preserved, got %s", ethQty)
+		}
+	})
+}

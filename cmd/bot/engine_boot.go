@@ -131,8 +131,18 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 	}
 
 	storedMap := make(map[string]storage.StoredLivePosition, len(storedLivePositions))
+	knownClientIDs := make(map[string]bool, len(storedLivePositions)*3)
 	for _, sp := range storedLivePositions {
 		storedMap[sp.Symbol] = sp
+		if sp.TP1ClientOrderID != "" {
+			knownClientIDs[sp.TP1ClientOrderID] = true
+		}
+		if sp.SLClientAlgoID != "" {
+			knownClientIDs[sp.SLClientAlgoID] = true
+		}
+		if sp.TPClientAlgoID != "" {
+			knownClientIDs[sp.TPClientAlgoID] = true
+		}
 	}
 
 	ctxOpen, cancelOpen := context.WithTimeout(ctx, 15*time.Second)
@@ -140,6 +150,11 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 	cancelOpen()
 	if errOpen == nil && len(allOpenOrders) > 0 {
 		for _, ord := range allOpenOrders {
+			if !model.IsTRMLClientOrderID(ord.ClientOrderID) && !knownClientIDs[ord.ClientOrderID] {
+				slog.Warn("reconcile: skipping unmanaged open order at boot (not owned by TRML)",
+					"symbol", ord.Symbol, "orderID", ord.OrderID, "clientOrderID", ord.ClientOrderID, "type", ord.Type)
+				continue
+			}
 			if !ord.ReduceOnly && ord.Type != "STOP_MARKET" && ord.Type != "STOP" && ord.Type != "TAKE_PROFIT_MARKET" {
 				ctxCancel, cancelC := context.WithTimeout(ctx, 5*time.Second)
 				cancelErr := e.client.CancelOrder(ctxCancel, ord.Symbol, ord.OrderID, ord.ClientOrderID)

@@ -32,10 +32,38 @@ func (b *BinanceLiveBroker) HandleAccountUpdate(
 // HandleAccountUpdateEvent memproses baik snapshot REST penuh maupun delta WebSocket ACCOUNT_UPDATE parsial
 // tanpa menimpa total UnrealizedPnLUSDT atau AvailableBalanceUSDT oleh data parsial/crossWallet.
 func (b *BinanceLiveBroker) HandleAccountUpdateEvent(evt model.AccountUpdateEvent) {
+	b.handleAccountUpdateEventInternal(evt, 0, 0)
+}
+
+func (b *BinanceLiveBroker) handleAccountUpdateEventInternal(evt model.AccountUpdateEvent, restReqSeq, restWSSeqBefore uint64) bool {
 	var ordersToCancel []model.LiveOrderRecord
 	triggerAsyncRefresh := false
 
 	b.Mu.Lock()
+	if restReqSeq > 0 {
+		wsSeqNow := b.wsAccountEventSeq.Load()
+		if restReqSeq < b.appliedAccountRefreshSeq || wsSeqNow != restWSSeqBefore {
+			appliedSeq := b.appliedAccountRefreshSeq
+			b.Mu.Unlock()
+			slog.Warn("live: discarding stale REST account snapshot superseded by newer update",
+				"restReqSeq", restReqSeq, "appliedSeq", appliedSeq,
+				"wsSeqBefore", restWSSeqBefore, "wsSeqNow", wsSeqNow)
+			return false
+		}
+		b.appliedAccountRefreshSeq = restReqSeq
+	} else {
+		if !evt.IsFullSnapshot && !evt.EventTime.IsZero() && !b.lastWSAccountEventTime.IsZero() && evt.EventTime.Before(b.lastWSAccountEventTime) {
+			lastWSTime := b.lastWSAccountEventTime
+			b.Mu.Unlock()
+			slog.Warn("live: discarding out-of-order WS account update",
+				"eventTime", evt.EventTime, "lastWSEventTime", lastWSTime)
+			return false
+		}
+		if !evt.IsFullSnapshot && !evt.EventTime.IsZero() {
+			b.lastWSAccountEventTime = evt.EventTime
+		}
+		b.wsAccountEventSeq.Add(1)
+	}
 	if evt.IsFullSnapshot {
 		b.WalletBalanceUSDT = evt.WalletBalance
 		b.UnrealizedPnLUSDT = evt.UnrealizedPnL
@@ -60,7 +88,9 @@ func (b *BinanceLiveBroker) HandleAccountUpdateEvent(evt model.AccountUpdateEven
 			b.PositionUnrealizedPnLs = make(map[string]decimal.Decimal)
 		}
 	}
-	b.LastAccountUpdateTime = evt.EventTime
+	if b.LastAccountUpdateTime.IsZero() || evt.EventTime.After(b.LastAccountUpdateTime) {
+		b.LastAccountUpdateTime = evt.EventTime
+	}
 
 	hasDecreasedOrClosed := false
 	type unprotectedClosedEntry struct {
@@ -218,6 +248,7 @@ func (b *BinanceLiveBroker) HandleAccountUpdateEvent(evt model.AccountUpdateEven
 			cancel()
 		}
 	}
+	return true
 }
 
 // HandleUserDataOrderUpdate merekonsiliasi event ORDER_TRADE_UPDATE (Solusi P0-3 & P0-6).

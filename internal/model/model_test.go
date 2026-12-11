@@ -449,6 +449,43 @@ func TestFormatClientID_MaxLengthAndASCII(t *testing.T) {
 	}
 }
 
+func TestIsTRMLClientOrderID(t *testing.T) {
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	validIDs := []string{
+		GenerateDeterministicClientOrderID("ETHUSDT", SideLong, now),
+		GenerateDeterministicClientOrderID("1000000PEPEPERPUSDT", SideShort, now),
+		FormatClientID("live_repeg", "SOLUSDT", now),
+		FormatClientID("live_emg", "BTCUSDT", now),
+		FormatClientID("live_sl_be", "BTCUSDT", now),
+		FormatClientID("live_sl", "BTCUSDT", now),
+		FormatClientID("ALGO_SL", "BTCUSDT", now),
+		FormatClientID("ALGO_TP", "BTCUSDT", now),
+		FormatClientID("ALGO_TP1", "BTCUSDT", now),
+		FormatClientID("ALGOSL_R", "BTCUSDT", now),
+		FormatClientID("ALGOTP_R", "BTCUSDT", now),
+	}
+	for _, id := range validIDs {
+		if !IsTRMLClientOrderID(id) {
+			t.Fatalf("expected IsTRMLClientOrderID(%q) == true", id)
+		}
+	}
+
+	manualIDs := []string{
+		"",
+		"manual_limit_1",
+		"web_order_abc123",
+		"ios_trade_xyz",
+		"B_MANUAL",
+		"B_ETH_X_1760000000_001",
+		"BOTX_ETHUSDT_123",
+	}
+	for _, id := range manualIDs {
+		if IsTRMLClientOrderID(id) {
+			t.Fatalf("expected IsTRMLClientOrderID(%q) == false", id)
+		}
+	}
+}
+
 func TestValidateAndFilterCandles_MaintenanceGapToleranceBeyond24h(t *testing.T) {
 	step := 15 * time.Minute
 	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)

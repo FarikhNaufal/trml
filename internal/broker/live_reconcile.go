@@ -238,13 +238,26 @@ func (b *BinanceLiveBroker) RefreshAccount(ctx context.Context) error {
 	if b.FetchAccountFn == nil {
 		return nil
 	}
+	reqSeq := b.accountRefreshSeq.Add(1)
+	wsSeqBefore := b.wsAccountEventSeq.Load()
+	reqStartedAt := time.Now().UTC()
+
 	wb, up, ab, pos, err := b.FetchAccountFn(ctx)
 	if err != nil {
 		return fmt.Errorf("refresh account balance: %w", err)
 	}
-	now := time.Now().UTC()
-	b.HandleAccountUpdate(wb, up, ab, pos, now)
-	b.reconcileAfterAccountSnapshot(pos, now)
+	applied := b.handleAccountUpdateEventInternal(model.AccountUpdateEvent{
+		WalletBalance:    wb,
+		AvailableBalance: ab,
+		UnrealizedPnL:    up,
+		Positions:        pos,
+		EventTime:        reqStartedAt,
+		IsFullSnapshot:   true,
+	}, reqSeq, wsSeqBefore)
+	if !applied {
+		return nil
+	}
+	b.reconcileAfterAccountSnapshot(pos, reqStartedAt)
 	return nil
 }
 

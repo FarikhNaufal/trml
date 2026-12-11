@@ -28,19 +28,26 @@ func (b *BinanceLiveBroker) AdoptPendingEntryRecord(rec *model.LiveOrderRecord) 
 		"symbol", rec.Symbol, "clientOrderID", rec.ClientOrderID, "exchangeOrderID", rec.ExchangeOrderID, "side", rec.Side, "qty", rec.TargetQty)
 }
 
+func (b *BinanceLiveBroker) checkEntryBreakerLocked() error {
+	if b.CircuitBreakerTripped || b.isDailyDrawdownBreachedLocked() {
+		return fmt.Errorf("daily circuit breaker tripped")
+	}
+	if b.WeeklyBreakerTripped || b.isWeeklyDrawdownBreachedLocked() {
+		return fmt.Errorf("weekly circuit breaker tripped")
+	}
+	if b.PeakBreakerTripped || b.isPeakDrawdownBreachedLocked() {
+		return fmt.Errorf("peak drawdown kill-switch latched")
+	}
+	return nil
+}
+
 // ReserveEntryIntent melakukan reservasi slot atomik in-memory tanpa I/O jaringan (Fase 1 Solusi P0-1)
 func (b *BinanceLiveBroker) ReserveEntryIntent(intent model.OrderIntent) (bool, error) {
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
 
-	if b.CircuitBreakerTripped || b.isDailyDrawdownBreachedLocked() {
-		return false, fmt.Errorf("daily circuit breaker tripped")
-	}
-	if b.WeeklyBreakerTripped || b.isWeeklyDrawdownBreachedLocked() {
-		return false, fmt.Errorf("weekly circuit breaker tripped")
-	}
-	if b.PeakBreakerTripped || b.isPeakDrawdownBreachedLocked() {
-		return false, fmt.Errorf("peak drawdown kill-switch latched")
+	if err := b.checkEntryBreakerLocked(); err != nil {
+		return false, err
 	}
 
 	if b.LastAccountUpdateTime.IsZero() || time.Since(b.LastAccountUpdateTime) > b.Cfg.MaxAccountStaleness {
@@ -258,13 +265,21 @@ func (b *BinanceLiveBroker) submitReservedEntryWithParams(intent model.OrderInte
 		b.Mu.Unlock()
 	}
 
-	if b.shuttingDown.Load() {
-		b.Mu.Lock()
-		b.rollbackReservedEntryLocked(currIntent.Symbol, currIntent.ClientOrderID)
-		b.Mu.Unlock()
-		return false, fmt.Errorf("live: broker shutting down; entry %s aborted before dispatch", currIntent.ClientOrderID)
-	}
 	for attempt := startAttempt; attempt <= maxRepegs; attempt++ {
+		if b.shuttingDown.Load() {
+			b.Mu.Lock()
+			b.rollbackReservedEntryLocked(currIntent.Symbol, currIntent.ClientOrderID)
+			b.Mu.Unlock()
+			return false, fmt.Errorf("live: broker shutting down; entry %s aborted before dispatch", currIntent.ClientOrderID)
+		}
+		b.Mu.Lock()
+		if breakerErr := b.checkEntryBreakerLocked(); breakerErr != nil {
+			b.rollbackReservedEntryLocked(currIntent.Symbol, currIntent.ClientOrderID)
+			b.Mu.Unlock()
+			return false, fmt.Errorf("live: entry %s aborted before dispatch: %w", currIntent.ClientOrderID, breakerErr)
+		}
+		b.Mu.Unlock()
+
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		if !isLimit && b.PlaceMarketEntryWithResultFn != nil {
 			exchangeOrderID, marketAvgPrice, marketExecQty, marketStatus, err = b.PlaceMarketEntryWithResultFn(ctx, currIntent)

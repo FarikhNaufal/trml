@@ -1759,3 +1759,101 @@ func TestEvaluateDuoBar_TightCycleDeadlineReservesTimeForSLV2SLV3(t *testing.T) 
 		})
 	}
 }
+
+func TestReconcileLivePositionsAtBoot_PreservesManualOpenOrders(t *testing.T) {
+	db, err := storage.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	repo := storage.NewRepository(db)
+
+	var canceledMu sync.Mutex
+	var canceled []string
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/fapi/v2/account":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"totalWalletBalance":    "1000",
+				"availableBalance":      "1000",
+				"totalUnrealizedProfit": "0",
+				"positions":             []any{},
+			})
+		case "/fapi/v2/positionRisk":
+			_, _ = w.Write([]byte(`[]`))
+		case "/fapi/v1/openOrders":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"symbol":        "DOGEUSDT",
+					"orderId":       111,
+					"clientOrderId": "manual_user_order_1",
+					"side":          "BUY",
+					"type":          "LIMIT",
+					"origQty":       "500",
+					"executedQty":   "0",
+					"price":         "0.12",
+					"status":        "NEW",
+					"reduceOnly":    false,
+					"time":          time.Now().UTC().UnixMilli(),
+				},
+				{
+					"symbol":        "ETHUSDT",
+					"orderId":       222,
+					"clientOrderId": "BOT_ETHUSDT_LONG_1760000000_001",
+					"side":          "BUY",
+					"type":          "LIMIT",
+					"origQty":       "0.1",
+					"executedQty":   "0",
+					"price":         "2000",
+					"status":        "NEW",
+					"reduceOnly":    false,
+					"time":          time.Now().UTC().UnixMilli(),
+				},
+			})
+		case "/fapi/v1/order":
+			if r.Method == http.MethodDelete {
+				q := r.URL.Query()
+				canceledMu.Lock()
+				canceled = append(canceled, q.Get("symbol")+":"+q.Get("orderId"))
+				canceledMu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "CANCELED"})
+				return
+			}
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer ts.Close()
+
+	cfg := config.Config{
+		Env:                  config.EnvMainnet,
+		DryRun:               false,
+		Leverage:             5.0,
+		OrphanPositionPolicy: "IGNORE",
+	}
+	live := broker.NewBinanceLiveBroker(broker.LiveBrokerConfig{
+		MaxSlots: 6, AccountLeverage: 5.0, MaxDailyDrawdownPct: -0.03,
+	})
+	defer live.Close()
+
+	eng := &BotEngine{
+		cfg:          &cfg,
+		client:       exchange.NewClient(ts.URL, "k", "s"),
+		broker:       live,
+		liveBroker:   live,
+		repo:         repo,
+		activeStates: make(map[string]*model.SymbolState),
+	}
+	eng.reconcileLivePositionsAtBoot(context.Background(), repo)
+
+	canceledMu.Lock()
+	defer canceledMu.Unlock()
+	if len(canceled) != 1 || canceled[0] != "ETHUSDT:222" {
+		t.Fatalf("expected ONLY TRML-owned ETHUSDT order canceled, got %v", canceled)
+	}
+	if live.HasActiveOrderOrPosition("DOGEUSDT") {
+		t.Fatalf("expected manual order DOGEUSDT NOT to be adopted or canceled")
+	}
+}
