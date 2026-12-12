@@ -343,7 +343,7 @@ func buildRunManifest(
 			HoldoutBoundaryUTC: HoldoutStartUTC.Format("2006-01-02"),
 			TouchesHoldout:     TouchesHoldoutWindow(common.To),
 			HoldoutUnlocked:    common.UnlockHoldout,
-			SLV4FundingSource:  "vision_settled_10h_max_age (live_uses_realtime_premiumIndex_lastFundingRate)",
+			SLV4FundingSource:  "vision_settled_10h_max_age (live_uses_settled_fundingRate_barEnd_minus_1ms)",
 		},
 		StatControl: report.ManifestStatControl{
 			DSRTrials:     dsrN,

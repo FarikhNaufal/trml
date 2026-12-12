@@ -761,7 +761,7 @@ func buildReportMeta(
 		DataIntegrity:      dataIntegrityInfo,
 		ExecutionMode:      execMode,
 		FeeModel:           feeModel,
-		FeaturesMode:       fmt.Sprintf("D1_DUO_PURE (4h Long + 2h Short) | Kline %s (Exec %s) + Real Binance Filters, OnboardDate & Settled Funding (SLV4 live uses mark lastFundingRate)", ds.Interval, ds.ExecTF),
+		FeaturesMode:       fmt.Sprintf("D1_DUO_PURE (4h Long + 2h Short) | Kline %s (Exec %s) + Real Binance Filters, OnboardDate & Settled Funding (SLV4 live uses settled fundingRate <= barEnd-1ms)", ds.Interval, ds.ExecTF),
 		Trades:             trades,
 		MonteCarlo:         mc,
 		DeflatedSharpe:     dsr,

@@ -833,3 +833,84 @@ func TestReplayEngine_Incomplete1mSubBarsFallbackToParent15mBar(t *testing.T) {
 		t.Fatalf("expected parent 15m bar fallback to trigger STOP_LOSS at 95, got trades=%+v", sim.ClosedTrades)
 	}
 }
+
+func TestReplayEngine_OnCandidateEventHookCapturesRejections(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	step := 15 * time.Minute
+	totalBars := 250 * 8 // 250 2h bars
+	btc := make([]data.HistoricalCandle, totalBars)
+	alt := make([]data.HistoricalCandle, totalBars)
+	for i := 0; i < totalBars; i++ {
+		op := t0.Add(time.Duration(i) * step)
+		cl := op.Add(step)
+		btc[i] = data.HistoricalCandle{
+			OpenTime: op, CloseTime: cl, Symbol: "BTCUSDT",
+			Open: 50000, High: 50100, Low: 49900, Close: 50000, Volume: 100, QuoteVolume: 5_000_000,
+		}
+		px := 100.0 + float64(i%4)*0.3
+		alt[i] = data.HistoricalCandle{
+			OpenTime: op, CloseTime: cl, Symbol: "ALTUSDT",
+			Open: px, High: px + 0.4, Low: px - 0.4, Close: px, Volume: 100_000, QuoteVolume: 20_000_000,
+		}
+	}
+
+	sim := simbroker.NewSimBroker(simbroker.SimBrokerConfig{
+		InitialEquityUSDT: decimal.NewFromFloat(200),
+		MaxSlots:          6,
+		EntryOrderType:    "MARKET",
+		MakerFeeRate:      decimal.NewFromFloat(0.0002),
+		TakerFeeRate:      decimal.NewFromFloat(0.0005),
+	})
+	filter := model.ExchangeFilter{
+		TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.01),
+		MinQty: decimal.NewFromFloat(0.01), MinNotional: decimal.NewFromFloat(5.0),
+		OnboardDate: t0.AddDate(-1, 0, 0),
+	}
+	sim.SetExchangeFilter("ALTUSDT", filter)
+
+	var events []CandidateEvent
+	eng := NewReplayEngine(ReplayConfig{
+		WarmupBars:       200,
+		BenchmarkSym:     "BTCUSDT",
+		ListingTimes:     map[string]time.Time{"ALTUSDT": filter.OnboardDate},
+		OnCandidateEvent: func(ev CandidateEvent) { events = append(events, ev) },
+	}, strategy.EvaluatorConfig{
+		CandleDuration:    15 * time.Minute,
+		MaxSlots:          6,
+		MinListingAgeDays: 180,
+		SLV3: strategy.DuoSleeveConfig{
+			Enabled:          true,
+			MinVolume24hUSDT: 25_000_000,
+			MinER20:          0.99,
+			EMAFast:          12,
+			EMASlow:          36,
+			EMATrend:         200,
+			RiskScale:        1.0,
+		},
+	}, sim, map[string][]data.HistoricalCandle{
+		"BTCUSDT": btc,
+		"ALTUSDT": alt,
+	}, map[string]model.ExchangeFilter{
+		"ALTUSDT": filter,
+	})
+
+	if err := eng.Run(context.Background()); err != nil {
+		t.Fatalf("replay run failed: %v", err)
+	}
+	if len(events) == 0 {
+		t.Fatalf("expected OnCandidateEvent to receive STRATEGY events")
+	}
+	foundLowER := false
+	for _, ev := range events {
+		if ev.Stage == "STRATEGY" && ev.Reason == "SLV3_LOW_ER20" {
+			foundLowER = true
+			if ev.Close <= 0 || ev.BarOpenUTC.IsZero() || ev.BarCloseUTC.IsZero() {
+				t.Fatalf("expected populated Close/BarOpenUTC/BarCloseUTC, got %+v", ev)
+			}
+			break
+		}
+	}
+	if !foundLowER {
+		t.Fatalf("expected SLV3_LOW_ER20 CandidateEvent, got first event=%+v", events[0])
+	}
+}

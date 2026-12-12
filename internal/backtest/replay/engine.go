@@ -14,6 +14,31 @@ import (
 	"trml/internal/strategy"
 )
 
+// CandidateEvent captures a single strategy/portfolio/sizing/execution evaluation outcome in ReplayEngine.
+// It is only emitted when ReplayConfig.OnCandidateEvent is non-nil.
+type CandidateEvent struct {
+	BarCloseUTC        time.Time
+	BarOpenUTC         time.Time
+	Symbol             string
+	Side               model.Side
+	StrategyID         string
+	Stage              string // "STRATEGY", "PORTFOLIO", "SIZING", "BROKER", "SUBMITTED"
+	Reason             string
+	SubReason          string
+	Close              float64
+	ATR14              float64
+	ER20               float64
+	FundingRate        float64
+	Vol24hUSDT         float64
+	Score              float64
+	ActiveSlots        int
+	ActiveLongSlots    int
+	ActiveShortSlots   int
+	ActiveStandbySlots int
+	ActiveBaseSlots    int
+	SizingEquityUSDT   float64
+}
+
 // ReplayConfig configures synchronized multi-symbol D1_DUO_PURE bar-by-bar simulation.
 type ReplayConfig struct {
 	WarmupBars               int                                // sub-bar warmup count before recording equity / signals
@@ -27,6 +52,7 @@ type ReplayConfig struct {
 	DeductPendingMargin      bool                               // deduct pending order margin inside the same bar
 	EquityModeCompounding    bool                               // compounding vs fixed initial equity
 	SettleOpenPositionsAtEnd bool                               // force-close open positions at WFA window boundary
+	OnCandidateEvent         func(CandidateEvent)               // optional read-only hook for rejected/accepted candidate diagnostics
 }
 
 // ReplayStats captures execution and delisting telemetry produced by a ReplayEngine run.
@@ -682,6 +708,7 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 							} else {
 								r.SignalsRejected++
 								r.RejectReasons[cand.Reason]++
+								r.emitCandidateEvent(simClose, cand, "STRATEGY", cand.Reason, cand.SubReason, 0, 0, 0, 0, 0, 0)
 							}
 						}
 					}
@@ -714,6 +741,7 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 							} else {
 								r.SignalsRejected++
 								r.RejectReasons[cand.Reason]++
+								r.emitCandidateEvent(simClose, cand, "STRATEGY", cand.Reason, cand.SubReason, 0, 0, 0, 0, 0, 0)
 							}
 						}
 					}
@@ -756,6 +784,7 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 							} else {
 								r.SignalsRejected++
 								r.RejectReasons[cand.Reason]++
+								r.emitCandidateEvent(simClose, cand, "STRATEGY", cand.Reason, cand.SubReason, 0, 0, 0, 0, 0, 0)
 							}
 						}
 					}
@@ -794,6 +823,7 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 							} else {
 								r.SignalsRejected++
 								r.RejectReasons[cand.Reason]++
+								r.emitCandidateEvent(simClose, cand, "STRATEGY", cand.Reason, cand.SubReason, 0, 0, 0, 0, 0, 0)
 							}
 						}
 					}
@@ -836,6 +866,11 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 	acceptedInCycle := 0
 	baseAcceptedInCycle := false
 
+	var eqF float64
+	if r.cfg.OnCandidateEvent != nil {
+		eqF, _ = totEq.Float64()
+	}
+
 	for _, item := range approved {
 		slvTag := sleeveDetailTag(item.cand.StrategyID)
 		isReentry := strings.Contains(item.cand.SubReason, "_REENTRY_")
@@ -849,6 +884,7 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 					r.SignalsRejected++
 					r.RejectReasons["STANDBY_IDLE_WINDOW_NOT_MET"]++
 					r.DetailedRejectReasons["STANDBY_IDLE_WINDOW_NOT_MET:"+slvTag]++
+					r.emitCandidateEvent(simClose, item.cand, "PORTFOLIO", "STANDBY_IDLE_WINDOW_NOT_MET", "", activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots, eqF)
 					continue
 				}
 				if fillT := r.broker.GetLastBaseEntryFillTime(); fillT.After(r.lastBaseEntryTime) {
@@ -858,23 +894,26 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 					r.SignalsRejected++
 					r.RejectReasons[sbReason]++
 					r.DetailedRejectReasons[sbReason+":"+slvTag]++
+					r.emitCandidateEvent(simClose, item.cand, "PORTFOLIO", sbReason, "", activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots, eqF)
 					continue
 				}
-				if okOwn, ownReason, _ := strategy.CheckStandbyOwnSlotLimit(item.cand, activeStandbySlots, r.evaluatorCfg); !okOwn {
+				if okOwn, ownReason, ownSub := strategy.CheckStandbyOwnSlotLimit(item.cand, activeStandbySlots, r.evaluatorCfg); !okOwn {
 					r.SignalsRejected++
 					r.RejectReasons[ownReason]++
 					r.DetailedRejectReasons[ownReason+":"+slvTag]++
+					r.emitCandidateEvent(simClose, item.cand, "PORTFOLIO", ownReason, ownSub, activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots, eqF)
 					continue
 				}
 			}
 			activeOwnSlots := r.broker.GetActiveSlotCountByFilter(strategy.SleeveSlotFilter(item.cand.StrategyID))
-			if okSleeveOwn, ownReason, _ := strategy.CheckSleeveOwnSlotLimit(item.cand, activeOwnSlots, r.evaluatorCfg); !okSleeveOwn {
+			if okSleeveOwn, ownReason, ownSub := strategy.CheckSleeveOwnSlotLimit(item.cand, activeOwnSlots, r.evaluatorCfg); !okSleeveOwn {
 				r.SignalsRejected++
 				r.RejectReasons[ownReason]++
 				r.DetailedRejectReasons[ownReason+":"+slvTag]++
+				r.emitCandidateEvent(simClose, item.cand, "PORTFOLIO", ownReason, ownSub, activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots, eqF)
 				continue
 			}
-			if allowed, reason, _ := strategy.CheckCycleSlotLimits(
+			if allowed, reason, subReason := strategy.CheckCycleSlotLimits(
 				item.cand,
 				acceptedInCycle, maxEntriesPerCycle,
 				activeSlots, maxSlots,
@@ -884,6 +923,7 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 				r.SignalsRejected++
 				r.RejectReasons[reason]++
 				r.DetailedRejectReasons[reason+":"+slvTag]++
+				r.emitCandidateEvent(simClose, item.cand, "PORTFOLIO", reason, subReason, activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots, eqF)
 				continue
 			}
 		}
@@ -892,9 +932,11 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 			r.SignalsRejected++
 			r.RejectReasons[buildReason]++
 			r.DetailedRejectReasons[buildReason+":"+slvTag+":"+buildSubReason]++
+			r.emitCandidateEvent(simClose, item.cand, "SIZING", buildReason, buildSubReason, activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots, eqF)
 			continue
 		}
-		if okSub, _ := r.broker.SubmitLimitEntry(intent); okSub {
+		if okSub, subErr := r.broker.SubmitLimitEntry(intent); okSub {
+			r.emitCandidateEvent(simClose, item.cand, "SUBMITTED", "SIGNAL_APPROVED", item.cand.SubReason, activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots, eqF)
 			r.SignalsApproved++
 			acceptedInCycle++
 			effOrderType := strings.TrimSpace(intent.EntryOrderType)
@@ -925,6 +967,45 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 			r.SignalsRejected++
 			r.RejectReasons["BROKER_SUBMIT_REJECTED"]++
 			r.DetailedRejectReasons["BROKER_SUBMIT_REJECTED:"+slvTag]++
+			subReason := ""
+			if subErr != nil {
+				subReason = subErr.Error()
+			}
+			r.emitCandidateEvent(simClose, item.cand, "BROKER", "BROKER_SUBMIT_REJECTED", subReason, activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots, eqF)
 		}
 	}
+}
+
+func (r *ReplayEngine) emitCandidateEvent(
+	barCloseUTC time.Time,
+	cand strategy.DuoCandidate,
+	stage, reason, subReason string,
+	activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots int,
+	sizingEqUSDT float64,
+) {
+	if r == nil || r.cfg.OnCandidateEvent == nil {
+		return
+	}
+	r.cfg.OnCandidateEvent(CandidateEvent{
+		BarCloseUTC:        barCloseUTC,
+		BarOpenUTC:         cand.BarOpenUTC,
+		Symbol:             cand.Symbol,
+		Side:               cand.Side,
+		StrategyID:         cand.StrategyID,
+		Stage:              stage,
+		Reason:             reason,
+		SubReason:          subReason,
+		Close:              cand.Close,
+		ATR14:              cand.ATR14,
+		ER20:               cand.ER20,
+		FundingRate:        cand.FundingRate,
+		Vol24hUSDT:         cand.Vol24hUSDT,
+		Score:              cand.Score,
+		ActiveSlots:        activeSlots,
+		ActiveLongSlots:    activeLongSlots,
+		ActiveShortSlots:   activeShortSlots,
+		ActiveStandbySlots: activeStandbySlots,
+		ActiveBaseSlots:    activeBaseSlots,
+		SizingEquityUSDT:   sizingEqUSDT,
+	})
 }

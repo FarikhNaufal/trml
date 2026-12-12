@@ -538,6 +538,15 @@ func findCurrentEMAEpisodeOpenTime(candles []model.Candle, fastPeriod, slowPerio
 	return epStart, true
 }
 
+func populateCandidateBarMeta(cand *DuoCandidate, bars []model.Candle) {
+	if cand == nil || len(bars) == 0 {
+		return
+	}
+	last := bars[len(bars)-1]
+	cand.BarOpenUTC = last.OpenTime
+	cand.Close = last.Close
+}
+
 // EvaluateSLV2LongCandidate evaluates Sleeve 1 (SLV2_CTA4H_L_100M): 4h Long EMA12/36 cross above EMA200,
 // $100M+ 24h volume, 180d+ listing age, ER20 >= 0.20, non-BEAR BTC 4h regime, and SL <= 8% guard.
 func EvaluateSLV2LongCandidate(
@@ -560,6 +569,11 @@ func EvaluateSLV2LongCandidate(
 		cand.Reason = "SLV2_DISABLED"
 		return cand
 	}
+	sym4h := candles4h
+	if len(sym4h) == 0 {
+		sym4h = ResampleCompleted4HourlyStrict(snap.ClosedCandles, cfg.CandleDuration)
+	}
+	populateCandidateBarMeta(&cand, sym4h)
 	if ok, r, sub := evaluateDuoPreGuards(snap, hasActiveSymbol, isDailyBreached, listingTime, cfg.MinListingAgeDays, slv.CooldownMinutes, cfg); !ok {
 		cand.Reason = r
 		cand.SubReason = sub
@@ -577,10 +591,6 @@ func EvaluateSLV2LongCandidate(
 		}
 	}
 
-	sym4h := candles4h
-	if len(sym4h) == 0 {
-		sym4h = ResampleCompleted4HourlyStrict(snap.ClosedCandles, cfg.CandleDuration)
-	}
 	minBars := max(slv.EMATrend+1, max(slv.EMASlow+2, 42))
 	if len(sym4h) < minBars {
 		cand.Reason = "INSUFFICIENT_4H_HISTORY"
@@ -604,10 +614,6 @@ func EvaluateSLV2LongCandidate(
 		return cand
 	}
 
-	last := len(sym4h) - 1
-	cand.BarOpenUTC = sym4h[last].OpenTime
-	cand.Close = sym4h[last].Close
-
 	atr14, okATR := indicator.CalculateATRSafe(sym4h, 14)
 	if !okATR || !isFinitePositive(atr14) {
 		cand.Reason = "INVALID_4H_ATR"
@@ -628,6 +634,7 @@ func EvaluateSLV2LongCandidate(
 	crossed := prevF <= prevS && currF > currS && cand.Close > e200
 	isReentry := false
 	if !crossed {
+		last := len(sym4h) - 1
 		if slv.ReentryExtremeBars > 0 && last >= slv.ReentryExtremeBars && currF > currS && cand.Close > e200 && !snap.LastExitTime.IsZero() {
 			if epStart, okEp := findCurrentEMAEpisodeOpenTime(sym4h, slv.EMAFast, slv.EMASlow, true); okEp && !snap.LastExitTime.Before(epStart) {
 				prevHi := 0.0
@@ -687,16 +694,17 @@ func EvaluateSLV3ShortCandidate(
 		cand.Reason = "SLV3_DISABLED"
 		return cand
 	}
+	sym2h := candles2h
+	if len(sym2h) == 0 {
+		sym2h = ResampleCompleted2HourlyStrict(snap.ClosedCandles, cfg.CandleDuration)
+	}
+	populateCandidateBarMeta(&cand, sym2h)
 	if ok, r, sub := evaluateDuoPreGuards(snap, hasActiveSymbol, isDailyBreached, listingTime, cfg.MinListingAgeDays, slv.CooldownMinutes, cfg); !ok {
 		cand.Reason = r
 		cand.SubReason = sub
 		return cand
 	}
 
-	sym2h := candles2h
-	if len(sym2h) == 0 {
-		sym2h = ResampleCompleted2HourlyStrict(snap.ClosedCandles, cfg.CandleDuration)
-	}
 	minBars := max(slv.EMATrend+1, max(slv.EMASlow+2, 42))
 	if len(sym2h) < minBars {
 		cand.Reason = "INSUFFICIENT_2H_HISTORY"
@@ -720,10 +728,6 @@ func EvaluateSLV3ShortCandidate(
 		return cand
 	}
 
-	last := len(sym2h) - 1
-	cand.BarOpenUTC = sym2h[last].OpenTime
-	cand.Close = sym2h[last].Close
-
 	atr14, okATR := indicator.CalculateATRSafe(sym2h, 14)
 	if !okATR || !isFinitePositive(atr14) {
 		cand.Reason = "INVALID_2H_ATR"
@@ -744,6 +748,7 @@ func EvaluateSLV3ShortCandidate(
 	crossed := prevF >= prevS && currF < currS && cand.Close < e200
 	isReentry := false
 	if !crossed {
+		last := len(sym2h) - 1
 		if slv.ReentryExtremeBars > 0 && last >= slv.ReentryExtremeBars && currF < currS && cand.Close < e200 && !snap.LastExitTime.IsZero() {
 			if epStart, okEp := findCurrentEMAEpisodeOpenTime(sym2h, slv.EMAFast, slv.EMASlow, false); okEp && !snap.LastExitTime.Before(epStart) {
 				prevLo := math.Inf(1)
@@ -818,6 +823,11 @@ func EvaluateSLV4Carry4hLongCandidate(
 		cand.Reason = "SLV4_DISABLED"
 		return cand
 	}
+	sym4h := candles4h
+	if len(sym4h) == 0 {
+		sym4h = ResampleCompleted4HourlyStrict(snap.ClosedCandles, cfg.CandleDuration)
+	}
+	populateCandidateBarMeta(&cand, sym4h)
 	if ok, r, sub := evaluateDuoPreGuards(snap, hasActiveSymbol, isDailyBreached, listingTime, cfg.MinListingAgeDays, slv.CooldownMinutes, cfg); !ok {
 		cand.Reason = r
 		cand.SubReason = sub
@@ -834,10 +844,6 @@ func EvaluateSLV4Carry4hLongCandidate(
 		}
 	}
 
-	sym4h := candles4h
-	if len(sym4h) == 0 {
-		sym4h = ResampleCompleted4HourlyStrict(snap.ClosedCandles, cfg.CandleDuration)
-	}
 	hiLook := slv.HighLookback
 	if hiLook <= 0 {
 		hiLook = 20
@@ -863,8 +869,6 @@ func EvaluateSLV4Carry4hLongCandidate(
 	}
 
 	last := len(sym4h) - 1
-	cand.BarOpenUTC = sym4h[last].OpenTime
-	cand.Close = sym4h[last].Close
 
 	atr14, okATR := indicator.CalculateATRSafe(sym4h, 14)
 	if !okATR || !isFinitePositive(atr14) {
@@ -955,6 +959,15 @@ func EvaluateSLV5Pullback1hShortCandidate(
 		cand.Reason = "SLV5_DISABLED"
 		return cand
 	}
+	sym1h := candles1h
+	if len(sym1h) == 0 {
+		sym1h = ResampleCompleted1HourlyStrict(snap.ClosedCandles, cfg.CandleDuration)
+	}
+	sym4h := candles4h
+	if len(sym4h) == 0 {
+		sym4h = ResampleCompleted4HourlyStrict(snap.ClosedCandles, cfg.CandleDuration)
+	}
+	populateCandidateBarMeta(&cand, sym1h)
 	if ok, r, sub := evaluateDuoPreGuards(snap, hasActiveSymbol, isDailyBreached, listingTime, cfg.MinListingAgeDays, slv.CooldownMinutes, cfg); !ok {
 		cand.Reason = r
 		cand.SubReason = sub
@@ -973,15 +986,12 @@ func EvaluateSLV5Pullback1hShortCandidate(
 		return cand
 	}
 
-	sym4h := candles4h
-	if len(sym4h) == 0 {
-		sym4h = ResampleCompleted4HourlyStrict(snap.ClosedCandles, cfg.CandleDuration)
-	}
 	if len(sym4h) < 60 {
 		cand.Reason = "INSUFFICIENT_4H_HISTORY"
 		return cand
 	}
 	er20_4h, okER4 := indicator.CalculateEfficiencyRatio(sym4h, 20)
+	cand.ER20 = er20_4h
 	minER4 := slv.MinER20
 	if minER4 <= 0 {
 		minER4 = 0.22
@@ -1002,10 +1012,6 @@ func EvaluateSLV5Pullback1hShortCandidate(
 		return cand
 	}
 
-	sym1h := candles1h
-	if len(sym1h) == 0 {
-		sym1h = ResampleCompleted1HourlyStrict(snap.ClosedCandles, cfg.CandleDuration)
-	}
 	min1hBars := max(slv.EMATrend+1, max(slv.EMASlow+4, 60))
 	if len(sym1h) < min1hBars {
 		cand.Reason = "INSUFFICIENT_1H_HISTORY"
@@ -1024,9 +1030,6 @@ func EvaluateSLV5Pullback1hShortCandidate(
 	last := len(sym1h) - 1
 	b := sym1h[last]
 	pb := sym1h[last-1]
-	cand.BarOpenUTC = b.OpenTime
-	cand.Close = b.Close
-	cand.ER20 = er20_4h
 
 	atr14, okATR := indicator.CalculateATRSafe(sym1h, 14)
 	if !okATR || !isFinitePositive(atr14) || !isFinitePositive(b.Close) {

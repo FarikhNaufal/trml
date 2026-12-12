@@ -1857,3 +1857,118 @@ func TestReconcileLivePositionsAtBoot_PreservesManualOpenOrders(t *testing.T) {
 		t.Fatalf("expected manual order DOGEUSDT NOT to be adopted or canceled")
 	}
 }
+
+func TestEvaluateDuoBar_AuditTimestampCloseAndStandbySync(t *testing.T) {
+	eng, db, barEndUTC, filters, volMap, bookMap, premMap, _ := makeMultiSleeveSlowSLV4Fixture(t)
+	eng.evaluatorCfg.SLV2.Enabled = false
+	eng.evaluatorCfg.SLV4.Enabled = false
+	eng.evaluatorCfg.SLV3.Enabled = true
+	eng.evaluatorCfg.SLV3.MinER20 = 0.99 // force early SLV3_LOW_ER20
+
+	choppy2h := make([]model.Candle, 220)
+	for i := range choppy2h {
+		px := 110.0 + float64(i%3)*0.4
+		openT := barEndUTC.Add(time.Duration(i-220) * 2 * time.Hour)
+		choppy2h[i] = model.Candle{
+			OpenTime: openT, CloseTime: openT.Add(2*time.Hour - time.Millisecond),
+			Open: px, High: px + 0.3, Low: px - 0.3, Close: px, QuoteVolumeUSDT: 5_000_000,
+		}
+	}
+	stale2h := choppy2h[:218] // ends 4h too early -> triggers STALE_2H_CANDLE
+
+	filters["ADAUSDT"] = filters["SOLUSDT"]
+	volMap["ADAUSDT"] = 5e7
+	bookMap["ADAUSDT"] = bookMap["SOLUSDT"]
+	premMap["ADAUSDT"] = premMap["SOLUSDT"]
+	eng.slv3Set = map[string]bool{"SOLUSDT": true, "ADAUSDT": true}
+
+	fetchFn := func(sym, interval string, limit int) []model.Candle {
+		if interval == "2h" {
+			if sym == "SOLUSDT" {
+				return choppy2h
+			}
+			if sym == "ADAUSDT" {
+				return stale2h
+			}
+		}
+		return nil
+	}
+	eng.evaluateDuoBarWithData(context.Background(), barEndUTC, filters, volMap, bookMap, premMap, fetchFn)
+
+	expected2hOpen := barEndUTC.Add(-2 * time.Hour).UTC()
+
+	var solOpenRaw, solReason string
+	var solClose float64
+	if err := db.RawConn().QueryRow(`SELECT candle_open_time_utc, close_price, reject_reason_code FROM signal_audit_log WHERE symbol='SOLUSDT' ORDER BY id DESC LIMIT 1`).Scan(&solOpenRaw, &solClose, &solReason); err != nil {
+		t.Fatalf("query SOLUSDT audit row: %v", err)
+	}
+	solOpenT, err := time.Parse(time.RFC3339Nano, solOpenRaw)
+	if err != nil || solReason != "SLV3_LOW_ER20" || !solOpenT.Equal(expected2hOpen) || solClose <= 0 {
+		t.Fatalf("expected SOLUSDT SLV3_LOW_ER20 at open=%s close>0, got open=%s (err=%v) close=%.4f reason=%s", expected2hOpen.Format(time.RFC3339), solOpenRaw, err, solClose, solReason)
+	}
+
+	var adaOpenRaw, adaReason string
+	if err := db.RawConn().QueryRow(`SELECT candle_open_time_utc, reject_reason_code FROM signal_audit_log WHERE symbol='ADAUSDT' ORDER BY id DESC LIMIT 1`).Scan(&adaOpenRaw, &adaReason); err != nil {
+		t.Fatalf("query ADAUSDT audit row: %v", err)
+	}
+	adaOpenT, err := time.Parse(time.RFC3339Nano, adaOpenRaw)
+	if err != nil || adaReason != "STALE_2H_CANDLE" || !adaOpenT.Equal(expected2hOpen) {
+		t.Fatalf("expected ADAUSDT STALE_2H_CANDLE at open=%s (not barEndUTC), got open=%s (err=%v) reason=%s", expected2hOpen.Format(time.RFC3339), adaOpenRaw, err, adaReason)
+	}
+
+	// Verify standby idle sync pulls fresh broker fill time before SLV5 evaluation.
+	oddHour := barEndUTC.Add(time.Hour) // 17:00 UTC (odd hour)
+	eng2 := &BotEngine{
+		cfg:          eng.cfg,
+		repo:         eng.repo,
+		broker:       eng.broker,
+		dryRunBroker: eng.dryRunBroker,
+		slGuard:      eng.slGuard,
+		activeStates: make(map[string]*model.SymbolState),
+		slv5Set:      map[string]bool{"SOLUSDT": true},
+		candles1h:    make(map[string][]model.Candle),
+		candles2h:    make(map[string][]model.Candle),
+		candles4h:    make(map[string][]model.Candle),
+		evaluatorCfg: func() strategy.EvaluatorConfig {
+			c := eng.evaluatorCfg
+			c.SLV3.Enabled = false
+			c.SLV5.Enabled = true
+			c.SLV5.StandbyMaxBaseSlots = 1
+			c.SLV5.StandbyMinIdle = 18 * time.Hour
+			return c
+		}(),
+		universeCfg:       eng.universeCfg,
+		lastBaseEntryTime: oddHour.Add(-30 * time.Hour),
+	}
+	fillTime := oddHour.Add(-2 * time.Hour)
+	okSub, subErr := eng.dryRunBroker.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID:  "BOT_ETHUSDT_SHORT_BASE_SYNC",
+		Symbol:         "ETHUSDT",
+		Side:           model.SideShort,
+		StrategyID:     strategy.StrategyIDSLV3Trend2hShort,
+		EntryOrderType: "MARKET",
+		LimitPrice:     decimal.NewFromFloat(1600),
+		Qty:            decimal.NewFromFloat(0.1),
+		SLPrice:        decimal.NewFromFloat(1700),
+		TPPrice:        decimal.NewFromFloat(1400),
+		ATRAtEntry:     decimal.NewFromFloat(40),
+		CreatedAt:      fillTime,
+	})
+	if !okSub || subErr != nil {
+		t.Fatalf("submit base entry: ok=%v err=%v", okSub, subErr)
+	}
+
+	var slv5Fetched int
+	eng2.evaluateDuoBarWithData(context.Background(), oddHour, filters, volMap, bookMap, premMap, func(sym, interval string, limit int) []model.Candle {
+		if interval == "1h" {
+			slv5Fetched++
+		}
+		return nil
+	})
+	if slv5Fetched != 0 {
+		t.Fatalf("expected SLV5 skipped before 1h kline fetch after syncing broker base entry time, got slv5Fetched=%d", slv5Fetched)
+	}
+	if synced := eng2.syncAndGetLastBaseEntryTime(); !synced.After(oddHour.Add(-10 * time.Hour)) {
+		t.Fatalf("expected lastBaseEntryTime synced from broker, got %v", synced)
+	}
+}

@@ -20,6 +20,54 @@ import (
 	"trml/internal/strategy"
 )
 
+type baseEntryFillTracker interface {
+	GetLastBaseEntryFillTime() time.Time
+}
+
+func (e *BotEngine) syncAndGetLastBaseEntryTime() time.Time {
+	if e == nil {
+		return time.Time{}
+	}
+	var brokerFillT time.Time
+	if tracker, okT := e.broker.(baseEntryFillTracker); okT {
+		brokerFillT = tracker.GetLastBaseEntryFillTime()
+	}
+	e.lastBaseEntryMu.Lock()
+	if !brokerFillT.IsZero() && brokerFillT.After(e.lastBaseEntryTime) {
+		e.lastBaseEntryTime = brokerFillT
+	}
+	res := e.lastBaseEntryTime
+	e.lastBaseEntryMu.Unlock()
+	return res
+}
+
+func expectedBarOpenForStrategy(strategyID string, barEndUTC time.Time) time.Time {
+	switch strategy.NormalizeStrategyID(strategyID) {
+	case strategy.StrategyIDSLV2CTA4hLong, strategy.StrategyIDSLV4Carry4hLong:
+		return barEndUTC.Add(-4 * time.Hour)
+	case strategy.StrategyIDSLV3Trend2hShort:
+		return barEndUTC.Add(-2 * time.Hour)
+	case strategy.StrategyIDSLV5Pullback1hShort:
+		return barEndUTC.Add(-1 * time.Hour)
+	default:
+		return barEndUTC
+	}
+}
+
+func staleBarCandidate(sym string, side model.Side, strategyID, reason string, expectedOpen time.Time, bars []model.Candle) strategy.DuoCandidate {
+	cand := strategy.DuoCandidate{
+		Symbol:     sym,
+		Side:       side,
+		StrategyID: strategyID,
+		Reason:     reason,
+		BarOpenUTC: expectedOpen,
+	}
+	if n := len(bars); n > 0 && bars[n-1].OpenTime.Equal(expectedOpen) {
+		cand.Close = bars[n-1].Close
+	}
+	return cand
+}
+
 func (e *BotEngine) exchangeNow() time.Time {
 	if e != nil && e.client != nil {
 		return time.Now().UTC().Add(time.Duration(e.client.GetTimeOffset()) * time.Millisecond)
@@ -707,9 +755,7 @@ func (e *BotEngine) evaluateDuoBarWithData(
 		}
 		data4h = e.fetchAndMergeBarHistory(ctx, targets4h, "4h", 4*time.Hour, barEndUTC, strategy.SLV2HistoryCap, e.candles4h, fetchKlinesFn)
 	}
-	e.lastBaseEntryMu.Lock()
-	lastBaseAt := e.lastBaseEntryTime
-	e.lastBaseEntryMu.Unlock()
+	lastBaseAt := e.syncAndGetLastBaseEntryTime()
 	activeBaseSlotsAtStart := e.broker.GetActiveSlotCount()
 	if counter, okC := e.broker.(sleeveSlotCounter); okC {
 		activeBaseSlotsAtStart = counter.GetActiveSlotCountByFilter(func(id string) bool { return !strategy.IsSLV5Strategy(id) })
@@ -888,9 +934,9 @@ func (e *BotEngine) evaluateDuoBarWithData(
 				var cand strategy.DuoCandidate
 				switch {
 				case accountStale:
-					cand = strategy.DuoCandidate{Symbol: sym, Side: model.SideShort, StrategyID: strategy.StrategyIDSLV3Trend2hShort, Reason: "STALE_ACCOUNT_FEED"}
+					cand = staleBarCandidate(sym, model.SideShort, strategy.StrategyIDSLV3Trend2hShort, "STALE_ACCOUNT_FEED", bar2hOpen, c2h)
 				case len(c2h) == 0 || !c2h[len(c2h)-1].OpenTime.Equal(bar2hOpen):
-					cand = strategy.DuoCandidate{Symbol: sym, Side: model.SideShort, StrategyID: strategy.StrategyIDSLV3Trend2hShort, Reason: "STALE_2H_CANDLE"}
+					cand = staleBarCandidate(sym, model.SideShort, strategy.StrategyIDSLV3Trend2hShort, "STALE_2H_CANDLE", bar2hOpen, c2h)
 				default:
 					cand = strategy.EvaluateSLV3ShortCandidate(snap, c2h, filters[sym].OnboardDate, e.broker.HasActiveOrderOrPosition(sym), isDailyBreached, e.evaluatorCfg)
 				}
@@ -910,9 +956,9 @@ func (e *BotEngine) evaluateDuoBarWithData(
 				var cand strategy.DuoCandidate
 				switch {
 				case accountStale:
-					cand = strategy.DuoCandidate{Symbol: sym, Side: model.SideLong, StrategyID: strategy.StrategyIDSLV2CTA4hLong, Reason: "STALE_ACCOUNT_FEED"}
+					cand = staleBarCandidate(sym, model.SideLong, strategy.StrategyIDSLV2CTA4hLong, "STALE_ACCOUNT_FEED", bar4hOpen, c4h)
 				case len(c4h) == 0 || !c4h[len(c4h)-1].OpenTime.Equal(bar4hOpen):
-					cand = strategy.DuoCandidate{Symbol: sym, Side: model.SideLong, StrategyID: strategy.StrategyIDSLV2CTA4hLong, Reason: "STALE_4H_CANDLE"}
+					cand = staleBarCandidate(sym, model.SideLong, strategy.StrategyIDSLV2CTA4hLong, "STALE_4H_CANDLE", bar4hOpen, c4h)
 				default:
 					cand = strategy.EvaluateSLV2LongCandidate(snap, c4h, btcRegime, btcRegimeValid, filters[sym].OnboardDate, e.broker.HasActiveOrderOrPosition(sym), isDailyBreached, e.evaluatorCfg)
 				}
@@ -944,9 +990,9 @@ func (e *BotEngine) evaluateDuoBarWithData(
 				var cand strategy.DuoCandidate
 				switch {
 				case accountStale:
-					cand = strategy.DuoCandidate{Symbol: sym, Side: model.SideLong, StrategyID: strategy.StrategyIDSLV4Carry4hLong, Reason: "STALE_ACCOUNT_FEED"}
+					cand = staleBarCandidate(sym, model.SideLong, strategy.StrategyIDSLV4Carry4hLong, "STALE_ACCOUNT_FEED", bar4hOpen, c4h)
 				case len(c4h) == 0 || !c4h[len(c4h)-1].OpenTime.Equal(bar4hOpen):
-					cand = strategy.DuoCandidate{Symbol: sym, Side: model.SideLong, StrategyID: strategy.StrategyIDSLV4Carry4hLong, Reason: "STALE_4H_CANDLE"}
+					cand = staleBarCandidate(sym, model.SideLong, strategy.StrategyIDSLV4Carry4hLong, "STALE_4H_CANDLE", bar4hOpen, c4h)
 				default:
 					cand = strategy.EvaluateSLV4Carry4hLongCandidate(snap, c4h, btcRegime, btcRegimeValid, filters[sym].OnboardDate, e.broker.HasActiveOrderOrPosition(sym), isDailyBreached, e.evaluatorCfg)
 				}
@@ -967,11 +1013,11 @@ func (e *BotEngine) evaluateDuoBarWithData(
 				var cand strategy.DuoCandidate
 				switch {
 				case accountStale:
-					cand = strategy.DuoCandidate{Symbol: sym, Side: model.SideShort, StrategyID: strategy.StrategyIDSLV5Pullback1hShort, Reason: "STALE_ACCOUNT_FEED"}
+					cand = staleBarCandidate(sym, model.SideShort, strategy.StrategyIDSLV5Pullback1hShort, "STALE_ACCOUNT_FEED", bar1hOpen, c1h)
 				case len(c1h) == 0 || !c1h[len(c1h)-1].OpenTime.Equal(bar1hOpen):
-					cand = strategy.DuoCandidate{Symbol: sym, Side: model.SideShort, StrategyID: strategy.StrategyIDSLV5Pullback1hShort, Reason: "STALE_1H_CANDLE"}
+					cand = staleBarCandidate(sym, model.SideShort, strategy.StrategyIDSLV5Pullback1hShort, "STALE_1H_CANDLE", bar1hOpen, c1h)
 				case len(c4h) == 0 || !c4h[len(c4h)-1].OpenTime.Equal(expectedBTC4hOpen):
-					cand = strategy.DuoCandidate{Symbol: sym, Side: model.SideShort, StrategyID: strategy.StrategyIDSLV5Pullback1hShort, Reason: "STALE_4H_CANDLE"}
+					cand = staleBarCandidate(sym, model.SideShort, strategy.StrategyIDSLV5Pullback1hShort, "STALE_4H_CANDLE", bar1hOpen, c1h)
 				default:
 					cand = strategy.EvaluateSLV5Pullback1hShortCandidate(snap, c1h, c4h, btcRegime, btcRegimeValid, filters[sym].OnboardDate, e.broker.HasActiveOrderOrPosition(sym), isDailyBreached, e.evaluatorCfg)
 				}
@@ -1020,10 +1066,6 @@ func (e *BotEngine) evaluateDuoBarWithData(
 		e.seedApprovedQuotes(preApproved)
 	}
 
-	type baseEntryFillTracker interface {
-		GetLastBaseEntryFillTime() time.Time
-	}
-
 	e.evalSubmitMu.Lock()
 	approved, rejected, sizingEquity, availBal := buildRecs()
 	finalResults := make([]duoAuditRecord, 0, len(approved)+len(rejected))
@@ -1064,14 +1106,7 @@ func (e *BotEngine) evaluateDuoBarWithData(
 				finalResults = append(finalResults, rec)
 				continue
 			}
-			e.lastBaseEntryMu.Lock()
-			if tracker, okT := e.broker.(baseEntryFillTracker); okT {
-				if fillT := tracker.GetLastBaseEntryFillTime(); fillT.After(e.lastBaseEntryTime) {
-					e.lastBaseEntryTime = fillT
-				}
-			}
-			curLastBase := e.lastBaseEntryTime
-			e.lastBaseEntryMu.Unlock()
+			curLastBase := e.syncAndGetLastBaseEntryTime()
 			if okSB, sbReason := strategy.CanEvaluateStandbySleeve(e.evaluatorCfg.SLV5, activeBaseSlots, curLastBase, rec.snap.Now); !okSB {
 				rec.decision = "REJECT"
 				rec.reason = sbReason
@@ -1256,15 +1291,7 @@ func (e *BotEngine) evaluateDuoBarWithData(
 			streamSyms = append(streamSyms, rec.sym)
 		}
 	}
-	if tracker, okT := e.broker.(baseEntryFillTracker); okT {
-		if fillT := tracker.GetLastBaseEntryFillTime(); !fillT.IsZero() {
-			e.lastBaseEntryMu.Lock()
-			if fillT.After(e.lastBaseEntryTime) {
-				e.lastBaseEntryTime = fillT
-			}
-			e.lastBaseEntryMu.Unlock()
-		}
-	}
+	_ = e.syncAndGetLastBaseEntryTime()
 
 	if len(streamSyms) > 0 {
 		e.reconcileMarketStreams(ctx, streamSyms...)
@@ -1290,7 +1317,7 @@ func (e *BotEngine) evaluateDuoBarWithData(
 		}
 		auditTime := rec.cand.BarOpenUTC
 		if auditTime.IsZero() {
-			auditTime = barEndUTC
+			auditTime = expectedBarOpenForStrategy(rec.cand.StrategyID, barEndUTC)
 		}
 		stateMode := e.storageMode()
 		if e.repo != nil {

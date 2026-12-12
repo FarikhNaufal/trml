@@ -715,3 +715,75 @@ func TestEvaluateSLV2AndSLV3_ConditionalReentryExtremeBars(t *testing.T) {
 		t.Fatalf("expected SLV2 unaffected by SLV4 MaxOwnSlots=2")
 	}
 }
+
+func TestEvaluateDuo_PopulatesCloseAndBarOpenBeforeEarlyReturns(t *testing.T) {
+	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
+	listTime := now.AddDate(-1, 0, 0)
+	evalCfg := makeDuoEvalConfig()
+	evalCfg.SLV2.MinER20 = 0.99
+	evalCfg.SLV3.MinER20 = 0.99
+	evalCfg.SLV4.Enabled = true
+	evalCfg.SLV4.MinRVOL20 = 50.0
+	evalCfg.SLV5.Enabled = true
+	evalCfg.SLV5.MinER20 = 0.99
+
+	makeBars := func(count int, dur time.Duration, basePx float64) []model.Candle {
+		out := make([]model.Candle, count)
+		for i := range out {
+			px := basePx + float64(i%3)*0.5
+			openT := now.Add(time.Duration(i-count) * dur)
+			out[i] = model.Candle{
+				OpenTime:        openT,
+				CloseTime:       openT.Add(dur - time.Millisecond),
+				Open:            px - 0.1,
+				High:            px + 0.5,
+				Low:             px - 0.5,
+				Close:           px,
+				QuoteVolumeUSDT: 30_000_000,
+			}
+		}
+		return out
+	}
+
+	bars4h := makeBars(210, 4*time.Hour, 100.0)
+	bars2h := makeBars(210, 2*time.Hour, 200.0)
+	bars1h := makeBars(210, time.Hour, 300.0)
+
+	snap := makeReadySnap("TESTUSDT", now, bars2h[len(bars2h)-1].Close)
+	snap.FundingRate = -0.0005
+
+	c2 := EvaluateSLV2LongCandidate(snap, bars4h, BTCRegimeChop, true, listTime, false, false, evalCfg)
+	if c2.Reason != "SLV2_LOW_ER20" {
+		t.Fatalf("expected SLV2_LOW_ER20, got %+v", c2)
+	}
+	if !c2.BarOpenUTC.Equal(bars4h[len(bars4h)-1].OpenTime) || c2.Close != bars4h[len(bars4h)-1].Close {
+		t.Fatalf("expected SLV2 meta (%v, %v), got (%v, %v)", bars4h[len(bars4h)-1].OpenTime, bars4h[len(bars4h)-1].Close, c2.BarOpenUTC, c2.Close)
+	}
+
+	c3 := EvaluateSLV3ShortCandidate(snap, bars2h, listTime, false, false, evalCfg)
+	if c3.Reason != "SLV3_LOW_ER20" {
+		t.Fatalf("expected SLV3_LOW_ER20, got %+v", c3)
+	}
+	if !c3.BarOpenUTC.Equal(bars2h[len(bars2h)-1].OpenTime) || c3.Close != bars2h[len(bars2h)-1].Close {
+		t.Fatalf("expected SLV3 meta (%v, %v), got (%v, %v)", bars2h[len(bars2h)-1].OpenTime, bars2h[len(bars2h)-1].Close, c3.BarOpenUTC, c3.Close)
+	}
+
+	c4 := EvaluateSLV4Carry4hLongCandidate(snap, bars4h, BTCRegimeChop, true, listTime, false, false, evalCfg)
+	if c4.Reason != "SLV4_LOW_RVOL20" {
+		t.Fatalf("expected SLV4_LOW_RVOL20, got %+v", c4)
+	}
+	if !c4.BarOpenUTC.Equal(bars4h[len(bars4h)-1].OpenTime) || c4.Close != bars4h[len(bars4h)-1].Close {
+		t.Fatalf("expected SLV4 meta (%v, %v), got (%v, %v)", bars4h[len(bars4h)-1].OpenTime, bars4h[len(bars4h)-1].Close, c4.BarOpenUTC, c4.Close)
+	}
+
+	c5 := EvaluateSLV5Pullback1hShortCandidate(snap, bars1h, bars4h, BTCRegimeChop, true, listTime, false, false, evalCfg)
+	if c5.Reason != "SLV5_LOW_4H_ER20" {
+		t.Fatalf("expected SLV5_LOW_4H_ER20, got %+v", c5)
+	}
+	if !c5.BarOpenUTC.Equal(bars1h[len(bars1h)-1].OpenTime) || c5.Close != bars1h[len(bars1h)-1].Close {
+		t.Fatalf("expected SLV5 1h meta (%v, %v), got (%v, %v)", bars1h[len(bars1h)-1].OpenTime, bars1h[len(bars1h)-1].Close, c5.BarOpenUTC, c5.Close)
+	}
+	if c5.ER20 <= 0 {
+		t.Fatalf("expected SLV5 ER20 populated before early return, got %v", c5.ER20)
+	}
+}
