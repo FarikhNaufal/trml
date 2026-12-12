@@ -787,3 +787,98 @@ func TestEvaluateDuo_PopulatesCloseAndBarOpenBeforeEarlyReturns(t *testing.T) {
 		t.Fatalf("expected SLV5 ER20 populated before early return, got %v", c5.ER20)
 	}
 }
+
+func TestDuoIdentityFallback_And_SleeveLookupBehavior(t *testing.T) {
+	appCfg, err := config.LoadConfigFile("")
+	if err != nil {
+		t.Fatalf("LoadConfigFile: %v", err)
+	}
+	evalCfg := FromAppConfig(*appCfg)
+	evalCfg.Sizing.RiskPerTradePct = decimal.NewFromFloat(0.01)
+	evalCfg.SLV2.SLATRMultiplier = 2.1
+	evalCfg.SLV2.EntryOrderType = "MARKET"
+	evalCfg.SLV2.MaxOwnSlots = 1
+	evalCfg.SLV3.SLATRMultiplier = 3.1
+	evalCfg.SLV3.EntryOrderType = "LIMIT"
+	evalCfg.SLV3.MaxOwnSlots = 2
+	evalCfg.SLV4.SLATRMultiplier = 2.4
+	evalCfg.SLV4.EntryOrderType = "MARKET"
+	evalCfg.SLV4.MaxOwnSlots = 3
+	evalCfg.SLV5.SLATRMultiplier = 1.9
+	evalCfg.SLV5.EntryOrderType = "MARKET"
+	evalCfg.SLV5.MaxOwnSlots = 4
+
+	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
+	snap := makeReadySnap("SOLUSDT", now, 100.0)
+	eq := decimal.NewFromFloat(500.0)
+
+	// Characterization: canonical IDs (trimmed/case-insensitive), empty "", and unknown ID fallback to SLV3 sizing & LIMIT.
+	cases := []struct {
+		id       string
+		wantSL   float64
+		wantType string
+		wantOwn  int
+		wantNorm string
+	}{
+		{StrategyIDSLV2CTA4hLong, 2.1, "MARKET", 1, StrategyIDSLV2CTA4hLong},
+		{"  slv2_cta4h_l_100m  ", 2.1, "MARKET", 1, "slv2_cta4h_l_100m"},
+		{StrategyIDSLV3Trend2hShort, 3.1, "LIMIT", 2, StrategyIDSLV3Trend2hShort},
+		{StrategyIDSLV4Carry4hLong, 2.4, "MARKET", 3, StrategyIDSLV4Carry4hLong},
+		{StrategyIDSLV5Pullback1hShort, 1.9, "MARKET", 4, StrategyIDSLV5Pullback1hShort},
+		{"", 3.1, "LIMIT", 0, StrategyIDUnknown},
+		{"CUSTOM_UNKNOWN", 3.1, "LIMIT", 0, "CUSTOM_UNKNOWN"},
+	}
+
+	for _, tc := range cases {
+		cand := DuoCandidate{
+			Symbol:     "SOLUSDT",
+			Side:       model.SideLong,
+			StrategyID: tc.id,
+			Close:      100.0,
+			ATR14:      1.0,
+			Approved:   true,
+		}
+		_, slPrice, _, _, okEst := EstimateDuoPreSizingSL(cand, snap, evalCfg)
+		if !okEst {
+			t.Fatalf("EstimateDuoPreSizingSL(%q) returned false", tc.id)
+		}
+		intent, okIntent, reason, sub := BuildDuoOrderIntentDetailed(cand, snap, eq, eq, evalCfg)
+		if !okIntent {
+			t.Fatalf("BuildDuoOrderIntentDetailed(%q) failed: %s (%s)", tc.id, reason, sub)
+		}
+		if intent.EntryOrderType != tc.wantType || intent.StrategyID != tc.wantNorm {
+			t.Fatalf("id=%q: got type=%s norm=%s, want type=%s norm=%s", tc.id, intent.EntryOrderType, intent.StrategyID, tc.wantType, tc.wantNorm)
+		}
+		// SLV2/4/5 MARKET use BestAsk=100.01 (sl ~ 100.01 - wantSL); SLV3/unknown LIMIT use Close=100.0 (sl ~ 100.0 - wantSL).
+		slDiff := 100.0 - slPrice
+		if tc.wantType == "MARKET" {
+			slDiff = 100.01 - slPrice
+		}
+		if math.Abs(slDiff-tc.wantSL) > 0.05 {
+			t.Fatalf("id=%q: expected SL dist ~%.2f, got %.4f (slPrice=%.4f)", tc.id, tc.wantSL, slDiff, slPrice)
+		}
+		if tc.wantOwn > 0 {
+			if okOwn, ownReason, _ := CheckSleeveOwnSlotLimit(cand, tc.wantOwn, evalCfg); okOwn || ownReason != "SLEEVE_MAX_OWN_SLOTS_REACHED" {
+				t.Fatalf("id=%q: expected SLEEVE_MAX_OWN_SLOTS_REACHED at %d, got ok=%v reason=%s", tc.id, tc.wantOwn, okOwn, ownReason)
+			}
+		} else {
+			if okOwn, _, _ := CheckSleeveOwnSlotLimit(cand, 100, evalCfg); !okOwn {
+				t.Fatalf("id=%q: expected no MaxOwnSlots cap for empty/unknown ID", tc.id)
+			}
+		}
+		filter := SleeveSlotFilter(tc.id)
+		if !filter(tc.wantNorm) {
+			t.Fatalf("SleeveSlotFilter(%q) failed to match %q", tc.id, tc.wantNorm)
+		}
+	}
+
+	// Disabled all sleeves still retains all 4 exit profiles for open-position protection.
+	appCfg.Duo.SLV2.Enabled = false
+	appCfg.Duo.SLV3.Enabled = false
+	appCfg.Duo.SLV4.Enabled = false
+	appCfg.Duo.SLV5.Enabled = false
+	profiles := BuildDuoExitProfiles(appCfg)
+	if len(profiles) != 4 {
+		t.Fatalf("expected 4 exit profiles even with all sleeves disabled, got %d", len(profiles))
+	}
+}

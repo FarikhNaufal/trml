@@ -398,3 +398,87 @@ func TestSLV4FundingCutoffParity_ALLOUSDT_Dec9(t *testing.T) {
 		t.Fatalf("expected matching SLV4_FUNDING_NOT_NEGATIVE_ENOUGH rejection, got replay=%+v bot=%+v", candReplay, candBot)
 	}
 }
+
+func TestReplayEngine_PortfolioGateAndUnconstrainedCharacterization(t *testing.T) {
+	t0 := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
+	total2h := 520
+	makeBear := func(sym string, startPx float64) []data.HistoricalCandle {
+		return make15mFor2hHistSeries(sym, t0, total2h, 500_000, func(b int) float64 {
+			switch {
+			case b < 450:
+				return startPx - float64(b)*0.12
+			case b < 495:
+				return startPx - 450*0.12 + float64(b-450)*0.25
+			default:
+				return startPx - 450*0.12 + 45*0.25 - float64(b-494)*1.8
+			}
+		})
+	}
+	btcBars := make15mFor2hHistSeries("BTCUSDT", t0, total2h, 50_000_000, func(b int) float64 { return 60000.0 })
+	coinA := makeBear("AAAUSDT", 200.0)
+	coinB := makeBear("BBBUSDT", 200.0)
+
+	f := model.ExchangeFilter{TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.01), MinQty: decimal.NewFromFloat(0.01), MinNotional: decimal.NewFromFloat(5)}
+	mature := t0.AddDate(-1, 0, 0)
+	appCfg, _ := config.LoadConfigFile("")
+	evalCfg := strategy.FromAppConfig(*appCfg)
+	evalCfg.Sizing.RiskPerTradePct = decimal.NewFromFloat(0.015)
+	evalCfg.MaxEntriesPerCycle = 2
+	evalCfg.SLV2.Enabled = false
+	evalCfg.SLV4.Enabled = false
+	evalCfg.SLV5.Enabled = false
+	evalCfg.SLV3.Enabled = true
+	evalCfg.SLV3.TopN = 0
+	evalCfg.SLV3.MinVolume24hUSDT = 0
+	evalCfg.SLV3.MinER20 = 0.25
+	evalCfg.SLV3.MaxOwnSlots = 1
+	evalCfg.SLV3.EntryOrderType = "MARKET"
+
+	runCase := func(unconstrained bool) ([]CandidateEvent, int) {
+		var events []CandidateEvent
+		sim := simbroker.NewSimBroker(simbroker.SimBrokerConfig{
+			InitialEquityUSDT:    decimal.NewFromFloat(500.0),
+			CandleDuration:       15 * time.Minute,
+			MaxSlots:             6,
+			AccountLeverage:      8.0,
+			EntryOrderType:       "MARKET",
+			StrategyExitProfiles: strategy.BuildDuoExitProfiles(appCfg),
+		})
+		eng := NewReplayEngine(ReplayConfig{
+			WarmupBars:               210 * 16,
+			SettleOpenPositionsAtEnd: true,
+			UnconstrainedMode:        unconstrained,
+			ListingTimes:             map[string]time.Time{"AAAUSDT": mature, "BBBUSDT": mature},
+			OnCandidateEvent:         func(ev CandidateEvent) { events = append(events, ev) },
+		}, evalCfg, sim, map[string][]data.HistoricalCandle{
+			"BTCUSDT": btcBars, "AAAUSDT": coinA, "BBBUSDT": coinB,
+		}, map[string]model.ExchangeFilter{
+			"BTCUSDT": f, "AAAUSDT": f, "BBBUSDT": f,
+		})
+		if err := eng.Run(context.Background()); err != nil {
+			t.Fatalf("ReplayEngine.Run(unconstrained=%v): %v", unconstrained, err)
+		}
+		return events, len(sim.ClosedTrades)
+	}
+
+	conEvents, conTrades := runCase(false)
+	uncEvents, uncTrades := runCase(true)
+
+	sawOwnSlotReject := false
+	for _, ev := range conEvents {
+		if ev.Stage == "PORTFOLIO" && ev.Reason == "SLEEVE_MAX_OWN_SLOTS_REACHED" {
+			sawOwnSlotReject = true
+		}
+	}
+	if !sawOwnSlotReject || conTrades == 0 {
+		t.Fatalf("expected SLEEVE_MAX_OWN_SLOTS_REACHED in constrained run, saw=%v trades=%d", sawOwnSlotReject, conTrades)
+	}
+	for _, ev := range uncEvents {
+		if ev.Stage == "PORTFOLIO" {
+			t.Fatalf("expected UnconstrainedMode=true to bypass PORTFOLIO gate, got %+v", ev)
+		}
+	}
+	if uncTrades <= conTrades {
+		t.Fatalf("expected UnconstrainedMode=true to take more trades (%d <= %d)", uncTrades, conTrades)
+	}
+}

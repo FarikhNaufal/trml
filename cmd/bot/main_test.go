@@ -1972,3 +1972,114 @@ func TestEvaluateDuoBar_AuditTimestampCloseAndStandbySync(t *testing.T) {
 		t.Fatalf("expected lastBaseEntryTime synced from broker, got %v", synced)
 	}
 }
+
+func TestEvaluateDuoBar_SleeveMaxOwnSlotsAndTieBreak(t *testing.T) {
+	db, err := storage.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	repo := storage.NewRepository(db)
+
+	barEndUTC := time.Date(2026, 5, 10, 12, 0, 0, 0, time.UTC)
+	bar2hOpen := barEndUTC.Add(-2 * time.Hour)
+	cfg, _ := config.LoadConfigFile("")
+	cfg.DryRun = true
+	cfg.MaxSlots = 6
+	cfg.MaxDirectionalSlots = 6
+	cfg.MaxEntriesPerCycle = 4
+	cfg.RiskPerTradePct = decimal.NewFromFloat(0.015)
+	cfg.Duo.SLV2.Enabled = false
+	cfg.Duo.SLV4.Enabled = false
+	cfg.Duo.SLV5.Enabled = false
+	cfg.Duo.SLV3.Enabled = true
+	cfg.Duo.SLV3.MaxOwnSlots = 1
+	cfg.Duo.SLV3.EntryOrderType = "MARKET"
+
+	evalCfg := strategy.FromAppConfig(*cfg)
+	dry := broker.NewDryRunBroker(decimal.NewFromFloat(1000.0), broker.DryRunConfig{
+		MaxSlots:             cfg.MaxSlots,
+		MaxDailyDrawdownPct:  cfg.MaxDailyDrawdown,
+		AccountLeverage:      cfg.Leverage,
+		EntryOrderType:       "MARKET",
+		StrategyExitProfiles: strategy.BuildDuoExitProfiles(cfg),
+	})
+	defer dry.Close()
+
+	eng := &BotEngine{
+		cfg:             cfg,
+		repo:            repo,
+		broker:          dry,
+		dryRunBroker:    dry,
+		activeStates:    make(map[string]*model.SymbolState),
+		slv3Set:         make(map[string]bool),
+		duoQuoteCache:   make(map[string]duoCachedQuote),
+		exchangeFilters: make(map[string]model.ExchangeFilter),
+		slGuard:         strategy.NewStoplossGuard(evalCfg.StoplossGuard),
+		candles2h:       make(map[string][]model.Candle),
+		evaluatorCfg:    evalCfg,
+		universeCfg:     scanner.FromAppConfig(cfg),
+	}
+
+	makeBear2h := func(startPx float64) []model.Candle {
+		s := make([]model.Candle, 220)
+		for i := range s {
+			openT := bar2hOpen.Add(time.Duration(i-219) * 2 * time.Hour)
+			px := startPx - float64(i)*0.05
+			op := px + 0.01
+			if i >= 180 && i < 205 {
+				op, px = 114.1, 114.0
+			} else if i >= 205 && i < 219 {
+				px = 114.0 + float64(i-204)*0.12
+				op = px - 0.1
+			} else if i == 219 {
+				op, px = 115.5, 110.0
+			}
+			hi, lo := max(op, px)+0.4, min(op, px)-0.4
+			if i == 219 {
+				hi, lo = 115.6, 109.8
+			}
+			s[i] = model.Candle{
+				OpenTime: openT, CloseTime: openT.Add(2*time.Hour - time.Millisecond),
+				Open: op, High: hi, Low: lo, Close: px,
+				VolumeBase: 10000, QuoteVolumeUSDT: 5_000_000,
+			}
+		}
+		return s
+	}
+
+	f := model.ExchangeFilter{
+		TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.1),
+		MinQty: decimal.NewFromFloat(0.1), MinNotional: decimal.NewFromFloat(5),
+		OnboardDate: barEndUTC.AddDate(-1, 0, 0),
+	}
+	filters := map[string]model.ExchangeFilter{"AAAUSDT": f, "BBBUSDT": f}
+	volMap := map[string]float64{"AAAUSDT": 60_000_000, "BBBUSDT": 60_000_000}
+	bookMap := map[string]model.BookQuote{
+		"AAAUSDT": {BestBid: 109.98, BestAsk: 110.02},
+		"BBBUSDT": {BestBid: 109.98, BestAsk: 110.02},
+	}
+	premMap := map[string]exchange.PremiumIndexQuote{
+		"AAAUSDT": {MarkPrice: 110.0, LastFundingRate: 0.0001},
+		"BBBUSDT": {MarkPrice: 110.0, LastFundingRate: 0.0001},
+	}
+	bars := makeBear2h(125)
+	eng.evaluateDuoBarWithData(context.Background(), barEndUTC, filters, volMap, bookMap, premMap, func(sym, interval string, limit int) []model.Candle {
+		if interval == "2h" {
+			return slices.Clone(bars)
+		}
+		return nil
+	})
+
+	if !dry.HasActiveOrderOrPosition("AAAUSDT") || dry.HasActiveOrderOrPosition("BBBUSDT") {
+		t.Fatalf("expected alphabetical tie-break AAAUSDT approved and BBBUSDT rejected; active(AAA)=%v active(BBB)=%v",
+			dry.HasActiveOrderOrPosition("AAAUSDT"), dry.HasActiveOrderOrPosition("BBBUSDT"))
+	}
+	var bReason string
+	if err := db.RawConn().QueryRow(`SELECT reject_reason_code FROM signal_audit_log WHERE symbol='BBBUSDT' ORDER BY id DESC LIMIT 1`).Scan(&bReason); err != nil {
+		t.Fatalf("query BBBUSDT audit: %v", err)
+	}
+	if bReason != "SLEEVE_MAX_OWN_SLOTS_REACHED" {
+		t.Fatalf("expected BBBUSDT rejected with SLEEVE_MAX_OWN_SLOTS_REACHED, got %s", bReason)
+	}
+}
