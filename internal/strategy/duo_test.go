@@ -812,21 +812,23 @@ func TestDuoIdentityFallback_And_SleeveLookupBehavior(t *testing.T) {
 	snap := makeReadySnap("SOLUSDT", now, 100.0)
 	eq := decimal.NewFromFloat(500.0)
 
-	// Characterization: canonical IDs (trimmed/case-insensitive), empty "", and unknown ID fallback to SLV3 sizing & LIMIT.
+	// Canonical IDs (trimmed/case-insensitive) succeed; empty "" and unknown IDs fail closed during sizing.
 	cases := []struct {
-		id       string
-		wantSL   float64
-		wantType string
-		wantOwn  int
-		wantNorm string
+		id         string
+		wantFail   bool
+		wantSL     float64
+		wantType   string
+		wantOwn    int
+		wantNorm   string
+		wantReason string
 	}{
-		{StrategyIDSLV2CTA4hLong, 2.1, "MARKET", 1, StrategyIDSLV2CTA4hLong},
-		{"  slv2_cta4h_l_100m  ", 2.1, "MARKET", 1, "slv2_cta4h_l_100m"},
-		{StrategyIDSLV3Trend2hShort, 3.1, "LIMIT", 2, StrategyIDSLV3Trend2hShort},
-		{StrategyIDSLV4Carry4hLong, 2.4, "MARKET", 3, StrategyIDSLV4Carry4hLong},
-		{StrategyIDSLV5Pullback1hShort, 1.9, "MARKET", 4, StrategyIDSLV5Pullback1hShort},
-		{"", 3.1, "LIMIT", 0, StrategyIDUnknown},
-		{"CUSTOM_UNKNOWN", 3.1, "LIMIT", 0, "CUSTOM_UNKNOWN"},
+		{StrategyIDSLV2CTA4hLong, false, 2.1, "MARKET", 1, StrategyIDSLV2CTA4hLong, "SIGNAL_APPROVED"},
+		{"  slv2_cta4h_l_100m  ", false, 2.1, "MARKET", 1, "slv2_cta4h_l_100m", "SIGNAL_APPROVED"},
+		{StrategyIDSLV3Trend2hShort, false, 3.1, "LIMIT", 2, StrategyIDSLV3Trend2hShort, "SIGNAL_APPROVED"},
+		{StrategyIDSLV4Carry4hLong, false, 2.4, "MARKET", 3, StrategyIDSLV4Carry4hLong, "SIGNAL_APPROVED"},
+		{StrategyIDSLV5Pullback1hShort, false, 1.9, "MARKET", 4, StrategyIDSLV5Pullback1hShort, "SIGNAL_APPROVED"},
+		{"", true, 0, "", 0, StrategyIDUnknown, "UNKNOWN_STRATEGY_ID"},
+		{"CUSTOM_UNKNOWN", true, 0, "", 0, "CUSTOM_UNKNOWN", "UNKNOWN_STRATEGY_ID"},
 	}
 
 	for _, tc := range cases {
@@ -839,23 +841,30 @@ func TestDuoIdentityFallback_And_SleeveLookupBehavior(t *testing.T) {
 			Approved:   true,
 		}
 		_, slPrice, _, _, okEst := EstimateDuoPreSizingSL(cand, snap, evalCfg)
-		if !okEst {
-			t.Fatalf("EstimateDuoPreSizingSL(%q) returned false", tc.id)
-		}
 		intent, okIntent, reason, sub := BuildDuoOrderIntentDetailed(cand, snap, eq, eq, evalCfg)
-		if !okIntent {
-			t.Fatalf("BuildDuoOrderIntentDetailed(%q) failed: %s (%s)", tc.id, reason, sub)
-		}
-		if intent.EntryOrderType != tc.wantType || intent.StrategyID != tc.wantNorm {
-			t.Fatalf("id=%q: got type=%s norm=%s, want type=%s norm=%s", tc.id, intent.EntryOrderType, intent.StrategyID, tc.wantType, tc.wantNorm)
-		}
-		// SLV2/4/5 MARKET use BestAsk=100.01 (sl ~ 100.01 - wantSL); SLV3/unknown LIMIT use Close=100.0 (sl ~ 100.0 - wantSL).
-		slDiff := 100.0 - slPrice
-		if tc.wantType == "MARKET" {
-			slDiff = 100.01 - slPrice
-		}
-		if math.Abs(slDiff-tc.wantSL) > 0.05 {
-			t.Fatalf("id=%q: expected SL dist ~%.2f, got %.4f (slPrice=%.4f)", tc.id, tc.wantSL, slDiff, slPrice)
+		if tc.wantFail {
+			if okEst || okIntent || reason != tc.wantReason || sub != tc.wantNorm {
+				t.Fatalf("id=%q: expected fail-closed (%s, %s), got okEst=%v okIntent=%v reason=%s sub=%s",
+					tc.id, tc.wantReason, tc.wantNorm, okEst, okIntent, reason, sub)
+			}
+		} else {
+			if !okEst {
+				t.Fatalf("EstimateDuoPreSizingSL(%q) returned false", tc.id)
+			}
+			if !okIntent {
+				t.Fatalf("BuildDuoOrderIntentDetailed(%q) failed: %s (%s)", tc.id, reason, sub)
+			}
+			if intent.EntryOrderType != tc.wantType || intent.StrategyID != tc.wantNorm {
+				t.Fatalf("id=%q: got type=%s norm=%s, want type=%s norm=%s", tc.id, intent.EntryOrderType, intent.StrategyID, tc.wantType, tc.wantNorm)
+			}
+			// SLV2/4/5 MARKET use BestAsk=100.01 (sl ~ 100.01 - wantSL); SLV3 LIMIT uses Close=100.0 (sl ~ 100.0 - wantSL).
+			slDiff := 100.0 - slPrice
+			if tc.wantType == "MARKET" {
+				slDiff = 100.01 - slPrice
+			}
+			if math.Abs(slDiff-tc.wantSL) > 0.05 {
+				t.Fatalf("id=%q: expected SL dist ~%.2f, got %.4f (slPrice=%.4f)", tc.id, tc.wantSL, slDiff, slPrice)
+			}
 		}
 		if tc.wantOwn > 0 {
 			if okOwn, ownReason, _ := CheckSleeveOwnSlotLimit(cand, tc.wantOwn, evalCfg); okOwn || ownReason != "SLEEVE_MAX_OWN_SLOTS_REACHED" {

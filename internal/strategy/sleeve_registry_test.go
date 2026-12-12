@@ -57,7 +57,7 @@ func TestSleeveRegistry_LookupTimeframesAndSafetyInvariants(t *testing.T) {
 		}
 	}
 
-	// Verify disabled sleeves keep exit profiles and unknown ID preserves legacy SLV3 sizing fallback.
+	// Verify disabled sleeves keep exit profiles and unknown ID fails closed during sizing.
 	appCfg, err := config.LoadConfigFile("")
 	if err != nil {
 		t.Fatalf("LoadConfigFile: %v", err)
@@ -76,7 +76,7 @@ func TestSleeveRegistry_LookupTimeframesAndSafetyInvariants(t *testing.T) {
 	evalCfg.SLV3.SLATRMultiplier = 3.25
 	evalCfg.SLV3.EntryOrderType = "LIMIT"
 	snap := makeReadySnap("BTCUSDT", time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC), 100.0)
-	intent, okIntent, reason, _ := BuildDuoOrderIntentDetailed(DuoCandidate{
+	_, okIntent, reason, sub := BuildDuoOrderIntentDetailed(DuoCandidate{
 		Symbol:     "BTCUSDT",
 		Side:       model.SideLong,
 		StrategyID: "UNKNOWN_ID",
@@ -84,8 +84,8 @@ func TestSleeveRegistry_LookupTimeframesAndSafetyInvariants(t *testing.T) {
 		ATR14:      1.0,
 		Approved:   true,
 	}, snap, decimal.NewFromFloat(500.0), decimal.NewFromFloat(500.0), evalCfg)
-	if !okIntent || intent.EntryOrderType != "LIMIT" {
-		t.Fatalf("expected unknown ID fallback to preserve SLV3 LIMIT behavior, ok=%v type=%s reason=%s", okIntent, intent.EntryOrderType, reason)
+	if okIntent || reason != "UNKNOWN_STRATEGY_ID" || sub != "UNKNOWN_ID" {
+		t.Fatalf("expected unknown ID sizing to fail closed with UNKNOWN_STRATEGY_ID, ok=%v reason=%s sub=%s", okIntent, reason, sub)
 	}
 
 	if !IsBaseDuoStrategy(StrategyIDSLV2CTA4hLong) || !IsBaseDuoStrategy("  slv3_trend2h_s ") || !IsBaseDuoStrategy(StrategyIDSLV4Carry4hLong) ||

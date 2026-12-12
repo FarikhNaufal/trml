@@ -22,17 +22,17 @@ func BuildDuoOrderIntent(
 }
 
 // resolveDuoOrderSizingParams resolves sleeve sizing configuration, entry type, initial raw entry price,
-// SL ATR multiplier, and max SL distance cap for a DuoCandidate.
-func resolveDuoOrderSizingParams(cand DuoCandidate, snap model.MarketSnapshot, cfg EvaluatorConfig) (slv DuoSleeveConfig, entryType string, rawEntry, slMult, maxSL float64) {
+// SL ATR multiplier, and max SL distance cap for a registered DuoCandidate strategy ID.
+// Unknown or empty strategy IDs fail closed (ok=false) rather than silently inheriting another sleeve's sizing rules.
+func resolveDuoOrderSizingParams(cand DuoCandidate, snap model.MarketSnapshot, cfg EvaluatorConfig) (slv DuoSleeveConfig, entryType string, rawEntry, slMult, maxSL float64, ok bool) {
+	spec, found := LookupSleeveSpec(cand.StrategyID)
+	if !found {
+		return DuoSleeveConfig{}, "", 0, 0, 0, false
+	}
+	slv = spec.Config(cfg)
 	defaultEntryType := "LIMIT"
-	if spec, ok := LookupSleeveSpec(cand.StrategyID); ok {
-		slv = spec.Config(cfg)
-		if spec.DefaultEntryOrderType != "" {
-			defaultEntryType = spec.DefaultEntryOrderType
-		}
-	} else {
-		// Pre-existing fallback preserved: unknown/empty strategy IDs inherit SLV3 sizing and LIMIT entry mode.
-		slv = cfg.SLV3
+	if spec.DefaultEntryOrderType != "" {
+		defaultEntryType = spec.DefaultEntryOrderType
 	}
 
 	entryType = strings.ToUpper(strings.TrimSpace(slv.EntryOrderType))
@@ -71,7 +71,7 @@ func resolveDuoOrderSizingParams(cand DuoCandidate, snap model.MarketSnapshot, c
 	if maxSL <= 0 {
 		maxSL = 0.08
 	}
-	return slv, entryType, rawEntry, slMult, maxSL
+	return slv, entryType, rawEntry, slMult, maxSL, true
 }
 
 // EstimateDuoPreSizingSL computes pre-sizing entry, quantized SL price, relative SL distance fraction,
@@ -80,8 +80,8 @@ func EstimateDuoPreSizingSL(cand DuoCandidate, snap model.MarketSnapshot, cfg Ev
 	if !isFinitePositive(cand.ATR14) {
 		return 0, 0, 0, 0, false
 	}
-	slv, _, rawEntryVal, slMult, maxSL := resolveDuoOrderSizingParams(cand, snap, cfg)
-	if !isFinitePositive(rawEntryVal) || !isFinitePositive(slMult) {
+	slv, _, rawEntryVal, slMult, maxSL, okParams := resolveDuoOrderSizingParams(cand, snap, cfg)
+	if !okParams || !isFinitePositive(rawEntryVal) || !isFinitePositive(slMult) {
 		return 0, 0, 0, 0, false
 	}
 
@@ -132,7 +132,10 @@ func BuildDuoOrderIntentDetailed(
 		return model.OrderIntent{}, false, cand.Reason, cand.SubReason
 	}
 
-	slv, entryType, rawEntry, slMult, maxSL := resolveDuoOrderSizingParams(cand, snap, cfg)
+	slv, entryType, rawEntry, slMult, maxSL, okParams := resolveDuoOrderSizingParams(cand, snap, cfg)
+	if !okParams {
+		return model.OrderIntent{}, false, "UNKNOWN_STRATEGY_ID", NormalizeStrategyID(cand.StrategyID)
+	}
 
 	riskPct := applyPortfolioDDThrottleAndCap(cfg.Sizing.RiskPerTradePct, snap, cfg)
 	if slv.RiskScale > 0 && slv.RiskScale != 1.0 {
