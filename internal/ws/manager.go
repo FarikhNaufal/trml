@@ -649,12 +649,6 @@ func (d *DynamicStream) syncConnStreamsLocked(ctx context.Context, conn *websock
 	return len(added), len(removed), nil
 }
 
-func (d *DynamicStream) sendControlMsg(ctx context.Context, conn *websocket.Conn, method string, params []string) error {
-	d.sendMu.Lock()
-	defer d.sendMu.Unlock()
-	return d.writeControlMsgLocked(ctx, conn, method, params)
-}
-
 func (d *DynamicStream) writeControlMsgLocked(ctx context.Context, conn *websocket.Conn, method string, params []string) error {
 	if len(params) == 0 {
 		return nil
