@@ -311,7 +311,7 @@ func (b *BinanceLiveBroker) submitReservedEntryWithParams(intent model.OrderInte
 		}
 		// Jika target price kebetulan sama persis dengan yang baru saja ditolak -5022, dorong 1 tick keluar
 		if updated.LimitPrice.Equal(currIntent.LimitPrice) && ef.TickSize.GreaterThan(decimal.Zero) {
-			nudgedBid, nudgedAsk := bid, ask
+			var nudgedBid, nudgedAsk float64
 			if currIntent.Side == model.SideShort {
 				nudgedBid = updated.LimitPrice.InexactFloat64()
 				nudgedAsk, _ = updated.LimitPrice.Add(ef.TickSize).Float64()

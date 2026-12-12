@@ -4024,9 +4024,14 @@ func TestLiveBroker_OfflineReconciliation_MissedFill_And_OfflineClose(t *testing
 		// Simulasikan internet pulih setelah 200 detik dan Worker 4 mengecek timeout
 		b.CheckPendingEntryTimeouts(time.Now().UTC())
 
-		deadline := time.Now().Add(2 * time.Second)
+		deadline := time.Now().Add(5 * time.Second)
+		var protAcked bool
 		for time.Now().Before(deadline) {
-			if slPlaced.Load() > 0 && tpPlaced.Load() > 0 {
+			b.Mu.Lock()
+			prot := b.Protections["SOLUSDT"]
+			protAcked = prot != nil && prot.SLStatus == model.ProtectionAcked
+			b.Mu.Unlock()
+			if slPlaced.Load() > 0 && tpPlaced.Load() > 0 && protAcked {
 				break
 			}
 			time.Sleep(10 * time.Millisecond)
@@ -4034,11 +4039,8 @@ func TestLiveBroker_OfflineReconciliation_MissedFill_And_OfflineClose(t *testing
 		if slPlaced.Load() != 1 || tpPlaced.Load() != 1 {
 			t.Fatalf("expected SL & TP algo orders armed after -2011 QueryOrder recovery, got SL=%d TP=%d", slPlaced.Load(), tpPlaced.Load())
 		}
-		b.Mu.Lock()
-		prot := b.Protections["SOLUSDT"]
-		b.Mu.Unlock()
-		if prot == nil || prot.SLStatus != model.ProtectionAcked {
-			t.Fatalf("expected ProtectionAcked on SOLUSDT, got %+v", prot)
+		if !protAcked {
+			t.Fatalf("expected ProtectionAcked on SOLUSDT")
 		}
 	})
 
@@ -7932,7 +7934,10 @@ func TestLiveBroker_AmbiguousMarketEntryExpiresIn15sAndCleansUpOnReject(t *testi
 	}
 	b.Mu.Lock()
 	ord := b.OrdersByClient["MKT_AMBIG_1"]
-	createdAt := ord.CreatedAt
+	var createdAt time.Time
+	if ord != nil {
+		createdAt = ord.CreatedAt
+	}
 	marg := b.ReservedEntryMargins["MKT_AMBIG_1"]
 	b.Mu.Unlock()
 	if ord == nil || ord.Status != model.StatusPendingNew || marg.LessThanOrEqual(decimal.Zero) {
@@ -8469,7 +8474,9 @@ func TestLiveBroker_ExecutionSlippageTelemetry(t *testing.T) {
 		return id, nil
 	}
 	b.CancelAlgoOrderFn = func(ctx context.Context, symbol string, algoID int64) error { return nil }
-	b.CancelOrderFn = func(ctx context.Context, symbol string, exchangeOrderID int64, clientOrderID string) error { return nil }
+	b.CancelOrderFn = func(ctx context.Context, symbol string, exchangeOrderID int64, clientOrderID string) error {
+		return nil
+	}
 
 	// 1. ENTRY_MARKET LONG (SLV2) via REST RESULT + duplicate WS FILLED -> should emit ONLY ONCE (+10.0 bps)
 	if ok, err := b.SubmitLimitEntry(model.OrderIntent{

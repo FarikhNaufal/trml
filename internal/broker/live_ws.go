@@ -805,7 +805,7 @@ func (b *BinanceLiveBroker) HandleUserDataOrderUpdateDetailed(evt model.OrderTra
 
 				b.Mu.Lock()
 				prot, hasProt = b.Protections[symbol]
-				prevPosQty, hadPos = b.ActivePositions[symbol]
+				_, hadPos = b.ActivePositions[symbol]
 				if !hadPos && !hasProt {
 					b.Mu.Unlock()
 					return

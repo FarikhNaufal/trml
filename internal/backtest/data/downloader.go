@@ -352,7 +352,7 @@ func (d *Downloader) fetchDaily(
 	if status == 404 {
 		// Protected REST fallback (only runs when explicitly enabled via --allow-rest-fallback / --today, and rate-limited <= 900w/m).
 		if !d.httpClient.AllowRESTFallback() {
-			return nil, fmt.Errorf("Binance Vision daily archive 404 for %s %s (REST fallback disabled to protect IP)", symbol, dateStr)
+			return nil, fmt.Errorf("binance vision daily archive 404 for %s %s (REST fallback disabled to protect IP)", symbol, dateStr)
 		}
 		return d.fetchFromLiveAPI(ctx, symbol, interval, date, cacheFile, isToday, nowUTC)
 	}
