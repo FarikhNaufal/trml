@@ -31,6 +31,7 @@ type CandidateEvent struct {
 	FundingRate        float64
 	Vol24hUSDT         float64
 	Score              float64
+	Candidate          strategy.DuoCandidate
 	ActiveSlots        int
 	ActiveLongSlots    int
 	ActiveShortSlots   int
@@ -1001,6 +1002,7 @@ func (r *ReplayEngine) emitCandidateEvent(
 		FundingRate:        cand.FundingRate,
 		Vol24hUSDT:         cand.Vol24hUSDT,
 		Score:              cand.Score,
+		Candidate:          cand,
 		ActiveSlots:        activeSlots,
 		ActiveLongSlots:    activeLongSlots,
 		ActiveShortSlots:   activeShortSlots,

@@ -914,3 +914,129 @@ func TestReplayEngine_OnCandidateEventHookCapturesRejections(t *testing.T) {
 		t.Fatalf("expected SLV3_LOW_ER20 CandidateEvent, got first event=%+v", events[0])
 	}
 }
+
+func TestReplayEngine_OnCandidateEventPreservesSLV5SLATRMultiplierOverride(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	step := 15 * time.Minute
+	totalBars := 250 * 16 // 250 4h bars = 1000 1h bars = 4000 15m bars
+	btc := make([]data.HistoricalCandle, totalBars)
+	alt := make([]data.HistoricalCandle, totalBars)
+	for i := 0; i < totalBars; i++ {
+		op := t0.Add(time.Duration(i) * step)
+		cl := op.Add(step)
+		btcPx := 60000.0 - float64(i)*0.5
+		btc[i] = data.HistoricalCandle{
+			OpenTime: op, CloseTime: cl, Symbol: "BTCUSDT",
+			Open: btcPx, High: btcPx + 50, Low: btcPx - 50, Close: btcPx, Volume: 100, QuoteVolume: 5_000_000,
+		}
+		hr := i / 4
+		px := 350.0 - float64(hr)*0.22
+		openPx := px + 0.25
+		hi := px + 0.65
+		lo := px - 0.65
+		qVol := 500_000.0 // 2.0M per 1h bar -> 48M 24h
+		switch hr {
+		case 996, 997, 998:
+			base := 350.0 - 995.0*0.22
+			px = base + 0.30*float64(hr-995)
+			openPx = px - 0.10
+			hi = base + 2.80 // high wick relative to ~1.3 ATR yields SLATRMultiplierOverride > 1.3
+			lo = px - 0.30
+			qVol = 550_000.0
+		case 999:
+			base := 350.0 - 995.0*0.22
+			openPx = base + 0.40
+			px = base - 1.20
+			hi = openPx + 0.20
+			lo = px - 0.30
+			qVol = 1_250_000.0 // 5.0M per 1h bar -> strong RVOL20
+		}
+		alt[i] = data.HistoricalCandle{
+			OpenTime: op, CloseTime: cl, Symbol: "ALTUSDT",
+			Open: openPx, High: hi, Low: lo, Close: px, Volume: qVol / px, QuoteVolume: qVol,
+		}
+	}
+
+	sim := simbroker.NewSimBroker(simbroker.SimBrokerConfig{
+		InitialEquityUSDT: decimal.NewFromFloat(200),
+		MaxSlots:          6,
+		EntryOrderType:    "MARKET",
+		MakerFeeRate:      decimal.NewFromFloat(0.0002),
+		TakerFeeRate:      decimal.NewFromFloat(0.0005),
+	})
+	filter := model.ExchangeFilter{
+		TickSize: decimal.NewFromFloat(0.001), StepSize: decimal.NewFromFloat(0.01),
+		MinQty: decimal.NewFromFloat(0.01), MinNotional: decimal.NewFromFloat(5.0),
+		OnboardDate: t0.AddDate(-1, 0, 0),
+	}
+	sim.SetExchangeFilter("ALTUSDT", filter)
+
+	var slv5Events []CandidateEvent
+	var lastReasons []string
+	eng := NewReplayEngine(ReplayConfig{
+		WarmupBars:   3960,
+		BenchmarkSym: "BTCUSDT",
+		ListingTimes: map[string]time.Time{"ALTUSDT": filter.OnboardDate},
+		OnCandidateEvent: func(ev CandidateEvent) {
+			if ev.StrategyID == strategy.StrategyIDSLV5Pullback1hShort {
+				if ev.Stage != "STRATEGY" {
+					slv5Events = append(slv5Events, ev)
+				} else {
+					lastReasons = append(lastReasons, ev.Reason)
+				}
+			}
+		},
+	}, strategy.EvaluatorConfig{
+		CandleDuration:    15 * time.Minute,
+		MaxSlots:          6,
+		MinListingAgeDays: 180,
+		SLV5: strategy.DuoSleeveConfig{
+			Enabled:             true,
+			MinVolume24hUSDT:    20_000_000,
+			MinER20:             0.22,
+			EMAFast:             20,
+			EMASlow:             50,
+			EMATrend:            200,
+			SLATRMultiplier:     1.3,
+			MinSLDistancePct:    decimal.NewFromFloat(0.008),
+			MaxSLDistancePct:    0.08,
+			MinRVOL20:           1.1,
+			CooldownMinutes:     720,
+			EntryOrderType:      "MARKET",
+			StandbyMaxBaseSlots: 1,
+			StandbyMaxOwnSlots:  1,
+			MinShortFundingRate: -0.99,
+		},
+		Sizing: strategy.SizingConfig{
+			RiskPerTradePct:                decimal.NewFromFloat(0.01),
+			MaxSlotMarginFraction:          decimal.NewFromFloat(0.30),
+			AvailableBalanceBufferFraction: decimal.NewFromFloat(0.90),
+			AccountLeverage:                5.0,
+		},
+	}, sim, map[string][]data.HistoricalCandle{
+		"BTCUSDT": btc,
+		"ALTUSDT": alt,
+	}, map[string]model.ExchangeFilter{
+		"ALTUSDT": filter,
+	})
+
+	if err := eng.Run(context.Background()); err != nil {
+		t.Fatalf("replay run failed: %v", err)
+	}
+	if len(slv5Events) == 0 {
+		t.Fatalf("expected at least 1 post-strategy SLV5 CandidateEvent (reasons=%v)", lastReasons)
+	}
+	foundOverride := false
+	for _, ev := range slv5Events {
+		if ev.Candidate.SLATRMultiplierOverride > 1.3 {
+			foundOverride = true
+			if ev.Candidate.StrategyID != strategy.StrategyIDSLV5Pullback1hShort || ev.Candidate.Close != ev.Close {
+				t.Fatalf("expected full DuoCandidate preserved, got %+v", ev)
+			}
+			break
+		}
+	}
+	if !foundOverride {
+		t.Fatalf("expected SLV5 SLATRMultiplierOverride > 1.3 in CandidateEvent, got %+v", slv5Events[0].Candidate)
+	}
+}
