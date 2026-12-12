@@ -5,7 +5,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/shopspring/decimal"
 	"trml/internal/config"
 )
 
@@ -61,45 +60,11 @@ func NormalizeStrategyID(id string) string {
 	return trimmed
 }
 
-// DuoSleeveConfig defines parameters for one directional sleeve of D1_DUO_PURE.
-type DuoSleeveConfig struct {
-	Enabled             bool
-	TopN                int
-	MinVolume24hUSDT    float64
-	MinER20             float64
-	EMAFast             int
-	EMASlow             int
-	EMATrend            int
-	BlockBTC4hBear      bool
-	SLATRMultiplier     float64
-	MinSLDistancePct    decimal.Decimal
-	MaxSLDistancePct    float64
-	TrailingEnabled     bool
-	ChandelierTrailing  bool
-	TrailingActivateATR float64
-	TrailingDistanceATR float64
-	MaxHoldingDuration  time.Duration
-	LimitTTL            time.Duration
-	CooldownMinutes     int
-	ReentryExtremeBars  int
-	EntryOrderType      string
-	MaxLongFundingRate  float64
-	MinShortFundingRate float64
-	HighLookback        int
-	MinRVOL20           float64
-	RiskScale           float64
-	StandbyMaxBaseSlots int
-	StandbyMinIdle      time.Duration
-	StandbyMaxOwnSlots  int
-	MaxOwnSlots         int
-}
+// DuoSleeveConfig aliases config.DuoSleeveConfig as the single source of truth for sleeve parameters.
+type DuoSleeveConfig = config.DuoSleeveConfig
 
-// StoplossGuardConfig mirrors Freqtrade StoplossGuard rolling lock parameters.
-type StoplossGuardConfig struct {
-	TradeLimit   int
-	Lookback     time.Duration
-	StopDuration time.Duration
-}
+// StoplossGuardConfig aliases config.StoplossGuardConfig as the single source of truth for StoplossGuard parameters.
+type StoplossGuardConfig = config.StoplossGuardConfig
 
 // EvaluatorConfig holds the minimal D1_DUO_PURE evaluation, freshness, sizing, and protection settings.
 type EvaluatorConfig struct {
@@ -129,40 +94,6 @@ type EvaluatorConfig struct {
 
 // FromAppConfig converts config.Config into a lean D1_DUO_PURE EvaluatorConfig.
 func FromAppConfig(cfg config.Config) EvaluatorConfig {
-	mapSleeve := func(s config.DuoSleeveConfig) DuoSleeveConfig {
-		return DuoSleeveConfig{
-			Enabled:             s.Enabled,
-			TopN:                s.TopN,
-			MinVolume24hUSDT:    s.MinVolume24hUSDT,
-			MinER20:             s.MinER20,
-			EMAFast:             s.EMAFast,
-			EMASlow:             s.EMASlow,
-			EMATrend:            s.EMATrend,
-			BlockBTC4hBear:      s.BlockBTC4hBear,
-			SLATRMultiplier:     s.SLATRMultiplier,
-			MinSLDistancePct:    s.MinSLDistancePct,
-			MaxSLDistancePct:    s.MaxSLDistancePct,
-			TrailingEnabled:     s.TrailingEnabled,
-			ChandelierTrailing:  s.ChandelierTrailing,
-			TrailingActivateATR: s.TrailingActivateATR,
-			TrailingDistanceATR: s.TrailingDistanceATR,
-			MaxHoldingDuration:  s.MaxHoldingDuration,
-			LimitTTL:            s.LimitTTL,
-			CooldownMinutes:     s.CooldownMinutes,
-			ReentryExtremeBars:  s.ReentryExtremeBars,
-			EntryOrderType:      s.EntryOrderType,
-			MaxLongFundingRate:  s.MaxLongFundingRate,
-			MinShortFundingRate: s.MinShortFundingRate,
-			HighLookback:        s.HighLookback,
-			MinRVOL20:           s.MinRVOL20,
-			RiskScale:           s.RiskScale,
-			StandbyMaxBaseSlots: s.StandbyMaxBaseSlots,
-			StandbyMinIdle:      s.StandbyMinIdle,
-			StandbyMaxOwnSlots:  s.StandbyMaxOwnSlots,
-			MaxOwnSlots:         s.MaxOwnSlots,
-		}
-	}
-
 	return EvaluatorConfig{
 		CandleDuration:              cfg.CandleDuration,
 		MaxBookStaleness:            cfg.MaxBookStaleness,
@@ -180,15 +111,11 @@ func FromAppConfig(cfg config.Config) EvaluatorConfig {
 		DDThrottleTier2RiskMult:     cfg.DDThrottleTier2RiskMult,
 		MaxEffectiveRiskPerTradePct: cfg.MaxEffectiveRiskPerTradePct,
 		MinListingAgeDays:           cfg.Duo.MinListingAgeDays,
-		SLV2:                        mapSleeve(cfg.Duo.SLV2),
-		SLV3:                        mapSleeve(cfg.Duo.SLV3),
-		SLV4:                        mapSleeve(cfg.Duo.SLV4),
-		SLV5:                        mapSleeve(cfg.Duo.SLV5),
-		StoplossGuard: StoplossGuardConfig{
-			TradeLimit:   cfg.Duo.StoplossGuard.TradeLimit,
-			Lookback:     cfg.Duo.StoplossGuard.Lookback,
-			StopDuration: cfg.Duo.StoplossGuard.StopDuration,
-		},
+		SLV2:                        cfg.Duo.SLV2,
+		SLV3:                        cfg.Duo.SLV3,
+		SLV4:                        cfg.Duo.SLV4,
+		SLV5:                        cfg.Duo.SLV5,
+		StoplossGuard:               cfg.Duo.StoplossGuard,
 		Sizing: SizingConfig{
 			RiskPerTradePct:                cfg.RiskPerTradePct,
 			MaxSlotMarginFraction:          cfg.MaxSlotMarginFrac,
