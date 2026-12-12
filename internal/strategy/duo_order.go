@@ -24,22 +24,20 @@ func BuildDuoOrderIntent(
 // resolveDuoOrderSizingParams resolves sleeve sizing configuration, entry type, initial raw entry price,
 // SL ATR multiplier, and max SL distance cap for a DuoCandidate.
 func resolveDuoOrderSizingParams(cand DuoCandidate, snap model.MarketSnapshot, cfg EvaluatorConfig) (slv DuoSleeveConfig, entryType string, rawEntry, slMult, maxSL float64) {
-	slv = cfg.SLV3
-	if IsSLV2Strategy(cand.StrategyID) {
-		slv = cfg.SLV2
-	} else if IsSLV4Strategy(cand.StrategyID) {
-		slv = cfg.SLV4
-	} else if IsSLV5Strategy(cand.StrategyID) {
-		slv = cfg.SLV5
+	defaultEntryType := "LIMIT"
+	if spec, ok := LookupSleeveSpec(cand.StrategyID); ok {
+		slv = spec.Config(cfg)
+		if spec.DefaultEntryOrderType != "" {
+			defaultEntryType = spec.DefaultEntryOrderType
+		}
+	} else {
+		// Pre-existing fallback preserved: unknown/empty strategy IDs inherit SLV3 sizing and LIMIT entry mode.
+		slv = cfg.SLV3
 	}
 
 	entryType = strings.ToUpper(strings.TrimSpace(slv.EntryOrderType))
 	if entryType == "" {
-		if IsSLV2Strategy(cand.StrategyID) || IsSLV4Strategy(cand.StrategyID) || IsSLV5Strategy(cand.StrategyID) {
-			entryType = "MARKET"
-		} else {
-			entryType = "LIMIT"
-		}
+		entryType = defaultEntryType
 	}
 
 	if entryType == "MARKET" {
@@ -181,7 +179,7 @@ func BuildDuoOrderIntentDetailed(
 	return intent, true, "SIGNAL_APPROVED", cand.SubReason
 }
 
-// BuildDuoExitProfiles constructs per-sleeve Chandelier exit profiles for ALL sleeves (SLV2, SLV3, SLV4) regardless of Enabled,
+// BuildDuoExitProfiles constructs per-sleeve Chandelier exit profiles for ALL registered sleeves regardless of Enabled,
 // so pausing new entries on a sleeve preserves Chandelier protection and MaxHoldingDuration on existing open positions across restarts.
 func BuildDuoExitProfiles(cfg *config.Config) map[string]protection.StrategyExitProfile {
 	if cfg == nil {
@@ -201,10 +199,10 @@ func BuildDuoExitProfiles(cfg *config.Config) map[string]protection.StrategyExit
 			MaxHoldingDuration:     s.MaxHoldingDuration,
 		}
 	}
-	return map[string]protection.StrategyExitProfile{
-		StrategyIDSLV2CTA4hLong:       makeProfile(cfg.Duo.SLV2),
-		StrategyIDSLV3Trend2hShort:    makeProfile(cfg.Duo.SLV3),
-		StrategyIDSLV4Carry4hLong:     makeProfile(cfg.Duo.SLV4),
-		StrategyIDSLV5Pullback1hShort: makeProfile(cfg.Duo.SLV5),
+	specs := AllSleeveSpecs()
+	profiles := make(map[string]protection.StrategyExitProfile, len(specs))
+	for _, spec := range specs {
+		profiles[spec.ID] = makeProfile(spec.AppConfig(cfg))
 	}
+	return profiles
 }

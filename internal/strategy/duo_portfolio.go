@@ -71,33 +71,19 @@ func CheckStandbyOwnSlotLimit(cand DuoCandidate, activeStandbySlots int, cfg Eva
 
 // SleeveSlotFilter returns a predicate matching active positions/orders belonging to the same sleeve as strategyID.
 func SleeveSlotFilter(strategyID string) func(string) bool {
-	switch {
-	case IsSLV2Strategy(strategyID):
-		return IsSLV2Strategy
-	case IsSLV3Strategy(strategyID):
-		return IsSLV3Strategy
-	case IsSLV4Strategy(strategyID):
-		return IsSLV4Strategy
-	case IsSLV5Strategy(strategyID):
-		return IsSLV5Strategy
-	default:
-		norm := NormalizeStrategyID(strategyID)
-		return func(id string) bool { return NormalizeStrategyID(id) == norm }
+	if spec, ok := LookupSleeveSpec(strategyID); ok {
+		canonicalID := spec.ID
+		return func(id string) bool { return strings.ToUpper(strings.TrimSpace(id)) == canonicalID }
 	}
+	norm := NormalizeStrategyID(strategyID)
+	return func(id string) bool { return NormalizeStrategyID(id) == norm }
 }
 
 // CheckSleeveOwnSlotLimit enforces optional per-sleeve MaxOwnSlots caps across Replay Backtest, DryRun, and Live.
 func CheckSleeveOwnSlotLimit(cand DuoCandidate, activeOwnSlots int, cfg EvaluatorConfig) (allowed bool, reason, subReason string) {
 	var maxOwn int
-	switch {
-	case IsSLV2Strategy(cand.StrategyID):
-		maxOwn = cfg.SLV2.MaxOwnSlots
-	case IsSLV3Strategy(cand.StrategyID):
-		maxOwn = cfg.SLV3.MaxOwnSlots
-	case IsSLV4Strategy(cand.StrategyID):
-		maxOwn = cfg.SLV4.MaxOwnSlots
-	case IsSLV5Strategy(cand.StrategyID):
-		maxOwn = cfg.SLV5.MaxOwnSlots
+	if spec, ok := LookupSleeveSpec(cand.StrategyID); ok {
+		maxOwn = spec.Config(cfg).MaxOwnSlots
 	}
 	if maxOwn > 0 && activeOwnSlots >= maxOwn {
 		return false, "SLEEVE_MAX_OWN_SLOTS_REACHED", fmt.Sprintf("%s_%d_MAX_%d", NormalizeStrategyID(cand.StrategyID), activeOwnSlots, maxOwn)

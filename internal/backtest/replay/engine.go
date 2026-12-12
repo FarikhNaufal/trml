@@ -133,18 +133,10 @@ func NewReplayEngine(
 }
 
 func sleeveDetailTag(strategyID string) string {
-	switch {
-	case strategy.IsSLV2Strategy(strategyID):
-		return "SLV2"
-	case strategy.IsSLV3Strategy(strategyID):
-		return "SLV3"
-	case strategy.IsSLV4Strategy(strategyID):
-		return "SLV4"
-	case strategy.IsSLV5Strategy(strategyID):
-		return "SLV5"
-	default:
-		return "OTHER"
+	if spec, ok := strategy.LookupSleeveSpec(strategyID); ok {
+		return spec.ShortTag
 	}
+	return "OTHER"
 }
 
 // Run executes deterministic chronological multi-symbol replay for D1_DUO_PURE.

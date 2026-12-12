@@ -67,16 +67,10 @@ func (e *BotEngine) syncAndGetLastBaseEntryTime() time.Time {
 }
 
 func expectedBarOpenForStrategy(strategyID string, barEndUTC time.Time) time.Time {
-	switch strategy.NormalizeStrategyID(strategyID) {
-	case strategy.StrategyIDSLV2CTA4hLong, strategy.StrategyIDSLV4Carry4hLong:
-		return barEndUTC.Add(-4 * time.Hour)
-	case strategy.StrategyIDSLV3Trend2hShort:
-		return barEndUTC.Add(-2 * time.Hour)
-	case strategy.StrategyIDSLV5Pullback1hShort:
-		return barEndUTC.Add(-1 * time.Hour)
-	default:
-		return barEndUTC
+	if spec, ok := strategy.LookupSleeveSpec(strategyID); ok && spec.TriggerDuration > 0 {
+		return barEndUTC.Add(-spec.TriggerDuration)
 	}
+	return barEndUTC
 }
 
 func staleBarCandidate(sym string, side model.Side, strategyID, reason string, expectedOpen time.Time, bars []model.Candle) strategy.DuoCandidate {
