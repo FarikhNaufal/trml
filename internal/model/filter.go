@@ -19,6 +19,49 @@ type ExchangeFilter struct {
 	OnboardDate    time.Time
 }
 
+// BinanceExchangeFilterSpec matches one entry in Binance USDⓈ-M /fapi/v1/exchangeInfo symbol.filters.
+type BinanceExchangeFilterSpec struct {
+	FilterType  string `json:"filterType"`
+	TickSize    string `json:"tickSize"`
+	StepSize    string `json:"stepSize"`
+	MinQty      string `json:"minQty"`
+	MaxQty      string `json:"maxQty"`
+	MinNotional string `json:"minNotional"`
+	Notional    string `json:"notional"`
+}
+
+// ParseBinanceExchangeFilter converts Binance exchangeInfo filter specs into an ExchangeFilter.
+// Returns true when mandatory PRICE_FILTER tickSize and LOT_SIZE stepSize are strictly positive.
+// OnboardDate is preserved whenever onboardDateMs > 0 even if filters are incomplete.
+func ParseBinanceExchangeFilter(onboardDateMs int64, specs []BinanceExchangeFilterSpec) (ExchangeFilter, bool) {
+	var ef ExchangeFilter
+	if onboardDateMs > 0 {
+		ef.OnboardDate = time.UnixMilli(onboardDateMs).UTC()
+	}
+	for _, f := range specs {
+		switch f.FilterType {
+		case "PRICE_FILTER":
+			ef.TickSize, _ = decimal.NewFromString(f.TickSize)
+		case "LOT_SIZE":
+			ef.StepSize, _ = decimal.NewFromString(f.StepSize)
+			ef.MinQty, _ = decimal.NewFromString(f.MinQty)
+			ef.MaxQty, _ = decimal.NewFromString(f.MaxQty)
+		case "MARKET_LOT_SIZE":
+			ef.MarketStepSize, _ = decimal.NewFromString(f.StepSize)
+			ef.MarketMinQty, _ = decimal.NewFromString(f.MinQty)
+			ef.MarketMaxQty, _ = decimal.NewFromString(f.MaxQty)
+		case "MIN_NOTIONAL":
+			if f.MinNotional != "" {
+				ef.MinNotional, _ = decimal.NewFromString(f.MinNotional)
+			} else if f.Notional != "" {
+				ef.MinNotional, _ = decimal.NewFromString(f.Notional)
+			}
+		}
+	}
+	valid := ef.TickSize.GreaterThan(decimal.Zero) && ef.StepSize.GreaterThan(decimal.Zero)
+	return ef, valid
+}
+
 // EffectiveStepSize returns the lot step size that satisfies both order entry and market/stop-market exits.
 func (f ExchangeFilter) EffectiveStepSize(isMarket bool) decimal.Decimal {
 	step := f.StepSize

@@ -699,3 +699,46 @@ func TestValidateAndFilterCandles_ZeroCopyCapacityAndMidUnclosedFallback(t *test
 		t.Fatalf("unexpected split valid result len=%d", len(splitValid))
 	}
 }
+
+func TestParseBinanceExchangeFilter(t *testing.T) {
+	onboardMs := time.Date(2023, 5, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	specs := []BinanceExchangeFilterSpec{
+		{FilterType: "PRICE_FILTER", TickSize: "0.01"},
+		{FilterType: "LOT_SIZE", StepSize: "0.1", MinQty: "0.1", MaxQty: "10000"},
+		{FilterType: "MARKET_LOT_SIZE", StepSize: "0.5", MinQty: "0.5", MaxQty: "2000"},
+		{FilterType: "MIN_NOTIONAL", Notional: "5"},
+	}
+	ef, valid := ParseBinanceExchangeFilter(onboardMs, specs)
+	if !valid {
+		t.Fatalf("expected valid parsed filter")
+	}
+	if !ef.OnboardDate.Equal(time.UnixMilli(onboardMs).UTC()) {
+		t.Fatalf("unexpected OnboardDate: %v", ef.OnboardDate)
+	}
+	if !ef.TickSize.Equal(decimal.RequireFromString("0.01")) ||
+		!ef.StepSize.Equal(decimal.RequireFromString("0.1")) ||
+		!ef.MarketStepSize.Equal(decimal.RequireFromString("0.5")) ||
+		!ef.MinNotional.Equal(decimal.RequireFromString("5")) {
+		t.Fatalf("unexpected filter values: %+v", ef)
+	}
+
+	// Prefers explicit minNotional when both are present.
+	specsMin := []BinanceExchangeFilterSpec{
+		{FilterType: "PRICE_FILTER", TickSize: "0.1"},
+		{FilterType: "LOT_SIZE", StepSize: "1"},
+		{FilterType: "MIN_NOTIONAL", MinNotional: "20", Notional: "5"},
+	}
+	ef2, valid2 := ParseBinanceExchangeFilter(0, specsMin)
+	if !valid2 || !ef2.MinNotional.Equal(decimal.RequireFromString("20")) || !ef2.OnboardDate.IsZero() {
+		t.Fatalf("unexpected minNotional priority or zero onboard: valid=%v ef=%+v", valid2, ef2)
+	}
+
+	// Rejects invalid/missing TickSize or StepSize while preserving OnboardDate.
+	efInv, validInv := ParseBinanceExchangeFilter(onboardMs, []BinanceExchangeFilterSpec{
+		{FilterType: "PRICE_FILTER", TickSize: "0"},
+		{FilterType: "LOT_SIZE", StepSize: "0.1"},
+	})
+	if validInv || !efInv.OnboardDate.Equal(time.UnixMilli(onboardMs).UTC()) {
+		t.Fatalf("expected invalid filter with preserved OnboardDate, got valid=%v ef=%+v", validInv, efInv)
+	}
+}

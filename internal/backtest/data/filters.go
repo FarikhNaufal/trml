@@ -151,19 +151,11 @@ func DiscoverMarketSymbolsOffline(cacheDir string) ([]string, error) {
 func ParseExchangeInfoCatalog(raw []byte) (CatalogedExchangeInfo, error) {
 	var res struct {
 		Symbols []struct {
-			Symbol       string `json:"symbol"`
-			ContractType string `json:"contractType"`
-			Status       string `json:"status"`
-			OnboardDate  int64  `json:"onboardDate"`
-			Filters      []struct {
-				FilterType  string `json:"filterType"`
-				TickSize    string `json:"tickSize"`
-				StepSize    string `json:"stepSize"`
-				MinQty      string `json:"minQty"`
-				MaxQty      string `json:"maxQty"`
-				MinNotional string `json:"minNotional"`
-				Notional    string `json:"notional"`
-			} `json:"filters"`
+			Symbol       string                            `json:"symbol"`
+			ContractType string                            `json:"contractType"`
+			Status       string                            `json:"status"`
+			OnboardDate  int64                             `json:"onboardDate"`
+			Filters      []model.BinanceExchangeFilterSpec `json:"filters"`
 		} `json:"symbols"`
 	}
 
@@ -196,33 +188,11 @@ func ParseExchangeInfoCatalog(raw []byte) (CatalogedExchangeInfo, error) {
 			continue
 		}
 
-		var ef model.ExchangeFilter
-		if s.OnboardDate > 0 {
-			ef.OnboardDate = time.UnixMilli(s.OnboardDate).UTC()
+		ef, valid := model.ParseBinanceExchangeFilter(s.OnboardDate, s.Filters)
+		if !ef.OnboardDate.IsZero() {
 			out.OnboardDates[sym] = ef.OnboardDate
 		}
-		for _, f := range s.Filters {
-			switch f.FilterType {
-			case "PRICE_FILTER":
-				ef.TickSize, _ = decimal.NewFromString(f.TickSize)
-			case "LOT_SIZE":
-				ef.StepSize, _ = decimal.NewFromString(f.StepSize)
-				ef.MinQty, _ = decimal.NewFromString(f.MinQty)
-				ef.MaxQty, _ = decimal.NewFromString(f.MaxQty)
-			case "MARKET_LOT_SIZE":
-				ef.MarketStepSize, _ = decimal.NewFromString(f.StepSize)
-				ef.MarketMinQty, _ = decimal.NewFromString(f.MinQty)
-				ef.MarketMaxQty, _ = decimal.NewFromString(f.MaxQty)
-			case "MIN_NOTIONAL":
-				if f.MinNotional != "" {
-					ef.MinNotional, _ = decimal.NewFromString(f.MinNotional)
-				} else if f.Notional != "" {
-					ef.MinNotional, _ = decimal.NewFromString(f.Notional)
-				}
-			}
-		}
-
-		if ef.TickSize.GreaterThan(decimal.Zero) && ef.StepSize.GreaterThan(decimal.Zero) {
+		if valid {
 			if status == "TRADING" {
 				out.ActiveFilters[sym] = ef
 			} else {
