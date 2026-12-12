@@ -20,6 +20,31 @@ import (
 	"trml/internal/strategy"
 )
 
+type duoSlotCounts struct {
+	total   int
+	long    int
+	short   int
+	standby int
+	base    int
+}
+
+func (e *BotEngine) snapshotDuoSlotCounts() duoSlotCounts {
+	total := e.broker.GetActiveSlotCount()
+	counts := duoSlotCounts{
+		total: total,
+		base:  total,
+	}
+	if sideCounter, okSide := e.broker.(sideSlotCounter); okSide {
+		counts.long = sideCounter.GetActiveSideSlotCount(model.SideLong)
+		counts.short = sideCounter.GetActiveSideSlotCount(model.SideShort)
+	}
+	if counter, okC := e.broker.(sleeveSlotCounter); okC {
+		counts.standby = counter.GetActiveSlotCountByFilter(strategy.IsSLV5Strategy)
+		counts.base = counter.GetActiveSlotCountByFilter(func(id string) bool { return !strategy.IsSLV5Strategy(id) })
+	}
+	return counts
+}
+
 type baseEntryFillTracker interface {
 	GetLastBaseEntryFillTime() time.Time
 }
@@ -1077,20 +1102,24 @@ func (e *BotEngine) evaluateDuoBarWithData(
 	}
 	maxEntriesPerCycle := e.evaluatorCfg.MaxEntriesPerCycle
 	acceptedInCycle := 0
-	activeSlots := e.broker.GetActiveSlotCount()
-	var activeLongSlots, activeShortSlots int
-	if sideCounter, okSide := e.broker.(sideSlotCounter); okSide {
-		activeLongSlots = sideCounter.GetActiveSideSlotCount(model.SideLong)
-		activeShortSlots = sideCounter.GetActiveSideSlotCount(model.SideShort)
-	}
-	activeStandbySlots := 0
-	activeBaseSlots := activeSlots
-	if counter, okC := e.broker.(sleeveSlotCounter); okC {
-		activeStandbySlots = counter.GetActiveSlotCountByFilter(strategy.IsSLV5Strategy)
-		activeBaseSlots = counter.GetActiveSlotCountByFilter(func(id string) bool { return !strategy.IsSLV5Strategy(id) })
-	}
+	slots := e.snapshotDuoSlotCounts()
 
 	baseAcceptedInCycle := false
+	markAccepted := func(rec *duoAuditRecord, acceptedIntent model.OrderIntent) {
+		rec.intent = acceptedIntent
+		rec.approved = true
+		acceptedInCycle++
+		rec.decision = "APPROVE"
+		rec.reason = "SIGNAL_APPROVED"
+		if !strategy.IsSLV5Strategy(acceptedIntent.StrategyID) && strings.EqualFold(acceptedIntent.EntryOrderType, "MARKET") {
+			baseAcceptedInCycle = true
+		}
+		slots = e.snapshotDuoSlotCounts()
+		if e.cfg == nil || e.cfg.DeductPendingMargin {
+			availBal = e.broker.GetAvailableBalanceUSDT()
+		}
+	}
+
 	for i := range approved {
 		rec := approved[i]
 		if verifiedApprovedSet != nil && !verifiedApprovedSet[rec.sym] {
@@ -1107,13 +1136,13 @@ func (e *BotEngine) evaluateDuoBarWithData(
 				continue
 			}
 			curLastBase := e.syncAndGetLastBaseEntryTime()
-			if okSB, sbReason := strategy.CanEvaluateStandbySleeve(e.evaluatorCfg.SLV5, activeBaseSlots, curLastBase, rec.snap.Now); !okSB {
+			if okSB, sbReason := strategy.CanEvaluateStandbySleeve(e.evaluatorCfg.SLV5, slots.base, curLastBase, rec.snap.Now); !okSB {
 				rec.decision = "REJECT"
 				rec.reason = sbReason
 				finalResults = append(finalResults, rec)
 				continue
 			}
-			if okOwn, ownReason, ownSub := strategy.CheckStandbyOwnSlotLimit(rec.cand, activeStandbySlots, e.evaluatorCfg); !okOwn {
+			if okOwn, ownReason, ownSub := strategy.CheckStandbyOwnSlotLimit(rec.cand, slots.standby, e.evaluatorCfg); !okOwn {
 				rec.decision = "REJECT"
 				rec.reason = ownReason
 				rec.subReason = ownSub
@@ -1134,8 +1163,8 @@ func (e *BotEngine) evaluateDuoBarWithData(
 		if allowed, reason, subReason := strategy.CheckCycleSlotLimits(
 			rec.cand,
 			acceptedInCycle, maxEntriesPerCycle,
-			activeSlots, maxSlots,
-			activeLongSlots, activeShortSlots, e.evaluatorCfg.MaxDirectionalSlots,
+			slots.total, maxSlots,
+			slots.long, slots.short, e.evaluatorCfg.MaxDirectionalSlots,
 			e.broker.HasActiveOrderOrPosition(rec.sym),
 		); !allowed {
 			rec.decision = "REJECT"
@@ -1208,52 +1237,14 @@ func (e *BotEngine) evaluateDuoBarWithData(
 				finalResults = append(finalResults, rec)
 				continue
 			}
-			rec.intent = prepared
-			rec.approved = true
-			acceptedInCycle++
-			rec.decision = "APPROVE"
-			rec.reason = "SIGNAL_APPROVED"
+			markAccepted(&rec, prepared)
 			rec.needLiveNet = true
 			rec.liveOrigLimit = intent.LimitPrice
 			rec.liveStartAtt = startAttempt
-			if !strategy.IsSLV5Strategy(intent.StrategyID) && strings.EqualFold(intent.EntryOrderType, "MARKET") {
-				baseAcceptedInCycle = true
-			}
-			activeSlots = e.broker.GetActiveSlotCount()
-			if sideCounter, okSide := e.broker.(sideSlotCounter); okSide {
-				activeLongSlots = sideCounter.GetActiveSideSlotCount(model.SideLong)
-				activeShortSlots = sideCounter.GetActiveSideSlotCount(model.SideShort)
-			}
-			if counter, okC := e.broker.(sleeveSlotCounter); okC {
-				activeStandbySlots = counter.GetActiveSlotCountByFilter(strategy.IsSLV5Strategy)
-				activeBaseSlots = counter.GetActiveSlotCountByFilter(func(id string) bool { return !strategy.IsSLV5Strategy(id) })
-			}
-			if e.cfg == nil || e.cfg.DeductPendingMargin {
-				availBal = e.broker.GetAvailableBalanceUSDT()
-			}
 		} else {
 			reserved, submitErr := e.broker.SubmitLimitEntry(intent)
 			if reserved && submitErr == nil {
-				rec.intent = intent
-				rec.approved = true
-				acceptedInCycle++
-				rec.decision = "APPROVE"
-				rec.reason = "SIGNAL_APPROVED"
-				if !strategy.IsSLV5Strategy(intent.StrategyID) && strings.EqualFold(intent.EntryOrderType, "MARKET") {
-					baseAcceptedInCycle = true
-				}
-				activeSlots = e.broker.GetActiveSlotCount()
-				if sideCounter, okSide := e.broker.(sideSlotCounter); okSide {
-					activeLongSlots = sideCounter.GetActiveSideSlotCount(model.SideLong)
-					activeShortSlots = sideCounter.GetActiveSideSlotCount(model.SideShort)
-				}
-				if counter, okC := e.broker.(sleeveSlotCounter); okC {
-					activeStandbySlots = counter.GetActiveSlotCountByFilter(strategy.IsSLV5Strategy)
-					activeBaseSlots = counter.GetActiveSlotCountByFilter(func(id string) bool { return !strategy.IsSLV5Strategy(id) })
-				}
-				if e.cfg == nil || e.cfg.DeductPendingMargin {
-					availBal = e.broker.GetAvailableBalanceUSDT()
-				}
+				markAccepted(&rec, intent)
 				slog.Info("DUO ENTRY ACCEPTED", "symbol", intent.Symbol, "side", intent.Side, "strategyID", intent.StrategyID, "score", rec.cand.Score, "qty", intent.Qty, "price", intent.LimitPrice)
 			} else {
 				rec.decision = "REJECT"
