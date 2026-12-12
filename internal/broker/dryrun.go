@@ -13,6 +13,7 @@ import (
 	"github.com/shopspring/decimal"
 	"trml/internal/broker/protection"
 	"trml/internal/model"
+	"trml/internal/strategy"
 )
 
 type VirtualPendingOrder struct {
@@ -113,11 +114,6 @@ func normalizeBrokerStrategyID(id string) string {
 	return trimmed
 }
 
-func isBaseBrokerStrategyID(id string) bool {
-	norm := strings.ToUpper(strings.TrimSpace(id))
-	return norm == "SLV2_CTA4H_L_100M" || norm == "SLV3_TREND2H_S" || norm == "SLV4_CARRY4H_L"
-}
-
 type PositionEventType int
 
 const (
@@ -158,13 +154,13 @@ type DryRunBroker struct {
 	appliedFundingEpochs    map[string]map[int64]bool
 	fundingRecoveryInFlight map[string]bool
 	eventQueue              []PositionEvent
-	eventCond        *sync.Cond
-	eventWg          sync.WaitGroup
-	asyncWg          sync.WaitGroup
-	eventMu          sync.Mutex
-	acceptClosed     bool
-	eventClosed      bool
-	lastPeriodicSync time.Time
+	eventCond               *sync.Cond
+	eventWg                 sync.WaitGroup
+	asyncWg                 sync.WaitGroup
+	eventMu                 sync.Mutex
+	acceptClosed            bool
+	eventClosed             bool
+	lastPeriodicSync        time.Time
 }
 
 func (d *DryRunBroker) goAsync(fn func()) {
@@ -219,7 +215,7 @@ func (d *DryRunBroker) RestoreOpenPosition(pos *VirtualOpenPosition) {
 		d.RealizedEquityUSDT = d.RealizedEquityUSDT.Sub(entryFeeRem).Sub(pos.FundingPaid)
 	}
 	d.OpenPositions[pos.Symbol] = pos
-	if isBaseBrokerStrategyID(pos.StrategyID) && pos.OpenTime.After(d.LastBaseEntryFillTime) {
+	if strategy.IsBaseDuoStrategy(pos.StrategyID) && pos.OpenTime.After(d.LastBaseEntryFillTime) {
 		d.LastBaseEntryFillTime = pos.OpenTime
 	}
 }
@@ -232,7 +228,7 @@ func (d *DryRunBroker) GetLastBaseEntryFillTime() time.Time {
 }
 
 func (d *DryRunBroker) recordBaseEntryFillLocked(strategyID string, fillAt time.Time) {
-	if isBaseBrokerStrategyID(strategyID) && !fillAt.IsZero() && fillAt.After(d.LastBaseEntryFillTime) {
+	if strategy.IsBaseDuoStrategy(strategyID) && !fillAt.IsZero() && fillAt.After(d.LastBaseEntryFillTime) {
 		d.LastBaseEntryFillTime = fillAt
 	}
 }

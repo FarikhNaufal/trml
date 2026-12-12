@@ -87,4 +87,12 @@ func TestSleeveRegistry_LookupTimeframesAndSafetyInvariants(t *testing.T) {
 	if !okIntent || intent.EntryOrderType != "LIMIT" {
 		t.Fatalf("expected unknown ID fallback to preserve SLV3 LIMIT behavior, ok=%v type=%s reason=%s", okIntent, intent.EntryOrderType, reason)
 	}
+
+	if !IsBaseDuoStrategy(StrategyIDSLV2CTA4hLong) || !IsBaseDuoStrategy("  slv3_trend2h_s ") || !IsBaseDuoStrategy(StrategyIDSLV4Carry4hLong) ||
+		IsBaseDuoStrategy(StrategyIDSLV5Pullback1hShort) || IsBaseDuoStrategy("") || IsBaseDuoStrategy("UNKNOWN_ID") {
+		t.Fatalf("unexpected IsBaseDuoStrategy predicate results")
+	}
+	if !IsDuoStrategy(StrategyIDSLV2CTA4hLong) || !IsDuoStrategy(StrategyIDSLV5Pullback1hShort) || IsDuoStrategy("") || IsDuoStrategy("UNKNOWN_ID") {
+		t.Fatalf("unexpected IsDuoStrategy predicate results")
+	}
 }

@@ -9,6 +9,7 @@ import (
 
 	"github.com/shopspring/decimal"
 	"trml/internal/model"
+	"trml/internal/strategy"
 )
 
 // RestoreOpenPosition memulihkan posisi live dari database/exchange ke memory saat startup (TD-01 & TD-02)
@@ -868,7 +869,7 @@ func (b *BinanceLiveBroker) GetLastBaseEntryFillTime() time.Time {
 }
 
 func (b *BinanceLiveBroker) recordBaseEntryFillLocked(strategyID string, fillAt time.Time) {
-	if isBaseBrokerStrategyID(strategyID) && !fillAt.IsZero() && fillAt.After(b.LastBaseEntryFillTime) {
+	if strategy.IsBaseDuoStrategy(strategyID) && !fillAt.IsZero() && fillAt.After(b.LastBaseEntryFillTime) {
 		b.LastBaseEntryFillTime = fillAt
 	}
 }

@@ -43,12 +43,14 @@ func IsSLV5Strategy(id string) bool {
 
 // IsBaseDuoStrategy reports whether id belongs to core always-on sleeves (SLV2, SLV3, SLV4).
 func IsBaseDuoStrategy(id string) bool {
-	return IsSLV2Strategy(id) || IsSLV3Strategy(id) || IsSLV4Strategy(id)
+	spec, ok := LookupSleeveSpec(id)
+	return ok && !spec.IsStandby
 }
 
 // IsDuoStrategy reports whether id belongs to any active D1_DUO / SLV4 / SLV5 sleeve.
 func IsDuoStrategy(id string) bool {
-	return IsBaseDuoStrategy(id) || IsSLV5Strategy(id)
+	_, ok := LookupSleeveSpec(id)
+	return ok
 }
 
 // NormalizeStrategyID canonicalizes empty strategy identifiers without attributing to deleted legacy strategies.

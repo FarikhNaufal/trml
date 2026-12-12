@@ -11,6 +11,7 @@ import (
 	"trml/internal/backtest/data"
 	"trml/internal/broker/protection"
 	"trml/internal/model"
+	"trml/internal/strategy"
 )
 
 func isFinitePos(v float64) bool {
@@ -750,31 +751,31 @@ func (s *SimBroker) recordClosedTradeLocked(
 	}
 	tradeKey := fmt.Sprintf("%s|%s|%s|%s", pos.Symbol, pos.Side, stratID, sigT.UTC().Format(time.RFC3339))
 	rec := SimTradeRecord{
-		ID:            tradeID,
-		TradeKey:      tradeKey,
-		Symbol:        pos.Symbol,
-		Side:          pos.Side,
-		StrategyID:    stratID,
-		SignalTime:    pos.SignalTime,
-		EntryTime:     pos.OpenTime,
-		ExitTime:      closedAt,
-		EntryPrice:    pos.EntryPrice,
-		ExitPrice:     exitPrice,
-		Qty:           qty,
-		InitialQty:    pos.InitialQty,
-		SLPrice:       pos.InitialSLPrice,
-		TPPrice:       pos.TPPrice,
-		TP1Price:      pos.TP1Price,
-		GrossPnL:      grossPnL,
-		NetPnL:        netPnL,
-		FeeTotal:      totalFee,
-		FundingTotal:  fundingLeg,
-		ExitReason:    reason,
-		MAE:           pos.MaxMAE,
-		MFE:           pos.MaxMFE,
-		HoldingBars:   holdingBars,
-		SignalAuditID: pos.SignalAuditID,
-		ATRAtEntry:    pos.ATRAtEntry,
+		ID:               tradeID,
+		TradeKey:         tradeKey,
+		Symbol:           pos.Symbol,
+		Side:             pos.Side,
+		StrategyID:       stratID,
+		SignalTime:       pos.SignalTime,
+		EntryTime:        pos.OpenTime,
+		ExitTime:         closedAt,
+		EntryPrice:       pos.EntryPrice,
+		ExitPrice:        exitPrice,
+		Qty:              qty,
+		InitialQty:       pos.InitialQty,
+		SLPrice:          pos.InitialSLPrice,
+		TPPrice:          pos.TPPrice,
+		TP1Price:         pos.TP1Price,
+		GrossPnL:         grossPnL,
+		NetPnL:           netPnL,
+		FeeTotal:         totalFee,
+		FundingTotal:     fundingLeg,
+		ExitReason:       reason,
+		MAE:              pos.MaxMAE,
+		MFE:              pos.MaxMFE,
+		HoldingBars:      holdingBars,
+		SignalAuditID:    pos.SignalAuditID,
+		ATRAtEntry:       pos.ATRAtEntry,
 		RepegCount:       pos.RepegCount,
 		EntryWasMaker:    pos.EntryWasMaker,
 		EntryMode:        entryMode,
@@ -1048,32 +1049,31 @@ func (s *SimBroker) newSimPositionLocked(
 	if stratID == "" {
 		stratID = "UNKNOWN"
 	}
-	normStrat := strings.ToUpper(stratID)
-	if normStrat == "SLV2_CTA4H_L_100M" || normStrat == "SLV3_TREND2H_S" || normStrat == "SLV4_CARRY4H_L" {
+	if strategy.IsBaseDuoStrategy(stratID) {
 		if c.OpenTime.After(s.LastBaseEntryFillTime) {
 			s.LastBaseEntryFillTime = c.OpenTime
 		}
 	}
 	return &SimPosition{
-		Symbol:         c.Symbol,
-		Side:           pending.Intent.Side,
-		StrategyID:     stratID,
-		SignalTime:     pending.PlacedTime,
-		Qty:            pending.Intent.Qty,
-		InitialQty:     pending.Intent.Qty,
-		EntryPrice:     fillPrice,
-		EntryFee:       entryFee,
-		EntryWasMaker:  wasMaker,
-		CurrentSLPrice: pending.Intent.SLPrice,
-		InitialSLPrice: pending.Intent.SLPrice,
-		TPPrice:        pending.Intent.TPPrice,
-		TP1Price:       pending.Intent.TP1Price,
-		IsTP1Hit:       false,
-		ATRAtEntry:     pending.Intent.ATRAtEntry,
-		PeakPrice:      fillPrice,
-		OpenTime:       c.OpenTime,
-		OpenBarIndex:   barIndex,
-		SignalAuditID:  pending.Intent.SignalAuditID,
+		Symbol:           c.Symbol,
+		Side:             pending.Intent.Side,
+		StrategyID:       stratID,
+		SignalTime:       pending.PlacedTime,
+		Qty:              pending.Intent.Qty,
+		InitialQty:       pending.Intent.Qty,
+		EntryPrice:       fillPrice,
+		EntryFee:         entryFee,
+		EntryWasMaker:    wasMaker,
+		CurrentSLPrice:   pending.Intent.SLPrice,
+		InitialSLPrice:   pending.Intent.SLPrice,
+		TPPrice:          pending.Intent.TPPrice,
+		TP1Price:         pending.Intent.TP1Price,
+		IsTP1Hit:         false,
+		ATRAtEntry:       pending.Intent.ATRAtEntry,
+		PeakPrice:        fillPrice,
+		OpenTime:         c.OpenTime,
+		OpenBarIndex:     barIndex,
+		SignalAuditID:    pending.Intent.SignalAuditID,
 		LastClosePrice:   decimal.NewFromFloat(c.Close),
 		RepegCount:       pending.RepegAttempts,
 		SubReason:        pending.Intent.SubReason,
