@@ -832,10 +832,6 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 		return strategy.CompareDuoCandidates(approved[i].cand, approved[j].cand) < 0
 	})
 
-	maxSlots := r.evaluatorCfg.MaxSlots
-	if maxSlots <= 0 {
-		maxSlots = 6
-	}
 	activeSlots := r.broker.GetActiveSlotCount()
 	activeLongSlots := r.broker.GetActiveSideSlotCount(model.SideLong)
 	activeShortSlots := r.broker.GetActiveSideSlotCount(model.SideShort)
@@ -855,7 +851,6 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 		availBal = decimal.NewFromFloat(1_000_000.0)
 	}
 
-	maxEntriesPerCycle := r.evaluatorCfg.MaxEntriesPerCycle
 	acceptedInCycle := 0
 	baseAcceptedInCycle := false
 
@@ -872,47 +867,28 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 			r.DetailedRejectReasons["REENTRY_RAW_APPROVED:"+slvTag]++
 		}
 		if !r.cfg.UnconstrainedMode {
-			if strategy.IsSLV5Strategy(item.cand.StrategyID) {
-				if baseAcceptedInCycle {
-					r.SignalsRejected++
-					r.RejectReasons["STANDBY_IDLE_WINDOW_NOT_MET"]++
-					r.DetailedRejectReasons["STANDBY_IDLE_WINDOW_NOT_MET:"+slvTag]++
-					r.emitCandidateEvent(simClose, item.cand, "PORTFOLIO", "STANDBY_IDLE_WINDOW_NOT_MET", "", activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots, eqF)
-					continue
-				}
+			var curLastBase time.Time
+			if strategy.IsSLV5Strategy(item.cand.StrategyID) && !baseAcceptedInCycle {
 				if fillT := r.broker.GetLastBaseEntryFillTime(); fillT.After(r.lastBaseEntryTime) {
 					r.lastBaseEntryTime = fillT
 				}
-				if okSB, sbReason := strategy.CanEvaluateStandbySleeve(r.evaluatorCfg.SLV5, activeBaseSlots, r.lastBaseEntryTime, simClose); !okSB {
-					r.SignalsRejected++
-					r.RejectReasons[sbReason]++
-					r.DetailedRejectReasons[sbReason+":"+slvTag]++
-					r.emitCandidateEvent(simClose, item.cand, "PORTFOLIO", sbReason, "", activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots, eqF)
-					continue
-				}
-				if okOwn, ownReason, ownSub := strategy.CheckStandbyOwnSlotLimit(item.cand, activeStandbySlots, r.evaluatorCfg); !okOwn {
-					r.SignalsRejected++
-					r.RejectReasons[ownReason]++
-					r.DetailedRejectReasons[ownReason+":"+slvTag]++
-					r.emitCandidateEvent(simClose, item.cand, "PORTFOLIO", ownReason, ownSub, activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots, eqF)
-					continue
-				}
+				curLastBase = r.lastBaseEntryTime
 			}
-			activeOwnSlots := r.broker.GetActiveSlotCountByFilter(strategy.SleeveSlotFilter(item.cand.StrategyID))
-			if okSleeveOwn, ownReason, ownSub := strategy.CheckSleeveOwnSlotLimit(item.cand, activeOwnSlots, r.evaluatorCfg); !okSleeveOwn {
-				r.SignalsRejected++
-				r.RejectReasons[ownReason]++
-				r.DetailedRejectReasons[ownReason+":"+slvTag]++
-				r.emitCandidateEvent(simClose, item.cand, "PORTFOLIO", ownReason, ownSub, activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots, eqF)
-				continue
+			gateIn := strategy.PortfolioGateInput{
+				Now:                 simClose,
+				AcceptedInCycle:     acceptedInCycle,
+				BaseAcceptedInCycle: baseAcceptedInCycle,
+				LastBaseEntryTime:   curLastBase,
+				ActiveSlots:         activeSlots,
+				ActiveLongSlots:     activeLongSlots,
+				ActiveShortSlots:    activeShortSlots,
+				ActiveStandbySlots:  activeStandbySlots,
+				ActiveBaseSlots:     activeBaseSlots,
+				HasActiveOwnSlots:   true,
+				ActiveOwnSlots:      r.broker.GetActiveSlotCountByFilter(strategy.SleeveSlotFilter(item.cand.StrategyID)),
+				SymbolAlreadyActive: r.broker.HasActiveOrderOrPosition(item.cand.Symbol),
 			}
-			if allowed, reason, subReason := strategy.CheckCycleSlotLimits(
-				item.cand,
-				acceptedInCycle, maxEntriesPerCycle,
-				activeSlots, maxSlots,
-				activeLongSlots, activeShortSlots, r.evaluatorCfg.MaxDirectionalSlots,
-				r.broker.HasActiveOrderOrPosition(item.cand.Symbol),
-			); !allowed {
+			if allowed, reason, subReason := strategy.EvaluatePortfolioCandidateGate(item.cand, gateIn, r.evaluatorCfg); !allowed {
 				r.SignalsRejected++
 				r.RejectReasons[reason]++
 				r.DetailedRejectReasons[reason+":"+slvTag]++
@@ -939,7 +915,7 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 			if r.broker.Cfg.ForceMarketEntry {
 				effOrderType = "MARKET"
 			}
-			if !strategy.IsSLV5Strategy(intent.StrategyID) && strings.EqualFold(effOrderType, "MARKET") {
+			if strategy.IsMarketBaseEntry(intent.StrategyID, effOrderType) {
 				baseAcceptedInCycle = true
 			}
 			r.DetailedRejectReasons["ENTRY_SUBMITTED:"+slvTag]++

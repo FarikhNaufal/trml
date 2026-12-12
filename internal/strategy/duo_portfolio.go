@@ -3,9 +3,64 @@ package strategy
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"trml/internal/model"
 )
+
+// PortfolioGateInput captures the point-in-time cycle and portfolio state checked by EvaluatePortfolioCandidateGate.
+type PortfolioGateInput struct {
+	Now                 time.Time
+	AcceptedInCycle     int
+	BaseAcceptedInCycle bool
+	LastBaseEntryTime   time.Time
+	ActiveSlots         int
+	ActiveLongSlots     int
+	ActiveShortSlots    int
+	ActiveStandbySlots  int
+	ActiveBaseSlots     int
+	HasActiveOwnSlots   bool
+	ActiveOwnSlots      int
+	SymbolAlreadyActive bool
+}
+
+// IsMarketBaseEntry reports whether an accepted entry belongs to a base sleeve executing as MARKET,
+// triggering same-cycle standby (SLV5) suppression.
+func IsMarketBaseEntry(strategyID, effectiveOrderType string) bool {
+	return !IsSLV5Strategy(strategyID) && strings.EqualFold(effectiveOrderType, "MARKET")
+}
+
+// EvaluatePortfolioCandidateGate enforces standby gating, per-sleeve MaxOwnSlots caps, and cycle/portfolio slot limits
+// in canonical deterministic order identically across Live, DryRun, and Replay.
+func EvaluatePortfolioCandidateGate(cand DuoCandidate, in PortfolioGateInput, cfg EvaluatorConfig) (allowed bool, reason, subReason string) {
+	if IsSLV5Strategy(cand.StrategyID) {
+		if in.BaseAcceptedInCycle {
+			return false, "STANDBY_IDLE_WINDOW_NOT_MET", ""
+		}
+		if okSB, sbReason := CanEvaluateStandbySleeve(cfg.SLV5, in.ActiveBaseSlots, in.LastBaseEntryTime, in.Now); !okSB {
+			return false, sbReason, ""
+		}
+		if okOwn, ownReason, ownSub := CheckStandbyOwnSlotLimit(cand, in.ActiveStandbySlots, cfg); !okOwn {
+			return false, ownReason, ownSub
+		}
+	}
+	if in.HasActiveOwnSlots {
+		if okSleeveOwn, ownReason, ownSub := CheckSleeveOwnSlotLimit(cand, in.ActiveOwnSlots, cfg); !okSleeveOwn {
+			return false, ownReason, ownSub
+		}
+	}
+	maxSlots := cfg.MaxSlots
+	if maxSlots <= 0 {
+		maxSlots = 6
+	}
+	return CheckCycleSlotLimits(
+		cand,
+		in.AcceptedInCycle, cfg.MaxEntriesPerCycle,
+		in.ActiveSlots, maxSlots,
+		in.ActiveLongSlots, in.ActiveShortSlots, cfg.MaxDirectionalSlots,
+		in.SymbolAlreadyActive,
+	)
+}
 
 // CompareDuoCandidates defines deterministic cycle-ranking order across Replay Backtest, DryRun, and Live:
 // base sleeves (SLV2/SLV3/SLV4) before standby (SLV5), then higher Score first, then Symbol ascending, then StrategyID ascending.

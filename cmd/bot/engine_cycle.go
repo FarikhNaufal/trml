@@ -1090,11 +1090,6 @@ func (e *BotEngine) evaluateDuoBarWithData(
 	finalResults := make([]duoAuditRecord, 0, len(approved)+len(rejected))
 	finalResults = append(finalResults, rejected...)
 
-	maxSlots := e.evaluatorCfg.MaxSlots
-	if maxSlots <= 0 {
-		maxSlots = 6
-	}
-	maxEntriesPerCycle := e.evaluatorCfg.MaxEntriesPerCycle
 	acceptedInCycle := 0
 	slots := e.snapshotDuoSlotCounts()
 
@@ -1105,7 +1100,7 @@ func (e *BotEngine) evaluateDuoBarWithData(
 		acceptedInCycle++
 		rec.decision = "APPROVE"
 		rec.reason = "SIGNAL_APPROVED"
-		if !strategy.IsSLV5Strategy(acceptedIntent.StrategyID) && strings.EqualFold(acceptedIntent.EntryOrderType, "MARKET") {
+		if strategy.IsMarketBaseEntry(acceptedIntent.StrategyID, acceptedIntent.EntryOrderType) {
 			baseAcceptedInCycle = true
 		}
 		slots = e.snapshotDuoSlotCounts()
@@ -1122,48 +1117,36 @@ func (e *BotEngine) evaluateDuoBarWithData(
 			finalResults = append(finalResults, rec)
 			continue
 		}
-		if strategy.IsSLV5Strategy(rec.cand.StrategyID) {
-			if baseAcceptedInCycle {
-				rec.decision = "REJECT"
-				rec.reason = "STANDBY_IDLE_WINDOW_NOT_MET"
-				finalResults = append(finalResults, rec)
-				continue
-			}
-			curLastBase := e.syncAndGetLastBaseEntryTime()
-			if okSB, sbReason := strategy.CanEvaluateStandbySleeve(e.evaluatorCfg.SLV5, slots.base, curLastBase, rec.snap.Now); !okSB {
-				rec.decision = "REJECT"
-				rec.reason = sbReason
-				finalResults = append(finalResults, rec)
-				continue
-			}
-			if okOwn, ownReason, ownSub := strategy.CheckStandbyOwnSlotLimit(rec.cand, slots.standby, e.evaluatorCfg); !okOwn {
-				rec.decision = "REJECT"
-				rec.reason = ownReason
-				rec.subReason = ownSub
-				finalResults = append(finalResults, rec)
-				continue
-			}
+		var curLastBase time.Time
+		if strategy.IsSLV5Strategy(rec.cand.StrategyID) && !baseAcceptedInCycle {
+			curLastBase = e.syncAndGetLastBaseEntryTime()
 		}
+		var activeOwn int
+		var hasOwnCounter bool
 		if counter, okC := e.broker.(sleeveSlotCounter); okC {
-			activeOwn := counter.GetActiveSlotCountByFilter(strategy.SleeveSlotFilter(rec.cand.StrategyID))
-			if okSleeveOwn, ownReason, ownSub := strategy.CheckSleeveOwnSlotLimit(rec.cand, activeOwn, e.evaluatorCfg); !okSleeveOwn {
-				rec.decision = "REJECT"
-				rec.reason = ownReason
-				rec.subReason = ownSub
-				finalResults = append(finalResults, rec)
-				continue
-			}
+			hasOwnCounter = true
+			activeOwn = counter.GetActiveSlotCountByFilter(strategy.SleeveSlotFilter(rec.cand.StrategyID))
 		}
-		if allowed, reason, subReason := strategy.CheckCycleSlotLimits(
-			rec.cand,
-			acceptedInCycle, maxEntriesPerCycle,
-			slots.total, maxSlots,
-			slots.long, slots.short, e.evaluatorCfg.MaxDirectionalSlots,
-			e.broker.HasActiveOrderOrPosition(rec.sym),
-		); !allowed {
+		gateIn := strategy.PortfolioGateInput{
+			Now:                 rec.snap.Now,
+			AcceptedInCycle:     acceptedInCycle,
+			BaseAcceptedInCycle: baseAcceptedInCycle,
+			LastBaseEntryTime:   curLastBase,
+			ActiveSlots:         slots.total,
+			ActiveLongSlots:     slots.long,
+			ActiveShortSlots:    slots.short,
+			ActiveStandbySlots:  slots.standby,
+			ActiveBaseSlots:     slots.base,
+			HasActiveOwnSlots:   hasOwnCounter,
+			ActiveOwnSlots:      activeOwn,
+			SymbolAlreadyActive: e.broker.HasActiveOrderOrPosition(rec.sym),
+		}
+		if allowed, reason, subReason := strategy.EvaluatePortfolioCandidateGate(rec.cand, gateIn, e.evaluatorCfg); !allowed {
 			rec.decision = "REJECT"
 			rec.reason = reason
-			rec.subReason = subReason
+			if subReason != "" || reason == "SYMBOL_ALREADY_ACTIVE" {
+				rec.subReason = subReason
+			}
 			finalResults = append(finalResults, rec)
 			continue
 		}

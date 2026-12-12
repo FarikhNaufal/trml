@@ -882,3 +882,57 @@ func TestDuoIdentityFallback_And_SleeveLookupBehavior(t *testing.T) {
 		t.Fatalf("expected 4 exit profiles even with all sleeves disabled, got %d", len(profiles))
 	}
 }
+
+func TestEvaluatePortfolioCandidateGate_And_IsMarketBaseEntry(t *testing.T) {
+	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
+	cfg := makeDuoEvalConfig()
+	cfg.MaxSlots = 6
+	cfg.MaxDirectionalSlots = 4
+	cfg.MaxEntriesPerCycle = 2
+	cfg.SLV5.Enabled = true
+	cfg.SLV5.StandbyMaxBaseSlots = 1
+	cfg.SLV5.StandbyMinIdle = 18 * time.Hour
+	cfg.SLV5.StandbyMaxOwnSlots = 1
+	cfg.SLV3.MaxOwnSlots = 1
+
+	slv5Cand := DuoCandidate{Symbol: "BTCUSDT", Side: model.SideShort, StrategyID: StrategyIDSLV5Pullback1hShort}
+	baseIn := PortfolioGateInput{
+		Now:               now,
+		LastBaseEntryTime: now.Add(-20 * time.Hour),
+	}
+
+	in := baseIn
+	in.BaseAcceptedInCycle = true
+	if ok, r, _ := EvaluatePortfolioCandidateGate(slv5Cand, in, cfg); ok || r != "STANDBY_IDLE_WINDOW_NOT_MET" {
+		t.Fatalf("expected same-cycle base suppression, got ok=%v r=%s", ok, r)
+	}
+
+	in = baseIn
+	in.ActiveStandbySlots = 1
+	if ok, r, _ := EvaluatePortfolioCandidateGate(slv5Cand, in, cfg); ok || r != "STANDBY_MAX_OWN_SLOTS_REACHED" {
+		t.Fatalf("expected STANDBY_MAX_OWN_SLOTS_REACHED, got ok=%v r=%s", ok, r)
+	}
+
+	slv3Cand := DuoCandidate{Symbol: "SOLUSDT", Side: model.SideShort, StrategyID: StrategyIDSLV3Trend2hShort}
+	in = baseIn
+	in.HasActiveOwnSlots = true
+	in.ActiveOwnSlots = 1
+	if ok, r, _ := EvaluatePortfolioCandidateGate(slv3Cand, in, cfg); ok || r != "SLEEVE_MAX_OWN_SLOTS_REACHED" {
+		t.Fatalf("expected SLEEVE_MAX_OWN_SLOTS_REACHED, got ok=%v r=%s", ok, r)
+	}
+
+	in.ActiveOwnSlots = 0
+	in.AcceptedInCycle = 2
+	if ok, r, _ := EvaluatePortfolioCandidateGate(slv3Cand, in, cfg); ok || r != "MAX_CYCLE_CAP_REACHED" {
+		t.Fatalf("expected MAX_CYCLE_CAP_REACHED, got ok=%v r=%s", ok, r)
+	}
+
+	in.AcceptedInCycle = 0
+	if ok, r, _ := EvaluatePortfolioCandidateGate(slv3Cand, in, cfg); !ok || r != "" {
+		t.Fatalf("expected gate approval, got ok=%v r=%s", ok, r)
+	}
+
+	if !IsMarketBaseEntry(StrategyIDSLV2CTA4hLong, "market") || IsMarketBaseEntry(StrategyIDSLV3Trend2hShort, "LIMIT") || IsMarketBaseEntry(StrategyIDSLV5Pullback1hShort, "MARKET") {
+		t.Fatalf("unexpected IsMarketBaseEntry behavior")
+	}
+}
