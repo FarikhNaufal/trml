@@ -138,6 +138,8 @@ type DryRunBroker struct {
 	PeakEffectiveEquityUSDT      decimal.Decimal
 	CircuitBreakerTripped        bool
 	WeeklyBreakerTripped         bool
+	RiskStateRecoveryFailed      bool
+	RiskStateRecoveryReason      string
 	PendingOrders                map[string]*VirtualPendingOrder
 	OpenPositions                map[string]*VirtualOpenPosition
 	OnTradeClosedFn              func(rec TradeClosedRecord)
@@ -381,6 +383,12 @@ func (d *DryRunBroker) SubmitLimitEntry(intent model.OrderIntent) (bool, error) 
 	d.Mu.Lock()
 	defer d.Mu.Unlock()
 
+	if d.RiskStateRecoveryFailed {
+		if d.RiskStateRecoveryReason != "" {
+			return false, fmt.Errorf("risk state recovery failed (entries halted fail-closed): %s", d.RiskStateRecoveryReason)
+		}
+		return false, fmt.Errorf("risk state recovery failed (entries halted fail-closed)")
+	}
 	if d.isDailyDrawdownBreachedLocked() {
 		return false, fmt.Errorf("daily circuit breaker active")
 	}
@@ -597,20 +605,22 @@ func (d *DryRunBroker) OnRealtimeTick(
 		}
 	}
 
-	epochDay := now.UTC().Unix() / 86400
-	if epochDay != d.SessionDayEpochUTC {
-		d.SessionDayEpochUTC = epochDay
-		d.SessionStartEquity = d.calculateEffectiveEquityLocked()
-		d.CircuitBreakerTripped = false
-	}
-	weekStartDay := protection.UTCWeekStartEpochDay(now)
-	if weekStartDay != d.WeekStartEpochDayUTC || d.WeekStartEquityUSDT.LessThanOrEqual(decimal.Zero) {
-		d.WeekStartEpochDayUTC = weekStartDay
-		d.WeekStartEquityUSDT = d.calculateEffectiveEquityLocked()
-		d.WeeklyBreakerTripped = false
+	if !d.RiskStateRecoveryFailed {
+		epochDay := now.UTC().Unix() / 86400
+		if epochDay != d.SessionDayEpochUTC {
+			d.SessionDayEpochUTC = epochDay
+			d.SessionStartEquity = d.calculateEffectiveEquityLocked()
+			d.CircuitBreakerTripped = false
+		}
+		weekStartDay := protection.UTCWeekStartEpochDay(now)
+		if weekStartDay != d.WeekStartEpochDayUTC || d.WeekStartEquityUSDT.LessThanOrEqual(decimal.Zero) {
+			d.WeekStartEpochDayUTC = weekStartDay
+			d.WeekStartEquityUSDT = d.calculateEffectiveEquityLocked()
+			d.WeeklyBreakerTripped = false
+		}
 	}
 
-	if (d.isDailyDrawdownBreachedLocked() || d.isWeeklyDrawdownBreachedLocked()) && len(d.PendingOrders) > 0 {
+	if (d.RiskStateRecoveryFailed || d.isDailyDrawdownBreachedLocked() || d.isWeeklyDrawdownBreachedLocked()) && len(d.PendingOrders) > 0 {
 		d.cancelAllPendingOrdersLocked("CIRCUIT_BREAKER_BREACHED")
 	}
 
@@ -1422,10 +1432,38 @@ func (d *DryRunBroker) GetDrawdownFromPeakPct() float64 {
 	return dd
 }
 
+// LatchRiskStateRecoveryFailure latches a monotonic fail-closed entry halt when startup drawdown/peak DB recovery fails.
+func (d *DryRunBroker) LatchRiskStateRecoveryFailure(reason string) {
+	if d == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(reason)
+	d.Mu.Lock()
+	defer d.Mu.Unlock()
+	d.RiskStateRecoveryFailed = true
+	if trimmed != "" {
+		if d.RiskStateRecoveryReason == "" {
+			d.RiskStateRecoveryReason = trimmed
+		} else if !strings.Contains(d.RiskStateRecoveryReason, trimmed) {
+			d.RiskStateRecoveryReason += "; " + trimmed
+		}
+	}
+}
+
+// IsRiskStateRecoveryFailed reports whether startup risk-state recovery failed and entries are halted fail-closed.
+func (d *DryRunBroker) IsRiskStateRecoveryFailed() bool {
+	if d == nil {
+		return false
+	}
+	d.Mu.Lock()
+	defer d.Mu.Unlock()
+	return d.RiskStateRecoveryFailed
+}
+
 func (d *DryRunBroker) IsCircuitBreakerTripped() bool {
 	d.Mu.Lock()
 	defer d.Mu.Unlock()
-	return d.isDailyDrawdownBreachedLocked() || d.isWeeklyDrawdownBreachedLocked()
+	return d.RiskStateRecoveryFailed || d.isDailyDrawdownBreachedLocked() || d.isWeeklyDrawdownBreachedLocked()
 }
 
 // GetWeeklyTotalDrawdownPct returns current equity return fraction vs Monday 00:00 UTC baseline.

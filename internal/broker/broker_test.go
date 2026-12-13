@@ -9113,3 +9113,224 @@ func TestDryRunBroker_ApplyFundingTickRecoversSkippedSettlementsWithDedup(t *tes
 		}
 	})
 }
+
+func TestLiveBroker_RiskStateRecoveryFailed_FailClosedBlocksEntriesKeepsProtection(t *testing.T) {
+	b := NewBinanceLiveBroker(LiveBrokerConfig{
+		MaxSlots:             3,
+		MaxDailyDrawdownPct:  -0.03,
+		MaxWeeklyDrawdownPct: -0.05,
+		MaxPeakDrawdownPct:   -0.10,
+		MaxAccountStaleness:  time.Minute,
+		AccountLeverage:      8.0,
+		TakerFeeRate:         0.0005,
+	})
+	defer b.Close()
+
+	now := time.Now().UTC()
+	var canceledOrders []string
+	var placeCalls atomic.Int32
+	var placedSLSym string
+	var placedSLQty decimal.Decimal
+
+	b.CancelOrderFn = func(ctx context.Context, symbol string, exchangeOrderID int64, clientOrderID string) error {
+		canceledOrders = append(canceledOrders, clientOrderID)
+		return nil
+	}
+	b.PlaceEntryFn = func(ctx context.Context, intent model.OrderIntent) (int64, error) {
+		placeCalls.Add(1)
+		return 1001, nil
+	}
+	b.PlaceMarketEntryWithResultFn = func(ctx context.Context, intent model.OrderIntent) (int64, decimal.Decimal, decimal.Decimal, model.OrderLifecycleStatus, error) {
+		placeCalls.Add(1)
+		return 1002, intent.LimitPrice, intent.Qty, model.StatusFilled, nil
+	}
+	b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
+		placedSLSym = symbol
+		placedSLQty = qty
+		return 8801, nil
+	}
+	b.FetchAccountFn = func(ctx context.Context) (decimal.Decimal, decimal.Decimal, decimal.Decimal, map[string]model.LivePosition, error) {
+		return decimal.NewFromFloat(190), decimal.Zero, decimal.NewFromFloat(180), map[string]model.LivePosition{
+			"ETHUSDT": {
+				Symbol:     "ETHUSDT",
+				Side:       model.SideLong,
+				Qty:        decimal.NewFromFloat(0.25),
+				EntryPrice: decimal.NewFromFloat(2000),
+			},
+		}, nil
+	}
+
+	// Seed an existing unprotected open position and a pending entry order before recovery failure triggers.
+	b.Mu.Lock()
+	b.ActivePositions["ETHUSDT"] = decimal.NewFromFloat(0.25)
+	b.InitialQtys["ETHUSDT"] = decimal.NewFromFloat(0.25)
+	b.PositionSides["ETHUSDT"] = model.SideLong
+	b.PositionStrategyIDs["ETHUSDT"] = "SLV2_CTA4H_L_100M"
+	b.PositionEntryPrices["ETHUSDT"] = decimal.NewFromFloat(2000)
+	b.PositionOpenTimes["ETHUSDT"] = now.Add(-10 * time.Minute)
+	b.Protections["ETHUSDT"] = &model.LivePositionProtection{
+		Symbol:     "ETHUSDT",
+		Side:       model.SideLong,
+		SLPrice:    decimal.NewFromFloat(1920),
+		SLStatus:   model.ProtectionFailed,
+		InitialQty: decimal.NewFromFloat(0.25),
+	}
+	b.OrdersByClient["PENDING_ENTRY_1"] = &model.LiveOrderRecord{
+		ClientOrderID:   "PENDING_ENTRY_1",
+		ExchangeOrderID: 5001,
+		Symbol:          "BTCUSDT",
+		Side:            model.SideLong,
+		IsEntry:         true,
+		Status:          model.StatusNew,
+	}
+	b.Mu.Unlock()
+
+	b.LatchRiskStateRecoveryFailure("daily_state: db offline")
+	if !b.IsRiskStateRecoveryFailed() || !b.IsCircuitBreakerTripped() {
+		t.Fatalf("expected latched risk recovery failure to trip IsCircuitBreakerTripped")
+	}
+
+	// RefreshAccount must still update balance & active positions WITHOUT fabricating SessionStartEquityUSDT or unlatching.
+	if err := b.RefreshAccount(context.Background()); err != nil {
+		t.Fatalf("RefreshAccount failed: %v", err)
+	}
+	b.Mu.Lock()
+	wallet := b.WalletBalanceUSDT
+	startEq := b.SessionStartEquityUSDT
+	weekStartEq := b.WeekStartEquityUSDT
+	lastUpd := b.LastAccountUpdateTime
+	b.Mu.Unlock()
+	if !wallet.Equal(decimal.NewFromFloat(190)) || lastUpd.IsZero() {
+		t.Fatalf("expected RefreshAccount to update wallet=$190 and LastAccountUpdateTime, got wallet=%s upd=%v", wallet, lastUpd)
+	}
+	if !startEq.IsZero() || !weekStartEq.IsZero() {
+		t.Fatalf("expected SessionStartEquityUSDT & WeekStartEquityUSDT NOT fabricated while recovery failed, got daily=%s weekly=%s", startEq, weekStartEq)
+	}
+	if !b.IsRiskStateRecoveryFailed() || !b.IsCircuitBreakerTripped() {
+		t.Fatalf("expected recovery failure latch to survive RefreshAccount")
+	}
+	if len(canceledOrders) != 1 || canceledOrders[0] != "PENDING_ENTRY_1" {
+		t.Fatalf("expected pending entry order canceled when recovery failed, got %v", canceledOrders)
+	}
+
+	// New reservations must fail closed.
+	okRes, errRes := b.ReserveEntryIntent(model.OrderIntent{
+		ClientOrderID:  "BOT_NEW_ENTRY_1",
+		Symbol:         "SOLUSDT",
+		Side:           model.SideShort,
+		StrategyID:     "SLV3_TREND2H_S",
+		EntryOrderType: "LIMIT",
+		Qty:            decimal.NewFromFloat(1),
+		LimitPrice:     decimal.NewFromFloat(100),
+		SLPrice:        decimal.NewFromFloat(105),
+		CreatedAt:      now,
+	})
+	if okRes || errRes == nil || !strings.Contains(errRes.Error(), "risk state recovery failed") {
+		t.Fatalf("expected ReserveEntryIntent rejected fail-closed, ok=%v err=%v", okRes, errRes)
+	}
+
+	// Even a pre-reserved entry reaching SubmitLimitEntry must abort & roll back before exchange dispatch.
+	b.Mu.Lock()
+	b.OrdersByClient["PRE_RESERVED_1"] = &model.LiveOrderRecord{
+		ClientOrderID: "PRE_RESERVED_1",
+		Symbol:        "AVAXUSDT",
+		Side:          model.SideShort,
+		IsEntry:       true,
+		Status:        model.StatusPendingNew,
+	}
+	b.PositionClientOrderIDs["AVAXUSDT"] = "PRE_RESERVED_1"
+	b.PositionStrategyIDs["AVAXUSDT"] = "SLV3_TREND2H_S"
+	b.Mu.Unlock()
+
+	okSub, errSub := b.SubmitReservedEntry(model.OrderIntent{
+		ClientOrderID:  "PRE_RESERVED_1",
+		Symbol:         "AVAXUSDT",
+		Side:           model.SideShort,
+		StrategyID:     "SLV3_TREND2H_S",
+		EntryOrderType: "LIMIT",
+		Qty:            decimal.NewFromFloat(1),
+		LimitPrice:     decimal.NewFromFloat(30),
+		SLPrice:        decimal.NewFromFloat(32),
+	})
+	if okSub || errSub == nil || !strings.Contains(errSub.Error(), "aborted before dispatch") || placeCalls.Load() != 0 {
+		t.Fatalf("expected pre-reserved SubmitReservedEntry aborted fail-closed with 0 exchange calls, ok=%v err=%v calls=%d", okSub, errSub, placeCalls.Load())
+	}
+	b.Mu.Lock()
+	_, stillReserved := b.OrdersByClient["PRE_RESERVED_1"]
+	b.Mu.Unlock()
+	if stillReserved {
+		t.Fatalf("expected rolled back PRE_RESERVED_1 order record to be removed")
+	}
+
+	// Protection repair for existing open positions must keep working.
+	b.RepairFailedProtections(now.Add(2 * time.Second))
+	if placedSLSym != "ETHUSDT" || !placedSLQty.Equal(decimal.NewFromFloat(0.25)) {
+		t.Fatalf("expected RepairFailedProtections to arm SL on ETHUSDT while entries halted, got sym=%s qty=%s", placedSLSym, placedSLQty)
+	}
+}
+
+func TestDryRunBroker_RiskStateRecoveryFailed_FailClosedBlocksEntries(t *testing.T) {
+	d := NewDryRunBroker(decimal.NewFromFloat(500), DryRunConfig{
+		MaxSlots:             3,
+		MaxDailyDrawdownPct:  -0.05,
+		MaxWeeklyDrawdownPct: -0.10,
+		EntryOrderType:       "LIMIT",
+	})
+	defer d.Close()
+
+	t0 := time.Date(2026, 12, 12, 23, 59, 0, 0, time.UTC)
+	d.Mu.Lock()
+	d.SessionDayEpochUTC = t0.Unix() / 86400
+	d.WeekStartEpochDayUTC = protection.UTCWeekStartEpochDay(t0)
+	d.PendingOrders["ETHUSDT"] = &VirtualPendingOrder{
+		Intent: model.OrderIntent{
+			ClientOrderID: "DRY_PEND_1",
+			Symbol:        "ETHUSDT",
+			Side:          model.SideLong,
+			StrategyID:    "SLV2_CTA4H_L_100M",
+			Qty:           decimal.NewFromFloat(0.1),
+			LimitPrice:    decimal.NewFromFloat(2000),
+			SLPrice:       decimal.NewFromFloat(1900),
+			CreatedAt:     t0,
+		},
+	}
+	d.Mu.Unlock()
+
+	d.LatchRiskStateRecoveryFailure("dryrun_daily_state: db corrupted")
+	if !d.IsRiskStateRecoveryFailed() || !d.IsCircuitBreakerTripped() {
+		t.Fatalf("expected DryRunBroker risk recovery latch to trip IsCircuitBreakerTripped")
+	}
+
+	// Advance across day & week boundary (Sunday -> Monday UTC): latch must NOT reset, pending order must cancel.
+	nextWeek := t0.Add(48 * time.Hour)
+	d.OnRealtimeTick("ETHUSDT", 1999.5, 2000.5, 2000, 0, 0, false, nextWeek)
+
+	d.Mu.Lock()
+	pendingCount := len(d.PendingOrders)
+	sessDay := d.SessionDayEpochUTC
+	d.Mu.Unlock()
+	if pendingCount != 0 {
+		t.Fatalf("expected pending orders canceled when recovery failed, got %d", pendingCount)
+	}
+	if sessDay != t0.Unix()/86400 {
+		t.Fatalf("expected SessionDayEpochUTC not reset while recovery failed")
+	}
+	if !d.IsCircuitBreakerTripped() {
+		t.Fatalf("expected IsCircuitBreakerTripped to stay true across day/week rollover")
+	}
+
+	ok, err := d.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID:  "DRY_NEW_1",
+		Symbol:         "BTCUSDT",
+		Side:           model.SideLong,
+		StrategyID:     "SLV2_CTA4H_L_100M",
+		EntryOrderType: "MARKET",
+		Qty:            decimal.NewFromFloat(0.01),
+		LimitPrice:     decimal.NewFromFloat(50000),
+		SLPrice:        decimal.NewFromFloat(48000),
+		CreatedAt:      nextWeek,
+	})
+	if ok || err == nil || !strings.Contains(err.Error(), "risk state recovery failed") {
+		t.Fatalf("expected SubmitLimitEntry blocked fail-closed, ok=%v err=%v", ok, err)
+	}
+}

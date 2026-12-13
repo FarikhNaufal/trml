@@ -111,15 +111,18 @@ func (e *BotEngine) initDryRunBroker(ctx context.Context, allExitProfiles map[st
 	}
 
 	epochDay := nowUTC.Unix() / 86400
-	startEq, realEq, breakerHit, found, _ := repo.GetDailyStateForMode(ctx, "DRY_RUN", epochDay)
-	if found && startEq.GreaterThan(decimal.Zero) {
+	startEq, realEq, breakerHit, found, errDaily := repo.GetDailyStateForMode(ctx, "DRY_RUN", epochDay)
+	var errLatest error
+	if errDaily == nil && found && startEq.GreaterThan(decimal.Zero) {
 		slog.Info("recovered daily state from database", "mode", "DRY_RUN", "startEquity", startEq, "realizedEquity", realEq, "breakerTripped", breakerHit)
 		if realEq.GreaterThan(decimal.Zero) {
 			initialEquity = realEq
 		}
-	} else {
-		_, lastRealEq, _, _, latestFound, _ := repo.GetLatestDailyStateForMode(ctx, "DRY_RUN")
-		if latestFound && lastRealEq.GreaterThan(decimal.Zero) {
+	} else if errDaily == nil {
+		var lastRealEq decimal.Decimal
+		var latestFound bool
+		_, lastRealEq, _, _, latestFound, errLatest = repo.GetLatestDailyStateForMode(ctx, "DRY_RUN")
+		if errLatest == nil && latestFound && lastRealEq.GreaterThan(decimal.Zero) {
 			slog.Info("recovered daily state from previous session", "mode", "DRY_RUN", "realizedEquity", lastRealEq)
 			initialEquity = lastRealEq
 		}
@@ -156,8 +159,16 @@ func (e *BotEngine) initDryRunBroker(ctx context.Context, allExitProfiles map[st
 		StrategyExitProfiles:   allExitProfiles,
 	}
 	e.dryRunBroker = broker.NewDryRunBroker(initialEquity, dryRunCfg)
+	if errDaily != nil {
+		e.latchRiskStateRecoveryFailure("dryrun_init_daily_state", errDaily)
+	}
+	if errLatest != nil {
+		e.latchRiskStateRecoveryFailure("dryrun_init_latest_daily_state", errLatest)
+	}
 	if !cfg.ResetPeakEquityOnBoot {
-		if peakEq, okPeak, errPeak := repo.GetPeakEquityForMode(ctx, "DRY_RUN"); errPeak == nil && okPeak {
+		if peakEq, okPeak, errPeak := repo.GetPeakEquityForMode(ctx, "DRY_RUN"); errPeak != nil {
+			e.latchRiskStateRecoveryFailure("dryrun_peak_equity", errPeak)
+		} else if okPeak {
 			e.dryRunBroker.SetPeakEffectiveEquityUSDT(peakEq)
 			if dd := e.dryRunBroker.GetDrawdownFromPeakPct(); cfg.DDThrottleThresholdPct > 0 && dd >= cfg.DDThrottleThresholdPct {
 				slog.Warn("hydrated dry-run peak equity puts current equity inside drawdown throttle (set RESET_PEAK_EQUITY_ON_BOOT=true if starting a fresh capital baseline)",
@@ -178,26 +189,27 @@ func (e *BotEngine) initDryRunBroker(ctx context.Context, allExitProfiles map[st
 		epochDay := e.dryRunBroker.SessionDayEpochUTC
 		startEq := e.dryRunBroker.SessionStartEquity
 		breakerHit := e.dryRunBroker.CircuitBreakerTripped
-		e.dryRunBroker.Mu.Unlock()
-		if epochDay <= 0 {
-			epochDay = time.Now().UTC().Unix() / 86400
-		}
-		if startEq.GreaterThan(decimal.Zero) {
-			if err := repo.SaveDailyStateForMode(context.Background(), "DRY_RUN", epochDay, startEq, pureRealEq, breakerHit); err != nil {
-				slog.Warn("failed to save DRY_RUN daily state", "err", err)
-			}
-		}
-		e.dryRunBroker.Mu.Lock()
 		wDay := e.dryRunBroker.WeekStartEpochDayUTC
 		wEq := e.dryRunBroker.WeekStartEquityUSDT
 		wBreaker := e.dryRunBroker.WeeklyBreakerTripped
+		recoveryFailed := e.dryRunBroker.RiskStateRecoveryFailed
 		e.dryRunBroker.Mu.Unlock()
-		if wDay <= 0 {
-			wDay = strategy.UTCWeekStartEpochDay(time.Now().UTC())
-		}
-		if wEq.GreaterThan(decimal.Zero) {
-			if err := repo.SaveWeeklyStateForMode(context.Background(), "DRY_RUN", wDay, wEq, pureRealEq, wBreaker); err != nil {
-				slog.Warn("failed to save DRY_RUN weekly state", "err", err)
+		if !recoveryFailed {
+			if epochDay <= 0 {
+				epochDay = time.Now().UTC().Unix() / 86400
+			}
+			if startEq.GreaterThan(decimal.Zero) {
+				if err := repo.SaveDailyStateForMode(context.Background(), "DRY_RUN", epochDay, startEq, pureRealEq, breakerHit); err != nil {
+					slog.Warn("failed to save DRY_RUN daily state", "err", err)
+				}
+			}
+			if wDay <= 0 {
+				wDay = strategy.UTCWeekStartEpochDay(time.Now().UTC())
+			}
+			if wEq.GreaterThan(decimal.Zero) {
+				if err := repo.SaveWeeklyStateForMode(context.Background(), "DRY_RUN", wDay, wEq, pureRealEq, wBreaker); err != nil {
+					slog.Warn("failed to save DRY_RUN weekly state", "err", err)
+				}
 			}
 		}
 	}
@@ -496,6 +508,21 @@ func (e *BotEngine) initLiveBroker(allExitProfiles map[string]protection.Strateg
 	e.broker = e.liveBroker
 }
 
+func (e *BotEngine) latchRiskStateRecoveryFailure(stage string, err error) {
+	if e == nil || err == nil {
+		return
+	}
+	reason := fmt.Sprintf("%s: %v", stage, err)
+	slog.Error("CRITICAL: risk state recovery failed; halting all new entries fail-closed while keeping position protection active",
+		"mode", e.storageMode(), "stage", stage, "err", err)
+	if e.liveBroker != nil {
+		e.liveBroker.LatchRiskStateRecoveryFailure(reason)
+	}
+	if e.dryRunBroker != nil {
+		e.dryRunBroker.LatchRiskStateRecoveryFailure(reason)
+	}
+}
+
 func (e *BotEngine) recoverSessionDrawdownStates(ctx context.Context) {
 	repo := e.repo
 	stateMode := e.storageMode()
@@ -504,7 +531,9 @@ func (e *BotEngine) recoverSessionDrawdownStates(ctx context.Context) {
 	todayEpochDay := nowExch.Unix() / 86400
 	weekStartEpochDay := strategy.UTCWeekStartEpochDay(nowExch)
 	startEq, _, breakerHit, found, err := repo.GetDailyStateForMode(ctx, stateMode, todayEpochDay)
-	if err == nil && found {
+	if err != nil {
+		e.latchRiskStateRecoveryFailure("daily_state", err)
+	} else if found {
 		if e.liveBroker != nil {
 			e.liveBroker.Mu.Lock()
 			e.liveBroker.SessionStartEpochDay = todayEpochDay
@@ -518,14 +547,16 @@ func (e *BotEngine) recoverSessionDrawdownStates(ctx context.Context) {
 			e.dryRunBroker.CircuitBreakerTripped = breakerHit
 			e.dryRunBroker.Mu.Unlock()
 		}
-	} else if err == nil && !found && e.dryRunBroker != nil {
+	} else if e.dryRunBroker != nil {
 		// Gunakan EffectiveTotalEquity (memperhitungkan posisi terbuka hasil restore) saat boot di hari UTC baru,
 		// bukan hanya lastRealEq, agar drawdown kemarin tidak memicu false-trip hari baru.
 		effEq := e.dryRunBroker.GetEffectiveTotalEquityUSDT()
 		pureReal := e.dryRunBroker.GetPureRealizedEquityClosedTradesUSDT()
 		if effEq.LessThanOrEqual(decimal.Zero) {
 			_, lastRealEq, _, _, latestFound, errLatest := repo.GetLatestDailyStateForMode(ctx, "DRY_RUN")
-			if errLatest == nil && latestFound && lastRealEq.GreaterThan(decimal.Zero) {
+			if errLatest != nil {
+				e.latchRiskStateRecoveryFailure("dryrun_latest_daily_state", errLatest)
+			} else if latestFound && lastRealEq.GreaterThan(decimal.Zero) {
 				effEq = lastRealEq
 				pureReal = lastRealEq
 			} else {
@@ -535,39 +566,49 @@ func (e *BotEngine) recoverSessionDrawdownStates(ctx context.Context) {
 				e.dryRunBroker.Mu.Unlock()
 			}
 		}
-		e.dryRunBroker.Mu.Lock()
-		e.dryRunBroker.SessionDayEpochUTC = todayEpochDay
-		e.dryRunBroker.SessionStartEquity = effEq
-		e.dryRunBroker.CircuitBreakerTripped = false
-		e.dryRunBroker.Mu.Unlock()
-		if saveErr := repo.SaveDailyStateForMode(ctx, "DRY_RUN", todayEpochDay, effEq, pureReal, false); saveErr != nil {
-			slog.Warn("failed to persist initial DRY_RUN daily state", "err", saveErr)
+		if !e.dryRunBroker.IsRiskStateRecoveryFailed() {
+			e.dryRunBroker.Mu.Lock()
+			e.dryRunBroker.SessionDayEpochUTC = todayEpochDay
+			e.dryRunBroker.SessionStartEquity = effEq
+			e.dryRunBroker.CircuitBreakerTripped = false
+			e.dryRunBroker.Mu.Unlock()
+			if saveErr := repo.SaveDailyStateForMode(ctx, "DRY_RUN", todayEpochDay, effEq, pureReal, false); saveErr != nil {
+				slog.Warn("failed to persist initial DRY_RUN daily state", "err", saveErr)
+			}
 		}
 	}
 
 	wStartEq, _, wBreakerHit, wFound, wErr := repo.GetWeeklyStateForMode(ctx, stateMode, weekStartEpochDay)
-	if wErr == nil && wFound && wStartEq.GreaterThan(decimal.Zero) {
+	if wErr != nil {
+		e.latchRiskStateRecoveryFailure("weekly_state", wErr)
+	} else if wFound && (wStartEq.GreaterThan(decimal.Zero) || wBreakerHit) {
 		if e.liveBroker != nil {
 			e.liveBroker.Mu.Lock()
 			e.liveBroker.WeekStartEpochDayUTC = weekStartEpochDay
-			e.liveBroker.WeekStartEquityUSDT = wStartEq
+			if wStartEq.GreaterThan(decimal.Zero) {
+				e.liveBroker.WeekStartEquityUSDT = wStartEq
+			}
 			e.liveBroker.WeeklyBreakerTripped = wBreakerHit
 			e.liveBroker.Mu.Unlock()
 		} else if e.dryRunBroker != nil {
 			e.dryRunBroker.Mu.Lock()
 			e.dryRunBroker.WeekStartEpochDayUTC = weekStartEpochDay
-			e.dryRunBroker.WeekStartEquityUSDT = wStartEq
+			if wStartEq.GreaterThan(decimal.Zero) {
+				e.dryRunBroker.WeekStartEquityUSDT = wStartEq
+			}
 			e.dryRunBroker.WeeklyBreakerTripped = wBreakerHit
 			e.dryRunBroker.Mu.Unlock()
 		}
 		slog.Info("recovered weekly state from database", "mode", stateMode, "weekStartEpochDay", weekStartEpochDay, "weekStartEquity", wStartEq, "weeklyBreakerHit", wBreakerHit)
-	} else if wErr == nil && !wFound {
+	} else if !wFound {
 		earliestEq, foundEarliest, eErr := repo.GetEarliestDailyStartEquitySinceForMode(ctx, stateMode, weekStartEpochDay)
-		if e.dryRunBroker != nil {
+		if eErr != nil {
+			e.latchRiskStateRecoveryFailure("weekly_earliest_daily_state", eErr)
+		} else if e.dryRunBroker != nil && !e.dryRunBroker.IsRiskStateRecoveryFailed() {
 			effEq := e.dryRunBroker.GetEffectiveTotalEquityUSDT()
 			pureReal := e.dryRunBroker.GetPureRealizedEquityClosedTradesUSDT()
 			e.dryRunBroker.Mu.Lock()
-			if eErr == nil && foundEarliest && earliestEq.GreaterThan(decimal.Zero) {
+			if foundEarliest && earliestEq.GreaterThan(decimal.Zero) {
 				e.dryRunBroker.WeekStartEquityUSDT = earliestEq
 			} else if effEq.GreaterThan(decimal.Zero) {
 				e.dryRunBroker.WeekStartEquityUSDT = effEq
@@ -581,7 +622,7 @@ func (e *BotEngine) recoverSessionDrawdownStates(ctx context.Context) {
 			if initWeekEq.GreaterThan(decimal.Zero) {
 				_ = repo.SaveWeeklyStateForMode(ctx, "DRY_RUN", weekStartEpochDay, initWeekEq, pureReal, false)
 			}
-		} else if e.liveBroker != nil && eErr == nil && foundEarliest && earliestEq.GreaterThan(decimal.Zero) {
+		} else if e.liveBroker != nil && !e.liveBroker.IsRiskStateRecoveryFailed() && foundEarliest && earliestEq.GreaterThan(decimal.Zero) {
 			e.liveBroker.Mu.Lock()
 			e.liveBroker.WeekStartEpochDayUTC = weekStartEpochDay
 			e.liveBroker.WeekStartEquityUSDT = earliestEq
@@ -687,13 +728,16 @@ func (e *BotEngine) startBackgroundWorkers(
 							wDay := e.liveBroker.WeekStartEpochDayUTC
 							wEq := e.liveBroker.WeekStartEquityUSDT
 							wBreaker := e.liveBroker.WeeklyBreakerTripped
+							recoveryFailed := e.liveBroker.RiskStateRecoveryFailed
 							e.liveBroker.Mu.Unlock()
-							effEq := e.liveBroker.GetEffectiveTotalEquityUSDT()
-							if sDay > 0 && sEq.GreaterThan(decimal.Zero) {
-								_ = repo.SaveDailyStateForMode(workerCtx, stateMode, sDay, sEq, effEq, breaker)
-							}
-							if wDay > 0 && wEq.GreaterThan(decimal.Zero) {
-								_ = repo.SaveWeeklyStateForMode(workerCtx, stateMode, wDay, wEq, effEq, wBreaker)
+							if !recoveryFailed {
+								effEq := e.liveBroker.GetEffectiveTotalEquityUSDT()
+								if sDay > 0 && sEq.GreaterThan(decimal.Zero) {
+									_ = repo.SaveDailyStateForMode(workerCtx, stateMode, sDay, sEq, effEq, breaker)
+								}
+								if wDay > 0 && wEq.GreaterThan(decimal.Zero) {
+									_ = repo.SaveWeeklyStateForMode(workerCtx, stateMode, wDay, wEq, effEq, wBreaker)
+								}
 							}
 							if e.liveBroker.GetActiveSlotCount() > 0 {
 								auditLiveLiquidationMargins(pollCtx, e.client, e.liveBroker)
@@ -732,9 +776,10 @@ func (e *BotEngine) startBackgroundWorkers(
 					wDay := e.dryRunBroker.WeekStartEpochDayUTC
 					wEq := e.dryRunBroker.WeekStartEquityUSDT
 					wBreaker := e.dryRunBroker.WeeklyBreakerTripped
+					recoveryFailed := e.dryRunBroker.RiskStateRecoveryFailed
 					e.dryRunBroker.Mu.Unlock()
-					if (sDay > 0 && (sDay != lastSavedDryDay || breaker != lastSavedDryBreaker)) ||
-						(wDay > 0 && wEq.GreaterThan(decimal.Zero) && (wDay != lastSavedDryWeek || wBreaker != lastSavedDryWeekBreaker)) {
+					if !recoveryFailed && ((sDay > 0 && (sDay != lastSavedDryDay || breaker != lastSavedDryBreaker)) ||
+						(wDay > 0 && wEq.GreaterThan(decimal.Zero) && (wDay != lastSavedDryWeek || wBreaker != lastSavedDryWeekBreaker))) {
 						pureEq := e.dryRunBroker.GetPureRealizedEquityClosedTradesUSDT()
 						if sDay > 0 && (sDay != lastSavedDryDay || breaker != lastSavedDryBreaker) {
 							_ = repo.SaveDailyStateForMode(workerCtx, "DRY_RUN", sDay, sEq, pureEq, breaker)

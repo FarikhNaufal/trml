@@ -29,6 +29,12 @@ func (b *BinanceLiveBroker) AdoptPendingEntryRecord(rec *model.LiveOrderRecord) 
 }
 
 func (b *BinanceLiveBroker) checkEntryBreakerLocked() error {
+	if b.RiskStateRecoveryFailed {
+		if b.RiskStateRecoveryReason != "" {
+			return fmt.Errorf("risk state recovery failed (entries halted fail-closed): %s", b.RiskStateRecoveryReason)
+		}
+		return fmt.Errorf("risk state recovery failed (entries halted fail-closed)")
+	}
 	if b.CircuitBreakerTripped || b.isDailyDrawdownBreachedLocked() {
 		return fmt.Errorf("daily circuit breaker tripped")
 	}

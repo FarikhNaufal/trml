@@ -331,6 +331,7 @@ func (e *BotEngine) runUserDataStreamSupervisor(ctx context.Context) {
 			OnAccountUpdateEvent: func(evt model.AccountUpdateEvent) {
 				var breakerTripped bool
 				var weekBreakerTripped bool
+				var recoveryFailed bool
 				var weekStartEpoch int64
 				effEq := evt.WalletBalance.Add(evt.UnrealizedPnL)
 				startEquity := effEq
@@ -340,6 +341,7 @@ func (e *BotEngine) runUserDataStreamSupervisor(ctx context.Context) {
 					e.liveBroker.Mu.Lock()
 					breakerTripped = e.liveBroker.CircuitBreakerTripped
 					weekBreakerTripped = e.liveBroker.WeeklyBreakerTripped
+					recoveryFailed = e.liveBroker.RiskStateRecoveryFailed
 					weekStartEpoch = e.liveBroker.WeekStartEpochDayUTC
 					effEq = e.liveBroker.WalletBalanceUSDT.Add(e.liveBroker.UnrealizedPnLUSDT)
 					startEquity = effEq
@@ -350,6 +352,9 @@ func (e *BotEngine) runUserDataStreamSupervisor(ctx context.Context) {
 						weekStartEq = e.liveBroker.WeekStartEquityUSDT
 					}
 					e.liveBroker.Mu.Unlock()
+				}
+				if recoveryFailed {
+					return
 				}
 				evtTime := evt.EventTime.UTC()
 				if evtTime.IsZero() {

@@ -177,25 +177,27 @@ func (b *BinanceLiveBroker) handleAccountUpdateEventInternal(evt model.AccountUp
 
 	effectiveEquity := b.WalletBalanceUSDT.Add(b.UnrealizedPnLUSDT)
 
-	epochDay := evt.EventTime.UTC().Unix() / 86400
-	if b.SessionStartEpochDay != epochDay || b.SessionStartEquityUSDT.LessThanOrEqual(decimal.Zero) {
-		b.SessionStartEpochDay = epochDay
-		b.SessionStartEquityUSDT = effectiveEquity
-		b.CircuitBreakerTripped = false
-	}
-	if !evt.EventTime.IsZero() {
-		weekDay := protection.UTCWeekStartEpochDay(evt.EventTime)
-		if b.WeekStartEpochDayUTC != weekDay || b.WeekStartEquityUSDT.LessThanOrEqual(decimal.Zero) {
-			b.WeekStartEpochDayUTC = weekDay
-			b.WeekStartEquityUSDT = effectiveEquity
-			b.WeeklyBreakerTripped = false
+	if !b.RiskStateRecoveryFailed {
+		epochDay := evt.EventTime.UTC().Unix() / 86400
+		if b.SessionStartEpochDay != epochDay || b.SessionStartEquityUSDT.LessThanOrEqual(decimal.Zero) {
+			b.SessionStartEpochDay = epochDay
+			b.SessionStartEquityUSDT = effectiveEquity
+			b.CircuitBreakerTripped = false
 		}
-	} else if b.WeekStartEquityUSDT.LessThanOrEqual(decimal.Zero) && effectiveEquity.GreaterThan(decimal.Zero) {
-		b.WeekStartEpochDayUTC = protection.UTCWeekStartEpochDay(time.Now().UTC())
-		b.WeekStartEquityUSDT = effectiveEquity
+		if !evt.EventTime.IsZero() {
+			weekDay := protection.UTCWeekStartEpochDay(evt.EventTime)
+			if b.WeekStartEpochDayUTC != weekDay || b.WeekStartEquityUSDT.LessThanOrEqual(decimal.Zero) {
+				b.WeekStartEpochDayUTC = weekDay
+				b.WeekStartEquityUSDT = effectiveEquity
+				b.WeeklyBreakerTripped = false
+			}
+		} else if b.WeekStartEquityUSDT.LessThanOrEqual(decimal.Zero) && effectiveEquity.GreaterThan(decimal.Zero) {
+			b.WeekStartEpochDayUTC = protection.UTCWeekStartEpochDay(time.Now().UTC())
+			b.WeekStartEquityUSDT = effectiveEquity
+		}
 	}
 
-	trippedNow := false
+	trippedNow := b.RiskStateRecoveryFailed
 	if b.SessionStartEquityUSDT.GreaterThan(decimal.Zero) {
 		ddDec := effectiveEquity.Sub(b.SessionStartEquityUSDT).Div(b.SessionStartEquityUSDT)
 		ddFloat, _ := ddDec.Float64()

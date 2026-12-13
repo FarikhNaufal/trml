@@ -1,0 +1,673 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/shopspring/decimal"
+	"trml/internal/broker/protection"
+	"trml/internal/config"
+	"trml/internal/exchange"
+	"trml/internal/model"
+	"trml/internal/storage"
+	"trml/internal/strategy"
+)
+
+type faultyRiskRepo struct {
+	storage.Repository
+	dailyErr           error
+	latestDailyErr     error
+	weeklyErr          error
+	earliestWeeklyErr  error
+	peakStateErr       error
+	peakEquityErr      error
+	saveDailyCallCount atomic.Int32
+	saveWeekCallCount  atomic.Int32
+}
+
+func (f *faultyRiskRepo) GetDailyStateForMode(ctx context.Context, mode string, epochDay int64) (decimal.Decimal, decimal.Decimal, bool, bool, error) {
+	if f.dailyErr != nil {
+		return decimal.Zero, decimal.Zero, false, false, f.dailyErr
+	}
+	return f.Repository.GetDailyStateForMode(ctx, mode, epochDay)
+}
+
+func (f *faultyRiskRepo) GetLatestDailyStateForMode(ctx context.Context, mode string) (decimal.Decimal, decimal.Decimal, bool, int64, bool, error) {
+	if f.latestDailyErr != nil {
+		return decimal.Zero, decimal.Zero, false, 0, false, f.latestDailyErr
+	}
+	return f.Repository.GetLatestDailyStateForMode(ctx, mode)
+}
+
+func (f *faultyRiskRepo) GetWeeklyStateForMode(ctx context.Context, mode string, weekStartEpochDay int64) (decimal.Decimal, decimal.Decimal, bool, bool, error) {
+	if f.weeklyErr != nil {
+		return decimal.Zero, decimal.Zero, false, false, f.weeklyErr
+	}
+	return f.Repository.GetWeeklyStateForMode(ctx, mode, weekStartEpochDay)
+}
+
+func (f *faultyRiskRepo) GetEarliestDailyStartEquitySinceForMode(ctx context.Context, mode string, minEpochDay int64) (decimal.Decimal, bool, error) {
+	if f.earliestWeeklyErr != nil {
+		return decimal.Zero, false, f.earliestWeeklyErr
+	}
+	return f.Repository.GetEarliestDailyStartEquitySinceForMode(ctx, mode, minEpochDay)
+}
+
+func (f *faultyRiskRepo) GetPeakStateForMode(ctx context.Context, mode string) (decimal.Decimal, bool, bool, error) {
+	if f.peakStateErr != nil {
+		return decimal.Zero, false, false, f.peakStateErr
+	}
+	return f.Repository.GetPeakStateForMode(ctx, mode)
+}
+
+func (f *faultyRiskRepo) GetPeakEquityForMode(ctx context.Context, mode string) (decimal.Decimal, bool, error) {
+	if f.peakEquityErr != nil {
+		return decimal.Zero, false, f.peakEquityErr
+	}
+	return f.Repository.GetPeakEquityForMode(ctx, mode)
+}
+
+func (f *faultyRiskRepo) SaveDailyStateForMode(ctx context.Context, mode string, epochDay int64, sessionStartEquity, realizedEquity decimal.Decimal, breakerTripped bool) error {
+	f.saveDailyCallCount.Add(1)
+	return f.Repository.SaveDailyStateForMode(ctx, mode, epochDay, sessionStartEquity, realizedEquity, breakerTripped)
+}
+
+func (f *faultyRiskRepo) SaveWeeklyStateForMode(ctx context.Context, mode string, weekStartEpochDay int64, weekStartEquity, realizedEquity decimal.Decimal, breakerTripped bool) error {
+	f.saveWeekCallCount.Add(1)
+	return f.Repository.SaveWeeklyStateForMode(ctx, mode, weekStartEpochDay, weekStartEquity, realizedEquity, breakerTripped)
+}
+
+func newTestExchangeServer(t *testing.T, walletBalance string, positions []map[string]any) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/fapi/v2/account":
+			posList := positions
+			if posList == nil {
+				posList = []map[string]any{}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"totalWalletBalance":    walletBalance,
+				"availableBalance":      walletBalance,
+				"totalUnrealizedProfit": "0",
+				"positions":             posList,
+			})
+		case "/fapi/v2/positionRisk":
+			posList := positions
+			if posList == nil {
+				posList = []map[string]any{}
+			}
+			_ = json.NewEncoder(w).Encode(posList)
+		case "/fapi/v1/openOrders", "/fapi/v1/openAlgoOrders":
+			_, _ = w.Write([]byte("[]"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+}
+
+func newLiveTestBotEngine(t *testing.T, repo storage.Repository, serverURL string) *BotEngine {
+	t.Helper()
+	cfg, err := config.LoadConfigFile("")
+	if err != nil {
+		t.Fatalf("LoadConfigFile: %v", err)
+	}
+	cfg.DryRun = false
+	cfg.Env = config.EnvTestnet
+	cfg.MaxSlots = 3
+	cfg.MaxDailyDrawdown = -0.03
+	cfg.MaxWeeklyDrawdown = -0.10
+	cfg.MaxPeakDrawdownPct = -0.15
+	cfg.MaxAccountStale = time.Minute
+	cfg.Leverage = 5.0
+	cfg.OrphanPositionPolicy = "PROTECT_ONLY"
+
+	eng := &BotEngine{
+		cfg:          cfg,
+		repo:         repo,
+		client:       exchange.NewClient(serverURL, "test-key", "test-secret"),
+		evaluatorCfg: strategy.FromAppConfig(*cfg),
+	}
+	eng.initLiveBroker(strategy.BuildDuoExitProfiles(cfg))
+	return eng
+}
+
+func testOrderIntent(sym string, now time.Time) model.OrderIntent {
+	return model.OrderIntent{
+		ClientOrderID:  model.FormatClientID("test_entry", sym, now),
+		Symbol:         sym,
+		Side:           model.SideShort,
+		StrategyID:     strategy.StrategyIDSLV3Trend2hShort,
+		EntryOrderType: "LIMIT",
+		Qty:            decimal.NewFromFloat(1.0),
+		LimitPrice:     decimal.NewFromFloat(100.0),
+		SLPrice:        decimal.NewFromFloat(105.0),
+		CreatedAt:      now,
+	}
+}
+
+func TestRecoverSessionDrawdownStates_AndBoot_FailClosedOnDBErrors(t *testing.T) {
+	now := time.Now().UTC()
+	todayEpoch := now.Unix() / 86400
+	weekEpoch := strategy.UTCWeekStartEpochDay(now)
+
+	t.Run("daily_normal_breaker_hit_rejects_new_entry", func(t *testing.T) {
+		db, err := storage.OpenDB(":memory:")
+		if err != nil {
+			t.Fatalf("OpenDB: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		repo := &faultyRiskRepo{Repository: storage.NewRepository(db)}
+		if err := repo.SaveDailyStateForMode(context.Background(), "LIVE_TESTNET", todayEpoch, decimal.NewFromFloat(200), decimal.NewFromFloat(190), true); err != nil {
+			t.Fatalf("SaveDailyStateForMode: %v", err)
+		}
+
+		srv := newTestExchangeServer(t, "190", nil)
+		defer srv.Close()
+		eng := newLiveTestBotEngine(t, repo, srv.URL)
+		defer eng.liveBroker.Close()
+
+		eng.recoverSessionDrawdownStates(context.Background())
+		eng.reconcileLivePositionsAtBoot(context.Background(), repo)
+
+		if eng.liveBroker.IsRiskStateRecoveryFailed() {
+			t.Fatalf("did not expect recovery failure on valid DB read")
+		}
+		if !eng.liveBroker.IsCircuitBreakerTripped() {
+			t.Fatalf("expected daily breaker to remain tripped")
+		}
+		ok, resErr := eng.liveBroker.ReserveEntryIntent(testOrderIntent("ETHUSDT", now))
+		if ok || resErr == nil {
+			t.Fatalf("expected entry rejected when daily breaker tripped, ok=%v err=%v", ok, resErr)
+		}
+	})
+
+	t.Run("daily_db_read_error_halts_entries_even_after_refresh_account", func(t *testing.T) {
+		db, err := storage.OpenDB(":memory:")
+		if err != nil {
+			t.Fatalf("OpenDB: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		baseRepo := storage.NewRepository(db)
+		if err := baseRepo.SaveDailyStateForMode(context.Background(), "LIVE_TESTNET", todayEpoch, decimal.NewFromFloat(200), decimal.NewFromFloat(200), true); err != nil {
+			t.Fatalf("seed daily: %v", err)
+		}
+		repo := &faultyRiskRepo{
+			Repository: baseRepo,
+			dailyErr:   errors.New("sqlite busy"),
+		}
+
+		srv := newTestExchangeServer(t, "190", nil)
+		defer srv.Close()
+		eng := newLiveTestBotEngine(t, repo, srv.URL)
+		defer eng.liveBroker.Close()
+
+		eng.recoverSessionDrawdownStates(context.Background())
+		eng.reconcileLivePositionsAtBoot(context.Background(), repo)
+
+		if !eng.liveBroker.IsRiskStateRecoveryFailed() || !eng.liveBroker.IsCircuitBreakerTripped() {
+			t.Fatalf("expected fail-closed latch on daily DB read error")
+		}
+		if !eng.liveBroker.GetEffectiveTotalEquityUSDT().Equal(decimal.NewFromFloat(190)) {
+			t.Fatalf("expected RefreshAccount to still update live equity=$190, got %s", eng.liveBroker.GetEffectiveTotalEquityUSDT())
+		}
+		if repo.saveDailyCallCount.Load() != 0 {
+			t.Fatalf("expected SaveDailyStateForMode NOT called while recovery failed, got %d", repo.saveDailyCallCount.Load())
+		}
+		ok, resErr := eng.liveBroker.ReserveEntryIntent(testOrderIntent("ETHUSDT", now))
+		if ok || resErr == nil {
+			t.Fatalf("expected ReserveEntryIntent rejected on daily DB read error, ok=%v err=%v", ok, resErr)
+		}
+		// Verify original DB row remains untouched at start=$200, breaker=true.
+		sEq, _, hit, found, gErr := baseRepo.GetDailyStateForMode(context.Background(), "LIVE_TESTNET", todayEpoch)
+		if gErr != nil || !found || !hit || !sEq.Equal(decimal.NewFromFloat(200)) {
+			t.Fatalf("expected DB daily row untouched, got sEq=%s hit=%v found=%v err=%v", sEq, hit, found, gErr)
+		}
+	})
+
+	t.Run("weekly_normal_breaker_hit_rejects_new_entry", func(t *testing.T) {
+		db, err := storage.OpenDB(":memory:")
+		if err != nil {
+			t.Fatalf("OpenDB: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		repo := &faultyRiskRepo{Repository: storage.NewRepository(db)}
+		if err := repo.SaveDailyStateForMode(context.Background(), "LIVE_TESTNET", todayEpoch, decimal.NewFromFloat(190), decimal.NewFromFloat(190), false); err != nil {
+			t.Fatalf("SaveDailyStateForMode: %v", err)
+		}
+		if err := repo.SaveWeeklyStateForMode(context.Background(), "LIVE_TESTNET", weekEpoch, decimal.NewFromFloat(220), decimal.NewFromFloat(190), true); err != nil {
+			t.Fatalf("SaveWeeklyStateForMode: %v", err)
+		}
+
+		srv := newTestExchangeServer(t, "190", nil)
+		defer srv.Close()
+		eng := newLiveTestBotEngine(t, repo, srv.URL)
+		defer eng.liveBroker.Close()
+
+		eng.recoverSessionDrawdownStates(context.Background())
+		eng.reconcileLivePositionsAtBoot(context.Background(), repo)
+
+		if eng.liveBroker.IsRiskStateRecoveryFailed() {
+			t.Fatalf("did not expect recovery failure on valid weekly DB read")
+		}
+		if !eng.liveBroker.IsCircuitBreakerTripped() {
+			t.Fatalf("expected weekly breaker to trip IsCircuitBreakerTripped")
+		}
+		ok, resErr := eng.liveBroker.ReserveEntryIntent(testOrderIntent("ETHUSDT", now))
+		if ok || resErr == nil {
+			t.Fatalf("expected entry rejected when weekly breaker tripped, ok=%v err=%v", ok, resErr)
+		}
+	})
+
+	t.Run("weekly_db_read_error_halts_entries", func(t *testing.T) {
+		db, err := storage.OpenDB(":memory:")
+		if err != nil {
+			t.Fatalf("OpenDB: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		repo := &faultyRiskRepo{
+			Repository: storage.NewRepository(db),
+			weeklyErr:  errors.New("weekly read failed"),
+		}
+		srv := newTestExchangeServer(t, "190", nil)
+		defer srv.Close()
+		eng := newLiveTestBotEngine(t, repo, srv.URL)
+		defer eng.liveBroker.Close()
+
+		eng.recoverSessionDrawdownStates(context.Background())
+		eng.reconcileLivePositionsAtBoot(context.Background(), repo)
+
+		if !eng.liveBroker.IsRiskStateRecoveryFailed() {
+			t.Fatalf("expected RiskStateRecoveryFailed on weekly DB error")
+		}
+		ok, resErr := eng.liveBroker.ReserveEntryIntent(testOrderIntent("ETHUSDT", now))
+		if ok || resErr == nil {
+			t.Fatalf("expected entry rejected on weekly DB error, ok=%v err=%v", ok, resErr)
+		}
+	})
+
+	t.Run("weekly_earliest_daily_db_error_halts_entries", func(t *testing.T) {
+		db, err := storage.OpenDB(":memory:")
+		if err != nil {
+			t.Fatalf("OpenDB: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		repo := &faultyRiskRepo{
+			Repository:        storage.NewRepository(db),
+			earliestWeeklyErr: errors.New("earliest daily query failed"),
+		}
+		srv := newTestExchangeServer(t, "190", nil)
+		defer srv.Close()
+		eng := newLiveTestBotEngine(t, repo, srv.URL)
+		defer eng.liveBroker.Close()
+
+		eng.recoverSessionDrawdownStates(context.Background())
+		eng.reconcileLivePositionsAtBoot(context.Background(), repo)
+
+		if !eng.liveBroker.IsRiskStateRecoveryFailed() {
+			t.Fatalf("expected RiskStateRecoveryFailed when GetEarliestDailyStartEquitySinceForMode fails")
+		}
+		ok, resErr := eng.liveBroker.ReserveEntryIntent(testOrderIntent("ETHUSDT", now))
+		if ok || resErr == nil {
+			t.Fatalf("expected entry rejected when earliest daily query errors, ok=%v err=%v", ok, resErr)
+		}
+	})
+
+	t.Run("peak_normal_breaker_hit_rejects_new_entry", func(t *testing.T) {
+		db, err := storage.OpenDB(":memory:")
+		if err != nil {
+			t.Fatalf("OpenDB: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		repo := &faultyRiskRepo{Repository: storage.NewRepository(db)}
+		if err := repo.SavePeakStateForMode(context.Background(), "LIVE_TESTNET", decimal.NewFromFloat(250), true); err != nil {
+			t.Fatalf("SavePeakStateForMode: %v", err)
+		}
+
+		srv := newTestExchangeServer(t, "200", nil)
+		defer srv.Close()
+		eng := newLiveTestBotEngine(t, repo, srv.URL)
+		defer eng.liveBroker.Close()
+
+		eng.recoverSessionDrawdownStates(context.Background())
+		eng.reconcileLivePositionsAtBoot(context.Background(), repo)
+
+		eng.liveBroker.Mu.Lock()
+		peakTripped := eng.liveBroker.PeakBreakerTripped
+		eng.liveBroker.Mu.Unlock()
+		if !peakTripped {
+			t.Fatalf("expected PeakBreakerTripped restored")
+		}
+		ok, resErr := eng.liveBroker.ReserveEntryIntent(testOrderIntent("ETHUSDT", now))
+		if ok || resErr == nil {
+			t.Fatalf("expected entry rejected when peak breaker hit, ok=%v err=%v", ok, resErr)
+		}
+	})
+
+	t.Run("peak_state_db_error_halts_entries", func(t *testing.T) {
+		db, err := storage.OpenDB(":memory:")
+		if err != nil {
+			t.Fatalf("OpenDB: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		repo := &faultyRiskRepo{
+			Repository:   storage.NewRepository(db),
+			peakStateErr: errors.New("peak state corrupt"),
+		}
+		srv := newTestExchangeServer(t, "200", nil)
+		defer srv.Close()
+		eng := newLiveTestBotEngine(t, repo, srv.URL)
+		defer eng.liveBroker.Close()
+
+		eng.recoverSessionDrawdownStates(context.Background())
+		eng.reconcileLivePositionsAtBoot(context.Background(), repo)
+
+		if !eng.liveBroker.IsRiskStateRecoveryFailed() {
+			t.Fatalf("expected RiskStateRecoveryFailed on peak state DB error")
+		}
+		ok, resErr := eng.liveBroker.ReserveEntryIntent(testOrderIntent("ETHUSDT", now))
+		if ok || resErr == nil {
+			t.Fatalf("expected entry rejected on peak state DB error, ok=%v err=%v", ok, resErr)
+		}
+	})
+
+	t.Run("peak_equity_db_error_halts_entries", func(t *testing.T) {
+		db, err := storage.OpenDB(":memory:")
+		if err != nil {
+			t.Fatalf("OpenDB: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		repo := &faultyRiskRepo{
+			Repository:    storage.NewRepository(db),
+			peakEquityErr: errors.New("peak equity query failed"),
+		}
+		srv := newTestExchangeServer(t, "200", nil)
+		defer srv.Close()
+		eng := newLiveTestBotEngine(t, repo, srv.URL)
+		defer eng.liveBroker.Close()
+
+		eng.recoverSessionDrawdownStates(context.Background())
+		eng.reconcileLivePositionsAtBoot(context.Background(), repo)
+
+		if !eng.liveBroker.IsRiskStateRecoveryFailed() {
+			t.Fatalf("expected RiskStateRecoveryFailed on peak equity DB error")
+		}
+		ok, resErr := eng.liveBroker.ReserveEntryIntent(testOrderIntent("ETHUSDT", now))
+		if ok || resErr == nil {
+			t.Fatalf("expected entry rejected on peak equity DB error, ok=%v err=%v", ok, resErr)
+		}
+	})
+
+	t.Run("fresh_empty_db_allows_entry_no_false_lockout", func(t *testing.T) {
+		db, err := storage.OpenDB(":memory:")
+		if err != nil {
+			t.Fatalf("OpenDB: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		repo := &faultyRiskRepo{Repository: storage.NewRepository(db)}
+
+		srv := newTestExchangeServer(t, "200", nil)
+		defer srv.Close()
+		eng := newLiveTestBotEngine(t, repo, srv.URL)
+		defer eng.liveBroker.Close()
+
+		eng.recoverSessionDrawdownStates(context.Background())
+		eng.reconcileLivePositionsAtBoot(context.Background(), repo)
+
+		if eng.liveBroker.IsRiskStateRecoveryFailed() || eng.liveBroker.IsCircuitBreakerTripped() {
+			t.Fatalf("did not expect false lockout on clean empty DB: recFail=%v breaker=%v",
+				eng.liveBroker.IsRiskStateRecoveryFailed(), eng.liveBroker.IsCircuitBreakerTripped())
+		}
+		ok, resErr := eng.liveBroker.ReserveEntryIntent(testOrderIntent("ETHUSDT", now))
+		if !ok || resErr != nil {
+			t.Fatalf("expected entry accepted on clean fresh DB, ok=%v err=%v", ok, resErr)
+		}
+	})
+
+	t.Run("dryrun_db_errors_latch_fail_closed", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			configure func(*faultyRiskRepo)
+		}{
+			{"daily", func(r *faultyRiskRepo) { r.dailyErr = errors.New("dry daily err") }},
+			{"weekly", func(r *faultyRiskRepo) { r.weeklyErr = errors.New("dry weekly err") }},
+			{"peak", func(r *faultyRiskRepo) { r.peakEquityErr = errors.New("dry peak err") }},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				db, err := storage.OpenDB(":memory:")
+				if err != nil {
+					t.Fatalf("OpenDB: %v", err)
+				}
+				defer func() { _ = db.Close() }()
+				repo := &faultyRiskRepo{Repository: storage.NewRepository(db)}
+				tc.configure(repo)
+
+				cfg, err := config.LoadConfigFile("")
+				if err != nil {
+					t.Fatalf("LoadConfigFile: %v", err)
+				}
+				cfg.DryRun = true
+				cfg.InitialEquity = decimal.NewFromFloat(200)
+				eng := &BotEngine{
+					cfg:          cfg,
+					repo:         repo,
+					evaluatorCfg: strategy.FromAppConfig(*cfg),
+				}
+				eng.initDryRunBroker(context.Background(), strategy.BuildDuoExitProfiles(cfg), now)
+				defer eng.dryRunBroker.Close()
+				eng.recoverSessionDrawdownStates(context.Background())
+
+				if !eng.dryRunBroker.IsRiskStateRecoveryFailed() || !eng.dryRunBroker.IsCircuitBreakerTripped() {
+					t.Fatalf("expected dryRunBroker latched fail-closed on %s DB error", tc.name)
+				}
+				intent := testOrderIntent("BTCUSDT", now)
+				intent.EntryOrderType = "MARKET"
+				ok, subErr := eng.dryRunBroker.SubmitLimitEntry(intent)
+				if ok || subErr == nil {
+					t.Fatalf("expected dryRun SubmitLimitEntry blocked on %s DB error, ok=%v err=%v", tc.name, ok, subErr)
+				}
+			})
+		}
+	})
+
+	t.Run("open_position_reconciliation_still_works_while_recovery_failed", func(t *testing.T) {
+		db, err := storage.OpenDB(":memory:")
+		if err != nil {
+			t.Fatalf("OpenDB: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		baseRepo := storage.NewRepository(db)
+		if err := baseRepo.SaveLivePosition(context.Background(), storage.StoredLivePosition{
+			Symbol:         "SOLUSDT",
+			Side:           "SHORT",
+			StrategyID:     strategy.StrategyIDSLV3Trend2hShort,
+			Qty:            decimal.NewFromFloat(2.0),
+			InitialQty:     decimal.NewFromFloat(2.0),
+			EntryPrice:     decimal.NewFromFloat(100.0),
+			SLPrice:        decimal.NewFromFloat(105.0),
+			InitialSLPrice: decimal.NewFromFloat(105.0),
+			OpenedAt:       now.Add(-30 * time.Minute),
+		}); err != nil {
+			t.Fatalf("SaveLivePosition: %v", err)
+		}
+
+		repo := &faultyRiskRepo{
+			Repository:   baseRepo,
+			peakStateErr: errors.New("peak state corrupted"),
+		}
+		srv := newTestExchangeServer(t, "195", []map[string]any{
+			{
+				"symbol":           "SOLUSDT",
+				"positionAmt":      "-2.0",
+				"entryPrice":       "100.0",
+				"unRealizedProfit": "0",
+			},
+		})
+		defer srv.Close()
+
+		eng := newLiveTestBotEngine(t, repo, srv.URL)
+		defer eng.liveBroker.Close()
+		var slArmed atomic.Bool
+		eng.liveBroker.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
+			if symbol == "SOLUSDT" && qty.Equal(decimal.NewFromFloat(2.0)) {
+				slArmed.Store(true)
+			}
+			return 9911, nil
+		}
+
+		eng.recoverSessionDrawdownStates(context.Background())
+		eng.reconcileLivePositionsAtBoot(context.Background(), repo)
+
+		if !eng.liveBroker.IsRiskStateRecoveryFailed() {
+			t.Fatalf("expected recovery failure latched")
+		}
+		if !eng.liveBroker.HasActiveOrderOrPosition("SOLUSDT") {
+			t.Fatalf("expected existing SOLUSDT position reconciled into liveBroker despite recovery failure")
+		}
+		eng.liveBroker.RepairFailedProtections(now.Add(time.Second))
+		if !slArmed.Load() {
+			t.Fatalf("expected SL repair on reconciled open position while new entries are halted")
+		}
+		ok, resErr := eng.liveBroker.ReserveEntryIntent(testOrderIntent("ETHUSDT", now))
+		if ok || resErr == nil {
+			t.Fatalf("expected new entry still blocked fail-closed")
+		}
+	})
+}
+
+func TestAppLifecycle_HydrateInitAndShutdownGracefully(t *testing.T) {
+	configureBotLogger("DEBUG")
+	configureBotLogger("WARN")
+	configureBotLogger("ERROR")
+	configureBotLogger("INFO")
+
+	db, err := storage.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	repo := storage.NewRepository(db)
+
+	now := time.Now().UTC()
+	ctx := context.Background()
+	if err := repo.LogTradeForMode(
+		ctx, "DRY_RUN", "CL_SLV3_EXIT_1", "BTCUSDT", "SHORT",
+		decimal.NewFromFloat(0.01), decimal.NewFromFloat(50000), decimal.NewFromFloat(51000),
+		decimal.NewFromFloat(51000), decimal.Zero, decimal.NewFromFloat(-10),
+		"STOP_LOSS", now.Add(-2*time.Hour), now.Add(-15*time.Minute), 1.0, 0.2, 1, strategy.StrategyIDSLV3Trend2hShort,
+	); err != nil {
+		t.Fatalf("LogTradeForMode: %v", err)
+	}
+	if err := repo.SaveDryRunPosition(ctx, storage.StoredDryRunPosition{
+		Symbol:         "ETHUSDT",
+		ClientOrderID:  "DRY_RESTORED_1",
+		Side:           "LONG",
+		StrategyID:     strategy.StrategyIDSLV2CTA4hLong,
+		Qty:            decimal.NewFromFloat(0.2),
+		InitialQty:     decimal.NewFromFloat(0.2),
+		EntryPrice:     decimal.NewFromFloat(2500),
+		CurrentSLPrice: decimal.NewFromFloat(2400),
+		InitialSLPrice: decimal.NewFromFloat(2400),
+		OpenedAt:       now.Add(-time.Hour),
+	}); err != nil {
+		t.Fatalf("SaveDryRunPosition: %v", err)
+	}
+
+	cfg, err := config.LoadConfigFile("")
+	if err != nil {
+		t.Fatalf("LoadConfigFile: %v", err)
+	}
+	cfg.DryRun = true
+	cfg.Duo.SLV2.Enabled = true
+	cfg.Duo.SLV2.CooldownMinutes = 120
+	cfg.Duo.SLV3.Enabled = true
+	cfg.Duo.SLV3.CooldownMinutes = 120
+	cfg.Duo.SLV4.Enabled = true
+	cfg.Duo.SLV4.CooldownMinutes = 120
+	cfg.Duo.SLV5.Enabled = true
+	cfg.Duo.SLV5.CooldownMinutes = 120
+
+	slGuardCfg := strategy.StoplossGuardConfig{TradeLimit: 1, Lookback: time.Hour, StopDuration: time.Hour}
+	evalCfg := strategy.FromAppConfig(*cfg)
+	evalCfg.StoplossGuard = slGuardCfg
+	eng := &BotEngine{
+		cfg:               cfg,
+		repo:              repo,
+		client:            exchange.NewClient("http://127.0.0.1:0", "", ""),
+		slv2CooldownExits: make(map[string]storage.RecentExitRecord),
+		slv3CooldownExits: make(map[string]storage.RecentExitRecord),
+		slv4CooldownExits: make(map[string]storage.RecentExitRecord),
+		slv5CooldownExits: make(map[string]storage.RecentExitRecord),
+		slGuard:           strategy.NewStoplossGuard(slGuardCfg),
+		evaluatorCfg:      evalCfg,
+	}
+
+	eng.hydrateStartupCooldownsAndGuard(ctx, now)
+	if _, ok := eng.slv3CooldownExits["BTCUSDT"]; !ok {
+		t.Fatalf("expected SLV3 exit hydrated into slv3CooldownExits")
+	}
+	if paused, _ := eng.slGuard.IsPaused(now); !paused {
+		t.Fatalf("expected StoplossGuard hydrated as paused from recent STOP_LOSS")
+	}
+
+	allProfiles := map[string]protection.StrategyExitProfile{}
+	eng.initDryRunBroker(ctx, allProfiles, now)
+	if !eng.dryRunBroker.HasActiveOrderOrPosition("ETHUSDT") {
+		t.Fatalf("expected restored ETHUSDT dry-run position active")
+	}
+	eng.dryRunBroker.Close()
+
+	// Exercise graceful shutdown path with live broker pending order cancellation & stream cancel.
+	eng.cfg.DryRun = false
+	eng.dryRunBroker = nil
+	eng.initLiveBroker(allProfiles)
+	defer eng.liveBroker.Close()
+
+	var canceled bool
+	eng.liveBroker.CancelOrderWithResultFn = nil
+	eng.liveBroker.QueryOrderFn = nil
+	eng.liveBroker.CancelOrderFn = func(ctx context.Context, symbol string, exchangeOrderID int64, clientOrderID string) error {
+		canceled = symbol == "BTCUSDT" && clientOrderID == "PEND_SHUTDOWN_1"
+		return nil
+	}
+	eng.liveBroker.Mu.Lock()
+	eng.liveBroker.OrdersByClient["PEND_SHUTDOWN_1"] = &model.LiveOrderRecord{
+		ClientOrderID:   "PEND_SHUTDOWN_1",
+		ExchangeOrderID: 4401,
+		Symbol:          "BTCUSDT",
+		Side:            model.SideLong,
+		IsEntry:         true,
+		Status:          model.StatusNew,
+	}
+	eng.liveBroker.Mu.Unlock()
+
+	workerCtx, workerCancel := context.WithCancel(context.Background())
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	eng.streamCancel = streamCancel
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-workerCtx.Done()
+	}()
+	eng.streamWg.Add(1)
+	go func() {
+		defer eng.streamWg.Done()
+		<-streamCtx.Done()
+	}()
+
+	eng.shutdownGracefully(workerCancel, nil, &wg)
+	if !eng.shuttingDown.Load() || !canceled {
+		t.Fatalf("expected shutdownGracefully to set shuttingDown and cancel pending entry, shuttingDown=%v canceled=%v",
+			eng.shuttingDown.Load(), canceled)
+	}
+}

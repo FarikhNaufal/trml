@@ -113,6 +113,8 @@ type BinanceLiveBroker struct {
 	CircuitBreakerTripped   bool
 	WeeklyBreakerTripped    bool
 	PeakBreakerTripped      bool
+	RiskStateRecoveryFailed bool
+	RiskStateRecoveryReason string
 
 	OrdersByClient      map[string]*model.LiveOrderRecord
 	OrdersByExchangeID  map[int64]*model.LiveOrderRecord
@@ -856,10 +858,38 @@ func (b *BinanceLiveBroker) GetDrawdownFromPeakPct() float64 {
 	return dd
 }
 
+// LatchRiskStateRecoveryFailure latches a monotonic fail-closed entry halt when startup drawdown/peak DB recovery fails.
+func (b *BinanceLiveBroker) LatchRiskStateRecoveryFailure(reason string) {
+	if b == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(reason)
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	b.RiskStateRecoveryFailed = true
+	if trimmed != "" {
+		if b.RiskStateRecoveryReason == "" {
+			b.RiskStateRecoveryReason = trimmed
+		} else if !strings.Contains(b.RiskStateRecoveryReason, trimmed) {
+			b.RiskStateRecoveryReason += "; " + trimmed
+		}
+	}
+}
+
+// IsRiskStateRecoveryFailed reports whether startup risk-state recovery failed and entries are halted fail-closed.
+func (b *BinanceLiveBroker) IsRiskStateRecoveryFailed() bool {
+	if b == nil {
+		return false
+	}
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	return b.RiskStateRecoveryFailed
+}
+
 func (b *BinanceLiveBroker) IsCircuitBreakerTripped() bool {
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
-	return b.isDailyDrawdownBreachedLocked() || b.isWeeklyDrawdownBreachedLocked() || b.isPeakDrawdownBreachedLocked()
+	return b.RiskStateRecoveryFailed || b.isDailyDrawdownBreachedLocked() || b.isWeeklyDrawdownBreachedLocked() || b.isPeakDrawdownBreachedLocked()
 }
 
 // GetWeeklyTotalDrawdownPct returns current live equity return fraction vs Monday 00:00 UTC baseline.

@@ -20,7 +20,9 @@ import (
 func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo storage.Repository) {
 	liveMode := e.storageMode()
 	if !e.cfg.ResetPeakEquityOnBoot {
-		if peakEq, peakHit, okState, errState := repo.GetPeakStateForMode(ctx, liveMode); errState == nil && okState {
+		if peakEq, peakHit, okState, errState := repo.GetPeakStateForMode(ctx, liveMode); errState != nil {
+			e.latchRiskStateRecoveryFailure("live_peak_state", errState)
+		} else if okState {
 			if peakEq.GreaterThan(decimal.Zero) {
 				e.liveBroker.SetPeakEffectiveEquityUSDT(peakEq)
 			}
@@ -32,7 +34,9 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 					"mode", liveMode, "peakEquity", peakEq)
 			}
 		}
-		if peakEq, okPeak, errPeak := repo.GetPeakEquityForMode(ctx, liveMode); errPeak == nil && okPeak {
+		if peakEq, okPeak, errPeak := repo.GetPeakEquityForMode(ctx, liveMode); errPeak != nil {
+			e.latchRiskStateRecoveryFailure("live_peak_equity", errPeak)
+		} else if okPeak {
 			e.liveBroker.SetPeakEffectiveEquityUSDT(peakEq)
 		}
 	} else {
@@ -52,8 +56,9 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 		sEq := e.liveBroker.SessionStartEquityUSDT
 		effEq := e.liveBroker.WalletBalanceUSDT.Add(e.liveBroker.UnrealizedPnLUSDT)
 		breaker := e.liveBroker.CircuitBreakerTripped
+		recoveryFailed := e.liveBroker.RiskStateRecoveryFailed
 		e.liveBroker.Mu.Unlock()
-		if sDay > 0 && sEq.GreaterThan(decimal.Zero) {
+		if !recoveryFailed && sDay > 0 && sEq.GreaterThan(decimal.Zero) {
 			_ = repo.SaveDailyStateForMode(ctx, liveMode, sDay, sEq, effEq, breaker)
 		}
 	}
