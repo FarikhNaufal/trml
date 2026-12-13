@@ -21,19 +21,14 @@ type SleeveEvalInput struct {
 	IsDailyBreached bool
 }
 
-// SleeveSpec describes static identity, timeframe, data dependencies, config mapping, and evaluator for a canonical Duo sleeve.
+// SleeveSpec describes static identity, trigger duration, config mapping, and evaluator for a canonical Duo sleeve.
 type SleeveSpec struct {
 	ID                    string
 	ShortTag              string
 	Side                  model.Side
-	TriggerInterval       string
 	TriggerDuration       time.Duration
-	SupportingDuration    time.Duration
 	DefaultEntryOrderType string
-	UsesBTCRegime         bool
-	UsesSettledFunding    bool
 	IsStandby             bool
-	HistoryCap            int
 	configOf              func(EvaluatorConfig) DuoSleeveConfig
 	appConfigOf           func(*config.Config) config.DuoSleeveConfig
 	evaluate              func(SleeveEvalInput, EvaluatorConfig) DuoCandidate
@@ -73,14 +68,9 @@ var duoSleeveSpecs = [4]SleeveSpec{
 		ID:                    StrategyIDSLV2CTA4hLong,
 		ShortTag:              "SLV2",
 		Side:                  model.SideLong,
-		TriggerInterval:       "4h",
 		TriggerDuration:       4 * time.Hour,
-		SupportingDuration:    0,
 		DefaultEntryOrderType: "MARKET",
-		UsesBTCRegime:         true,
-		UsesSettledFunding:    false,
 		IsStandby:             false,
-		HistoryCap:            SLV2HistoryCap,
 		configOf:              func(cfg EvaluatorConfig) DuoSleeveConfig { return cfg.SLV2 },
 		appConfigOf:           func(cfg *config.Config) config.DuoSleeveConfig { return cfg.Duo.SLV2 },
 		evaluate: func(in SleeveEvalInput, cfg EvaluatorConfig) DuoCandidate {
@@ -91,14 +81,9 @@ var duoSleeveSpecs = [4]SleeveSpec{
 		ID:                    StrategyIDSLV3Trend2hShort,
 		ShortTag:              "SLV3",
 		Side:                  model.SideShort,
-		TriggerInterval:       "2h",
 		TriggerDuration:       2 * time.Hour,
-		SupportingDuration:    0,
 		DefaultEntryOrderType: "LIMIT",
-		UsesBTCRegime:         false,
-		UsesSettledFunding:    false,
 		IsStandby:             false,
-		HistoryCap:            SLV3HistoryCap,
 		configOf:              func(cfg EvaluatorConfig) DuoSleeveConfig { return cfg.SLV3 },
 		appConfigOf:           func(cfg *config.Config) config.DuoSleeveConfig { return cfg.Duo.SLV3 },
 		evaluate: func(in SleeveEvalInput, cfg EvaluatorConfig) DuoCandidate {
@@ -109,14 +94,9 @@ var duoSleeveSpecs = [4]SleeveSpec{
 		ID:                    StrategyIDSLV4Carry4hLong,
 		ShortTag:              "SLV4",
 		Side:                  model.SideLong,
-		TriggerInterval:       "4h",
 		TriggerDuration:       4 * time.Hour,
-		SupportingDuration:    0,
 		DefaultEntryOrderType: "MARKET",
-		UsesBTCRegime:         true,
-		UsesSettledFunding:    true,
 		IsStandby:             false,
-		HistoryCap:            SLV2HistoryCap,
 		configOf:              func(cfg EvaluatorConfig) DuoSleeveConfig { return cfg.SLV4 },
 		appConfigOf:           func(cfg *config.Config) config.DuoSleeveConfig { return cfg.Duo.SLV4 },
 		evaluate: func(in SleeveEvalInput, cfg EvaluatorConfig) DuoCandidate {
@@ -127,14 +107,9 @@ var duoSleeveSpecs = [4]SleeveSpec{
 		ID:                    StrategyIDSLV5Pullback1hShort,
 		ShortTag:              "SLV5",
 		Side:                  model.SideShort,
-		TriggerInterval:       "1h",
 		TriggerDuration:       1 * time.Hour,
-		SupportingDuration:    4 * time.Hour,
 		DefaultEntryOrderType: "MARKET",
-		UsesBTCRegime:         true,
-		UsesSettledFunding:    false,
 		IsStandby:             true,
-		HistoryCap:            SLV5HistoryCap,
 		configOf:              func(cfg EvaluatorConfig) DuoSleeveConfig { return cfg.SLV5 },
 		appConfigOf:           func(cfg *config.Config) config.DuoSleeveConfig { return cfg.Duo.SLV5 },
 		evaluate: func(in SleeveEvalInput, cfg EvaluatorConfig) DuoCandidate {

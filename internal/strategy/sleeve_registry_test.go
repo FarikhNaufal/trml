@@ -25,18 +25,17 @@ func TestSleeveRegistry_LookupTimeframesAndSafetyInvariants(t *testing.T) {
 		id              string
 		wantOK          bool
 		wantTag         string
+		wantSide        model.Side
 		wantTrig        time.Duration
-		wantSupport     time.Duration
-		wantBTC         bool
-		wantSettledFund bool
+		wantDefaultType string
 		wantStandby     bool
 	}{
-		{StrategyIDSLV2CTA4hLong, true, "SLV2", 4 * time.Hour, 0, true, false, false},
-		{"  slv3_trend2h_s ", true, "SLV3", 2 * time.Hour, 0, false, false, false},
-		{StrategyIDSLV4Carry4hLong, true, "SLV4", 4 * time.Hour, 0, true, true, false},
-		{StrategyIDSLV5Pullback1hShort, true, "SLV5", 1 * time.Hour, 4 * time.Hour, true, false, true},
-		{"", false, "", 0, 0, false, false, false},
-		{"UNKNOWN_ID", false, "", 0, 0, false, false, false},
+		{StrategyIDSLV2CTA4hLong, true, "SLV2", model.SideLong, 4 * time.Hour, "MARKET", false},
+		{"  slv3_trend2h_s ", true, "SLV3", model.SideShort, 2 * time.Hour, "LIMIT", false},
+		{StrategyIDSLV4Carry4hLong, true, "SLV4", model.SideLong, 4 * time.Hour, "MARKET", false},
+		{StrategyIDSLV5Pullback1hShort, true, "SLV5", model.SideShort, 1 * time.Hour, "MARKET", true},
+		{"", false, "", "", 0, "", false},
+		{"UNKNOWN_ID", false, "", "", 0, "", false},
 	}
 
 	for _, tc := range cases {
@@ -48,10 +47,9 @@ func TestSleeveRegistry_LookupTimeframesAndSafetyInvariants(t *testing.T) {
 			continue
 		}
 		if spec.ShortTag != tc.wantTag ||
+			spec.Side != tc.wantSide ||
 			spec.TriggerDuration != tc.wantTrig ||
-			spec.SupportingDuration != tc.wantSupport ||
-			spec.UsesBTCRegime != tc.wantBTC ||
-			spec.UsesSettledFunding != tc.wantSettledFund ||
+			spec.DefaultEntryOrderType != tc.wantDefaultType ||
 			spec.IsStandby != tc.wantStandby {
 			t.Fatalf("LookupSleeveSpec(%q) mismatch: %+v", tc.id, spec)
 		}
