@@ -6,9 +6,11 @@ import (
 	"log/slog"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/shopspring/decimal"
+	"trml/internal/broker"
 	"trml/internal/exchange"
 	"trml/internal/model"
 	"trml/internal/scanner"
@@ -20,13 +22,22 @@ type duoCycleBarData struct {
 	data1h             map[string][]model.Candle
 	data2h             map[string][]model.Candle
 	data4h             map[string][]model.Candle
+	data8h             map[string][]model.Candle
 	btcRegime          strategy.BTC4hRegime
 	btcRegimeValid     bool
+	btc1dBull          bool
+	btc1dValid         bool
+	btc1dEMA50         float64
 	okStandbyEval      bool
 	slv5EvaluatedCount int
 	slv5GateLabel      string
 	slv4SettledMap     map[string]exchange.SettledFundingRate
 	useSettledSLV4     bool
+}
+
+type strategyPositionManager interface {
+	ClosePositionByStrategy(symbol, strategyID, reason string, fallbackPrice decimal.Decimal, now time.Time) bool
+	UpdateStrategyTrailingSL(symbol, strategyID string, candSL, currentPrice decimal.Decimal) bool
 }
 
 type duoQuoteWindow struct {
@@ -52,6 +63,12 @@ func (e *BotEngine) collectDuoCycleInputs(
 	}
 	if e.candles4h == nil {
 		e.candles4h = make(map[string][]model.Candle)
+	}
+	if e.candles8h == nil {
+		e.candles8h = make(map[string][]model.Candle)
+	}
+	if e.candles1d == nil {
+		e.candles1d = make(map[string][]model.Candle)
 	}
 	e.barMu.Unlock()
 
@@ -148,7 +165,52 @@ func (e *BotEngine) collectDuoCycleInputs(
 			e.barMu.Unlock()
 		}
 	}
-	e.pruneBarHistoryMaps(scanRes.SLV3Symbols, scanRes.SLV2Symbols, scanRes.SLV4Symbols, scanRes.SLV5Symbols)
+	e.pruneBarHistoryMaps(scanRes.SLV3Symbols, scanRes.SLV2Symbols, scanRes.SLV4Symbols, scanRes.SLV5Symbols, scanRes.SLV6Symbols)
+
+	is8hClose := strategy.Is8HourCloseTimestamp(barEndUTC)
+	openSLV6Syms := e.openSLV6Symbols()
+	if is8hClose && (e.evaluatorCfg.SLV6.Enabled || len(openSLV6Syms) > 0) {
+		seen8h := make(map[string]bool, len(scanRes.SLV6Symbols)+len(openSLV6Syms))
+		targets8h := make([]string, 0, len(scanRes.SLV6Symbols)+len(openSLV6Syms))
+		add8h := func(s string) {
+			if s == "" || s == BenchmarkSymbol || seen8h[s] {
+				return
+			}
+			seen8h[s] = true
+			targets8h = append(targets8h, s)
+		}
+		if e.evaluatorCfg.SLV6.Enabled {
+			for _, s := range scanRes.SLV6Symbols {
+				add8h(s)
+			}
+		}
+		for _, s := range openSLV6Syms {
+			add8h(s)
+		}
+		out.data8h = e.fetchAndMergeBarHistory(ctx, targets8h, "8h", 8*time.Hour, barEndUTC, strategy.SLV6HistoryCap, e.candles8h, fetchKlinesFn)
+	}
+
+	if is8hClose && e.evaluatorCfg.SLV6.Enabled {
+		expectedDayEnd := barEndUTC.UTC().Truncate(24 * time.Hour)
+		expectedDayOpen := expectedDayEnd.Add(-24 * time.Hour)
+		e.barMu.Lock()
+		btc1dCached := slices.Clone(e.candles1d[BenchmarkSymbol])
+		e.barMu.Unlock()
+		need1dFetch := len(btc1dCached) < 50 || btc1dCached[len(btc1dCached)-1].OpenTime.Before(expectedDayOpen)
+		if need1dFetch {
+			fetched1d := e.fetchAndMergeBarHistory(ctx, []string{BenchmarkSymbol}, "1d", 24*time.Hour, expectedDayEnd, strategy.SLV6BTC1dHistoryCap, e.candles1d, fetchKlinesFn)
+			if bars := fetched1d[BenchmarkSymbol]; len(bars) > 0 {
+				btc1dCached = bars
+			}
+		}
+		bull1d, valid1d, ema50_1d := e.updateBTC1dTrendState(btc1dCached, barEndUTC)
+		out.btc1dBull = bull1d
+		out.btc1dValid = valid1d
+		out.btc1dEMA50 = ema50_1d
+		if !valid1d {
+			slog.Warn("duo cycle: BTC 1d trend unavailable/stale; blocking SLV6 entries")
+		}
+	}
 
 	e.statesMu.RLock()
 	btcRegime, btcRegimeValid := e.lastBTCRegime, e.lastBTCRegimeValid
@@ -275,6 +337,8 @@ func (e *BotEngine) evaluateDuoCandidatesSnapshot(
 	bar1hOpen := barEndUTC.Add(-1 * time.Hour)
 	bar2hOpen := barEndUTC.Add(-2 * time.Hour)
 	bar4hOpen := barEndUTC.Add(-4 * time.Hour)
+	bar8hOpen := barEndUTC.Add(-8 * time.Hour)
+	is8hClose := strategy.Is8HourCloseTimestamp(barEndUTC)
 	expectedBTC4hOpen := barEndUTC.UTC().Truncate(4 * time.Hour).Add(-4 * time.Hour)
 
 	appendResult := func(sym string, snap model.MarketSnapshot, cand strategy.DuoCandidate) {
@@ -400,6 +464,32 @@ func (e *BotEngine) evaluateDuoCandidatesSnapshot(
 		}
 	}
 
+	if is8hClose && e.evaluatorCfg.SLV6.Enabled {
+		for _, sym := range scanRes.SLV6Symbols {
+			snap := e.buildDuoSymbolSnapshot(sym, evalNow, portDD, filters, qw, e.slv6CooldownExits)
+			c8h := inputs.data8h[sym]
+			var cand strategy.DuoCandidate
+			switch {
+			case accountStale:
+				cand = staleBarCandidate(sym, model.SideLong, strategy.StrategyIDSLV6H8TrendLong, "STALE_ACCOUNT_FEED", bar8hOpen, c8h)
+			case len(c8h) == 0 || !c8h[len(c8h)-1].OpenTime.Equal(bar8hOpen):
+				cand = staleBarCandidate(sym, model.SideLong, strategy.StrategyIDSLV6H8TrendLong, "STALE_8H_CANDLE", bar8hOpen, c8h)
+			default:
+				cand = strategy.EvaluateSleeve(strategy.StrategyIDSLV6H8TrendLong, strategy.SleeveEvalInput{
+					Snapshot:        snap,
+					Candles8h:       c8h,
+					BTC1dBull:       inputs.btc1dBull,
+					BTC1dValid:      inputs.btc1dValid,
+					BTC1dEMA50:      inputs.btc1dEMA50,
+					ListingTime:     filters[sym].OnboardDate,
+					HasActiveSymbol: e.broker.HasActiveOrderOrPosition(sym),
+					IsDailyBreached: isDailyBreached,
+				}, e.evaluatorCfg)
+			}
+			appendResult(sym, snap, cand)
+		}
+	}
+
 	slices.SortFunc(approved, func(a, b duoAuditRecord) int {
 		return strategy.CompareDuoCandidates(a.cand, b.cand)
 	})
@@ -423,6 +513,7 @@ func (e *BotEngine) formatSLSizingDiagnostic(rec *duoAuditRecord, buildSubReason
 			shadowCfg.SLV3.MaxSLDistancePct = math.Max(shadowCfg.SLV3.MaxSLDistancePct, 0.10)
 			shadowCfg.SLV4.MaxSLDistancePct = math.Max(shadowCfg.SLV4.MaxSLDistancePct, 0.10)
 			shadowCfg.SLV5.MaxSLDistancePct = math.Max(shadowCfg.SLV5.MaxSLDistancePct, 0.10)
+			shadowCfg.SLV6.MaxSLDistancePct = math.Max(shadowCfg.SLV6.MaxSLDistancePct, 0.10)
 			shadowIntent, ok10, _, sub10 := strategy.BuildDuoOrderIntentDetailed(rec.cand, rec.snap, sizingEquity, availBal, shadowCfg)
 			if ok10 {
 				rec.subReason += fmt.Sprintf("|QTY10_OK=true|QTY10=%s", shadowIntent.Qty.String())
@@ -523,4 +614,62 @@ func (e *BotEngine) dispatchAndPersistDuoResults(ctx context.Context, barEndUTC 
 		}
 	}
 	return acceptedRecs
+}
+
+func (e *BotEngine) manageOpenSLV6Positions(barEndUTC time.Time, data8h map[string][]model.Candle, qw duoQuoteWindow) {
+	if e == nil || e.broker == nil || len(data8h) == 0 {
+		return
+	}
+	mgr, ok := e.broker.(strategyPositionManager)
+	if !ok {
+		return
+	}
+	positions := e.broker.GetActivePositions()
+	if len(positions) == 0 {
+		return
+	}
+	slices.SortFunc(positions, func(a, b broker.ActivePositionDTO) int {
+		return strings.Compare(a.Symbol, b.Symbol)
+	})
+
+	expectedBarOpen := barEndUTC.UTC().Add(-8 * time.Hour)
+	evalNow := e.exchangeNow()
+	for _, pos := range positions {
+		if !strategy.IsSLV6Strategy(pos.StrategyID) || pos.Symbol == "" {
+			continue
+		}
+		if pos.OpenTimeUTC != "" {
+			openT, err := time.Parse(time.RFC3339Nano, pos.OpenTimeUTC)
+			if err != nil {
+				openT, err = time.Parse(time.RFC3339, pos.OpenTimeUTC)
+			}
+			if err == nil && !openT.IsZero() && !openT.Before(barEndUTC) {
+				continue
+			}
+		}
+		bars8h := data8h[pos.Symbol]
+		if len(bars8h) == 0 {
+			continue
+		}
+		side := model.Side(strings.ToUpper(strings.TrimSpace(pos.Side)))
+		dec := strategy.EvaluateSLV6BarManagement(side, pos.SLPrice, bars8h, expectedBarOpen, e.evaluatorCfg.SLV6)
+		curPrice := bars8h[len(bars8h)-1].Close
+		if pq, okP := qw.premMap[pos.Symbol]; okP && pq.MarkPrice > 0 {
+			curPrice = pq.MarkPrice
+		} else if bq, okB := qw.bookMap[pos.Symbol]; okB && bq.BestBid > 0 && bq.BestAsk > bq.BestBid {
+			curPrice = (bq.BestBid + bq.BestAsk) / 2.0
+		} else if pos.MarkPrice > 0 {
+			curPrice = pos.MarkPrice
+		}
+		switch dec.Action {
+		case strategy.SLV6ActionExit:
+			if mgr.ClosePositionByStrategy(pos.Symbol, strategy.StrategyIDSLV6H8TrendLong, dec.ExitReason, decimal.NewFromFloat(curPrice), evalNow) {
+				slog.Info("slv6 8h exit triggered", "symbol", pos.Symbol, "reason", dec.ExitReason, "refPrice", curPrice)
+			}
+		case strategy.SLV6ActionTrailSL:
+			if mgr.UpdateStrategyTrailingSL(pos.Symbol, strategy.StrategyIDSLV6H8TrendLong, decimal.NewFromFloat(dec.CandidateSL), decimal.NewFromFloat(curPrice)) {
+				slog.Info("slv6 8h trailing SL tightened", "symbol", pos.Symbol, "newSL", dec.CandidateSL, "refPrice", curPrice)
+			}
+		}
+	}
 }

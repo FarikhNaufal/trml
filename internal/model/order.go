@@ -49,17 +49,17 @@ const (
 )
 
 type OrderIntent struct {
-	ClientOrderID  string
-	Symbol         string
-	Side           Side
-	StrategyID     string
-	EntryOrderType string
-	Qty            decimal.Decimal
-	LimitPrice     decimal.Decimal
-	SLPrice        decimal.Decimal
-	TPPrice        decimal.Decimal
-	TP1Price       decimal.Decimal
-	ATRAtEntry     decimal.Decimal
+	ClientOrderID    string
+	Symbol           string
+	Side             Side
+	StrategyID       string
+	EntryOrderType   string
+	Qty              decimal.Decimal
+	LimitPrice       decimal.Decimal
+	SLPrice          decimal.Decimal
+	TPPrice          decimal.Decimal
+	TP1Price         decimal.Decimal
+	ATRAtEntry       decimal.Decimal
 	LimitTTL         time.Duration
 	CreatedAt        time.Time
 	SignalAuditID    int64
@@ -173,6 +173,8 @@ func SleeveFromStrategyID(strategyID string) string {
 		return "SLV4"
 	case strings.HasPrefix(s, "SLV5"):
 		return "SLV5"
+	case strings.HasPrefix(s, "SLV6"):
+		return "SLV6"
 	default:
 		return "UNKNOWN"
 	}

@@ -151,6 +151,7 @@ func (e *BotEngine) refreshMarketUniverse(ctx context.Context) {
 	now := e.exchangeNow()
 	scanRes := e.applyUniverseScan(filters, volMap, bookMap, premMap, now)
 	e.refreshBTC4hRegime(scanCtx)
+	e.refreshBTC1dTrend(scanCtx)
 	e.reconcileMarketStreams(ctx)
 	slog.Info("universe refreshed",
 		"totalPerp", scanRes.Diagnostics.TotalPerpUSDT,
@@ -158,9 +159,68 @@ func (e *BotEngine) refreshMarketUniverse(ctx context.Context) {
 		"slv3", len(scanRes.SLV3Symbols),
 		"slv4", len(scanRes.SLV4Symbols),
 		"slv5", len(scanRes.SLV5Symbols),
+		"slv6", len(scanRes.SLV6Symbols),
 		"ageRejected", scanRes.Diagnostics.AgeRejected,
 		"volRejected", scanRes.Diagnostics.VolRejected,
 	)
+}
+
+func (e *BotEngine) openSLV6Symbols() []string {
+	if e == nil || e.broker == nil {
+		return nil
+	}
+	positions := e.broker.GetActivePositions()
+	if len(positions) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(positions))
+	var out []string
+	for _, pos := range positions {
+		if strategy.IsSLV6Strategy(pos.StrategyID) && pos.Symbol != "" && !seen[pos.Symbol] {
+			seen[pos.Symbol] = true
+			out = append(out, pos.Symbol)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (e *BotEngine) refreshBTC1dTrend(ctx context.Context) {
+	if e == nil || e.client == nil || !e.evaluatorCfg.SLV6.Enabled {
+		return
+	}
+	btc1d, err := e.client.FetchKlines(ctx, BenchmarkSymbol, "1d", strategy.SLV6BTC1dHistoryCap)
+	if err != nil || len(btc1d) == 0 {
+		if err != nil {
+			slog.Warn("universe refresh: BTC 1d kline fetch failed; preserving prior trend", "err", err)
+		}
+		return
+	}
+	dayEndUTC := e.exchangeNow().UTC().Truncate(24 * time.Hour)
+	btc1d = mergeSortedCandles(nil, filterClosedCandlesBefore(btc1d, dayEndUTC), strategy.SLV6BTC1dHistoryCap)
+	e.barMu.Lock()
+	if e.candles1d == nil {
+		e.candles1d = make(map[string][]model.Candle)
+	}
+	e.candles1d[BenchmarkSymbol] = slices.Clone(btc1d)
+	e.barMu.Unlock()
+	e.updateBTC1dTrendState(btc1d, dayEndUTC)
+}
+
+func (e *BotEngine) updateBTC1dTrendState(btc1d []model.Candle, evalCloseUTC time.Time) (bool, bool, float64) {
+	bull, valid, _, ema50 := strategy.ClassifyBTC1dBullTrend(btc1d, evalCloseUTC)
+	if !valid {
+		return false, false, 0
+	}
+	e.statesMu.Lock()
+	e.lastBTC1dBull = bull
+	e.lastBTC1dValid = true
+	e.lastBTC1dEMA50 = ema50
+	if n := len(btc1d); n > 0 {
+		e.lastBTC1dBarOpen = btc1d[n-1].OpenTime
+	}
+	e.statesMu.Unlock()
+	return bull, true, ema50
 }
 
 func (e *BotEngine) refreshBTC4hRegime(ctx context.Context) {
@@ -248,6 +308,10 @@ func (e *BotEngine) applyUniverseScan(
 	for _, s := range res.SLV5Symbols {
 		slv5Set[s] = true
 	}
+	slv6Set := make(map[string]bool, len(res.SLV6Symbols))
+	for _, s := range res.SLV6Symbols {
+		slv6Set[s] = true
+	}
 
 	quotes := make(map[string]duoCachedQuote, len(res.Symbols)+1)
 	fillQuote := func(sym string, vol float64) {
@@ -284,6 +348,8 @@ func (e *BotEngine) applyUniverseScan(
 	e.slv4Set = slv4Set
 	e.slv5Symbols = res.SLV5Symbols
 	e.slv5Set = slv5Set
+	e.slv6Symbols = res.SLV6Symbols
+	e.slv6Set = slv6Set
 	e.duoQuoteCache = quotes
 	e.lastScanDiag = res.Diagnostics
 	e.lastScanAt = res.ScannedAtUTC
@@ -309,7 +375,7 @@ func retryOnceWithBackoff[T any](ctx context.Context, delay time.Duration, fn fu
 }
 
 func (e *BotEngine) evaluateDuoCycle(ctx context.Context) {
-	if e == nil || !e.cfg.Duo.IsEnabled() || e.shuttingDown.Load() || e.broker == nil || e.client == nil {
+	if e == nil || e.shuttingDown.Load() || e.broker == nil || e.client == nil || (!e.cfg.Duo.IsEnabled() && len(e.openSLV6Symbols()) == 0) {
 		return
 	}
 	now := e.exchangeNow()
@@ -720,7 +786,8 @@ func (e *BotEngine) evaluateDuoBarWithData(
 	fetchKlinesFn func(symbol, interval string, limit int) []model.Candle,
 	refreshQuotesOpt ...quoteRefreshFunc,
 ) {
-	if e == nil || (!e.evaluatorCfg.SLV2.Enabled && !e.evaluatorCfg.SLV3.Enabled && !e.evaluatorCfg.SLV4.Enabled && !e.evaluatorCfg.SLV5.Enabled) || e.shuttingDown.Load() || e.broker == nil {
+	if e == nil || e.shuttingDown.Load() || e.broker == nil ||
+		(!e.evaluatorCfg.SLV2.Enabled && !e.evaluatorCfg.SLV3.Enabled && !e.evaluatorCfg.SLV4.Enabled && !e.evaluatorCfg.SLV5.Enabled && !e.evaluatorCfg.SLV6.Enabled && len(e.openSLV6Symbols()) == 0) {
 		return
 	}
 	now := e.exchangeNow()
@@ -728,6 +795,7 @@ func (e *BotEngine) evaluateDuoBarWithData(
 	is1hClose := true
 	is2hClose := barEndUTC.UTC().Hour()%2 == 0
 	is4hClose := barEndUTC.UTC().Hour()%4 == 0
+	is8hClose := strategy.Is8HourCloseTimestamp(barEndUTC)
 
 	inputs := e.collectDuoCycleInputs(ctx, barEndUTC, now, scanRes, is1hClose, is2hClose, is4hClose, fetchKlinesFn)
 	qw := duoQuoteWindow{
@@ -897,17 +965,22 @@ func (e *BotEngine) evaluateDuoBarWithData(
 	e.evalSubmitMu.Unlock()
 
 	acceptedRecs := e.dispatchAndPersistDuoResults(ctx, barEndUTC, finalResults)
+	if is8hClose {
+		e.manageOpenSLV6Positions(barEndUTC, inputs.data8h, qw)
+	}
 
 	e.lastCycleCompletedAtUnix.Store(time.Now().UTC().Unix())
 	slog.Info("D1_DUO cycle completed",
 		"barEndUTC", barEndUTC.UTC().Format(time.RFC3339),
 		"is4h", is4hClose,
+		"is8h", is8hClose,
 		"slv3Eval", len(scanRes.SLV3Symbols),
 		"slv2Eval", len(scanRes.SLV2Symbols),
 		"slv4Eval", len(scanRes.SLV4Symbols),
 		"slv5Eval", inputs.slv5EvaluatedCount,
 		"slv5Pool", len(scanRes.SLV5Symbols),
 		"slv5Gate", inputs.slv5GateLabel,
+		"slv6Eval", len(scanRes.SLV6Symbols),
 		"approved", len(acceptedRecs),
 	)
 }
@@ -955,7 +1028,7 @@ func (e *BotEngine) seedApprovedQuotes(recs []duoAuditRecord) {
 	}
 }
 
-func (e *BotEngine) pruneBarHistoryMaps(slv3Syms, slv2Syms, slv4Syms, slv5Syms []string) {
+func (e *BotEngine) pruneBarHistoryMaps(slv3Syms, slv2Syms, slv4Syms, slv5Syms, slv6Syms []string) {
 	keep1h := make(map[string]bool, len(slv5Syms)+8)
 	for _, s := range slv5Syms {
 		keep1h[s] = true
@@ -975,11 +1048,16 @@ func (e *BotEngine) pruneBarHistoryMaps(slv3Syms, slv2Syms, slv4Syms, slv5Syms [
 	for _, s := range slv5Syms {
 		keep4h[s] = true
 	}
+	keep8h := make(map[string]bool, len(slv6Syms)+8)
+	for _, s := range slv6Syms {
+		keep8h[s] = true
+	}
 	if e.broker != nil {
 		for _, s := range e.broker.GetMonitoredSymbols() {
 			keep1h[s] = true
 			keep2h[s] = true
 			keep4h[s] = true
+			keep8h[s] = true
 		}
 	}
 	e.barMu.Lock()
@@ -996,6 +1074,19 @@ func (e *BotEngine) pruneBarHistoryMaps(slv3Syms, slv2Syms, slv4Syms, slv5Syms [
 	for sym := range e.candles4h {
 		if !keep4h[sym] {
 			delete(e.candles4h, sym)
+		}
+	}
+	for sym := range e.candles8h {
+		if !keep8h[sym] {
+			delete(e.candles8h, sym)
+		}
+	}
+	if !e.evaluatorCfg.SLV6.Enabled {
+		delete(e.candles1d, BenchmarkSymbol)
+	}
+	for sym := range e.candles1d {
+		if sym != BenchmarkSymbol {
+			delete(e.candles1d, sym)
 		}
 	}
 	e.barMu.Unlock()
@@ -1152,11 +1243,14 @@ func (e *BotEngine) recordSymbolExitForStrategy(symbol, strategyID string, close
 		upsertCooldownExitLocked(&e.slv4CooldownExits, symbol, strategyID, closedAt, exitReason)
 	case strategy.IsSLV5Strategy(strategyID):
 		upsertCooldownExitLocked(&e.slv5CooldownExits, symbol, strategyID, closedAt, exitReason)
+	case strategy.IsSLV6Strategy(strategyID):
+		upsertCooldownExitLocked(&e.slv6CooldownExits, symbol, strategyID, closedAt, exitReason)
 	default:
 		upsertCooldownExitLocked(&e.slv2CooldownExits, symbol, strategyID, closedAt, exitReason)
 		upsertCooldownExitLocked(&e.slv3CooldownExits, symbol, strategyID, closedAt, exitReason)
 		upsertCooldownExitLocked(&e.slv4CooldownExits, symbol, strategyID, closedAt, exitReason)
 		upsertCooldownExitLocked(&e.slv5CooldownExits, symbol, strategyID, closedAt, exitReason)
+		upsertCooldownExitLocked(&e.slv6CooldownExits, symbol, strategyID, closedAt, exitReason)
 	}
 	e.cooldownMu.Unlock()
 

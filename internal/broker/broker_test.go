@@ -9577,3 +9577,156 @@ func TestLiveBroker_CheckMaxHoldingTimeouts_CaseInsensitiveStrategyID(t *testing
 		t.Fatalf("expected 49h-old lowercase slv5_pullback1h_s position to trigger 48h max holding exit, got sym=%q reason=%q", closedSym, closedReason)
 	}
 }
+
+func TestDryRunBroker_StrategyTrailingAndCloseByStrategy(t *testing.T) {
+	d := NewDryRunBroker(decimal.NewFromInt(200), DryRunConfig{
+		AccountLeverage: 5.0,
+		MakerFeeRate:    0.0002,
+		TakerFeeRate:    0.0005,
+		SlippageRate:    0.0002,
+	})
+	defer d.Close()
+
+	d.GetExchangeFilterFn = func(sym string) (model.ExchangeFilter, bool) {
+		return model.ExchangeFilter{TickSize: decimal.NewFromFloat(0.01)}, true
+	}
+
+	var cooldownStrat, cooldownReason string
+	d.OnStrategyCooldownRecordedFn = func(symbol, strategyID string, closedAt time.Time, exitReason string) {
+		cooldownStrat = strategyID
+		cooldownReason = exitReason
+	}
+
+	now := time.Now().UTC()
+	d.RestoreOpenPosition(&VirtualOpenPosition{
+		ClientOrderID:  "SLV6_CID_1",
+		Symbol:         "XRPUSDT",
+		Side:           model.SideLong,
+		StrategyID:     strategy.StrategyIDSLV6H8TrendLong,
+		Qty:            decimal.NewFromInt(10),
+		InitialQty:     decimal.NewFromInt(10),
+		EntryPrice:     decimal.NewFromFloat(1.00),
+		CurrentSLPrice: decimal.NewFromFloat(0.92),
+		InitialSLPrice: decimal.NewFromFloat(0.92),
+		LastMarkPrice:  decimal.NewFromFloat(1.15),
+		OpenTime:       now.Add(-8 * time.Hour),
+	})
+
+	// Strategy mismatch must be rejected
+	if d.UpdateStrategyTrailingSL("XRPUSDT", strategy.StrategyIDSLV2CTA4hLong, decimal.NewFromFloat(1.02), decimal.NewFromFloat(1.15)) {
+		t.Fatalf("expected strategy mismatch to reject trailing SL update")
+	}
+	if d.ClosePositionByStrategy("XRPUSDT", strategy.StrategyIDSLV2CTA4hLong, "H8_DONCH10_EXIT", decimal.NewFromFloat(1.15), now) {
+		t.Fatalf("expected strategy mismatch to reject close")
+	}
+
+	// Non-monotonic SL rejected
+	if d.UpdateStrategyTrailingSL("XRPUSDT", strategy.StrategyIDSLV6H8TrendLong, decimal.NewFromFloat(0.90), decimal.NewFromFloat(1.15)) {
+		t.Fatalf("expected looser SL to be rejected")
+	}
+	// Mark-crossing SL rejected
+	if d.UpdateStrategyTrailingSL("XRPUSDT", strategy.StrategyIDSLV6H8TrendLong, decimal.NewFromFloat(1.16), decimal.NewFromFloat(1.15)) {
+		t.Fatalf("expected SL >= mark to be rejected")
+	}
+
+	// Valid tightening above entry promotes ProtectionTier to 3 and IsBreakEvenMoved=true
+	if !d.UpdateStrategyTrailingSL("XRPUSDT", strategy.StrategyIDSLV6H8TrendLong, decimal.NewFromFloat(1.034), decimal.NewFromFloat(1.15)) {
+		t.Fatalf("expected valid SLV6 trailing SL update to succeed")
+	}
+	d.Mu.Lock()
+	pos := d.OpenPositions["XRPUSDT"]
+	if !pos.CurrentSLPrice.Equal(decimal.NewFromFloat(1.03)) || pos.ProtectionTier != 3 || !pos.IsBreakEvenMoved {
+		d.Mu.Unlock()
+		t.Fatalf("expected quantized SL=1.03 tier=3 BE=true, got %+v", pos)
+	}
+	d.Mu.Unlock()
+
+	if !d.ClosePositionByStrategy("XRPUSDT", strategy.StrategyIDSLV6H8TrendLong, "H8_DONCH10_EXIT", decimal.NewFromFloat(1.15), now) {
+		t.Fatalf("expected ClosePositionByStrategy to close XRPUSDT")
+	}
+	if cooldownStrat != strategy.StrategyIDSLV6H8TrendLong || cooldownReason != "H8_DONCH10_EXIT" {
+		t.Fatalf("expected cooldown callback for H8_DONCH10_EXIT, got strat=%q reason=%q", cooldownStrat, cooldownReason)
+	}
+}
+
+func TestLiveBroker_StrategyTrailingAndCloseByStrategy(t *testing.T) {
+	b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5.0})
+	defer b.Close()
+
+	b.GetExchangeFilterFn = func(sym string) (model.ExchangeFilter, bool) {
+		return model.ExchangeFilter{TickSize: decimal.NewFromFloat(0.01)}, true
+	}
+
+	replacedCh := make(chan decimal.Decimal, 1)
+	b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, stopPrice decimal.Decimal, clientAlgoID string) (int64, error) {
+		replacedCh <- stopPrice
+		return 777, nil
+	}
+	b.CancelAlgoOrderFn = func(ctx context.Context, symbol string, algoID int64) error {
+		return nil
+	}
+	closedCh := make(chan string, 1)
+	b.EmergencyMarketCloseFn = func(ctx context.Context, symbol string, positionSide model.Side, qty decimal.Decimal, reason string) error {
+		closedCh <- reason
+		return nil
+	}
+
+	b.Mu.Lock()
+	b.ActivePositions["SOLUSDT"] = decimal.NewFromFloat(2.0)
+	b.PositionSides["SOLUSDT"] = model.SideLong
+	b.PositionEntryPrices["SOLUSDT"] = decimal.NewFromFloat(100.0)
+	b.PositionStrategyIDs["SOLUSDT"] = strategy.StrategyIDSLV6H8TrendLong
+	b.LastMarkPrices["SOLUSDT"] = decimal.NewFromFloat(115.0)
+	b.Protections["SOLUSDT"] = &model.LivePositionProtection{
+		Symbol:    "SOLUSDT",
+		Side:      model.SideLong,
+		SLOrderID: 111,
+		SLPrice:   decimal.NewFromFloat(95.0),
+		SLStatus:  model.ProtectionAcked,
+	}
+	b.Mu.Unlock()
+
+	if b.UpdateStrategyTrailingSL("SOLUSDT", strategy.StrategyIDSLV2CTA4hLong, decimal.NewFromFloat(102.0), decimal.NewFromFloat(115.0)) {
+		t.Fatalf("expected strategy mismatch to reject live trailing update")
+	}
+	if b.UpdateStrategyTrailingSL("SOLUSDT", strategy.StrategyIDSLV6H8TrendLong, decimal.NewFromFloat(115.5), decimal.NewFromFloat(115.0)) {
+		t.Fatalf("expected live mark-crossing trailing SL to be rejected")
+	}
+	if !b.UpdateStrategyTrailingSL("SOLUSDT", strategy.StrategyIDSLV6H8TrendLong, decimal.NewFromFloat(104.29), decimal.NewFromFloat(115.0)) {
+		t.Fatalf("expected valid live SLV6 trailing SL update")
+	}
+
+	select {
+	case sl := <-replacedCh:
+		if !sl.Equal(decimal.NewFromFloat(104.29)) {
+			t.Fatalf("expected replaced SL 104.29, got %s", sl)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for async SL replacement")
+	}
+
+	// Wait until AlgoUpdateInFlight clears
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		b.Mu.Lock()
+		inFlight := b.AlgoUpdateInFlight["SOLUSDT"]
+		tier := b.ProtectionTiers["SOLUSDT"]
+		b.Mu.Unlock()
+		if !inFlight && tier == 3 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if !b.ClosePositionByStrategy("SOLUSDT", strategy.StrategyIDSLV6H8TrendLong, "H8_EMA50_EXIT", decimal.NewFromFloat(115.0), time.Now().UTC()) {
+		t.Fatalf("expected live ClosePositionByStrategy to dispatch")
+	}
+	select {
+	case reason := <-closedCh:
+		if reason != "H8_EMA50_EXIT" {
+			t.Fatalf("expected close reason H8_EMA50_EXIT, got %q", reason)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for async emergency close")
+	}
+}

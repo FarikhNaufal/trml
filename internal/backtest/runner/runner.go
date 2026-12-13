@@ -207,6 +207,7 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 		}{
 			{univCfg.SLV4Enabled, univCfg.SLV4MinVol24h},
 			{univCfg.SLV5Enabled, univCfg.SLV5MinVol24h},
+			{univCfg.SLV6Enabled, univCfg.SLV6MinVol24h},
 			{univCfg.SLV2Enabled, univCfg.SLV2MinVol24h},
 		} {
 			if pair.en {
@@ -587,6 +588,7 @@ func BuildEngineConfigs(ds *LoadedDataset, opts RunOptions) (strategy.EvaluatorC
 		evalCfg.SLV3.EntryOrderType = "MARKET"
 		evalCfg.SLV4.EntryOrderType = "MARKET"
 		evalCfg.SLV5.EntryOrderType = "MARKET"
+		evalCfg.SLV6.EntryOrderType = "MARKET"
 	}
 	if opts.Unconstrained {
 		brokerCfg.MaxSlots = 1000
@@ -600,6 +602,7 @@ func BuildEngineConfigs(ds *LoadedDataset, opts RunOptions) (strategy.EvaluatorC
 		evalCfg.SLV3.CooldownMinutes = 0
 		evalCfg.SLV4.CooldownMinutes = 0
 		evalCfg.SLV5.CooldownMinutes = 0
+		evalCfg.SLV6.CooldownMinutes = 0
 		evalCfg.SLV5.StandbyMaxBaseSlots = 999
 		evalCfg.SLV5.StandbyMinIdle = 0
 		evalCfg.SLV5.StandbyMaxOwnSlots = 0
@@ -607,6 +610,8 @@ func BuildEngineConfigs(ds *LoadedDataset, opts RunOptions) (strategy.EvaluatorC
 		evalCfg.SLV3.MaxOwnSlots = 0
 		evalCfg.SLV4.MaxOwnSlots = 0
 		evalCfg.SLV5.MaxOwnSlots = 0
+		evalCfg.SLV6.MaxOwnSlots = 0
+		evalCfg.SLV6.ReserveCoreSlots = 0
 		evalCfg.StoplossGuard.TradeLimit = 0
 	}
 
@@ -1081,7 +1086,7 @@ func ComputePreFromWarmupLead(appCfg *config.Config, candleDur time.Duration) ti
 	if barLead := time.Duration(200) * candleDur; barLead > minLead {
 		minLead = barLead
 	}
-	if appCfg != nil && (appCfg.Duo.SLV2.Enabled || appCfg.Duo.SLV4.Enabled || appCfg.Duo.SLV5.Enabled) && minLead < 100*24*time.Hour {
+	if appCfg != nil && (appCfg.Duo.SLV2.Enabled || appCfg.Duo.SLV4.Enabled || appCfg.Duo.SLV5.Enabled || appCfg.Duo.SLV6.Enabled) && minLead < 100*24*time.Hour {
 		minLead = 100 * 24 * time.Hour
 	} else if appCfg != nil && appCfg.Duo.SLV3.Enabled && minLead < 50*24*time.Hour {
 		minLead = 50 * 24 * time.Hour

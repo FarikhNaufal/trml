@@ -73,6 +73,8 @@ func SleeveShortTag(strategyID string) string {
 		return "SLV4"
 	case strings.Contains(upper, "SLV5"):
 		return "SLV5"
+	case strings.Contains(upper, "SLV6"):
+		return "SLV6"
 	case upper == "":
 		return "UNKNOWN"
 	default:
@@ -98,29 +100,29 @@ func StableTradeKey(symbol, side, strategyID string, signalTime, entryTime time.
 
 // AggregatedTrade merepresentasikan 1 trade setup utuh (menggabungkan leg partial TP1 dan leg runner).
 type AggregatedTrade struct {
-	SetupID     string    `json:"setup_id"`
-	TradeKey    string    `json:"trade_key"`
-	Symbol      string    `json:"symbol"`
-	Side        string    `json:"side"`
-	StrategyID  string    `json:"strategy_id,omitempty"`
-	Sleeve      string    `json:"sleeve,omitempty"`
-	Regime      string    `json:"regime,omitempty"`
-	EntryPrice  float64   `json:"entry_price"`
-	InitialQty  float64   `json:"initial_qty"`
-	SLPrice     float64   `json:"sl_price"`
-	RiskUSDT    float64   `json:"risk_usdt"`
-	RMultiple   float64   `json:"r_multiple"`
-	ATRAtEntry  float64   `json:"atr_at_entry"`
-	NATRPct     float64   `json:"natr_pct"`
-	SignalTime  time.Time `json:"signal_time"`
-	EntryTime   time.Time `json:"entry_time"`
-	ExitTime    time.Time `json:"exit_time"`
-	GrossPnL    float64   `json:"gross_pnl"`
-	NetPnL      float64   `json:"net_pnl"`
-	TotalFees   float64   `json:"total_fees"`
-	FundingPaid float64   `json:"funding_paid"`
-	ExitReasons []string  `json:"exit_reasons"`
-	HoldingBars int       `json:"holding_bars"`
+	SetupID          string    `json:"setup_id"`
+	TradeKey         string    `json:"trade_key"`
+	Symbol           string    `json:"symbol"`
+	Side             string    `json:"side"`
+	StrategyID       string    `json:"strategy_id,omitempty"`
+	Sleeve           string    `json:"sleeve,omitempty"`
+	Regime           string    `json:"regime,omitempty"`
+	EntryPrice       float64   `json:"entry_price"`
+	InitialQty       float64   `json:"initial_qty"`
+	SLPrice          float64   `json:"sl_price"`
+	RiskUSDT         float64   `json:"risk_usdt"`
+	RMultiple        float64   `json:"r_multiple"`
+	ATRAtEntry       float64   `json:"atr_at_entry"`
+	NATRPct          float64   `json:"natr_pct"`
+	SignalTime       time.Time `json:"signal_time"`
+	EntryTime        time.Time `json:"entry_time"`
+	ExitTime         time.Time `json:"exit_time"`
+	GrossPnL         float64   `json:"gross_pnl"`
+	NetPnL           float64   `json:"net_pnl"`
+	TotalFees        float64   `json:"total_fees"`
+	FundingPaid      float64   `json:"funding_paid"`
+	ExitReasons      []string  `json:"exit_reasons"`
+	HoldingBars      int       `json:"holding_bars"`
 	RepegCount       int       `json:"repeg_count"`
 	EntryMode        string    `json:"entry_mode,omitempty"`
 	SubReason        string    `json:"sub_reason,omitempty"`

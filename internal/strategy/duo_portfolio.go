@@ -27,11 +27,11 @@ type PortfolioGateInput struct {
 // IsMarketBaseEntry reports whether an accepted entry belongs to a base sleeve executing as MARKET,
 // triggering same-cycle standby (SLV5) suppression.
 func IsMarketBaseEntry(strategyID, effectiveOrderType string) bool {
-	return !IsSLV5Strategy(strategyID) && strings.EqualFold(effectiveOrderType, "MARKET")
+	return IsBaseDuoStrategy(strategyID) && strings.EqualFold(effectiveOrderType, "MARKET")
 }
 
-// EvaluatePortfolioCandidateGate enforces standby gating, per-sleeve MaxOwnSlots caps, and cycle/portfolio slot limits
-// in canonical deterministic order identically across Live, DryRun, and Replay.
+// EvaluatePortfolioCandidateGate enforces standby gating, companion CORE reserves, per-sleeve MaxOwnSlots caps,
+// and cycle/portfolio slot limits in canonical deterministic order identically across Live, DryRun, and Replay.
 func EvaluatePortfolioCandidateGate(cand DuoCandidate, in PortfolioGateInput, cfg EvaluatorConfig) (allowed bool, reason, subReason string) {
 	if IsSLV5Strategy(cand.StrategyID) {
 		if in.BaseAcceptedInCycle {
@@ -53,6 +53,23 @@ func EvaluatePortfolioCandidateGate(cand DuoCandidate, in PortfolioGateInput, cf
 	if maxSlots <= 0 {
 		maxSlots = 6
 	}
+	if spec, ok := LookupSleeveSpec(cand.StrategyID); ok && spec.IsCompanion {
+		reserve := spec.Config(cfg).ReserveCoreSlots
+		if reserve > 0 {
+			if maxSlots > reserve && in.ActiveSlots >= maxSlots-reserve {
+				return false, "COMPANION_CORE_GLOBAL_RESERVE", fmt.Sprintf("SLOTS_%d_MAX_%d_RES_%d", in.ActiveSlots, maxSlots, reserve)
+			}
+			if cfg.MaxDirectionalSlots > reserve {
+				sideSlots := in.ActiveShortSlots
+				if cand.Side == model.SideLong {
+					sideSlots = in.ActiveLongSlots
+				}
+				if sideSlots >= cfg.MaxDirectionalSlots-reserve {
+					return false, "COMPANION_CORE_DIR_RESERVE", fmt.Sprintf("%s_%d_MAX_%d_RES_%d", cand.Side, sideSlots, cfg.MaxDirectionalSlots, reserve)
+				}
+			}
+		}
+	}
 	return CheckCycleSlotLimits(
 		cand,
 		in.AcceptedInCycle, cfg.MaxEntriesPerCycle,
@@ -62,19 +79,38 @@ func EvaluatePortfolioCandidateGate(cand DuoCandidate, in PortfolioGateInput, cf
 	)
 }
 
+func candidatePriorityTier(strategyID string) int {
+	if spec, ok := LookupSleeveSpec(strategyID); ok {
+		if spec.IsStandby {
+			return 2
+		}
+		if spec.IsCompanion {
+			return 1
+		}
+	}
+	return 0
+}
+
 // CompareDuoCandidates defines deterministic cycle-ranking order across Replay Backtest, DryRun, and Live:
-// base sleeves (SLV2/SLV3/SLV4) before standby (SLV5), then higher Score first, then Symbol ascending, then StrategyID ascending.
+// base sleeves (SLV2/SLV3/SLV4) before companion sleeves (SLV6) before standby (SLV5),
+// then higher Score first, then higher Vol24hUSDT for companion tie-break, then Symbol ascending, then StrategyID ascending.
 func CompareDuoCandidates(a, b DuoCandidate) int {
-	aStandby := IsSLV5Strategy(a.StrategyID)
-	bStandby := IsSLV5Strategy(b.StrategyID)
-	if aStandby != bStandby {
-		if !aStandby {
+	aTier := candidatePriorityTier(a.StrategyID)
+	bTier := candidatePriorityTier(b.StrategyID)
+	if aTier != bTier {
+		if aTier < bTier {
 			return -1
 		}
 		return 1
 	}
 	if a.Score != b.Score {
 		if a.Score > b.Score {
+			return -1
+		}
+		return 1
+	}
+	if aTier == 1 && a.Vol24hUSDT != b.Vol24hUSDT {
+		if a.Vol24hUSDT > b.Vol24hUSDT {
 			return -1
 		}
 		return 1

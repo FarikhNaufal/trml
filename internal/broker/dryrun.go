@@ -1770,3 +1770,108 @@ func (d *DryRunBroker) AttachSignalAuditID(symbol, clientOrderID string, signalA
 		})
 	}
 }
+
+func quantizeAndCheckMonotonicSL(side model.Side, currentSL, candSL, currentPrice, markPrice, tickSize decimal.Decimal) (decimal.Decimal, bool) {
+	if candSL.LessThanOrEqual(decimal.Zero) {
+		return decimal.Zero, false
+	}
+	qSL := candSL
+	if tickSize.GreaterThan(decimal.Zero) {
+		q, err := model.QuantizePrice(candSL, tickSize, side == model.SideShort)
+		if err != nil || !q.GreaterThan(decimal.Zero) {
+			return decimal.Zero, false
+		}
+		qSL = q
+	}
+	if side == model.SideLong {
+		if !qSL.GreaterThan(currentSL) {
+			return decimal.Zero, false
+		}
+		if currentPrice.GreaterThan(decimal.Zero) && !qSL.LessThan(currentPrice) {
+			return decimal.Zero, false
+		}
+		if markPrice.GreaterThan(decimal.Zero) && !qSL.LessThan(markPrice) {
+			return decimal.Zero, false
+		}
+	} else {
+		if !currentSL.IsZero() && !qSL.LessThan(currentSL) {
+			return decimal.Zero, false
+		}
+		if currentPrice.GreaterThan(decimal.Zero) && !qSL.GreaterThan(currentPrice) {
+			return decimal.Zero, false
+		}
+		if markPrice.GreaterThan(decimal.Zero) && !qSL.GreaterThan(markPrice) {
+			return decimal.Zero, false
+		}
+	}
+	return qSL, true
+}
+
+// ClosePositionByStrategy closes an open dry-run position matching strategyID at mark/fallback price with exit slippage.
+func (d *DryRunBroker) ClosePositionByStrategy(symbol, strategyID, reason string, fallbackPrice decimal.Decimal, now time.Time) bool {
+	if d == nil || symbol == "" || strings.TrimSpace(strategyID) == "" || strings.TrimSpace(reason) == "" {
+		return false
+	}
+	d.Mu.Lock()
+	pos, ok := d.OpenPositions[symbol]
+	if !ok || pos == nil || !strings.EqualFold(normalizeBrokerStrategyID(pos.StrategyID), strings.TrimSpace(strategyID)) {
+		d.Mu.Unlock()
+		return false
+	}
+	refPrice := pos.LastMarkPrice
+	if refPrice.LessThanOrEqual(decimal.Zero) {
+		refPrice = fallbackPrice
+	}
+	if refPrice.LessThanOrEqual(decimal.Zero) {
+		d.Mu.Unlock()
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	exitPrice := d.applyMarketExitSlippage(pos.Side, refPrice)
+	rec := d.closePositionAtLocked(pos, exitPrice, d.Cfg.TakerFeeRate, reason, now)
+	delete(d.PendingOrders, symbol)
+	d.Mu.Unlock()
+
+	if d.OnStrategyCooldownRecordedFn != nil {
+		d.OnStrategyCooldownRecordedFn(rec.Symbol, rec.StrategyID, rec.ClosedAt, rec.ExitReason)
+	}
+	if d.OnCooldownRecordedFn != nil {
+		d.OnCooldownRecordedFn(rec.Symbol, rec.ClosedAt, rec.ExitReason)
+	}
+	return true
+}
+
+// UpdateStrategyTrailingSL monotonically tightens an open dry-run position's stop loss when owned by strategyID.
+func (d *DryRunBroker) UpdateStrategyTrailingSL(symbol, strategyID string, candSL, currentPrice decimal.Decimal) bool {
+	if d == nil || symbol == "" || strings.TrimSpace(strategyID) == "" || candSL.LessThanOrEqual(decimal.Zero) {
+		return false
+	}
+	d.Mu.Lock()
+	defer d.Mu.Unlock()
+	pos, ok := d.OpenPositions[symbol]
+	if !ok || pos == nil || !strings.EqualFold(normalizeBrokerStrategyID(pos.StrategyID), strings.TrimSpace(strategyID)) {
+		return false
+	}
+	var tickSize decimal.Decimal
+	if d.GetExchangeFilterFn != nil {
+		if ef, okF := d.GetExchangeFilterFn(symbol); okF {
+			tickSize = ef.TickSize
+		}
+	}
+	qSL, okCheck := quantizeAndCheckMonotonicSL(pos.Side, pos.CurrentSLPrice, candSL, currentPrice, pos.LastMarkPrice, tickSize)
+	if !okCheck {
+		return false
+	}
+	pos.CurrentSLPrice = qSL
+	if isSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, qSL) {
+		pos.ProtectionTier = 3
+		pos.IsBreakEvenMoved = true
+	}
+	d.enqueuePositionEvent(PositionEvent{
+		Type: PositionEventSave,
+		Pos:  *pos,
+	})
+	return true
+}

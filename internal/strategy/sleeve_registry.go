@@ -14,8 +14,12 @@ type SleeveEvalInput struct {
 	Candles1h       []model.Candle
 	Candles2h       []model.Candle
 	Candles4h       []model.Candle
+	Candles8h       []model.Candle
 	BTCRegime       BTC4hRegime
 	BTCRegimeValid  bool
+	BTC1dBull       bool
+	BTC1dValid      bool
+	BTC1dEMA50      float64
 	ListingTime     time.Time
 	HasActiveSymbol bool
 	IsDailyBreached bool
@@ -29,6 +33,7 @@ type SleeveSpec struct {
 	TriggerDuration       time.Duration
 	DefaultEntryOrderType string
 	IsStandby             bool
+	IsCompanion           bool
 	configOf              func(EvaluatorConfig) DuoSleeveConfig
 	appConfigOf           func(*config.Config) config.DuoSleeveConfig
 	evaluate              func(SleeveEvalInput, EvaluatorConfig) DuoCandidate
@@ -63,7 +68,7 @@ func (s SleeveSpec) AppConfig(cfg *config.Config) config.DuoSleeveConfig {
 	return s.appConfigOf(cfg)
 }
 
-var duoSleeveSpecs = [4]SleeveSpec{
+var duoSleeveSpecs = [5]SleeveSpec{
 	{
 		ID:                    StrategyIDSLV2CTA4hLong,
 		ShortTag:              "SLV2",
@@ -114,6 +119,20 @@ var duoSleeveSpecs = [4]SleeveSpec{
 		appConfigOf:           func(cfg *config.Config) config.DuoSleeveConfig { return cfg.Duo.SLV5 },
 		evaluate: func(in SleeveEvalInput, cfg EvaluatorConfig) DuoCandidate {
 			return EvaluateSLV5Pullback1hShortCandidate(in.Snapshot, in.Candles1h, in.Candles4h, in.BTCRegime, in.BTCRegimeValid, in.ListingTime, in.HasActiveSymbol, in.IsDailyBreached, cfg)
+		},
+	},
+	{
+		ID:                    StrategyIDSLV6H8TrendLong,
+		ShortTag:              "SLV6",
+		Side:                  model.SideLong,
+		TriggerDuration:       8 * time.Hour,
+		DefaultEntryOrderType: "MARKET",
+		IsStandby:             false,
+		IsCompanion:           true,
+		configOf:              func(cfg EvaluatorConfig) DuoSleeveConfig { return cfg.SLV6 },
+		appConfigOf:           func(cfg *config.Config) config.DuoSleeveConfig { return cfg.Duo.SLV6 },
+		evaluate: func(in SleeveEvalInput, cfg EvaluatorConfig) DuoCandidate {
+			return EvaluateSLV6H8TrendLongCandidate(in.Snapshot, in.Candles8h, in.BTC1dBull, in.BTC1dValid, in.BTC1dEMA50, in.ListingTime, in.HasActiveSymbol, in.IsDailyBreached, cfg)
 		},
 	},
 }

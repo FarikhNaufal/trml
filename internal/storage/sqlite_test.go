@@ -706,11 +706,17 @@ func TestSQLiteTimestampFixedWidthOrdering_ModeExits_AndLiveOpenedAtUpdate(t *te
 	dryOpen := baseSec.Add(3 * time.Hour)
 	_ = repo.LogTradeForMode(ctx, "LIVE", "CID_BASE_LIVE", "BTCUSDT", "LONG", qtyOne, decimal.NewFromInt(100), decimal.NewFromInt(101), decimal.NewFromInt(95), decimal.NewFromInt(110), decimal.NewFromInt(1), "TRAILING_STOP", baseOpen1, baseOpen1.Add(time.Hour), 0, 0, 10, "SLV2_CTA4H_L_100M")
 	_ = repo.LogTradeForMode(ctx, "LIVE", "CID_SLV5_LIVE", "SOLUSDT", "SHORT", qtyOne, decimal.NewFromInt(100), decimal.NewFromInt(99), decimal.NewFromInt(105), decimal.NewFromInt(90), decimal.NewFromInt(1), "TRAILING_STOP", slv5Open, slv5Open.Add(30*time.Minute), 0, 0, 11, "SLV5_PULLBACK1H_S")
+	slv6Open := baseSec.Add(4*time.Hour + 30*time.Minute)
+	_ = repo.LogTradeForMode(ctx, "LIVE", "CID_SLV6_LIVE", "XRPUSDT", "LONG", qtyOne, decimal.NewFromInt(1), decimal.NewFromFloat(0.95), decimal.NewFromFloat(0.95), decimal.Zero, decimal.NewFromFloat(-1), "STOP_LOSS", slv6Open, slv6Open.Add(15*time.Minute), 0, 0, 14, "SLV6_H8TREND_L")
 	_ = repo.LogTradeForMode(ctx, "LIVE", "CID_UNKNOWN_LIVE", "XRPUSDT", "LONG", qtyOne, decimal.NewFromInt(1), decimal.NewFromFloat(0.95), decimal.NewFromFloat(0.95), decimal.Zero, decimal.NewFromFloat(-1), "ORPHAN_EMERGENCY_CLOSE", unknownOpen, unknownOpen.Add(5*time.Minute), 0, 0, 0, "UNKNOWN")
 	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "CID_BASE_DRY", "ETHUSDT", "SHORT", qtyOne, decimal.NewFromInt(200), decimal.NewFromInt(198), decimal.NewFromInt(210), decimal.NewFromInt(190), decimal.NewFromInt(2), "TRAILING_STOP", dryOpen, dryOpen.Add(time.Hour), 0, 0, 12, "SLV3_TREND2H_S")
 	latestLiveBase, err := repo.GetLatestBaseEntryTimeForMode(ctx, "LIVE")
 	if err != nil || !latestLiveBase.Equal(baseOpen1) {
-		t.Fatalf("expected latest LIVE base entry %v (ignoring newer SLV5, UNKNOWN orphan, and DRY_RUN), got %v err=%v", baseOpen1, latestLiveBase, err)
+		t.Fatalf("expected latest LIVE base entry %v (ignoring newer SLV5/SLV6, UNKNOWN orphan, and DRY_RUN), got %v err=%v", baseOpen1, latestLiveBase, err)
+	}
+	slTimes, slErr := repo.GetRecentStopLossTimesForMode(ctx, "LIVE", slv6Open)
+	if slErr != nil || len(slTimes) != 1 || !slTimes[0].Equal(slv6Open.Add(15*time.Minute)) {
+		t.Fatalf("expected SLV6_H8TREND_L STOP_LOSS to be included in GetRecentStopLossTimesForMode, got %v err=%v", slTimes, slErr)
 	}
 	latestDryBase, err := repo.GetLatestBaseEntryTimeForMode(ctx, "DRY_RUN")
 	if err != nil || !latestDryBase.Equal(dryOpen) {

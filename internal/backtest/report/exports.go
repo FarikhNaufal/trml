@@ -196,28 +196,28 @@ func ReadSetupsCSV(path string) ([]metrics.AggregatedTrade, error) {
 			sleeve = metrics.SleeveShortTag(stratID)
 		}
 		tr := metrics.AggregatedTrade{
-			TradeKey:    field(row, "trade_key"),
-			SetupID:     field(row, "setup_id"),
-			Symbol:      field(row, "symbol"),
-			Side:        field(row, "side"),
-			StrategyID:  stratID,
-			Sleeve:      sleeve,
-			Regime:      field(row, "regime"),
-			SignalTime:  parseT(field(row, "signal_time_utc")),
-			EntryTime:   parseT(field(row, "entry_time_utc")),
-			ExitTime:    parseT(field(row, "exit_time_utc")),
-			EntryPrice:  parseF(field(row, "entry_price")),
-			InitialQty:  parseF(field(row, "initial_qty")),
-			SLPrice:     parseF(field(row, "sl_price")),
-			RiskUSDT:    parseF(field(row, "risk_usdt")),
-			GrossPnL:    parseF(field(row, "gross_pnl_usdt")),
-			NetPnL:      parseF(field(row, "net_pnl_usdt")),
-			TotalFees:   parseF(field(row, "total_fees_usdt")),
-			FundingPaid: parseF(field(row, "funding_paid_usdt")),
-			RMultiple:   parseF(field(row, "r_multiple")),
-			ATRAtEntry:  parseF(field(row, "atr_at_entry")),
-			NATRPct:     parseF(field(row, "natr_pct")),
-			HoldingBars: parseI(field(row, "holding_bars")),
+			TradeKey:         field(row, "trade_key"),
+			SetupID:          field(row, "setup_id"),
+			Symbol:           field(row, "symbol"),
+			Side:             field(row, "side"),
+			StrategyID:       stratID,
+			Sleeve:           sleeve,
+			Regime:           field(row, "regime"),
+			SignalTime:       parseT(field(row, "signal_time_utc")),
+			EntryTime:        parseT(field(row, "entry_time_utc")),
+			ExitTime:         parseT(field(row, "exit_time_utc")),
+			EntryPrice:       parseF(field(row, "entry_price")),
+			InitialQty:       parseF(field(row, "initial_qty")),
+			SLPrice:          parseF(field(row, "sl_price")),
+			RiskUSDT:         parseF(field(row, "risk_usdt")),
+			GrossPnL:         parseF(field(row, "gross_pnl_usdt")),
+			NetPnL:           parseF(field(row, "net_pnl_usdt")),
+			TotalFees:        parseF(field(row, "total_fees_usdt")),
+			FundingPaid:      parseF(field(row, "funding_paid_usdt")),
+			RMultiple:        parseF(field(row, "r_multiple")),
+			ATRAtEntry:       parseF(field(row, "atr_at_entry")),
+			NATRPct:          parseF(field(row, "natr_pct")),
+			HoldingBars:      parseI(field(row, "holding_bars")),
 			RepegCount:       parseI(field(row, "repeg_count")),
 			EntryMode:        field(row, "entry_mode"),
 			SLDistancePct:    parseF(field(row, "sl_distance_pct")),
@@ -254,6 +254,8 @@ func WriteDailyCSV(outPath string, trades []metrics.AggregatedTrade, from, to ti
 		slv4R       float64
 		slv5Trades  int
 		slv5R       float64
+		slv6Trades  int
+		slv6R       float64
 		otherTrades int
 		otherR      float64
 	}
@@ -324,6 +326,9 @@ func WriteDailyCSV(outPath string, trades []metrics.AggregatedTrade, from, to ti
 		case "SLV5":
 			agg.slv5Trades++
 			agg.slv5R += tr.RMultiple
+		case "SLV6":
+			agg.slv6Trades++
+			agg.slv6R += tr.RMultiple
 		default:
 			agg.otherTrades++
 			agg.otherR += tr.RMultiple
@@ -343,6 +348,7 @@ func WriteDailyCSV(outPath string, trades []metrics.AggregatedTrade, from, to ti
 		"date_utc", "total_trades", "total_r", "net_pnl_usdt",
 		"slv2_trades", "slv2_r", "slv3_trades", "slv3_r",
 		"slv4_trades", "slv4_r", "slv5_trades", "slv5_r",
+		"slv6_trades", "slv6_r",
 		"other_trades", "other_r",
 	}
 	if err := w.Write(header); err != nil {
@@ -373,6 +379,8 @@ func WriteDailyCSV(outPath string, trades []metrics.AggregatedTrade, from, to ti
 			strconv.FormatFloat(agg.slv4R, 'f', 4, 64),
 			strconv.Itoa(agg.slv5Trades),
 			strconv.FormatFloat(agg.slv5R, 'f', 4, 64),
+			strconv.Itoa(agg.slv6Trades),
+			strconv.FormatFloat(agg.slv6R, 'f', 4, 64),
 			strconv.Itoa(agg.otherTrades),
 			strconv.FormatFloat(agg.otherR, 'f', 4, 64),
 		}

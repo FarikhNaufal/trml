@@ -85,6 +85,17 @@ func (e *BotEngine) hydrateStartupCooldownsAndGuard(ctx context.Context, nowUTC 
 			slog.Info("hydrated SLV5 cooldowns from trade ledger", "mode", stateMode, "count", len(exits), "since", cutoff)
 		}
 	}
+	if cfg.Duo.SLV6.Enabled && cfg.Duo.SLV6.CooldownMinutes > 0 {
+		cutoff := nowUTC.Add(-time.Duration(cfg.Duo.SLV6.CooldownMinutes) * time.Minute)
+		if exits, err := repo.GetRecentExitsByStrategyForMode(ctx, stateMode, strategy.StrategyIDSLV6H8TrendLong, cutoff); err == nil && len(exits) > 0 {
+			e.cooldownMu.Lock()
+			for sym, rec := range exits {
+				e.slv6CooldownExits[sym] = rec
+			}
+			e.cooldownMu.Unlock()
+			slog.Info("hydrated SLV6 cooldowns from trade ledger", "mode", stateMode, "count", len(exits), "since", cutoff)
+		}
+	}
 	if evalCfg.StoplossGuard.TradeLimit > 0 && evalCfg.StoplossGuard.Lookback > 0 {
 		slCutoff := nowUTC.Add(-(evalCfg.StoplossGuard.Lookback + evalCfg.StoplossGuard.StopDuration))
 		if slTimes, err := repo.GetRecentStopLossTimesForMode(ctx, stateMode, slCutoff); err == nil && len(slTimes) > 0 {
@@ -666,11 +677,12 @@ func (e *BotEngine) startBackgroundWorkers(
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		slog.Info("D1_DUO_PURE scheduler active (1h SLV5 + 2h SLV3 + 4h SLV2/SLV4)",
+		slog.Info("D1_DUO_PURE scheduler active (1h SLV5 + 2h SLV3 + 4h SLV2/SLV4 + 8h SLV6)",
 			"slv2", cfg.Duo.SLV2.Enabled,
 			"slv3", cfg.Duo.SLV3.Enabled,
 			"slv4", cfg.Duo.SLV4.Enabled,
 			"slv5", cfg.Duo.SLV5.Enabled,
+			"slv6", cfg.Duo.SLV6.Enabled,
 		)
 		for {
 			step := 2 * time.Hour

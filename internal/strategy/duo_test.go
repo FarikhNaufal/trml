@@ -249,8 +249,8 @@ func TestBuildDuoExitProfiles_AndStoplossGuard(t *testing.T) {
 		t.Fatalf("LoadConfigFile: %v", err)
 	}
 	profiles := BuildDuoExitProfiles(appCfg)
-	if len(profiles) != 4 {
-		t.Fatalf("expected 4 Duo/Carry/Standby exit profiles, got %d", len(profiles))
+	if len(profiles) != 5 {
+		t.Fatalf("expected 5 Duo/Carry/Standby/Companion exit profiles, got %d", len(profiles))
 	}
 	if !profiles[StrategyIDSLV2CTA4hLong].ChandelierTrailing ||
 		!profiles[StrategyIDSLV3Trend2hShort].ChandelierTrailing ||
@@ -296,8 +296,8 @@ func TestBuildDuoExitProfiles_AndStoplossGuard(t *testing.T) {
 	appCfg.Duo.SLV2.Enabled = false
 	appCfg.Duo.SLV4.Enabled = false
 	profDisabled := BuildDuoExitProfiles(appCfg)
-	if len(profDisabled) != 4 || profDisabled[StrategyIDSLV4Carry4hLong].MaxHoldingDuration != 96*time.Hour {
-		t.Fatalf("expected all 4 sleeve exit profiles retained when SLV2/SLV4 disabled, got len=%d slv4=%+v",
+	if len(profDisabled) != 5 || profDisabled[StrategyIDSLV4Carry4hLong].MaxHoldingDuration != 96*time.Hour {
+		t.Fatalf("expected all 5 sleeve exit profiles retained when SLV2/SLV4 disabled, got len=%d slv4=%+v",
 			len(profDisabled), profDisabled[StrategyIDSLV4Carry4hLong])
 	}
 }
@@ -887,8 +887,8 @@ func TestDuoIdentityFallback_And_SleeveLookupBehavior(t *testing.T) {
 	appCfg.Duo.SLV4.Enabled = false
 	appCfg.Duo.SLV5.Enabled = false
 	profiles := BuildDuoExitProfiles(appCfg)
-	if len(profiles) != 4 {
-		t.Fatalf("expected 4 exit profiles even with all sleeves disabled, got %d", len(profiles))
+	if len(profiles) != 5 {
+		t.Fatalf("expected 5 exit profiles even with all sleeves disabled, got %d", len(profiles))
 	}
 }
 

@@ -79,6 +79,8 @@ type BotEngine struct {
 	slv4Set           map[string]bool
 	slv5Symbols       []string
 	slv5Set           map[string]bool
+	slv6Symbols       []string
+	slv6Set           map[string]bool
 	duoQuoteCache     map[string]duoCachedQuote
 	lastStreamSymbols []string
 	lastScanDiag      scanner.UniverseDiagnostics
@@ -90,6 +92,10 @@ type BotEngine struct {
 	lastBTCRegimeBarOpen time.Time
 	lastBTCER20          float64
 	lastBTCRet24hPct     float64
+	lastBTC1dBull        bool
+	lastBTC1dValid       bool
+	lastBTC1dBarOpen     time.Time
+	lastBTC1dEMA50       float64
 
 	filtersMu        sync.RWMutex
 	exchangeFilters  map[string]model.ExchangeFilter
@@ -100,6 +106,7 @@ type BotEngine struct {
 	slv3CooldownExits map[string]storage.RecentExitRecord
 	slv4CooldownExits map[string]storage.RecentExitRecord
 	slv5CooldownExits map[string]storage.RecentExitRecord
+	slv6CooldownExits map[string]storage.RecentExitRecord
 	slGuard           *strategy.StoplossGuard
 	lastBaseEntryMu   sync.Mutex
 	lastBaseEntryTime time.Time
@@ -122,6 +129,8 @@ type BotEngine struct {
 	candles1h map[string][]model.Candle
 	candles2h map[string][]model.Candle
 	candles4h map[string][]model.Candle
+	candles8h map[string][]model.Candle
+	candles1d map[string][]model.Candle
 
 	settledFundingMu      sync.RWMutex
 	settledFundingCache   map[string]exchange.SettledFundingRate
@@ -158,6 +167,7 @@ func main() {
 		"slv3Enabled", cfg.Duo.SLV3.Enabled,
 		"slv4Enabled", cfg.Duo.SLV4.Enabled,
 		"slv5Enabled", cfg.Duo.SLV5.Enabled,
+		"slv6Enabled", cfg.Duo.SLV6.Enabled,
 		"maxSlots", cfg.MaxSlots,
 		"minListingAgeDays", cfg.Duo.MinListingAgeDays,
 	)
@@ -205,17 +215,21 @@ func main() {
 		slv3Set:           make(map[string]bool),
 		slv4Set:           make(map[string]bool),
 		slv5Set:           make(map[string]bool),
+		slv6Set:           make(map[string]bool),
 		duoQuoteCache:     make(map[string]duoCachedQuote),
 		exchangeFilters:   make(map[string]model.ExchangeFilter),
 		slv2CooldownExits: make(map[string]storage.RecentExitRecord),
 		slv3CooldownExits: make(map[string]storage.RecentExitRecord),
 		slv4CooldownExits: make(map[string]storage.RecentExitRecord),
 		slv5CooldownExits: make(map[string]storage.RecentExitRecord),
+		slv6CooldownExits: make(map[string]storage.RecentExitRecord),
 		slGuard:           strategy.NewStoplossGuard(evalCfg.StoplossGuard),
 		verifiedSymbols:   make(map[string]time.Time),
 		candles1h:         make(map[string][]model.Candle),
 		candles2h:         make(map[string][]model.Candle),
 		candles4h:         make(map[string][]model.Candle),
+		candles8h:         make(map[string][]model.Candle),
+		candles1d:         make(map[string][]model.Candle),
 		evaluatorCfg:      evalCfg,
 		universeCfg:       scanner.FromAppConfig(cfg),
 	}

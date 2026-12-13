@@ -92,12 +92,15 @@ func SanitizedTradingConfig(appCfg *config.Config, interval, execTF, universeMod
 			"max_long_funding_rate":  s.MaxLongFundingRate,
 			"min_short_funding_rate": s.MinShortFundingRate,
 			"high_lookback":          s.HighLookback,
+			"exit_lookback":          s.ExitLookback,
+			"max_min_notional_usdt":  s.MaxMinNotionalUSDT,
 			"min_rvol20":             s.MinRVOL20,
 			"risk_scale":             s.RiskScale,
 			"standby_max_base_slots": s.StandbyMaxBaseSlots,
 			"standby_min_idle":       s.StandbyMinIdle.String(),
 			"standby_max_own_slots":  s.StandbyMaxOwnSlots,
 			"max_own_slots":          s.MaxOwnSlots,
+			"reserve_core_slots":     s.ReserveCoreSlots,
 		}
 		return m
 	}
@@ -157,6 +160,7 @@ func SanitizedTradingConfig(appCfg *config.Config, interval, execTF, universeMod
 		"slv3": sleeveMap(appCfg.Duo.SLV3),
 		"slv4": sleeveMap(appCfg.Duo.SLV4),
 		"slv5": sleeveMap(appCfg.Duo.SLV5),
+		"slv6": sleeveMap(appCfg.Duo.SLV6),
 	}
 	return out
 }

@@ -473,6 +473,33 @@ func (s *SimBroker) ProcessCandle(c data.HistoricalCandle, barIndex int64) {
 		pos.LastWorstPrice = worstPrice
 	}
 
+	// Causal scheduled bar-close exit executes at next bar Open (with taker fee + slippage), yielding to any open-gapped protective STOP_LOSS.
+	if pos.ScheduledExitReason != "" && barIndex > pos.OpenBarIndex {
+		openDec := decimal.NewFromFloat(c.Open)
+		slBreachedAtOpen := !pos.CurrentSLPrice.IsZero() &&
+			((pos.Side == model.SideLong && openDec.LessThanOrEqual(pos.CurrentSLPrice)) ||
+				(pos.Side == model.SideShort && openDec.GreaterThanOrEqual(pos.CurrentSLPrice)))
+		if !slBreachedAtOpen {
+			exitPrice := openDec
+			exitSlip := s.effectiveSlippageRate(c, true)
+			if exitSlip.GreaterThan(decimal.Zero) {
+				if pos.Side == model.SideLong {
+					exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Sub(exitSlip))
+				} else {
+					exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Add(exitSlip))
+				}
+			}
+			if filter.TickSize.GreaterThan(decimal.Zero) {
+				if q, qErr := model.QuantizePrice(exitPrice, filter.TickSize, pos.Side == model.SideShort); qErr == nil && q.GreaterThan(decimal.Zero) {
+					exitPrice = q
+				}
+			}
+			s.recordClosedTradeLocked(pos, pos.Qty, exitPrice, pos.ScheduledExitReason, c.OpenTime, int(barIndex-pos.OpenBarIndex))
+			delete(s.OpenPositions, c.Symbol)
+			return
+		}
+	}
+
 	// Update Peak Price dan MAE/MFE
 	// Pada bar saat limit entry baru saja terisi (limitFilledOnThisBar), jangan gunakan High/Low bar penuh
 	// sebagai PeakPrice/MFE karena kita tidak tahu apakah wick menguntungkan terjadi sebelum atau sesudah
@@ -686,6 +713,90 @@ func (s *SimBroker) ProcessCandle(c data.HistoricalCandle, barIndex int64) {
 		s.recordClosedTradeLocked(pos, pos.Qty, exitPrice, "TIME_STOP_MAX_HOLDING", c.CloseTime, int(barIndex-pos.OpenBarIndex))
 		delete(s.OpenPositions, c.Symbol)
 	}
+}
+
+// SimOpenPositionSnapshot exposes immutable open-position metadata for strategy bar management.
+type SimOpenPositionSnapshot struct {
+	Symbol              string
+	Side                model.Side
+	OpenBarIndex        int64
+	ScheduledExitReason string
+	CurrentSLPrice      decimal.Decimal
+	LastClosePrice      decimal.Decimal
+}
+
+// GetOpenPositionsByStrategy returns open positions belonging to matchFn in deterministic symbol-agnostic slice form.
+func (s *SimBroker) GetOpenPositionsByStrategy(matchFn func(string) bool) []SimOpenPositionSnapshot {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	var out []SimOpenPositionSnapshot
+	for _, pos := range s.OpenPositions {
+		if pos != nil && (matchFn == nil || matchFn(pos.StrategyID)) {
+			out = append(out, SimOpenPositionSnapshot{
+				Symbol:              pos.Symbol,
+				Side:                pos.Side,
+				OpenBarIndex:        pos.OpenBarIndex,
+				ScheduledExitReason: pos.ScheduledExitReason,
+				CurrentSLPrice:      pos.CurrentSLPrice,
+				LastClosePrice:      pos.LastClosePrice,
+			})
+		}
+	}
+	return out
+}
+
+// ScheduleStrategyExit schedules a causal next-bar-open market exit if pos matches matchFn and opened prior to barIndex.
+func (s *SimBroker) ScheduleStrategyExit(sym string, matchFn func(string) bool, reason string, barIndex int64) bool {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	pos, ok := s.OpenPositions[sym]
+	if !ok || pos == nil || (matchFn != nil && !matchFn(pos.StrategyID)) || pos.OpenBarIndex >= barIndex || pos.ScheduledExitReason != "" {
+		return false
+	}
+	pos.ScheduledExitReason = reason
+	return true
+}
+
+// UpdateMonotonicTrailingSL monotonically tightens an open position's SL, quantized and guarded against immediate fill/crossing.
+func (s *SimBroker) UpdateMonotonicTrailingSL(sym string, matchFn func(string) bool, candSL decimal.Decimal, barIndex int64) bool {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	pos, ok := s.OpenPositions[sym]
+	if !ok || pos == nil || (matchFn != nil && !matchFn(pos.StrategyID)) || pos.OpenBarIndex >= barIndex || candSL.LessThanOrEqual(decimal.Zero) {
+		return false
+	}
+	filter, hasFilter := s.ExchangeFilters[sym]
+	if !hasFilter {
+		filter = model.ExchangeFilter{TickSize: decimal.NewFromFloat(0.01)}
+	}
+	qSL := candSL
+	if filter.TickSize.GreaterThan(decimal.Zero) {
+		q, err := model.QuantizePrice(candSL, filter.TickSize, pos.Side == model.SideShort)
+		if err != nil || !q.GreaterThan(decimal.Zero) {
+			return false
+		}
+		qSL = q
+	}
+	if pos.Side == model.SideLong {
+		if !qSL.GreaterThan(pos.CurrentSLPrice) {
+			return false
+		}
+		if pos.LastClosePrice.GreaterThan(decimal.Zero) && !qSL.LessThan(pos.LastClosePrice) {
+			return false
+		}
+	} else {
+		if !pos.CurrentSLPrice.IsZero() && !qSL.LessThan(pos.CurrentSLPrice) {
+			return false
+		}
+		if pos.LastClosePrice.GreaterThan(decimal.Zero) && !qSL.GreaterThan(pos.LastClosePrice) {
+			return false
+		}
+	}
+	pos.CurrentSLPrice = qSL
+	if isSimSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, qSL) {
+		pos.ProtectionTier = 3
+	}
+	return true
 }
 
 func (s *SimBroker) recordClosedTradeLocked(

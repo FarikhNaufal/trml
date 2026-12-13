@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shopspring/decimal"
 	"trml/internal/config"
 	"trml/internal/model"
 )
@@ -74,5 +75,18 @@ func TestSelectLiquidUniverse_FiltersAndRanking(t *testing.T) {
 	res4 := SelectLiquidUniverse(filters, vol24, books, now, slv4OnlyCfg)
 	if len(res4.SLV4Symbols) != 3 || res4.Diagnostics.SLV4Eligible != 3 || len(res4.AllMonitored) != 3 {
 		t.Fatalf("expected SLV4-only universe to include 3 liquid symbols, got slv4=%v diag=%+v", res4.SLV4Symbols, res4.Diagnostics)
+	}
+
+	// SLV6 must exclude symbols with MinNotional > $10 (e.g. ETHUSDT $20) BEFORE TopN slicing, while keeping them for SLV2/3
+	filters["ETHUSDT"] = model.ExchangeFilter{OnboardDate: mature, MinNotional: decimal.NewFromFloat(20)}
+	filters["SOLUSDT"] = model.ExchangeFilter{OnboardDate: mature, MinNotional: decimal.NewFromFloat(5)}
+	filters["DOGEUSDT"] = model.ExchangeFilter{OnboardDate: mature, MinNotional: decimal.NewFromFloat(5)}
+	ucfg.SLV6Enabled = true
+	ucfg.SLV6MinVol24h = 25_000_000
+	ucfg.SLV6TopN = 2
+	ucfg.SLV6MaxMinNotional = 10.0
+	res6 := SelectLiquidUniverse(filters, vol24, books, now, ucfg)
+	if len(res6.SLV6Symbols) != 2 || res6.SLV6Symbols[0] != "SOLUSDT" || res6.SLV6Symbols[1] != "DOGEUSDT" {
+		t.Fatalf("expected SLV6 to exclude ETHUSDT ($20 MinNotional) before Top2 and pick [SOLUSDT DOGEUSDT], got %v", res6.SLV6Symbols)
 	}
 }

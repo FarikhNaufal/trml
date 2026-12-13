@@ -35,6 +35,15 @@ func normalizeBoundaryTime(t time.Time) time.Time {
 	return t
 }
 
+// Is8HourCloseTimestamp reports whether t falls on an exact UTC 8h bar boundary (00:00, 08:00, 16:00).
+func Is8HourCloseTimestamp(t time.Time) bool {
+	if t.IsZero() {
+		return false
+	}
+	norm := normalizeBoundaryTime(t).UTC()
+	return norm.Hour()%8 == 0 && norm.Minute() == 0 && norm.Second() == 0
+}
+
 // Is4HourCloseTimestamp reports whether t falls on an exact UTC 4h bar boundary.
 func Is4HourCloseTimestamp(t time.Time) bool {
 	if t.IsZero() {
@@ -280,6 +289,129 @@ func ResampleCompleted1HourlyStrict(candles []model.Candle, expectedSubStep time
 // MergeCompleted1HourlyCandle resamples recent sub-1h bars into completed UTC 1h candles capped to maxBars.
 func MergeCompleted1HourlyCandle(existing, recentSubCandles []model.Candle, expectedSubStep time.Duration, maxBars int) []model.Candle {
 	return mergeCompletedIntervalCandle(existing, recentSubCandles, 1*time.Hour, expectedSubStep, maxBars)
+}
+
+// ResampleCompleted8HourlyStrict deterministically aggregates closed sub-8h candles into complete UTC 8h bars.
+func ResampleCompleted8HourlyStrict(candles []model.Candle, expectedSubStep time.Duration) []model.Candle {
+	return resampleCompletedIntervalStrict(candles, 8*time.Hour, expectedSubStep)
+}
+
+// MergeCompleted8HourlyCandle resamples recent sub-8h bars into completed UTC 8h candles capped to maxBars.
+func MergeCompleted8HourlyCandle(existing, recentSubCandles []model.Candle, expectedSubStep time.Duration, maxBars int) []model.Candle {
+	return mergeCompletedIntervalCandle(existing, recentSubCandles, 8*time.Hour, expectedSubStep, maxBars)
+}
+
+// MergeCompletedMulti4hBar appends one completed multi-4h bar (such as 8h = 2x4h or 1d = 6x4h) ending at barClose
+// when sym4h contains contiguous valid 4h bars covering the entire interval.
+func MergeCompletedMulti4hBar(existing, sym4h []model.Candle, barClose time.Time, count4h, maxBars int) []model.Candle {
+	if len(sym4h) < count4h || count4h <= 0 {
+		return existing
+	}
+	dur := time.Duration(count4h) * 4 * time.Hour
+	bc := barClose.UTC()
+	barStart := bc.Add(-dur)
+	if len(existing) > 0 && !existing[len(existing)-1].OpenTime.Before(barStart) {
+		return existing
+	}
+
+	targetLastOpen := bc.Add(-4 * time.Hour)
+	endIdx := -1
+	for i := len(sym4h) - 1; i >= count4h-1; i-- {
+		if sym4h[i].OpenTime.Equal(targetLastOpen) {
+			endIdx = i
+			break
+		}
+		if sym4h[i].OpenTime.Before(targetLastOpen) {
+			break
+		}
+	}
+	if endIdx < count4h-1 {
+		return existing
+	}
+
+	var maxH, minL, sumV, sumQV, sumTQ float64
+	firstIdx := endIdx - (count4h - 1)
+	for k := 0; k < count4h; k++ {
+		b := sym4h[firstIdx+k]
+		if !b.OpenTime.Equal(barStart.Add(time.Duration(k) * 4 * time.Hour)) {
+			return existing
+		}
+		if !isFinitePositive(b.Open) || !isFinitePositive(b.High) || !isFinitePositive(b.Low) || !isFinitePositive(b.Close) ||
+			b.Low > b.High || !isFiniteFloat(b.VolumeBase) || b.VolumeBase < 0 ||
+			!isFiniteFloat(b.QuoteVolumeUSDT) || b.QuoteVolumeUSDT < 0 {
+			return existing
+		}
+		if k == 0 || b.High > maxH {
+			maxH = b.High
+		}
+		if k == 0 || b.Low < minL {
+			minL = b.Low
+		}
+		sumV += b.VolumeBase
+		sumQV += b.QuoteVolumeUSDT
+		if isFiniteFloat(b.TakerBuyQuoteUSDT) && b.TakerBuyQuoteUSDT > 0 {
+			sumTQ += b.TakerBuyQuoteUSDT
+		}
+	}
+
+	outBar := model.Candle{
+		OpenTime:          barStart,
+		CloseTime:         sym4h[endIdx].CloseTime,
+		Open:              sym4h[firstIdx].Open,
+		High:              maxH,
+		Low:               minL,
+		Close:             sym4h[endIdx].Close,
+		VolumeBase:        sumV,
+		QuoteVolumeUSDT:   sumQV,
+		TakerBuyQuoteUSDT: sumTQ,
+	}
+	out := make([]model.Candle, len(existing), len(existing)+1)
+	copy(out, existing)
+	out = append(out, outBar)
+	if maxBars > 0 && len(out) > maxBars {
+		out = append([]model.Candle(nil), out[len(out)-maxBars:]...)
+	}
+	return out
+}
+
+// MergeCompleted8HourlyFrom4h appends a completed UTC 8h bar (00/08/16 close) built from 2 contiguous 4h bars.
+func MergeCompleted8HourlyFrom4h(existing, sym4h []model.Candle, h8Close time.Time, maxBars int) []model.Candle {
+	hc := h8Close.UTC()
+	if hc.Hour()%8 != 0 || hc.Minute() != 0 || hc.Second() != 0 {
+		return existing
+	}
+	return MergeCompletedMulti4hBar(existing, sym4h, hc, 2, maxBars)
+}
+
+// MergeCompletedDailyFrom4h appends a completed UTC daily bar (00:00 close) built from 6 contiguous 4h bars.
+func MergeCompletedDailyFrom4h(existing, sym4h []model.Candle, dayClose time.Time, maxBars int) []model.Candle {
+	dc := dayClose.UTC()
+	if dc.Hour() != 0 || dc.Minute() != 0 || dc.Second() != 0 {
+		return existing
+	}
+	return MergeCompletedMulti4hBar(existing, sym4h, dc, 6, maxBars)
+}
+
+// ClassifyBTC1dBullTrend classifies whether BTC's latest completed UTC daily close is strictly above daily EMA50.
+func ClassifyBTC1dBullTrend(btc1d []model.Candle, evalCloseUTC time.Time) (bull bool, valid bool, closePx float64, ema50 float64) {
+	if len(btc1d) < 50 {
+		return false, false, 0, 0
+	}
+	if !evalCloseUTC.IsZero() {
+		expectedLastDayStart := evalCloseUTC.UTC().Truncate(24 * time.Hour).Add(-24 * time.Hour)
+		if !btc1d[len(btc1d)-1].OpenTime.Equal(expectedLastDayStart) {
+			return false, false, 0, 0
+		}
+	}
+	e50, ok50 := indicator.CalculateEMASafe(btc1d, 50)
+	if !ok50 || !isFinitePositive(e50) {
+		return false, false, 0, 0
+	}
+	lastClose := btc1d[len(btc1d)-1].Close
+	if !isFinitePositive(lastClose) {
+		return false, false, 0, 0
+	}
+	return lastClose > e50, true, lastClose, e50
 }
 
 // ClassifyBTC4hRegime classifies BTC 4h regime (BULL / CHOP / BEAR) using EMA50, EMA200, and ER20 >= 0.25.

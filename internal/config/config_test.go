@@ -299,3 +299,62 @@ func TestConfig_RejectsUnknownEnvKeysAndValidatesRepoPresets(t *testing.T) {
 		t.Fatalf("expected error to name both unknown keys, got: %v", err)
 	}
 }
+
+func TestSLV6CompanionConfigDefaultsOverridesAndValidation(t *testing.T) {
+	savedEnv := os.Environ()
+	t.Cleanup(func() {
+		os.Clearenv()
+		for _, kv := range savedEnv {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				_ = os.Setenv(k, v)
+			}
+		}
+	})
+
+	os.Clearenv()
+	_ = os.Setenv("DRY_RUN_MODE", "true")
+	cfgDef, err := LoadConfigFile("")
+	if err != nil {
+		t.Fatalf("LoadConfigFile defaults failed: %v", err)
+	}
+	s6 := cfgDef.Duo.SLV6
+	if s6.Enabled || s6.TopN != 40 || s6.MinVolume24hUSDT != 25_000_000 || s6.MaxMinNotionalUSDT != 10.0 ||
+		s6.MinER20 != 0.25 || s6.EMAFast != 20 || s6.EMASlow != 50 || s6.EMATrend != 200 ||
+		s6.HighLookback != 20 || s6.ExitLookback != 10 || s6.SLATRMultiplier != 2.0 ||
+		s6.MinSLDistancePct.String() != "0.025" || s6.MaxSLDistancePct != 0.10 ||
+		s6.TrailingEnabled || s6.ChandelierTrailing || s6.TrailingDistanceATR != 3.0 ||
+		s6.MaxHoldingDuration != 504*time.Hour || s6.CooldownMinutes != 1440 ||
+		s6.EntryOrderType != "MARKET" || s6.RiskScale != 0.50 || s6.MaxOwnSlots != 2 || s6.ReserveCoreSlots != 1 {
+		t.Fatalf("unexpected SLV6 defaults: %+v", s6)
+	}
+
+	t.Setenv("SLV6_ENABLED", "true")
+	t.Setenv("SLV6_TOP_N", "35")
+	t.Setenv("SLV6_EXIT_LOOKBACK", "12")
+	t.Setenv("SLV6_MAX_MIN_NOTIONAL_USDT", "15")
+	t.Setenv("SLV6_RESERVE_CORE_SLOTS", "2")
+	cfgOn, err := LoadConfigFile("")
+	if err != nil {
+		t.Fatalf("LoadConfigFile SLV6 overrides failed: %v", err)
+	}
+	if !cfgOn.Duo.SLV6.Enabled || cfgOn.Duo.SLV6.TopN != 35 || cfgOn.Duo.SLV6.ExitLookback != 12 ||
+		cfgOn.Duo.SLV6.MaxMinNotionalUSDT != 15.0 || cfgOn.Duo.SLV6.ReserveCoreSlots != 2 || !cfgOn.Duo.IsEnabled() {
+		t.Fatalf("unexpected SLV6 overrides: %+v", cfgOn.Duo.SLV6)
+	}
+
+	for k, bad := range map[string]string{
+		"SLV6_EXIT_LOOKBACK":         "-1",
+		"SLV6_MAX_MIN_NOTIONAL_USDT": "-5",
+		"SLV6_RESERVE_CORE_SLOTS":    "-1",
+	} {
+		t.Setenv(k, bad)
+		if _, err := LoadConfigFile(""); err == nil {
+			t.Fatalf("expected %s=%s to be rejected", k, bad)
+		}
+		_ = os.Unsetenv(k)
+	}
+
+	if d, err := ParseTimeframeToDuration("8h"); err != nil || d != 8*time.Hour {
+		t.Fatalf("expected 8h timeframe to parse as 8h, got d=%v err=%v", d, err)
+	}
+}

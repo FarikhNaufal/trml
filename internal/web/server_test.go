@@ -1403,22 +1403,31 @@ func TestWeb_SignalAllowlist_OutcomeFilters_Tier3Trailing_AndDynamicRateLimit(t 
 		t.Fatalf("expected 429 with dynamic '4 req/menit', got code=%d body=%s", rec429.Code, rec429.Body.String())
 	}
 
-	// Verify static UI contains updated cache version v27 without /index.html precache, plus SLV5 UI wiring
+	// Verify static UI contains updated cache version v28 without /index.html precache, plus SLV5 & SLV6 UI wiring
 	swRec := httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(swRec, httptest.NewRequest("GET", "/sw.js", nil))
-	if swRec.Code != http.StatusOK || !strings.Contains(swRec.Body.String(), "trml-webtui-v27") || strings.Contains(swRec.Body.String(), "'/index.html'") {
+	if swRec.Code != http.StatusOK || !strings.Contains(swRec.Body.String(), "trml-webtui-v28") || strings.Contains(swRec.Body.String(), "'/index.html'") {
 		t.Fatalf("unexpected sw.js response: code=%d body=%s", swRec.Code, swRec.Body.String())
 	}
 	indexRec := httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(indexRec, httptest.NewRequest("GET", "/", nil))
-	if indexRec.Code != http.StatusOK || !strings.Contains(indexRec.Body.String(), `data-scan-pod="SLV5"`) || !strings.Contains(indexRec.Body.String(), `value="SLV5_PULLBACK1H_S"`) {
-		t.Fatalf("expected SLV5 filter and strategy options in index.html, code=%d", indexRec.Code)
+	if indexRec.Code != http.StatusOK ||
+		!strings.Contains(indexRec.Body.String(), `data-scan-pod="SLV5"`) ||
+		!strings.Contains(indexRec.Body.String(), `value="SLV5_PULLBACK1H_S"`) ||
+		!strings.Contains(indexRec.Body.String(), `data-scan-pod="SLV6"`) ||
+		!strings.Contains(indexRec.Body.String(), `value="SLV6_H8TREND_L"`) {
+		t.Fatalf("expected SLV5 and SLV6 filter and strategy options in index.html, code=%d", indexRec.Code)
 	}
 	appRec := httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(appRec, httptest.NewRequest("GET", "/app.js", nil))
 	appJS := appRec.Body.String()
-	if appRec.Code != http.StatusOK || !strings.Contains(appJS, "SLV5_PULLBACK1H_S") || !strings.Contains(appJS, "isDecisionApproved") || !strings.Contains(appJS, "EMA50 (1H)") {
-		t.Fatalf("expected SLV5 metadata, EXECUTED decision helper, and EMA50 (1H) labels in app.js, code=%d", appRec.Code)
+	if appRec.Code != http.StatusOK ||
+		!strings.Contains(appJS, "SLV5_PULLBACK1H_S") ||
+		!strings.Contains(appJS, "SLV6_H8TREND_L") ||
+		!strings.Contains(appJS, "isDecisionApproved") ||
+		!strings.Contains(appJS, "EMA50 (1H)") ||
+		!strings.Contains(appJS, "ER20 (8H) / SCORE") {
+		t.Fatalf("expected SLV5/SLV6 metadata, EXECUTED decision helper, and EMA50/ER20 labels in app.js, code=%d", appRec.Code)
 	}
 	_ = ai.AIResponse{}
 }

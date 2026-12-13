@@ -1325,3 +1325,90 @@ func (b *BinanceLiveBroker) UpdateLiquidationSafetySL(symbol string, safeSL deci
 	})
 	return true
 }
+
+// ClosePositionByStrategy dispatches an asynchronous emergency market close for an open live position owned by strategyID.
+func (b *BinanceLiveBroker) ClosePositionByStrategy(symbol, strategyID, reason string, _ decimal.Decimal, now time.Time) bool {
+	if b == nil || symbol == "" || strings.TrimSpace(strategyID) == "" || strings.TrimSpace(reason) == "" {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	b.Mu.Lock()
+	qty := b.ActivePositions[symbol]
+	side, hasSide := b.PositionSides[symbol]
+	curStrat := b.PositionStrategyIDs[symbol]
+	if !qty.GreaterThan(decimal.Zero) || !hasSide || side == "" ||
+		!strings.EqualFold(normalizeBrokerStrategyID(curStrat), strings.TrimSpace(strategyID)) {
+		b.Mu.Unlock()
+		return false
+	}
+	ok := b.dispatchEmergencyCloseLocked(symbol, side, qty, reason, reason, now)
+	b.Mu.Unlock()
+	return ok
+}
+
+// UpdateStrategyTrailingSL monotonically tightens a live position's protective STOP_MARKET order when owned by strategyID.
+func (b *BinanceLiveBroker) UpdateStrategyTrailingSL(symbol, strategyID string, candSL, currentPrice decimal.Decimal) bool {
+	if b == nil || symbol == "" || strings.TrimSpace(strategyID) == "" || candSL.LessThanOrEqual(decimal.Zero) {
+		return false
+	}
+	b.Mu.Lock()
+	qty := b.ActivePositions[symbol]
+	prot := b.Protections[symbol]
+	side := b.PositionSides[symbol]
+	curStrat := b.PositionStrategyIDs[symbol]
+	if !qty.GreaterThan(decimal.Zero) || prot == nil || b.ClosingInFlight[symbol] || b.AlgoUpdateInFlight[symbol] ||
+		b.PlaceAlgoOrderFn == nil || !strings.EqualFold(normalizeBrokerStrategyID(curStrat), strings.TrimSpace(strategyID)) {
+		b.Mu.Unlock()
+		return false
+	}
+	exitSide := model.OppositeSide(side)
+	if exitSide == "" {
+		b.Mu.Unlock()
+		return false
+	}
+	var tickSize decimal.Decimal
+	if b.GetExchangeFilterFn != nil {
+		if ef, okF := b.GetExchangeFilterFn(symbol); okF {
+			tickSize = ef.TickSize
+		}
+	}
+	qSL, okCheck := quantizeAndCheckMonotonicSL(side, prot.SLPrice, candSL, currentPrice, b.LastMarkPrices[symbol], tickSize)
+	if !okCheck {
+		b.Mu.Unlock()
+		return false
+	}
+	prot.PlanGeneration++
+	gen := prot.PlanGeneration
+	oldSLID := prot.SLOrderID
+	oldClientSLID := prot.SLClientAlgoID
+	targetTier := b.ProtectionTiers[symbol]
+	if isSLAtOrBeyondBreakEven(side, b.PositionEntryPrices[symbol], qSL) && targetTier < 3 {
+		targetTier = 3
+	}
+	b.AlgoUpdateInFlight[symbol] = true
+	clientSLAlgoID := model.FormatClientID("ALGO_SL", symbol, time.Now().UTC())
+	b.Mu.Unlock()
+
+	b.replaceStopLossAsync(slReplaceRequest{
+		symbol:          symbol,
+		exitSide:        exitSide,
+		targetQty:       qty,
+		targetSL:        qSL,
+		clientSLAlgoID:  clientSLAlgoID,
+		oldSLID:         oldSLID,
+		oldClientSLID:   oldClientSLID,
+		generation:      gen,
+		targetTier:      targetTier,
+		maxAttempts:     3,
+		markFailedOnErr: true,
+		contextLabel:    "slv6_trail",
+		onDone: func() {
+			b.Mu.Lock()
+			delete(b.AlgoUpdateInFlight, symbol)
+			b.Mu.Unlock()
+		},
+	})
+	return true
+}

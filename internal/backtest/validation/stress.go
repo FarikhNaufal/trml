@@ -107,6 +107,7 @@ func RunFrictionStressMatrix(ctx context.Context, cfg StressConfig) ([]StressSce
 			evalCfg.SLV3.EntryOrderType = "MARKET"
 			evalCfg.SLV4.EntryOrderType = "MARKET"
 			evalCfg.SLV5.EntryOrderType = "MARKET"
+			evalCfg.SLV6.EntryOrderType = "MARKET"
 		}
 
 		sim := simbroker.NewSimBroker(bCfg)

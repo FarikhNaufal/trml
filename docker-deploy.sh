@@ -30,11 +30,19 @@ PRESERVED_KEYS=(
   MAX_DIRECTIONAL_SLOTS
   MAX_ENTRIES_PER_CYCLE
   MAX_WEEKLY_DRAWDOWN_PCT
+  MAX_PEAK_DRAWDOWN_PCT
+  WEB_BIND_HOST
   SLV2_ENABLED
   SLV3_ENABLED
   SLV4_ENABLED
+  SLV4_RISK_SCALE
   SLV5_ENABLED
+  SLV5_RISK_SCALE
   SLV5_STANDBY_MAX_OWN_SLOTS
+  SLV6_ENABLED
+  SLV6_RISK_SCALE
+  SLV6_MAX_OWN_SLOTS
+  SLV6_RESERVE_CORE_SLOTS
 )
 
 usage() {
@@ -193,6 +201,7 @@ check_env_drift() {
   local has_slv2=0
   local has_slv4=0
   local has_slv5=0
+  local has_slv6=0
   local has_weekly=0
   local has_dir_slots=0
   local has_cycle_cap=0
@@ -207,6 +216,9 @@ check_env_drift() {
   if grep -qE '^[[:space:]]*SLV5_ENABLED=' .env 2>/dev/null; then
     has_slv5=1
   fi
+  if grep -qE '^[[:space:]]*SLV6_ENABLED=' .env 2>/dev/null; then
+    has_slv6=1
+  fi
   if grep -qE '^[[:space:]]*MAX_WEEKLY_DRAWDOWN_PCT=' .env 2>/dev/null; then
     has_weekly=1
   fi
@@ -220,9 +232,9 @@ check_env_drift() {
     has_legacy=1
   fi
 
-  if [ "$has_slv2" -eq 0 ] || [ "$has_slv4" -eq 0 ] || [ "$has_slv5" -eq 0 ] || [ "$has_weekly" -eq 0 ] || [ "$has_dir_slots" -eq 0 ] || [ "$has_cycle_cap" -eq 0 ] || [ "$has_legacy" -eq 1 ]; then
+  if [ "$has_slv2" -eq 0 ] || [ "$has_slv4" -eq 0 ] || [ "$has_slv5" -eq 0 ] || [ "$has_slv6" -eq 0 ] || [ "$has_weekly" -eq 0 ] || [ "$has_dir_slots" -eq 0 ] || [ "$has_cycle_cap" -eq 0 ] || [ "$has_legacy" -eq 1 ]; then
     echo "⚠️  WARNING: .env appears stale or missing multi-sleeve/portfolio protection keys!"
-    echo "⚠️  Check SLV4_*, SLV5_*, MAX_WEEKLY_DRAWDOWN_PCT, MAX_DIRECTIONAL_SLOTS, MAX_ENTRIES_PER_CYCLE against .env.example."
+    echo "⚠️  Check SLV4_*, SLV5_*, SLV6_*, MAX_WEEKLY_DRAWDOWN_PCT, MAX_DIRECTIONAL_SLOTS, MAX_ENTRIES_PER_CYCLE against .env.example."
   fi
 }
 
@@ -303,6 +315,8 @@ print_safe_config_summary() {
     RISK_PER_TRADE_PCT
     MAX_EFFECTIVE_RISK_PER_TRADE_PCT
     MAX_SLOTS
+    MAX_DIRECTIONAL_SLOTS
+    MAX_ENTRIES_PER_CYCLE
     MAX_DAILY_DRAWDOWN_PCT
     MAX_WEEKLY_DRAWDOWN_PCT
     SLV2_ENABLED
@@ -310,6 +324,10 @@ print_safe_config_summary() {
     SLV4_ENABLED
     SLV5_ENABLED
     SLV5_STANDBY_MAX_OWN_SLOTS
+    SLV6_ENABLED
+    SLV6_RISK_SCALE
+    SLV6_MAX_OWN_SLOTS
+    SLV6_RESERVE_CORE_SLOTS
     SQLITE_DB_PATH
     HTTP_PORT
   )

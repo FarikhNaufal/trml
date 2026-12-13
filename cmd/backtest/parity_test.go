@@ -266,7 +266,8 @@ func TestRunSignalAuditParity_RejectsOpenTimeVsPrevCloseFalseMatchAndChecksStage
 		VALUES
 			(1, 'DRY_RUN', '2026-12-03T02:00:00Z', 'SOLUSDT', 'SHORT', 'SLV3_TREND2H_S', 100.0, 'APPROVE', 'SIGNAL_APPROVED', '2026-12-03T04:00:05Z'),
 			(2, 'DRY_RUN', '2026-12-02T22:00:00Z', 'ETHUSDT', 'SHORT', 'SLV3_TREND2H_S', 2000.0, 'APPROVE', 'SIGNAL_APPROVED', '2026-12-03T00:00:05Z'),
-			(3, 'DRY_RUN', '2026-12-03T04:00:00Z', 'AVAXUSDT', 'LONG', 'SLV2_CTA4H_L_100M', 25.0, 'APPROVE', 'SIGNAL_APPROVED', '2026-12-03T08:00:05Z');
+			(3, 'DRY_RUN', '2026-12-03T04:00:00Z', 'AVAXUSDT', 'LONG', 'SLV2_CTA4H_L_100M', 25.0, 'APPROVE', 'SIGNAL_APPROVED', '2026-12-03T08:00:05Z'),
+			(4, 'DRY_RUN', '2026-12-03T08:00:00Z', 'XRPUSDT', 'LONG', 'SLV6_H8TREND_L', 2.5, 'APPROVE', 'SIGNAL_APPROVED', '2026-12-03T16:00:05Z');
 		-- Only ETHUSDT (audit id 2) actually filled into trade_ledger; AVAXUSDT remained unfilled limit
 		INSERT INTO trade_ledger (client_order_id, mode, symbol, signal_audit_id)
 		VALUES ('CID_ETH', 'DRY_RUN', 'ETHUSDT', 2);
@@ -303,6 +304,17 @@ func TestRunSignalAuditParity_RejectsOpenTimeVsPrevCloseFalseMatchAndChecksStage
 			ExitTime:   time.Date(2026, 12, 3, 3, 0, 0, 0, time.UTC),
 			RMultiple:  0.8,
 		},
+		{
+			SetupID:    "S_XRP_SLV6_1600",
+			Symbol:     "XRPUSDT",
+			Side:       "LONG",
+			StrategyID: "SLV6_H8TREND_L",
+			Sleeve:     "SLV6",
+			SignalTime: time.Date(2026, 12, 3, 16, 0, 0, 0, time.UTC),
+			EntryTime:  time.Date(2026, 12, 3, 16, 15, 0, 0, time.UTC),
+			ExitTime:   time.Date(2026, 12, 4, 8, 0, 0, 0, time.UTC),
+			RMultiple:  1.5,
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -313,14 +325,17 @@ func TestRunSignalAuditParity_RejectsOpenTimeVsPrevCloseFalseMatchAndChecksStage
 	if err != nil {
 		t.Fatalf("runSignalAuditParityWithOpts failed: %v", err)
 	}
-	if rep.LiveApprovals != 3 {
-		t.Fatalf("expected normalized close-time --from to keep all 3 rows, got %d", rep.LiveApprovals)
+	if rep.LiveApprovals != 4 {
+		t.Fatalf("expected normalized close-time --from to keep all 4 rows, got %d", rep.LiveApprovals)
 	}
-	// SOLUSDT 02:00-04:00 (close 04:00) must NOT match replay SOLUSDT (close 02:00); only ETHUSDT matches!
-	if rep.ExactMatches != 1 {
-		t.Fatalf("expected ExactMatches == 1 (only ETHUSDT, NOT SOLUSDT open=02:00 vs close=02:00), got %d", rep.ExactMatches)
+	// SOLUSDT 02:00-04:00 (close 04:00) must NOT match replay SOLUSDT (close 02:00); ETHUSDT (2h) + XRPUSDT (8h open=08:00->close=16:00) match!
+	if rep.ExactMatches != 2 {
+		t.Fatalf("expected ExactMatches == 2 (ETHUSDT + XRPUSDT SLV6, NOT SOLUSDT open=02:00 vs close=02:00), got %d", rep.ExactMatches)
 	}
-	if !rep.HasFillStageData || rep.LiveFilledCount != 1 || rep.LiveFilledMatches != 1 || rep.LiveApprovedUnfilled != 2 {
+	if !rep.HasFillStageData || rep.LiveFilledCount != 1 || rep.LiveFilledMatches != 1 || rep.LiveApprovedUnfilled != 3 {
 		t.Fatalf("unexpected stage breakdown: %+v", rep)
+	}
+	if d6 := sleeveBarDuration("SLV6_H8TREND_L"); d6 != 8*time.Hour {
+		t.Fatalf("expected 8h sleeveBarDuration for SLV6_H8TREND_L, got %v", d6)
 	}
 }

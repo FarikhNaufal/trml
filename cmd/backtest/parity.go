@@ -53,6 +53,8 @@ func sleeveBarDuration(strategyID string) time.Duration {
 		return 2 * time.Hour
 	case "SLV5":
 		return 1 * time.Hour
+	case "SLV6":
+		return 8 * time.Hour
 	default:
 		return 0
 	}
