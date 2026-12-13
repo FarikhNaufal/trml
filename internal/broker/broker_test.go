@@ -14,6 +14,7 @@ import (
 	"github.com/shopspring/decimal"
 	"trml/internal/broker/protection"
 	"trml/internal/model"
+	"trml/internal/strategy"
 )
 
 func TestDryRunBrokerAggressorMatching(t *testing.T) {
@@ -9333,4 +9334,209 @@ func TestDryRunBroker_RiskStateRecoveryFailed_FailClosedBlocksEntries(t *testing
 	if ok || err == nil || !strings.Contains(err.Error(), "risk state recovery failed") {
 		t.Fatalf("expected SubmitLimitEntry blocked fail-closed, ok=%v err=%v", ok, err)
 	}
+}
+
+func TestLiveBroker_BaseEntryFillTime_WSOrderingAndSLV5Standby(t *testing.T) {
+	newBroker := func() *BinanceLiveBroker {
+		b := NewBinanceLiveBroker(LiveBrokerConfig{
+			MaxSlots:            3,
+			MaxAccountStaleness: time.Minute,
+			AccountLeverage:     8.0,
+			TakerFeeRate:        0.0005,
+			MakerFeeRate:        0.0002,
+		})
+		b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
+			return 6001, nil
+		}
+		b.Mu.Lock()
+		b.LastAccountUpdateTime = time.Now().UTC()
+		b.WalletBalanceUSDT = decimal.NewFromFloat(1000)
+		b.AvailableBalanceUSDT = decimal.NewFromFloat(1000)
+		b.Mu.Unlock()
+		return b
+	}
+
+	slv5Cfg := strategy.DuoSleeveConfig{
+		Enabled:             true,
+		StandbyMaxBaseSlots: 1,
+		StandbyMinIdle:      18 * time.Hour,
+	}
+
+	reserveSLV3 := func(t *testing.T, b *BinanceLiveBroker, clID, stratID string, createdAt time.Time) {
+		t.Helper()
+		ok, err := b.ReserveEntryIntent(model.OrderIntent{
+			ClientOrderID:  clID,
+			Symbol:         "ETHUSDT",
+			Side:           model.SideShort,
+			StrategyID:     stratID,
+			EntryOrderType: "LIMIT",
+			Qty:            decimal.NewFromFloat(1.0),
+			LimitPrice:     decimal.NewFromFloat(2000),
+			SLPrice:        decimal.NewFromFloat(2100),
+			CreatedAt:      createdAt,
+		})
+		if !ok || err != nil {
+			t.Fatalf("ReserveEntryIntent failed: ok=%v err=%v", ok, err)
+		}
+	}
+
+	t.Run("FILLED_then_ACCOUNT_UPDATE", func(t *testing.T) {
+		b := newBroker()
+		defer b.Close()
+		tFill := time.Now().UTC().Add(-time.Minute)
+		reserveSLV3(t, b, "BOT_ORD_1", strategy.StrategyIDSLV3Trend2hShort, tFill)
+
+		b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
+			ClientOrderID:   "BOT_ORD_1",
+			ExchangeOrderID: 101,
+			Symbol:          "ETHUSDT",
+			Status:          model.StatusFilled,
+			CumFilledQty:    decimal.NewFromFloat(1.0),
+			AvgPrice:        decimal.NewFromFloat(2000),
+			HasFillMeta:     true,
+		})
+		b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
+			WalletBalance:    decimal.NewFromFloat(1000),
+			AvailableBalance: decimal.NewFromFloat(750),
+			EventTime:        tFill.Add(50 * time.Millisecond),
+			Positions: map[string]model.LivePosition{
+				"ETHUSDT": {Symbol: "ETHUSDT", Side: model.SideShort, Qty: decimal.NewFromFloat(1.0), EntryPrice: decimal.NewFromFloat(2000)},
+			},
+		})
+
+		lastFill := b.GetLastBaseEntryFillTime()
+		if lastFill.IsZero() {
+			t.Fatalf("expected LastBaseEntryFillTime stamped on FILLED -> ACCOUNT_UPDATE")
+		}
+		allowed, reason := strategy.CanEvaluateStandbySleeve(slv5Cfg, 0, lastFill, lastFill.Add(time.Hour))
+		if allowed || reason != "STANDBY_IDLE_WINDOW_NOT_MET" {
+			t.Fatalf("expected SLV5 standby blocked after 1h idle, allowed=%v reason=%s", allowed, reason)
+		}
+	})
+
+	t.Run("ACCOUNT_UPDATE_then_FILLED", func(t *testing.T) {
+		b := newBroker()
+		defer b.Close()
+		tFill := time.Now().UTC().Add(-2 * time.Second).Truncate(time.Millisecond)
+		reserveSLV3(t, b, "BOT_ORD_2", strategy.StrategyIDSLV3Trend2hShort, tFill)
+
+		// ACCOUNT_UPDATE arrives BEFORE ORDER_TRADE_UPDATE(FILLED), pre-populating PositionOpenTimes["ETHUSDT"].
+		b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
+			WalletBalance:    decimal.NewFromFloat(1000),
+			AvailableBalance: decimal.NewFromFloat(750),
+			EventTime:        tFill,
+			Positions: map[string]model.LivePosition{
+				"ETHUSDT": {Symbol: "ETHUSDT", Side: model.SideShort, Qty: decimal.NewFromFloat(1.0), EntryPrice: decimal.NewFromFloat(2000)},
+			},
+		})
+		b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
+			ClientOrderID:   "BOT_ORD_2",
+			ExchangeOrderID: 102,
+			Symbol:          "ETHUSDT",
+			Status:          model.StatusFilled,
+			CumFilledQty:    decimal.NewFromFloat(1.0),
+			AvgPrice:        decimal.NewFromFloat(2000),
+			HasFillMeta:     true,
+		})
+
+		lastFill := b.GetLastBaseEntryFillTime()
+		if !lastFill.Equal(tFill) {
+			t.Fatalf("expected LastBaseEntryFillTime=%v even when ACCOUNT_UPDATE precedes FILLED, got %v", tFill, lastFill)
+		}
+		allowed, reason := strategy.CanEvaluateStandbySleeve(slv5Cfg, 0, lastFill, tFill.Add(time.Hour))
+		if allowed || reason != "STANDBY_IDLE_WINDOW_NOT_MET" {
+			t.Fatalf("expected SLV5 standby blocked 1h later, allowed=%v reason=%s", allowed, reason)
+		}
+	})
+
+	t.Run("ACCOUNT_UPDATE_zero_event_time_then_FILLED", func(t *testing.T) {
+		b := newBroker()
+		defer b.Close()
+		tFill := time.Now().UTC().Add(-2 * time.Second)
+		reserveSLV3(t, b, "BOT_ORD_3", strategy.StrategyIDSLV3Trend2hShort, tFill)
+
+		b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
+			WalletBalance:    decimal.NewFromFloat(1000),
+			AvailableBalance: decimal.NewFromFloat(750),
+			EventTime:        time.Time{},
+			Positions: map[string]model.LivePosition{
+				"ETHUSDT": {Symbol: "ETHUSDT", Side: model.SideShort, Qty: decimal.NewFromFloat(1.0), EntryPrice: decimal.NewFromFloat(2000)},
+			},
+		})
+		b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
+			ClientOrderID:   "BOT_ORD_3",
+			ExchangeOrderID: 103,
+			Symbol:          "ETHUSDT",
+			Status:          model.StatusFilled,
+			CumFilledQty:    decimal.NewFromFloat(1.0),
+			AvgPrice:        decimal.NewFromFloat(2000),
+			HasFillMeta:     true,
+		})
+
+		lastFill := b.GetLastBaseEntryFillTime()
+		if lastFill.IsZero() {
+			t.Fatalf("expected zero EventTime repaired to non-zero fill time")
+		}
+		allowed, reason := strategy.CanEvaluateStandbySleeve(slv5Cfg, 0, lastFill, lastFill.Add(time.Hour))
+		if allowed || reason != "STANDBY_IDLE_WINDOW_NOT_MET" {
+			t.Fatalf("expected SLV5 standby blocked 1h later, allowed=%v reason=%s", allowed, reason)
+		}
+	})
+
+	t.Run("partial_fill_idempotency", func(t *testing.T) {
+		b := newBroker()
+		defer b.Close()
+		tOpen := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+		rec := &model.LiveOrderRecord{
+			ClientOrderID:   "BOT_ORD_PARTIAL",
+			ExchangeOrderID: 104,
+			Symbol:          "ETHUSDT",
+			Side:            model.SideShort,
+			StrategyID:      strategy.StrategyIDSLV3Trend2hShort,
+			TargetQty:       decimal.NewFromFloat(2.0),
+			SLPrice:         decimal.NewFromFloat(2100),
+			IsEntry:         true,
+		}
+
+		b.Mu.Lock()
+		b.applyEntryFillLocked(rec, decimal.NewFromFloat(1.0), decimal.NewFromFloat(2000), tOpen)
+		firstFill := b.LastBaseEntryFillTime
+		// Second partial fill at a later timestamp must NOT advance LastBaseEntryFillTime past initial PositionOpenTimes.
+		b.applyEntryFillLocked(rec, decimal.NewFromFloat(2.0), decimal.NewFromFloat(2001), tOpen.Add(3*time.Minute))
+		secondFill := b.LastBaseEntryFillTime
+		b.Mu.Unlock()
+
+		if !firstFill.Equal(tOpen) || !secondFill.Equal(tOpen) {
+			t.Fatalf("expected LastBaseEntryFillTime anchored to first open=%v across partial fills, got first=%v second=%v", tOpen, firstFill, secondFill)
+		}
+	})
+
+	t.Run("SLV5_fill_does_not_stamp_base_fill_time", func(t *testing.T) {
+		b := newBroker()
+		defer b.Close()
+		tFill := time.Now().UTC().Add(-2 * time.Second).Truncate(time.Millisecond)
+		reserveSLV3(t, b, "BOT_ORD_SLV5", strategy.StrategyIDSLV5Pullback1hShort, tFill)
+
+		b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
+			WalletBalance:    decimal.NewFromFloat(1000),
+			AvailableBalance: decimal.NewFromFloat(750),
+			EventTime:        tFill,
+			Positions: map[string]model.LivePosition{
+				"ETHUSDT": {Symbol: "ETHUSDT", Side: model.SideShort, Qty: decimal.NewFromFloat(1.0), EntryPrice: decimal.NewFromFloat(2000)},
+			},
+		})
+		b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
+			ClientOrderID:   "BOT_ORD_SLV5",
+			ExchangeOrderID: 105,
+			Symbol:          "ETHUSDT",
+			Status:          model.StatusFilled,
+			CumFilledQty:    decimal.NewFromFloat(1.0),
+			AvgPrice:        decimal.NewFromFloat(2000),
+			HasFillMeta:     true,
+		})
+
+		if !b.GetLastBaseEntryFillTime().IsZero() {
+			t.Fatalf("expected SLV5 standby fill NOT to stamp LastBaseEntryFillTime, got %v", b.GetLastBaseEntryFillTime())
+		}
+	})
 }

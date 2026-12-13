@@ -733,16 +733,18 @@ func (b *BinanceLiveBroker) applyEntryFillLocked(
 	if b.PositionStrategyIDs == nil {
 		b.PositionStrategyIDs = make(map[string]string)
 	}
-	if b.PositionStrategyIDs[symbol] == "" {
+	if b.PositionStrategyIDs[symbol] == "" || (b.PositionStrategyIDs[symbol] == "UNKNOWN" && strings.TrimSpace(rec.StrategyID) != "") {
 		b.PositionStrategyIDs[symbol] = normalizeBrokerStrategyID(rec.StrategyID)
 	}
 	if avgPrice.GreaterThan(decimal.Zero) {
 		b.PositionEntryPrices[symbol] = avgPrice
 	}
-	if _, hasOpenTime := b.PositionOpenTimes[symbol]; !hasOpenTime {
-		b.PositionOpenTimes[symbol] = now
-		b.recordBaseEntryFillLocked(b.PositionStrategyIDs[symbol], now)
+	openTime, hasOpenTime := b.PositionOpenTimes[symbol]
+	if !hasOpenTime || openTime.IsZero() {
+		openTime = now
+		b.PositionOpenTimes[symbol] = openTime
 	}
+	b.recordBaseEntryFillLocked(b.PositionStrategyIDs[symbol], openTime)
 	if !b.IsTP1Hits[symbol] && filledQty.GreaterThan(b.InitialQtys[symbol]) {
 		b.InitialQtys[symbol] = filledQty
 	} else if b.InitialQtys[symbol].IsZero() {
