@@ -9540,3 +9540,40 @@ func TestLiveBroker_BaseEntryFillTime_WSOrderingAndSLV5Standby(t *testing.T) {
 		}
 	})
 }
+
+func TestLiveBroker_CheckMaxHoldingTimeouts_CaseInsensitiveStrategyID(t *testing.T) {
+	b := NewBinanceLiveBroker(LiveBrokerConfig{
+		MaxSlots:           3,
+		AccountLeverage:    5.0,
+		MaxHoldingDuration: 168 * time.Hour,
+		StrategyExitProfiles: map[string]protection.StrategyExitProfile{
+			strategy.StrategyIDSLV5Pullback1hShort: {
+				HasOverride:        true,
+				MaxHoldingDuration: 48 * time.Hour,
+			},
+		},
+	})
+	defer b.Close()
+
+	now := time.Now().UTC()
+	var closedSym string
+	var closedReason string
+	b.EmergencyMarketCloseFn = func(ctx context.Context, symbol string, positionSide model.Side, qty decimal.Decimal, reason string) error {
+		closedSym = symbol
+		closedReason = reason
+		return nil
+	}
+
+	b.Mu.Lock()
+	b.ActivePositions["SOLUSDT"] = decimal.NewFromFloat(2.0)
+	b.PositionSides["SOLUSDT"] = model.SideShort
+	b.PositionEntryPrices["SOLUSDT"] = decimal.NewFromFloat(100.0)
+	b.PositionStrategyIDs["SOLUSDT"] = "slv5_pullback1h_s"
+	b.PositionOpenTimes["SOLUSDT"] = now.Add(-49 * time.Hour)
+	b.Mu.Unlock()
+
+	b.CheckMaxHoldingTimeouts(now)
+	if closedSym != "SOLUSDT" || closedReason == "" {
+		t.Fatalf("expected 49h-old lowercase slv5_pullback1h_s position to trigger 48h max holding exit, got sym=%q reason=%q", closedSym, closedReason)
+	}
+}

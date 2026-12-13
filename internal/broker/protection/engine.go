@@ -2,6 +2,7 @@ package protection
 
 import (
 	"math"
+	"strings"
 	"time"
 
 	"github.com/shopspring/decimal"
@@ -57,11 +58,36 @@ type StrategyExitProfile struct {
 }
 
 // ResolveProtectionConfig returns the effective ProtectionConfig for strategyID, preserving base untouched when no override exists.
-func ResolveProtectionConfig(base ProtectionConfig, profiles map[string]StrategyExitProfile, strategyID string) ProtectionConfig {
+func lookupStrategyExitProfile(profiles map[string]StrategyExitProfile, strategyID string) (StrategyExitProfile, bool) {
 	if len(profiles) == 0 {
-		return base
+		return StrategyExitProfile{}, false
 	}
-	prof, ok := profiles[strategyID]
+	if prof, ok := profiles[strategyID]; ok {
+		return prof, true
+	}
+	trimmed := strings.TrimSpace(strategyID)
+	if trimmed == "" {
+		return StrategyExitProfile{}, false
+	}
+	if prof, ok := profiles[trimmed]; ok {
+		return prof, true
+	}
+	upper := strings.ToUpper(trimmed)
+	if prof, ok := profiles[upper]; ok {
+		return prof, true
+	}
+	for k, prof := range profiles {
+		if strings.EqualFold(strings.TrimSpace(k), trimmed) {
+			return prof, true
+		}
+	}
+	return StrategyExitProfile{}, false
+}
+
+// ResolveProtectionConfig mengembalikan ProtectionConfig efektif untuk strategyID tertentu,
+// menerapkan override spesifik strategi jika tersedia di profiles.
+func ResolveProtectionConfig(base ProtectionConfig, profiles map[string]StrategyExitProfile, strategyID string) ProtectionConfig {
+	prof, ok := lookupStrategyExitProfile(profiles, strategyID)
 	if !ok || !prof.HasOverride {
 		return base
 	}
@@ -78,10 +104,7 @@ func ResolveProtectionConfig(base ProtectionConfig, profiles map[string]Strategy
 
 // ResolveMaxHoldingDuration returns the effective MaxHoldingDuration for strategyID.
 func ResolveMaxHoldingDuration(base time.Duration, profiles map[string]StrategyExitProfile, strategyID string) time.Duration {
-	if len(profiles) == 0 {
-		return base
-	}
-	prof, ok := profiles[strategyID]
+	prof, ok := lookupStrategyExitProfile(profiles, strategyID)
 	if !ok || !prof.HasOverride {
 		return base
 	}
@@ -93,10 +116,7 @@ func ResolveMaxHoldingDuration(base time.Duration, profiles map[string]StrategyE
 
 // ResolveStaleLossExitDuration returns the effective StaleLossExitDuration for strategyID (honoring explicit 0s when HasOverride is true).
 func ResolveStaleLossExitDuration(base time.Duration, profiles map[string]StrategyExitProfile, strategyID string) time.Duration {
-	if len(profiles) == 0 {
-		return base
-	}
-	prof, ok := profiles[strategyID]
+	prof, ok := lookupStrategyExitProfile(profiles, strategyID)
 	if !ok || !prof.HasOverride {
 		return base
 	}

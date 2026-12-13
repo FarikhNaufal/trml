@@ -407,5 +407,60 @@ func TestShouldTriggerMaxHoldingExit(t *testing.T) {
 	}
 }
 
+func TestResolveStrategyExitProfiles_CaseInsensitive(t *testing.T) {
+	baseProt := ProtectionConfig{
+		Tier1BEEnabled:         true,
+		Tier2ProfitLockEnabled: true,
+		PartialTPEnabled:       true,
+		TrailingEnabled:        false,
+		TrailingActivateATR:    1.5,
+		TrailingDistanceATR:    0.5,
+	}
+	profiles := map[string]StrategyExitProfile{
+		"SLV5_PULLBACK1H_S": {
+			HasOverride:            true,
+			PartialTPEnabled:       false,
+			Tier1BEEnabled:         false,
+			Tier2ProfitLockEnabled: false,
+			TrailingEnabled:        true,
+			ChandelierTrailing:     true,
+			TrailingActivateATR:    0.0,
+			TrailingDistanceATR:    2.6,
+			StaleLossExitDuration:  12 * time.Hour,
+			MaxHoldingDuration:     48 * time.Hour,
+		},
+		"Mixed_Custom_Key": {
+			HasOverride:           true,
+			TrailingEnabled:       true,
+			TrailingDistanceATR:   3.1,
+			StaleLossExitDuration: 0,
+			MaxHoldingDuration:    72 * time.Hour,
+		},
+	}
+
+	for _, id := range []string{"SLV5_PULLBACK1H_S", "slv5_pullback1h_s", "  Slv5_Pullback1h_S  "} {
+		gotProt := ResolveProtectionConfig(baseProt, profiles, id)
+		if !gotProt.TrailingEnabled || !gotProt.ChandelierTrailing || gotProt.TrailingDistanceATR != 2.6 || gotProt.PartialTPEnabled {
+			t.Fatalf("ResolveProtectionConfig(%q) mismatch: %+v", id, gotProt)
+		}
+		if d := ResolveMaxHoldingDuration(168*time.Hour, profiles, id); d != 48*time.Hour {
+			t.Fatalf("ResolveMaxHoldingDuration(%q) = %v, want 48h", id, d)
+		}
+		if s := ResolveStaleLossExitDuration(6*time.Hour, profiles, id); s != 12*time.Hour {
+			t.Fatalf("ResolveStaleLossExitDuration(%q) = %v, want 12h", id, s)
+		}
+	}
+
+	if d := ResolveMaxHoldingDuration(168*time.Hour, profiles, "mixed_custom_key"); d != 72*time.Hour {
+		t.Fatalf("expected mixed-case key fallback match 72h, got %v", d)
+	}
+	if s := ResolveStaleLossExitDuration(6*time.Hour, profiles, "MIXED_CUSTOM_KEY"); s != 0 {
+		t.Fatalf("expected mixed-case key stale loss 0s, got %v", s)
+	}
+	if d := ResolveMaxHoldingDuration(168*time.Hour, profiles, "   "); d != 168*time.Hour {
+		t.Fatalf("expected blank strategy ID to fall back to base 168h, got %v", d)
+	}
+}
+
 
 
