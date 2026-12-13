@@ -656,6 +656,17 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 	}
 
 	var approved []duoApprovedItem
+	evalAndRecord := func(stratID string, snap model.MarketSnapshot, in strategy.SleeveEvalInput) {
+		r.TotalSignalsEvaluated++
+		cand := strategy.EvaluateSleeve(stratID, in, r.evaluatorCfg)
+		if cand.Approved {
+			approved = append(approved, duoApprovedItem{cand: cand, snap: snap})
+			return
+		}
+		r.SignalsRejected++
+		r.RejectReasons[cand.Reason]++
+		r.emitCandidateEvent(simClose, cand, "STRATEGY", cand.Reason, cand.SubReason, 0, 0, 0, 0, 0, 0)
+	}
 	for _, sym := range sortedSymbols {
 		if sym == r.cfg.BenchmarkSym || !closedAtSimTime[sym] {
 			continue
@@ -694,15 +705,13 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 						}
 						if snap, okSnap := BuildSymbolSnapshot(sym, simTime, cList, r.filters[sym], exitInfo, r.cfg.SpreadPct, fundingRate, r.evaluatorCfg); okSnap {
 							snap.PortfolioDrawdownPct = portDD
-							r.TotalSignalsEvaluated++
-							cand := strategy.EvaluateSLV3ShortCandidate(snap, sym2h, listTime, hasActive, isDailyBreached, r.evaluatorCfg)
-							if cand.Approved {
-								approved = append(approved, duoApprovedItem{cand: cand, snap: snap})
-							} else {
-								r.SignalsRejected++
-								r.RejectReasons[cand.Reason]++
-								r.emitCandidateEvent(simClose, cand, "STRATEGY", cand.Reason, cand.SubReason, 0, 0, 0, 0, 0, 0)
-							}
+							evalAndRecord(strategy.StrategyIDSLV3Trend2hShort, snap, strategy.SleeveEvalInput{
+								Snapshot:        snap,
+								Candles2h:       sym2h,
+								ListingTime:     listTime,
+								HasActiveSymbol: hasActive,
+								IsDailyBreached: isDailyBreached,
+							})
 						}
 					}
 				}
@@ -727,15 +736,15 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 						}
 						if snap, okSnap := BuildSymbolSnapshot(sym, simTime, cList, r.filters[sym], exitInfo, r.cfg.SpreadPct, fundingRate, r.evaluatorCfg); okSnap {
 							snap.PortfolioDrawdownPct = portDD
-							r.TotalSignalsEvaluated++
-							cand := strategy.EvaluateSLV2LongCandidate(snap, sym4h, btcRegime, btcRegimeValid, listTime, hasActive, isDailyBreached, r.evaluatorCfg)
-							if cand.Approved {
-								approved = append(approved, duoApprovedItem{cand: cand, snap: snap})
-							} else {
-								r.SignalsRejected++
-								r.RejectReasons[cand.Reason]++
-								r.emitCandidateEvent(simClose, cand, "STRATEGY", cand.Reason, cand.SubReason, 0, 0, 0, 0, 0, 0)
-							}
+							evalAndRecord(strategy.StrategyIDSLV2CTA4hLong, snap, strategy.SleeveEvalInput{
+								Snapshot:        snap,
+								Candles4h:       sym4h,
+								BTCRegime:       btcRegime,
+								BTCRegimeValid:  btcRegimeValid,
+								ListingTime:     listTime,
+								HasActiveSymbol: hasActive,
+								IsDailyBreached: isDailyBreached,
+							})
 						}
 					}
 				}
@@ -770,15 +779,15 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 								snap.FundingUpdatedAt = time.Time{}
 							}
 							snap.PortfolioDrawdownPct = portDD
-							r.TotalSignalsEvaluated++
-							cand := strategy.EvaluateSLV4Carry4hLongCandidate(snap, sym4h, btcRegime, btcRegimeValid, listTime, hasActive, isDailyBreached, r.evaluatorCfg)
-							if cand.Approved {
-								approved = append(approved, duoApprovedItem{cand: cand, snap: snap})
-							} else {
-								r.SignalsRejected++
-								r.RejectReasons[cand.Reason]++
-								r.emitCandidateEvent(simClose, cand, "STRATEGY", cand.Reason, cand.SubReason, 0, 0, 0, 0, 0, 0)
-							}
+							evalAndRecord(strategy.StrategyIDSLV4Carry4hLong, snap, strategy.SleeveEvalInput{
+								Snapshot:        snap,
+								Candles4h:       sym4h,
+								BTCRegime:       btcRegime,
+								BTCRegimeValid:  btcRegimeValid,
+								ListingTime:     listTime,
+								HasActiveSymbol: hasActive,
+								IsDailyBreached: isDailyBreached,
+							})
 						}
 					}
 				}
@@ -809,15 +818,16 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 						}
 						if snap, okSnap := BuildSymbolSnapshot(sym, simTime, cList, r.filters[sym], exitInfo, r.cfg.SpreadPct, fundingRate, r.evaluatorCfg); okSnap {
 							snap.PortfolioDrawdownPct = portDD
-							r.TotalSignalsEvaluated++
-							cand := strategy.EvaluateSLV5Pullback1hShortCandidate(snap, sym1h, sym4h, btcRegime, btcRegimeValid, listTime, hasActive, isDailyBreached, r.evaluatorCfg)
-							if cand.Approved {
-								approved = append(approved, duoApprovedItem{cand: cand, snap: snap})
-							} else {
-								r.SignalsRejected++
-								r.RejectReasons[cand.Reason]++
-								r.emitCandidateEvent(simClose, cand, "STRATEGY", cand.Reason, cand.SubReason, 0, 0, 0, 0, 0, 0)
-							}
+							evalAndRecord(strategy.StrategyIDSLV5Pullback1hShort, snap, strategy.SleeveEvalInput{
+								Snapshot:        snap,
+								Candles1h:       sym1h,
+								Candles4h:       sym4h,
+								BTCRegime:       btcRegime,
+								BTCRegimeValid:  btcRegimeValid,
+								ListingTime:     listTime,
+								HasActiveSymbol: hasActive,
+								IsDailyBreached: isDailyBreached,
+							})
 						}
 					}
 				}

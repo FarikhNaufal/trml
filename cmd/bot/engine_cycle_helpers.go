@@ -297,7 +297,13 @@ func (e *BotEngine) evaluateDuoCandidatesSnapshot(
 			case len(c2h) == 0 || !c2h[len(c2h)-1].OpenTime.Equal(bar2hOpen):
 				cand = staleBarCandidate(sym, model.SideShort, strategy.StrategyIDSLV3Trend2hShort, "STALE_2H_CANDLE", bar2hOpen, c2h)
 			default:
-				cand = strategy.EvaluateSLV3ShortCandidate(snap, c2h, filters[sym].OnboardDate, e.broker.HasActiveOrderOrPosition(sym), isDailyBreached, e.evaluatorCfg)
+				cand = strategy.EvaluateSleeve(strategy.StrategyIDSLV3Trend2hShort, strategy.SleeveEvalInput{
+					Snapshot:        snap,
+					Candles2h:       c2h,
+					ListingTime:     filters[sym].OnboardDate,
+					HasActiveSymbol: e.broker.HasActiveOrderOrPosition(sym),
+					IsDailyBreached: isDailyBreached,
+				}, e.evaluatorCfg)
 			}
 			appendResult(sym, snap, cand)
 		}
@@ -314,7 +320,15 @@ func (e *BotEngine) evaluateDuoCandidatesSnapshot(
 			case len(c4h) == 0 || !c4h[len(c4h)-1].OpenTime.Equal(bar4hOpen):
 				cand = staleBarCandidate(sym, model.SideLong, strategy.StrategyIDSLV2CTA4hLong, "STALE_4H_CANDLE", bar4hOpen, c4h)
 			default:
-				cand = strategy.EvaluateSLV2LongCandidate(snap, c4h, inputs.btcRegime, inputs.btcRegimeValid, filters[sym].OnboardDate, e.broker.HasActiveOrderOrPosition(sym), isDailyBreached, e.evaluatorCfg)
+				cand = strategy.EvaluateSleeve(strategy.StrategyIDSLV2CTA4hLong, strategy.SleeveEvalInput{
+					Snapshot:        snap,
+					Candles4h:       c4h,
+					BTCRegime:       inputs.btcRegime,
+					BTCRegimeValid:  inputs.btcRegimeValid,
+					ListingTime:     filters[sym].OnboardDate,
+					HasActiveSymbol: e.broker.HasActiveOrderOrPosition(sym),
+					IsDailyBreached: isDailyBreached,
+				}, e.evaluatorCfg)
 			}
 			appendResult(sym, snap, cand)
 		}
@@ -343,7 +357,15 @@ func (e *BotEngine) evaluateDuoCandidatesSnapshot(
 			case len(c4h) == 0 || !c4h[len(c4h)-1].OpenTime.Equal(bar4hOpen):
 				cand = staleBarCandidate(sym, model.SideLong, strategy.StrategyIDSLV4Carry4hLong, "STALE_4H_CANDLE", bar4hOpen, c4h)
 			default:
-				cand = strategy.EvaluateSLV4Carry4hLongCandidate(snap, c4h, inputs.btcRegime, inputs.btcRegimeValid, filters[sym].OnboardDate, e.broker.HasActiveOrderOrPosition(sym), isDailyBreached, e.evaluatorCfg)
+				cand = strategy.EvaluateSleeve(strategy.StrategyIDSLV4Carry4hLong, strategy.SleeveEvalInput{
+					Snapshot:        snap,
+					Candles4h:       c4h,
+					BTCRegime:       inputs.btcRegime,
+					BTCRegimeValid:  inputs.btcRegimeValid,
+					ListingTime:     filters[sym].OnboardDate,
+					HasActiveSymbol: e.broker.HasActiveOrderOrPosition(sym),
+					IsDailyBreached: isDailyBreached,
+				}, e.evaluatorCfg)
 			}
 			appendResult(sym, snap, cand)
 		}
@@ -363,7 +385,16 @@ func (e *BotEngine) evaluateDuoCandidatesSnapshot(
 			case len(c4h) == 0 || !c4h[len(c4h)-1].OpenTime.Equal(expectedBTC4hOpen):
 				cand = staleBarCandidate(sym, model.SideShort, strategy.StrategyIDSLV5Pullback1hShort, "STALE_4H_CANDLE", bar1hOpen, c1h)
 			default:
-				cand = strategy.EvaluateSLV5Pullback1hShortCandidate(snap, c1h, c4h, inputs.btcRegime, inputs.btcRegimeValid, filters[sym].OnboardDate, e.broker.HasActiveOrderOrPosition(sym), isDailyBreached, e.evaluatorCfg)
+				cand = strategy.EvaluateSleeve(strategy.StrategyIDSLV5Pullback1hShort, strategy.SleeveEvalInput{
+					Snapshot:        snap,
+					Candles1h:       c1h,
+					Candles4h:       c4h,
+					BTCRegime:       inputs.btcRegime,
+					BTCRegimeValid:  inputs.btcRegimeValid,
+					ListingTime:     filters[sym].OnboardDate,
+					HasActiveSymbol: e.broker.HasActiveOrderOrPosition(sym),
+					IsDailyBreached: isDailyBreached,
+				}, e.evaluatorCfg)
 			}
 			appendResult(sym, snap, cand)
 		}

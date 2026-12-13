@@ -8,7 +8,20 @@ import (
 	"trml/internal/model"
 )
 
-// SleeveSpec describes static identity, timeframe, data dependencies, and config mapping for a canonical Duo sleeve.
+// SleeveEvalInput carries pure market/bar/regime/symbol state for evaluating any registered Duo sleeve.
+type SleeveEvalInput struct {
+	Snapshot        model.MarketSnapshot
+	Candles1h       []model.Candle
+	Candles2h       []model.Candle
+	Candles4h       []model.Candle
+	BTCRegime       BTC4hRegime
+	BTCRegimeValid  bool
+	ListingTime     time.Time
+	HasActiveSymbol bool
+	IsDailyBreached bool
+}
+
+// SleeveSpec describes static identity, timeframe, data dependencies, config mapping, and evaluator for a canonical Duo sleeve.
 type SleeveSpec struct {
 	ID                    string
 	ShortTag              string
@@ -23,6 +36,20 @@ type SleeveSpec struct {
 	HistoryCap            int
 	configOf              func(EvaluatorConfig) DuoSleeveConfig
 	appConfigOf           func(*config.Config) config.DuoSleeveConfig
+	evaluate              func(SleeveEvalInput, EvaluatorConfig) DuoCandidate
+}
+
+// Evaluate dispatches candidate evaluation through this sleeve's registered evaluator, failing closed if unset.
+func (s SleeveSpec) Evaluate(in SleeveEvalInput, cfg EvaluatorConfig) DuoCandidate {
+	if s.evaluate == nil {
+		return DuoCandidate{
+			Symbol:     in.Snapshot.Symbol,
+			StrategyID: NormalizeStrategyID(s.ID),
+			Approved:   false,
+			Reason:     "UNKNOWN_STRATEGY_ID",
+		}
+	}
+	return s.evaluate(in, cfg)
 }
 
 // Config extracts the EvaluatorConfig sleeve section for this sleeve.
@@ -56,6 +83,9 @@ var duoSleeveSpecs = [4]SleeveSpec{
 		HistoryCap:            SLV2HistoryCap,
 		configOf:              func(cfg EvaluatorConfig) DuoSleeveConfig { return cfg.SLV2 },
 		appConfigOf:           func(cfg *config.Config) config.DuoSleeveConfig { return cfg.Duo.SLV2 },
+		evaluate: func(in SleeveEvalInput, cfg EvaluatorConfig) DuoCandidate {
+			return EvaluateSLV2LongCandidate(in.Snapshot, in.Candles4h, in.BTCRegime, in.BTCRegimeValid, in.ListingTime, in.HasActiveSymbol, in.IsDailyBreached, cfg)
+		},
 	},
 	{
 		ID:                    StrategyIDSLV3Trend2hShort,
@@ -71,6 +101,9 @@ var duoSleeveSpecs = [4]SleeveSpec{
 		HistoryCap:            SLV3HistoryCap,
 		configOf:              func(cfg EvaluatorConfig) DuoSleeveConfig { return cfg.SLV3 },
 		appConfigOf:           func(cfg *config.Config) config.DuoSleeveConfig { return cfg.Duo.SLV3 },
+		evaluate: func(in SleeveEvalInput, cfg EvaluatorConfig) DuoCandidate {
+			return EvaluateSLV3ShortCandidate(in.Snapshot, in.Candles2h, in.ListingTime, in.HasActiveSymbol, in.IsDailyBreached, cfg)
+		},
 	},
 	{
 		ID:                    StrategyIDSLV4Carry4hLong,
@@ -86,6 +119,9 @@ var duoSleeveSpecs = [4]SleeveSpec{
 		HistoryCap:            SLV2HistoryCap,
 		configOf:              func(cfg EvaluatorConfig) DuoSleeveConfig { return cfg.SLV4 },
 		appConfigOf:           func(cfg *config.Config) config.DuoSleeveConfig { return cfg.Duo.SLV4 },
+		evaluate: func(in SleeveEvalInput, cfg EvaluatorConfig) DuoCandidate {
+			return EvaluateSLV4Carry4hLongCandidate(in.Snapshot, in.Candles4h, in.BTCRegime, in.BTCRegimeValid, in.ListingTime, in.HasActiveSymbol, in.IsDailyBreached, cfg)
+		},
 	},
 	{
 		ID:                    StrategyIDSLV5Pullback1hShort,
@@ -101,7 +137,24 @@ var duoSleeveSpecs = [4]SleeveSpec{
 		HistoryCap:            SLV5HistoryCap,
 		configOf:              func(cfg EvaluatorConfig) DuoSleeveConfig { return cfg.SLV5 },
 		appConfigOf:           func(cfg *config.Config) config.DuoSleeveConfig { return cfg.Duo.SLV5 },
+		evaluate: func(in SleeveEvalInput, cfg EvaluatorConfig) DuoCandidate {
+			return EvaluateSLV5Pullback1hShortCandidate(in.Snapshot, in.Candles1h, in.Candles4h, in.BTCRegime, in.BTCRegimeValid, in.ListingTime, in.HasActiveSymbol, in.IsDailyBreached, cfg)
+		},
 	},
+}
+
+// EvaluateSleeve evaluates a candidate using the registered sleeve evaluator, failing closed if unknown.
+func EvaluateSleeve(strategyID string, in SleeveEvalInput, cfg EvaluatorConfig) DuoCandidate {
+	spec, ok := LookupSleeveSpec(strategyID)
+	if !ok {
+		return DuoCandidate{
+			Symbol:     in.Snapshot.Symbol,
+			StrategyID: NormalizeStrategyID(strategyID),
+			Approved:   false,
+			Reason:     "UNKNOWN_STRATEGY_ID",
+		}
+	}
+	return spec.Evaluate(in, cfg)
 }
 
 // AllSleeveSpecs returns a copy of all registered canonical Duo sleeve descriptors in canonical order.
