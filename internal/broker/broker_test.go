@@ -9678,11 +9678,12 @@ func TestLiveBroker_StrategyTrailingAndCloseByStrategy(t *testing.T) {
 	b.PositionStrategyIDs["SOLUSDT"] = strategy.StrategyIDSLV6H8TrendLong
 	b.LastMarkPrices["SOLUSDT"] = decimal.NewFromFloat(115.0)
 	b.Protections["SOLUSDT"] = &model.LivePositionProtection{
-		Symbol:    "SOLUSDT",
-		Side:      model.SideLong,
-		SLOrderID: 111,
-		SLPrice:   decimal.NewFromFloat(95.0),
-		SLStatus:  model.ProtectionAcked,
+		Symbol:       "SOLUSDT",
+		Side:         model.SideLong,
+		SLOrderID:    111,
+		SLPrice:      decimal.NewFromFloat(95.0),
+		SLStatus:     model.ProtectionAcked,
+		ProtectedQty: decimal.NewFromFloat(2.0),
 	}
 	b.Mu.Unlock()
 
@@ -9728,5 +9729,374 @@ func TestLiveBroker_StrategyTrailingAndCloseByStrategy(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for async emergency close")
+	}
+}
+
+func waitLiveBrokerAsync(b *BinanceLiveBroker) {
+	b.asyncWg.Wait()
+}
+
+func TestLiveBroker_SLV6TrailingAndRepairSerializedNoRollback(t *testing.T) {
+	b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5.0})
+	defer b.Close()
+
+	// 1. Trailing MUST be rejected when SLStatus != ProtectionAcked or ProtectedQty < position qty
+	b.Mu.Lock()
+	b.ActivePositions["SOLUSDT"] = decimal.NewFromFloat(2.0)
+	b.PositionSides["SOLUSDT"] = model.SideLong
+	b.PositionEntryPrices["SOLUSDT"] = decimal.NewFromFloat(100.0)
+	b.PositionStrategyIDs["SOLUSDT"] = strategy.StrategyIDSLV6H8TrendLong
+	b.LastMarkPrices["SOLUSDT"] = decimal.NewFromFloat(115.0)
+	b.Protections["SOLUSDT"] = &model.LivePositionProtection{
+		Symbol:         "SOLUSDT",
+		Side:           model.SideLong,
+		SLOrderID:      0,
+		SLPrice:        decimal.NewFromFloat(90.0),
+		SLStatus:       model.ProtectionFailed,
+		ProtectedQty:   decimal.NewFromFloat(2.0),
+		PlanGeneration: 1,
+	}
+	b.Mu.Unlock()
+
+	repairEntered := make(chan struct{})
+	releaseRepair := make(chan struct{})
+	var canceledIDs []int64
+	var cancelMu sync.Mutex
+
+	b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
+		if strings.HasPrefix(clientAlgoID, "ALGOSL_R") {
+			close(repairEntered)
+			<-releaseRepair
+			return 111, nil
+		}
+		return 222, nil
+	}
+	b.CancelAlgoOrderFn = func(ctx context.Context, symbol string, algoID int64) error {
+		cancelMu.Lock()
+		canceledIDs = append(canceledIDs, algoID)
+		cancelMu.Unlock()
+		return nil
+	}
+
+	if b.UpdateStrategyTrailingSL("SOLUSDT", strategy.StrategyIDSLV6H8TrendLong, decimal.NewFromFloat(101.0), decimal.NewFromFloat(115.0)) {
+		t.Fatalf("expected UpdateStrategyTrailingSL rejected when SLStatus=ProtectionFailed")
+	}
+
+	// 2. While RepairFailedProtections is in flight, trailing is serialized out; and if SL becomes ACKed at 101 concurrently, repair cannot roll SL back to 90.
+	repairDone := make(chan struct{})
+	go func() {
+		b.RepairFailedProtections(time.Now().UTC())
+		close(repairDone)
+	}()
+
+	<-repairEntered
+	if b.UpdateStrategyTrailingSL("SOLUSDT", strategy.StrategyIDSLV6H8TrendLong, decimal.NewFromFloat(101.0), decimal.NewFromFloat(115.0)) {
+		t.Fatalf("expected UpdateStrategyTrailingSL rejected while repair is in flight")
+	}
+
+	// Simulate an ACKed tighter SL=101 (id=222) superseding repair generation before slow repair response returns.
+	b.Mu.Lock()
+	prot := b.Protections["SOLUSDT"]
+	prot.PlanGeneration++
+	prot.SLStatus = model.ProtectionAcked
+	prot.SLOrderID = 222
+	prot.SLPrice = decimal.NewFromFloat(101.0)
+	prot.ProtectedQty = decimal.NewFromFloat(2.0)
+	b.LastSentSLPrices["SOLUSDT"] = decimal.NewFromFloat(101.0)
+	b.Mu.Unlock()
+
+	close(releaseRepair)
+	<-repairDone
+
+	b.Mu.Lock()
+	finalSL := b.Protections["SOLUSDT"].SLPrice
+	finalID := b.Protections["SOLUSDT"].SLOrderID
+	lastSent := b.LastSentSLPrices["SOLUSDT"]
+	inFlight := b.AlgoUpdateInFlight["SOLUSDT"]
+	b.Mu.Unlock()
+
+	if !finalSL.Equal(decimal.NewFromFloat(101.0)) || finalID != 222 || !lastSent.Equal(decimal.NewFromFloat(101.0)) || inFlight {
+		t.Fatalf("SL rolled back or state corrupted: SL=%s id=%d lastSent=%s inFlight=%v", finalSL, finalID, lastSent, inFlight)
+	}
+	cancelMu.Lock()
+	hasOrphanCancel := len(canceledIDs) == 1 && canceledIDs[0] == 111
+	cancelMu.Unlock()
+	if !hasOrphanCancel {
+		t.Fatalf("expected superseded repair SL order 111 canceled as orphan, got %v", canceledIDs)
+	}
+}
+
+func TestLiveBroker_SLV6StructuralExitPersistsAfter3TimeoutsAndPartialFill(t *testing.T) {
+	b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5.0})
+	defer b.Close()
+
+	var closeMu sync.Mutex
+	var attemptQtys []decimal.Decimal
+	var attemptReasons []string
+	failFirstThree := true
+	partialMode := false
+	reconciledQty := decimal.NewFromFloat(4.0)
+
+	b.FetchAccountFn = func(ctx context.Context) (decimal.Decimal, decimal.Decimal, decimal.Decimal, map[string]model.LivePosition, error) {
+		closeMu.Lock()
+		rq := reconciledQty
+		closeMu.Unlock()
+		posMap := map[string]model.LivePosition{}
+		if rq.GreaterThan(decimal.Zero) {
+			posMap["XRPUSDT"] = model.LivePosition{
+				Symbol:        "XRPUSDT",
+				Side:          model.SideLong,
+				Qty:           rq,
+				EntryPrice:    decimal.NewFromFloat(1.0),
+				UnrealizedPnL: decimal.Zero,
+			}
+		}
+		return decimal.NewFromFloat(200), decimal.Zero, decimal.NewFromFloat(190), posMap, nil
+	}
+	b.EmergencyMarketCloseFn = func(ctx context.Context, symbol string, side model.Side, qty decimal.Decimal, reason string) error {
+		closeMu.Lock()
+		attemptQtys = append(attemptQtys, qty)
+		attemptReasons = append(attemptReasons, reason)
+		shouldFail := failFirstThree
+		isPartial := partialMode
+		if !shouldFail {
+			if isPartial {
+				reconciledQty = decimal.NewFromFloat(1.0)
+			} else {
+				reconciledQty = decimal.Zero
+			}
+		}
+		closeMu.Unlock()
+		if shouldFail {
+			return context.DeadlineExceeded
+		}
+		if isPartial {
+			b.Mu.Lock()
+			b.ActivePositions["XRPUSDT"] = decimal.NewFromFloat(1.0)
+			b.Mu.Unlock()
+			return nil
+		}
+		b.Mu.Lock()
+		delete(b.ActivePositions, "XRPUSDT")
+		b.Mu.Unlock()
+		return nil
+	}
+
+	t0 := time.Now().UTC()
+	b.Mu.Lock()
+	b.LastAccountUpdateTime = t0
+	b.ActivePositions["XRPUSDT"] = decimal.NewFromFloat(10.0)
+	b.PositionSides["XRPUSDT"] = model.SideLong
+	b.PositionEntryPrices["XRPUSDT"] = decimal.NewFromFloat(1.0)
+	b.PositionClientOrderIDs["XRPUSDT"] = "CID_SLV6_1"
+	b.PositionOpenTimes["XRPUSDT"] = t0.Add(-24 * time.Hour)
+	b.PositionStrategyIDs["XRPUSDT"] = strategy.StrategyIDSLV6H8TrendLong
+	b.Mu.Unlock()
+
+	if !b.ClosePositionByStrategy("XRPUSDT", strategy.StrategyIDSLV6H8TrendLong, "H8_EMA50_EXIT", decimal.NewFromFloat(0.95), t0) {
+		t.Fatalf("expected ClosePositionByStrategy to latch exit")
+	}
+	waitLiveBrokerAsync(b)
+
+	closeMu.Lock()
+	if len(attemptQtys) != 3 {
+		closeMu.Unlock()
+		t.Fatalf("expected 3 initial close attempts before backoff, got %d", len(attemptQtys))
+	}
+	closeMu.Unlock()
+
+	b.Mu.Lock()
+	pend := b.ops.pendingStrategyExits["XRPUSDT"]
+	b.Mu.Unlock()
+	if pend == nil || pend.reason != "H8_EMA50_EXIT" {
+		t.Fatalf("expected durable pendingStrategyExits latched with H8_EMA50_EXIT, got %+v", pend)
+	}
+
+	// Retry inside 10s backoff must be skipped; once past backoff, FetchAccountFn reconciles remaining qty (4) & partial fill leaves qty (1)
+	b.CheckTimeouts(t0.Add(5 * time.Second))
+	waitLiveBrokerAsync(b)
+	closeMu.Lock()
+	if len(attemptQtys) != 3 {
+		closeMu.Unlock()
+		t.Fatalf("expected no retry inside 10s backoff, got %d attempts", len(attemptQtys))
+	}
+	failFirstThree = false
+	partialMode = true
+	closeMu.Unlock()
+
+	b.CheckTimeouts(t0.Add(15 * time.Second))
+	waitLiveBrokerAsync(b)
+	closeMu.Lock()
+	if len(attemptQtys) != 4 || !attemptQtys[3].Equal(decimal.NewFromFloat(4.0)) || attemptReasons[3] != "H8_EMA50_EXIT" {
+		closeMu.Unlock()
+		t.Fatalf("expected retry #4 with reconciled qty=4.0 reason=H8_EMA50_EXIT, got qtys=%v reasons=%v", attemptQtys, attemptReasons)
+	}
+	partialMode = false
+	closeMu.Unlock()
+
+	// Partial close succeeded, position still has qty=1 -> next CheckTimeouts after 10s closes remaining qty=1 to flat
+	b.CheckTimeouts(t0.Add(30 * time.Second))
+	waitLiveBrokerAsync(b)
+	closeMu.Lock()
+	if len(attemptQtys) != 5 || !attemptQtys[4].Equal(decimal.NewFromFloat(1.0)) || attemptReasons[4] != "H8_EMA50_EXIT" {
+		closeMu.Unlock()
+		t.Fatalf("expected final close attempt with remaining qty=1.0 reason=H8_EMA50_EXIT, got qtys=%v reasons=%v", attemptQtys, attemptReasons)
+	}
+	closeMu.Unlock()
+
+	// Verify flat clears pending exit and a newly opened position does NOT inherit stale exit
+	b.CheckTimeouts(t0.Add(35 * time.Second))
+	b.Mu.Lock()
+	if b.ops.pendingStrategyExits["XRPUSDT"] != nil {
+		b.Mu.Unlock()
+		t.Fatalf("expected pendingStrategyExits cleared after flat")
+	}
+	b.ActivePositions["XRPUSDT"] = decimal.NewFromFloat(5.0)
+	b.PositionClientOrderIDs["XRPUSDT"] = "CID_SLV6_2"
+	b.PositionOpenTimes["XRPUSDT"] = t0.Add(1 * time.Minute)
+	b.Mu.Unlock()
+	b.CheckTimeouts(t0.Add(60 * time.Second))
+	waitLiveBrokerAsync(b)
+	closeMu.Lock()
+	if len(attemptQtys) != 5 {
+		closeMu.Unlock()
+		t.Fatalf("new position must not inherit old exit, got attempts=%d", len(attemptQtys))
+	}
+	closeMu.Unlock()
+}
+
+func TestLiveBroker_SLV6TrailingImmediateTrigger2021ClosesAtMarket(t *testing.T) {
+	t.Run("2021_triggers_emergency_market_close", func(t *testing.T) {
+		b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5.0})
+		defer b.Close()
+
+		b.GetExchangeFilterFn = func(sym string) (model.ExchangeFilter, bool) {
+			return model.ExchangeFilter{TickSize: decimal.NewFromFloat(0.01)}, true
+		}
+		b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
+			return 0, fmt.Errorf("binance error -2021: Order would immediately trigger")
+		}
+		closedCh := make(chan string, 1)
+		b.EmergencyMarketCloseFn = func(ctx context.Context, symbol string, side model.Side, qty decimal.Decimal, reason string) error {
+			select {
+			case closedCh <- reason:
+			default:
+			}
+			return nil
+		}
+
+		b.Mu.Lock()
+		b.ActivePositions["SOLUSDT"] = decimal.NewFromFloat(2.0)
+		b.PositionSides["SOLUSDT"] = model.SideLong
+		b.PositionEntryPrices["SOLUSDT"] = decimal.NewFromFloat(100.0)
+		b.PositionStrategyIDs["SOLUSDT"] = strategy.StrategyIDSLV6H8TrendLong
+		b.LastMarkPrices["SOLUSDT"] = decimal.NewFromFloat(105.0)
+		b.Protections["SOLUSDT"] = &model.LivePositionProtection{
+			Symbol:         "SOLUSDT",
+			Side:           model.SideLong,
+			SLOrderID:      111,
+			SLPrice:        decimal.NewFromFloat(90.0),
+			SLStatus:       model.ProtectionAcked,
+			ProtectedQty:   decimal.NewFromFloat(2.0),
+			PlanGeneration: 1,
+		}
+		b.Mu.Unlock()
+
+		if !b.UpdateStrategyTrailingSL("SOLUSDT", strategy.StrategyIDSLV6H8TrendLong, decimal.NewFromFloat(101.0), decimal.NewFromFloat(105.0)) {
+			t.Fatalf("expected UpdateStrategyTrailingSL dispatch")
+		}
+		select {
+		case reason := <-closedCh:
+			if !strings.Contains(reason, "slv6_trail") {
+				t.Fatalf("expected slv6_trail emergency close detail, got %q", reason)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("expected -2021 on slv6_trail to invoke EmergencyMarketCloseFn immediately")
+		}
+	})
+
+	t.Run("transient_error_preserves_acked_sl", func(t *testing.T) {
+		b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5.0})
+		defer b.Close()
+
+		b.GetExchangeFilterFn = func(sym string) (model.ExchangeFilter, bool) {
+			return model.ExchangeFilter{TickSize: decimal.NewFromFloat(0.01)}, true
+		}
+		b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
+			return 0, context.DeadlineExceeded
+		}
+		var emgCalled atomic.Int32
+		b.EmergencyMarketCloseFn = func(ctx context.Context, symbol string, side model.Side, qty decimal.Decimal, reason string) error {
+			emgCalled.Add(1)
+			return nil
+		}
+
+		b.Mu.Lock()
+		b.ActivePositions["SOLUSDT"] = decimal.NewFromFloat(2.0)
+		b.PositionSides["SOLUSDT"] = model.SideLong
+		b.PositionEntryPrices["SOLUSDT"] = decimal.NewFromFloat(100.0)
+		b.PositionStrategyIDs["SOLUSDT"] = strategy.StrategyIDSLV6H8TrendLong
+		b.LastMarkPrices["SOLUSDT"] = decimal.NewFromFloat(105.0)
+		b.Protections["SOLUSDT"] = &model.LivePositionProtection{
+			Symbol:         "SOLUSDT",
+			Side:           model.SideLong,
+			SLOrderID:      111,
+			SLPrice:        decimal.NewFromFloat(90.0),
+			SLStatus:       model.ProtectionAcked,
+			ProtectedQty:   decimal.NewFromFloat(2.0),
+			PlanGeneration: 1,
+		}
+		b.Mu.Unlock()
+
+		if !b.UpdateStrategyTrailingSL("SOLUSDT", strategy.StrategyIDSLV6H8TrendLong, decimal.NewFromFloat(96.0), decimal.NewFromFloat(105.0)) {
+			t.Fatalf("expected UpdateStrategyTrailingSL dispatch")
+		}
+		waitLiveBrokerAsync(b)
+		b.Mu.Lock()
+		p := b.Protections["SOLUSDT"]
+		st, sl, id := p.SLStatus, p.SLPrice, p.SLOrderID
+		b.Mu.Unlock()
+		if st != model.ProtectionAcked || !sl.Equal(decimal.NewFromFloat(90.0)) || id != 111 || emgCalled.Load() != 0 {
+			t.Fatalf("expected existing ACKed SL=90 preserved without emergency close, got status=%s sl=%s id=%d emg=%d", st, sl, id, emgCalled.Load())
+		}
+	})
+}
+
+func TestDryRunBroker_ClosePositionByStrategyPrefersFreshReferencePrice(t *testing.T) {
+	now := time.Now().UTC()
+	d := NewDryRunBroker(decimal.NewFromFloat(200), DryRunConfig{MaxSlots: 6, AccountLeverage: 5.0})
+	defer d.Close()
+
+	exitCh := make(chan decimal.Decimal, 1)
+	d.OnTradeClosedFn = func(rec TradeClosedRecord) {
+		select {
+		case exitCh <- rec.ExitPrice:
+		default:
+		}
+	}
+	d.RestoreOpenPosition(&VirtualOpenPosition{
+		ClientOrderID:  "SLV6_CID_FRESH",
+		Symbol:         "XRPUSDT",
+		Side:           model.SideLong,
+		StrategyID:     strategy.StrategyIDSLV6H8TrendLong,
+		Qty:            decimal.NewFromInt(10),
+		InitialQty:     decimal.NewFromInt(10),
+		EntryPrice:     decimal.NewFromFloat(100.0),
+		CurrentSLPrice: decimal.NewFromFloat(90.0),
+		InitialSLPrice: decimal.NewFromFloat(90.0),
+		LastMarkPrice:  decimal.NewFromFloat(102.0), // stale mark
+		OpenTime:       now.Add(-8 * time.Hour),
+	})
+
+	if !d.ClosePositionByStrategy("XRPUSDT", strategy.StrategyIDSLV6H8TrendLong, "H8_DONCH10_EXIT", decimal.NewFromFloat(94.0), now) {
+		t.Fatalf("expected ClosePositionByStrategy to succeed")
+	}
+	select {
+	case exitPrice := <-exitCh:
+		if !exitPrice.Equal(decimal.NewFromFloat(94.0)) {
+			t.Fatalf("expected exit fill to prefer fresh fallbackPrice 94.0 over stale LastMarkPrice 102.0, got %s", exitPrice)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for OnTradeClosedFn")
 	}
 }

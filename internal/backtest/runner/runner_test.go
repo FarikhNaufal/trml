@@ -320,4 +320,11 @@ func TestRunner_RequestedFromWarmup_ForceMarket_Chandelier_And_InferListingTimes
 	if got := inferred["NEWCSVUSDT"]; !got.Equal(time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)) {
 		t.Fatalf("expected .csv listing month 2025-06, got %v", got)
 	}
+
+	leadSLV6 := ComputePreFromWarmupLead(&config.Config{
+		Duo: config.DuoStrategyConfig{SLV6: config.DuoSleeveConfig{Enabled: true}},
+	}, 15*time.Minute)
+	if leadSLV6 < 125*24*time.Hour {
+		t.Fatalf("expected ComputePreFromWarmupLead >= 125d when SLV6 enabled, got %v", leadSLV6)
+	}
 }

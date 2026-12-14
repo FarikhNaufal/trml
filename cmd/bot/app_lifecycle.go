@@ -43,7 +43,9 @@ func (e *BotEngine) hydrateStartupCooldownsAndGuard(ctx context.Context, nowUTC 
 
 	if cfg.Duo.SLV2.Enabled && cfg.Duo.SLV2.CooldownMinutes > 0 {
 		cutoff := nowUTC.Add(-time.Duration(cfg.Duo.SLV2.CooldownMinutes) * time.Minute)
-		if exits, err := repo.GetRecentExitsByStrategyForMode(ctx, stateMode, strategy.StrategyIDSLV2CTA4hLong, cutoff); err == nil && len(exits) > 0 {
+		if exits, err := repo.GetRecentExitsByStrategyForMode(ctx, stateMode, strategy.StrategyIDSLV2CTA4hLong, cutoff); err != nil {
+			slog.Warn("failed to hydrate SLV2 cooldowns from trade ledger", "mode", stateMode, "err", err)
+		} else if len(exits) > 0 {
 			e.cooldownMu.Lock()
 			for sym, rec := range exits {
 				e.slv2CooldownExits[sym] = rec
@@ -54,7 +56,9 @@ func (e *BotEngine) hydrateStartupCooldownsAndGuard(ctx context.Context, nowUTC 
 	}
 	if cfg.Duo.SLV3.Enabled && cfg.Duo.SLV3.CooldownMinutes > 0 {
 		cutoff := nowUTC.Add(-time.Duration(cfg.Duo.SLV3.CooldownMinutes) * time.Minute)
-		if exits, err := repo.GetRecentExitsByStrategyForMode(ctx, stateMode, strategy.StrategyIDSLV3Trend2hShort, cutoff); err == nil && len(exits) > 0 {
+		if exits, err := repo.GetRecentExitsByStrategyForMode(ctx, stateMode, strategy.StrategyIDSLV3Trend2hShort, cutoff); err != nil {
+			slog.Warn("failed to hydrate SLV3 cooldowns from trade ledger", "mode", stateMode, "err", err)
+		} else if len(exits) > 0 {
 			e.cooldownMu.Lock()
 			for sym, rec := range exits {
 				e.slv3CooldownExits[sym] = rec
@@ -65,7 +69,9 @@ func (e *BotEngine) hydrateStartupCooldownsAndGuard(ctx context.Context, nowUTC 
 	}
 	if cfg.Duo.SLV4.Enabled && cfg.Duo.SLV4.CooldownMinutes > 0 {
 		cutoff := nowUTC.Add(-time.Duration(cfg.Duo.SLV4.CooldownMinutes) * time.Minute)
-		if exits, err := repo.GetRecentExitsByStrategyForMode(ctx, stateMode, strategy.StrategyIDSLV4Carry4hLong, cutoff); err == nil && len(exits) > 0 {
+		if exits, err := repo.GetRecentExitsByStrategyForMode(ctx, stateMode, strategy.StrategyIDSLV4Carry4hLong, cutoff); err != nil {
+			slog.Warn("failed to hydrate SLV4 cooldowns from trade ledger", "mode", stateMode, "err", err)
+		} else if len(exits) > 0 {
 			e.cooldownMu.Lock()
 			for sym, rec := range exits {
 				e.slv4CooldownExits[sym] = rec
@@ -76,7 +82,9 @@ func (e *BotEngine) hydrateStartupCooldownsAndGuard(ctx context.Context, nowUTC 
 	}
 	if cfg.Duo.SLV5.Enabled && cfg.Duo.SLV5.CooldownMinutes > 0 {
 		cutoff := nowUTC.Add(-time.Duration(cfg.Duo.SLV5.CooldownMinutes) * time.Minute)
-		if exits, err := repo.GetRecentExitsByStrategyForMode(ctx, stateMode, strategy.StrategyIDSLV5Pullback1hShort, cutoff); err == nil && len(exits) > 0 {
+		if exits, err := repo.GetRecentExitsByStrategyForMode(ctx, stateMode, strategy.StrategyIDSLV5Pullback1hShort, cutoff); err != nil {
+			slog.Warn("failed to hydrate SLV5 cooldowns from trade ledger", "mode", stateMode, "err", err)
+		} else if len(exits) > 0 {
 			e.cooldownMu.Lock()
 			for sym, rec := range exits {
 				e.slv5CooldownExits[sym] = rec
@@ -87,7 +95,9 @@ func (e *BotEngine) hydrateStartupCooldownsAndGuard(ctx context.Context, nowUTC 
 	}
 	if cfg.Duo.SLV6.Enabled && cfg.Duo.SLV6.CooldownMinutes > 0 {
 		cutoff := nowUTC.Add(-time.Duration(cfg.Duo.SLV6.CooldownMinutes) * time.Minute)
-		if exits, err := repo.GetRecentExitsByStrategyForMode(ctx, stateMode, strategy.StrategyIDSLV6H8TrendLong, cutoff); err == nil && len(exits) > 0 {
+		if exits, err := repo.GetRecentExitsByStrategyForMode(ctx, stateMode, strategy.StrategyIDSLV6H8TrendLong, cutoff); err != nil {
+			slog.Warn("failed to hydrate SLV6 cooldowns from trade ledger", "mode", stateMode, "err", err)
+		} else if len(exits) > 0 {
 			e.cooldownMu.Lock()
 			for sym, rec := range exits {
 				e.slv6CooldownExits[sym] = rec
@@ -98,7 +108,9 @@ func (e *BotEngine) hydrateStartupCooldownsAndGuard(ctx context.Context, nowUTC 
 	}
 	if evalCfg.StoplossGuard.TradeLimit > 0 && evalCfg.StoplossGuard.Lookback > 0 {
 		slCutoff := nowUTC.Add(-(evalCfg.StoplossGuard.Lookback + evalCfg.StoplossGuard.StopDuration))
-		if slTimes, err := repo.GetRecentStopLossTimesForMode(ctx, stateMode, slCutoff); err == nil && len(slTimes) > 0 {
+		if slTimes, err := repo.GetRecentStopLossTimesForMode(ctx, stateMode, slCutoff); err != nil {
+			slog.Warn("failed to hydrate StoplossGuard history from trade ledger", "mode", stateMode, "err", err)
+		} else if len(slTimes) > 0 {
 			slices.SortFunc(slTimes, func(a, b time.Time) int { return a.Compare(b) })
 			for _, ts := range slTimes {
 				e.slGuard.RecordStopLoss(ts)

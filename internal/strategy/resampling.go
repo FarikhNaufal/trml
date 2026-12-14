@@ -403,6 +403,9 @@ func ClassifyBTC1dBullTrend(btc1d []model.Candle, evalCloseUTC time.Time) (bull 
 			return false, false, 0, 0
 		}
 	}
+	if len(btc1d) > SLV6BTC1dHistoryCap {
+		btc1d = btc1d[len(btc1d)-SLV6BTC1dHistoryCap:]
+	}
 	e50, ok50 := indicator.CalculateEMASafe(btc1d, 50)
 	if !ok50 || !isFinitePositive(e50) {
 		return false, false, 0, 0

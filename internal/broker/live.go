@@ -92,10 +92,31 @@ type AlgoOrderVerifyResult struct {
 	TPClosePosition bool
 }
 
+type pendingStrategyExit struct {
+	symbol        string
+	strategyID    string
+	clientOrderID string
+	openTime      time.Time
+	side          model.Side
+	reason        string
+	requestedAt   time.Time
+}
+
 type brokerOpsState struct {
-	ignoredOrphanSymbols    map[string]bool      // symbol -> unmanaged orphan ignored per ORPHAN_POSITION_POLICY=IGNORE
-	recentlyClosedClientIDs map[string]time.Time // clientOrderID -> timestamp closed to ignore late WS/Query replays
-	emergencyFailBackoff    map[string]time.Time // symbol -> backoff timestamp after failed 3x emergency close attempts
+	ignoredOrphanSymbols    map[string]bool                 // symbol -> unmanaged orphan ignored per ORPHAN_POSITION_POLICY=IGNORE
+	recentlyClosedClientIDs map[string]time.Time            // clientOrderID -> timestamp closed to ignore late WS/Query replays
+	emergencyFailBackoff    map[string]time.Time            // symbol -> backoff timestamp after failed 3x emergency close attempts
+	pendingStrategyExits    map[string]*pendingStrategyExit // symbol -> durable structural exit awaiting position flat confirmation
+}
+
+func isSLStrictlyTighter(side model.Side, currentSL, candSL decimal.Decimal) bool {
+	if candSL.LessThanOrEqual(decimal.Zero) {
+		return false
+	}
+	if side == model.SideLong {
+		return candSL.GreaterThan(currentSL)
+	}
+	return currentSL.IsZero() || candSL.LessThan(currentSL)
 }
 
 type BinanceLiveBroker struct {
@@ -622,6 +643,7 @@ func (b *BinanceLiveBroker) clearSymbolTransientMetadataLocked(symbol string) {
 	delete(b.TP1FallbackAttempts, symbol)
 	delete(b.LastTP1FallbackTime, symbol)
 	delete(b.LastAccountPosPrevQty, symbol)
+	delete(b.ops.pendingStrategyExits, symbol)
 }
 
 func (b *BinanceLiveBroker) clearSymbolStateLocked(symbol string) {
@@ -944,8 +966,9 @@ func (b *BinanceLiveBroker) GetMonitoredSymbols() []string {
 }
 
 func (b *BinanceLiveBroker) CheckTimeouts(now time.Time) {
-	// Prioritize SL repair FIRST so it is never starved behind pending entry / holding timeout loops.
+	// Prioritize SL repair and pending structural exits FIRST so they are never starved behind pending entry / holding timeout loops.
 	b.RepairFailedProtections(now)
+	b.ProcessPendingStrategyExits(now)
 	b.CheckPendingEntryTimeouts(now)
 	b.CheckMaxHoldingTimeouts(now)
 }

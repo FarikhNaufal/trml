@@ -502,6 +502,8 @@ func (b *BinanceLiveBroker) CheckMaxHoldingTimeouts(now time.Time) {
 		}
 		backoffUntil := b.ops.emergencyFailBackoff[sym]
 		if b.ClosingInFlight[sym] ||
+			b.AlgoUpdateInFlight[sym] ||
+			b.ops.pendingStrategyExits[sym] != nil ||
 			(!b.LastClosingAttempt[sym].IsZero() && now.Sub(b.LastClosingAttempt[sym]) < 10*time.Second) ||
 			(!backoffUntil.IsZero() && now.Before(backoffUntil)) {
 			continue
@@ -592,6 +594,8 @@ func (b *BinanceLiveBroker) RepairFailedProtections(now time.Time) {
 		}
 		backoffUntil := b.ops.emergencyFailBackoff[sym]
 		if b.ClosingInFlight[sym] ||
+			b.AlgoUpdateInFlight[sym] ||
+			b.ops.pendingStrategyExits[sym] != nil ||
 			(!b.LastClosingAttempt[sym].IsZero() && now.Sub(b.LastClosingAttempt[sym]) < 10*time.Second) ||
 			(!backoffUntil.IsZero() && now.Before(backoffUntil)) {
 			continue
@@ -639,6 +643,11 @@ func (b *BinanceLiveBroker) RepairFailedProtections(now time.Time) {
 			b.InitialSLPrices[sym] = slTargetPrice
 		}
 
+		if b.AlgoUpdateInFlight == nil {
+			b.AlgoUpdateInFlight = make(map[string]bool)
+		}
+		b.AlgoUpdateInFlight[sym] = true
+		prot.PlanGeneration++
 		prot.SLRetryCount++
 		prot.LastAttemptTime = now
 
@@ -681,6 +690,7 @@ func (b *BinanceLiveBroker) RepairFailedProtections(now time.Time) {
 		cancel()
 
 		b.Mu.Lock()
+		delete(b.AlgoUpdateInFlight, tgt.symbol)
 		posQty, stillActive := b.ActivePositions[tgt.symbol]
 		prot, hasProt := b.Protections[tgt.symbol]
 
@@ -703,8 +713,9 @@ func (b *BinanceLiveBroker) RepairFailedProtections(now time.Time) {
 			continue
 		}
 
-		if !stillActive || !posQty.GreaterThan(decimal.Zero) || !hasProt || prot.PlanGeneration != tgt.generation {
-			slog.Warn("position closed while SL repair order in flight; canceling orphan SL", "symbol", tgt.symbol, "slOrderID", newSLID)
+		if !stillActive || !posQty.GreaterThan(decimal.Zero) || !hasProt || prot.PlanGeneration != tgt.generation ||
+			(prot.SLStatus == model.ProtectionAcked && prot.SLOrderID != 0) {
+			slog.Warn("position closed or protection already superseded while SL repair in flight; canceling orphan SL", "symbol", tgt.symbol, "slOrderID", newSLID)
 			b.Mu.Unlock()
 			if b.CancelAlgoOrderFn != nil {
 				cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -721,6 +732,10 @@ func (b *BinanceLiveBroker) RepairFailedProtections(now time.Time) {
 		prot.SLStatus = model.ProtectionAcked
 		prot.SLRetryCount = 0
 		prot.LastError = ""
+		if b.LastSentSLPrices == nil {
+			b.LastSentSLPrices = make(map[string]decimal.Decimal)
+		}
+		b.LastSentSLPrices[tgt.symbol] = slPrice
 
 		b.OrdersByClient[tgt.clientSLAlgoID] = &model.LiveOrderRecord{
 			ClientOrderID:   tgt.clientSLAlgoID,
@@ -927,6 +942,7 @@ func isImmediateTriggerError(err error) bool {
 
 type slReplaceRequest struct {
 	symbol                  string
+	strategyID              string
 	exitSide                model.Side
 	targetQty               decimal.Decimal
 	targetSL                decimal.Decimal
@@ -941,6 +957,47 @@ type slReplaceRequest struct {
 	contextLabel            string
 	attemptTime             time.Time
 	onDone                  func()
+}
+
+func (b *BinanceLiveBroker) latchPendingStrategyExitLocked(symbol, strategyID, reason string, side model.Side, now time.Time) {
+	if symbol == "" || strings.TrimSpace(reason) == "" {
+		return
+	}
+	if b.ops.pendingStrategyExits == nil {
+		b.ops.pendingStrategyExits = make(map[string]*pendingStrategyExit)
+	}
+	b.ops.pendingStrategyExits[symbol] = &pendingStrategyExit{
+		symbol:        symbol,
+		strategyID:    normalizeBrokerStrategyID(strategyID),
+		clientOrderID: b.PositionClientOrderIDs[symbol],
+		openTime:      b.PositionOpenTimes[symbol],
+		side:          side,
+		reason:        strings.TrimSpace(reason),
+		requestedAt:   now,
+	}
+}
+
+func (b *BinanceLiveBroker) pendingExitMatchesPositionLocked(sym string, pend *pendingStrategyExit) (decimal.Decimal, bool) {
+	if pend == nil {
+		return decimal.Zero, false
+	}
+	qty, hasPos := b.ActivePositions[sym]
+	if !hasPos || !qty.GreaterThan(decimal.Zero) {
+		return decimal.Zero, false
+	}
+	curStrat := normalizeBrokerStrategyID(b.PositionStrategyIDs[sym])
+	if pend.strategyID != "" && curStrat != pend.strategyID {
+		return decimal.Zero, false
+	}
+	curCID := b.PositionClientOrderIDs[sym]
+	if pend.clientOrderID != "" && curCID != "" && curCID != pend.clientOrderID {
+		return decimal.Zero, false
+	}
+	curOpen := b.PositionOpenTimes[sym]
+	if !pend.openTime.IsZero() && !curOpen.IsZero() && !curOpen.Equal(pend.openTime) {
+		return decimal.Zero, false
+	}
+	return qty, true
 }
 
 // reserveEmergencyCloseLocked marks ClosingInFlight and ClosingReason if an immediate/repair close can be launched.
@@ -1051,31 +1108,41 @@ func (b *BinanceLiveBroker) replaceStopLossAsync(req slReplaceRequest) {
 		if slErr == nil && newID != 0 {
 			committed := false
 			b.Mu.Lock()
-			if p, ok := b.Protections[req.symbol]; ok && p.PlanGeneration == req.generation {
-				p.SLOrderID = newID
-				p.SLPrice = req.targetSL
-				p.SLClientAlgoID = req.clientSLAlgoID
-				p.SLStatus = model.ProtectionAcked
-				p.SLRetryCount = 0
-				b.LastSentSLPrices[req.symbol] = req.targetSL
-				if req.targetTier > b.ProtectionTiers[req.symbol] {
-					b.ProtectionTiers[req.symbol] = req.targetTier
+			posQty, stillActive := b.ActivePositions[req.symbol]
+			if p, ok := b.Protections[req.symbol]; ok && stillActive && posQty.GreaterThan(decimal.Zero) && p.PlanGeneration == req.generation {
+				tighteningConflict := (req.contextLabel == "slv6_trail" || req.contextLabel == "dynamic_protection") &&
+					p.SLStatus == model.ProtectionAcked && p.SLPrice.GreaterThan(decimal.Zero) &&
+					!isSLStrictlyTighter(b.PositionSides[req.symbol], p.SLPrice, req.targetSL)
+				if !tighteningConflict {
+					p.SLOrderID = newID
+					p.SLPrice = req.targetSL
+					p.SLClientAlgoID = req.clientSLAlgoID
+					p.SLStatus = model.ProtectionAcked
+					p.SLRetryCount = 0
+					p.ProtectedQty = req.targetQty
+					if b.LastSentSLPrices == nil {
+						b.LastSentSLPrices = make(map[string]decimal.Decimal)
+					}
+					b.LastSentSLPrices[req.symbol] = req.targetSL
+					if req.targetTier > b.ProtectionTiers[req.symbol] {
+						b.ProtectionTiers[req.symbol] = req.targetTier
+					}
+					b.OrdersByClient[req.clientSLAlgoID] = &model.LiveOrderRecord{
+						ClientOrderID:   req.clientSLAlgoID,
+						ExchangeOrderID: newID,
+						Symbol:          req.symbol,
+						Side:            req.exitSide,
+						TargetQty:       req.targetQty,
+						SLPrice:         req.targetSL,
+						Status:          model.StatusNew,
+						IsEntry:         false,
+						IsAlgo:          true,
+						CreatedAt:       time.Now().UTC(),
+					}
+					b.OrdersByExchangeID[newID] = b.OrdersByClient[req.clientSLAlgoID]
+					b.notifyPositionSavedLocked(req.symbol)
+					committed = true
 				}
-				b.OrdersByClient[req.clientSLAlgoID] = &model.LiveOrderRecord{
-					ClientOrderID:   req.clientSLAlgoID,
-					ExchangeOrderID: newID,
-					Symbol:          req.symbol,
-					Side:            req.exitSide,
-					TargetQty:       req.targetQty,
-					SLPrice:         req.targetSL,
-					Status:          model.StatusNew,
-					IsEntry:         false,
-					IsAlgo:          true,
-					CreatedAt:       time.Now().UTC(),
-				}
-				b.OrdersByExchangeID[newID] = b.OrdersByClient[req.clientSLAlgoID]
-				b.notifyPositionSavedLocked(req.symbol)
-				committed = true
 			}
 			b.Mu.Unlock()
 
@@ -1147,13 +1214,18 @@ func (b *BinanceLiveBroker) replaceStopLossAsync(req slReplaceRequest) {
 			posQty, stillActive := b.ActivePositions[req.symbol]
 			posSide := b.PositionSides[req.symbol]
 			entryPrice := b.PositionEntryPrices[req.symbol]
+			curStrat := normalizeBrokerStrategyID(b.PositionStrategyIDs[req.symbol])
+			ownerOK := req.strategyID == "" || strings.EqualFold(curStrat, normalizeBrokerStrategyID(req.strategyID))
 			p, hasProt := b.Protections[req.symbol]
-			if stillActive && posQty.GreaterThan(decimal.Zero) && posSide != "" && hasProt && p.PlanGeneration == req.generation {
+			if stillActive && posQty.GreaterThan(decimal.Zero) && posSide != "" && ownerOK && hasProt && p.PlanGeneration == req.generation {
 				closingReason := "EMERGENCY_CLOSE_SL_BREACHED"
 				if entryPrice.GreaterThan(decimal.Zero) &&
 					((posSide == model.SideLong && req.targetSL.GreaterThanOrEqual(entryPrice)) ||
 						(posSide == model.SideShort && req.targetSL.LessThanOrEqual(entryPrice))) {
 					closingReason = "TRAILING_STOP"
+				}
+				if req.strategyID != "" {
+					b.latchPendingStrategyExitLocked(req.symbol, curStrat, closingReason, posSide, failAt)
 				}
 				if b.reserveEmergencyCloseLocked(req.symbol, posSide, posQty, closingReason, failAt) {
 					emgPosSide = posSide
@@ -1326,7 +1398,73 @@ func (b *BinanceLiveBroker) UpdateLiquidationSafetySL(symbol string, safeSL deci
 	return true
 }
 
-// ClosePositionByStrategy dispatches an asynchronous emergency market close for an open live position owned by strategyID.
+// ProcessPendingStrategyExits retries any durable structural strategy exit (such as H8_DONCH10_EXIT,
+// H8_EMA50_EXIT, or -2021 trailing market close) after transient timeouts or partial fills until flat.
+func (b *BinanceLiveBroker) ProcessPendingStrategyExits(now time.Time) {
+	if b == nil || b.EmergencyMarketCloseFn == nil {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	b.Mu.Lock()
+	var candidates []string
+	for sym, pend := range b.ops.pendingStrategyExits {
+		qty, match := b.pendingExitMatchesPositionLocked(sym, pend)
+		if !match || !qty.GreaterThan(decimal.Zero) {
+			delete(b.ops.pendingStrategyExits, sym)
+			continue
+		}
+		backoffUntil := b.ops.emergencyFailBackoff[sym]
+		if b.ClosingInFlight[sym] ||
+			(!b.LastClosingAttempt[sym].IsZero() && now.Sub(b.LastClosingAttempt[sym]) < 10*time.Second) ||
+			(!backoffUntil.IsZero() && now.Before(backoffUntil)) {
+			continue
+		}
+		candidates = append(candidates, sym)
+	}
+	b.Mu.Unlock()
+
+	if len(candidates) == 0 {
+		return
+	}
+	if b.FetchAccountFn != nil {
+		rCtx, rCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = b.RefreshAccount(rCtx)
+		rCancel()
+	}
+
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	for _, sym := range candidates {
+		pend := b.ops.pendingStrategyExits[sym]
+		if pend == nil {
+			continue
+		}
+		qty, match := b.pendingExitMatchesPositionLocked(sym, pend)
+		if !match || !qty.GreaterThan(decimal.Zero) {
+			delete(b.ops.pendingStrategyExits, sym)
+			continue
+		}
+		backoffUntil := b.ops.emergencyFailBackoff[sym]
+		if b.ClosingInFlight[sym] ||
+			(!b.LastClosingAttempt[sym].IsZero() && now.Sub(b.LastClosingAttempt[sym]) < 10*time.Second) ||
+			(!backoffUntil.IsZero() && now.Before(backoffUntil)) {
+			continue
+		}
+		side := pend.side
+		if curSide := b.PositionSides[sym]; curSide != "" {
+			side = curSide
+		}
+		if side == "" {
+			continue
+		}
+		b.dispatchEmergencyCloseLocked(sym, side, qty, pend.reason, pend.reason, now)
+	}
+}
+
+// ClosePositionByStrategy latches and dispatches a durable asynchronous market close for an open live position owned by strategyID.
 func (b *BinanceLiveBroker) ClosePositionByStrategy(symbol, strategyID, reason string, _ decimal.Decimal, now time.Time) bool {
 	if b == nil || symbol == "" || strings.TrimSpace(strategyID) == "" || strings.TrimSpace(reason) == "" {
 		return false
@@ -1338,14 +1476,15 @@ func (b *BinanceLiveBroker) ClosePositionByStrategy(symbol, strategyID, reason s
 	qty := b.ActivePositions[symbol]
 	side, hasSide := b.PositionSides[symbol]
 	curStrat := b.PositionStrategyIDs[symbol]
-	if !qty.GreaterThan(decimal.Zero) || !hasSide || side == "" ||
+	if !qty.GreaterThan(decimal.Zero) || !hasSide || side == "" || b.EmergencyMarketCloseFn == nil ||
 		!strings.EqualFold(normalizeBrokerStrategyID(curStrat), strings.TrimSpace(strategyID)) {
 		b.Mu.Unlock()
 		return false
 	}
-	ok := b.dispatchEmergencyCloseLocked(symbol, side, qty, reason, reason, now)
+	b.latchPendingStrategyExitLocked(symbol, curStrat, reason, side, now)
+	_ = b.dispatchEmergencyCloseLocked(symbol, side, qty, reason, reason, now)
 	b.Mu.Unlock()
-	return ok
+	return true
 }
 
 // UpdateStrategyTrailingSL monotonically tightens a live position's protective STOP_MARKET order when owned by strategyID.
@@ -1358,7 +1497,10 @@ func (b *BinanceLiveBroker) UpdateStrategyTrailingSL(symbol, strategyID string, 
 	prot := b.Protections[symbol]
 	side := b.PositionSides[symbol]
 	curStrat := b.PositionStrategyIDs[symbol]
-	if !qty.GreaterThan(decimal.Zero) || prot == nil || b.ClosingInFlight[symbol] || b.AlgoUpdateInFlight[symbol] ||
+	if !qty.GreaterThan(decimal.Zero) || prot == nil ||
+		b.ClosingInFlight[symbol] || b.AlgoUpdateInFlight[symbol] ||
+		b.ops.pendingStrategyExits[symbol] != nil ||
+		prot.SLStatus != model.ProtectionAcked || prot.SLOrderID == 0 || prot.ProtectedQty.LessThan(qty) ||
 		b.PlaceAlgoOrderFn == nil || !strings.EqualFold(normalizeBrokerStrategyID(curStrat), strings.TrimSpace(strategyID)) {
 		b.Mu.Unlock()
 		return false
@@ -1387,23 +1529,31 @@ func (b *BinanceLiveBroker) UpdateStrategyTrailingSL(symbol, strategyID string, 
 	if isSLAtOrBeyondBreakEven(side, b.PositionEntryPrices[symbol], qSL) && targetTier < 3 {
 		targetTier = 3
 	}
+	if b.AlgoUpdateInFlight == nil {
+		b.AlgoUpdateInFlight = make(map[string]bool)
+	}
 	b.AlgoUpdateInFlight[symbol] = true
 	clientSLAlgoID := model.FormatClientID("ALGO_SL", symbol, time.Now().UTC())
+	normStrat := normalizeBrokerStrategyID(curStrat)
+	attemptAt := time.Now().UTC()
 	b.Mu.Unlock()
 
 	b.replaceStopLossAsync(slReplaceRequest{
-		symbol:          symbol,
-		exitSide:        exitSide,
-		targetQty:       qty,
-		targetSL:        qSL,
-		clientSLAlgoID:  clientSLAlgoID,
-		oldSLID:         oldSLID,
-		oldClientSLID:   oldClientSLID,
-		generation:      gen,
-		targetTier:      targetTier,
-		maxAttempts:     3,
-		markFailedOnErr: true,
-		contextLabel:    "slv6_trail",
+		symbol:                  symbol,
+		strategyID:              normStrat,
+		exitSide:                exitSide,
+		targetQty:               qty,
+		targetSL:                qSL,
+		clientSLAlgoID:          clientSLAlgoID,
+		oldSLID:                 oldSLID,
+		oldClientSLID:           oldClientSLID,
+		generation:              gen,
+		targetTier:              targetTier,
+		maxAttempts:             3,
+		markFailedOnErr:         false,
+		closeOnImmediateTrigger: true,
+		contextLabel:            "slv6_trail",
+		attemptTime:             attemptAt,
 		onDone: func() {
 			b.Mu.Lock()
 			delete(b.AlgoUpdateInFlight, symbol)

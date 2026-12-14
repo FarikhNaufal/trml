@@ -125,12 +125,14 @@ type BotEngine struct {
 	streamMu         sync.Mutex
 	streamWg         sync.WaitGroup
 
-	barMu     sync.Mutex
-	candles1h map[string][]model.Candle
-	candles2h map[string][]model.Candle
-	candles4h map[string][]model.Candle
-	candles8h map[string][]model.Candle
-	candles1d map[string][]model.Candle
+	barMu                sync.Mutex
+	candles1h            map[string][]model.Candle
+	candles2h            map[string][]model.Candle
+	candles4h            map[string][]model.Candle
+	candles8h            map[string][]model.Candle
+	candles1d            map[string][]model.Candle
+	slv6ManageMu         sync.Mutex
+	slv6LastManaged8hBar map[string]time.Time
 
 	settledFundingMu      sync.RWMutex
 	settledFundingCache   map[string]exchange.SettledFundingRate
@@ -225,11 +227,12 @@ func main() {
 		slv6CooldownExits: make(map[string]storage.RecentExitRecord),
 		slGuard:           strategy.NewStoplossGuard(evalCfg.StoplossGuard),
 		verifiedSymbols:   make(map[string]time.Time),
-		candles1h:         make(map[string][]model.Candle),
-		candles2h:         make(map[string][]model.Candle),
-		candles4h:         make(map[string][]model.Candle),
-		candles8h:         make(map[string][]model.Candle),
-		candles1d:         make(map[string][]model.Candle),
+		candles1h:            make(map[string][]model.Candle),
+		candles2h:            make(map[string][]model.Candle),
+		candles4h:            make(map[string][]model.Candle),
+		candles8h:            make(map[string][]model.Candle),
+		candles1d:            make(map[string][]model.Candle),
+		slv6LastManaged8hBar: make(map[string]time.Time),
 		evaluatorCfg:      evalCfg,
 		universeCfg:       scanner.FromAppConfig(cfg),
 	}

@@ -2305,3 +2305,214 @@ func TestEvaluateDuoBar_SLV6EntryTrailingAndDisabledPositionManagement(t *testin
 		t.Fatalf("expected OnTradeClosedFn ExitReason=H8_DONCH10_EXIT, got %+v", closedRecs)
 	}
 }
+
+func TestBotEngine_BTC1dFetchExact120ClosedBarsParity(t *testing.T) {
+	t.Setenv("DRY_RUN_MODE", "true")
+	t.Setenv("SLV6_ENABLED", "true")
+	cfg, err := config.LoadConfigFile("")
+	if err != nil {
+		t.Fatalf("LoadConfigFile failed: %v", err)
+	}
+	dry := broker.NewDryRunBroker(decimal.NewFromFloat(200), broker.DryRunConfig{MaxSlots: cfg.MaxSlots, AccountLeverage: cfg.Leverage})
+	defer dry.Close()
+	eng := &BotEngine{
+		cfg:                  cfg,
+		broker:               dry,
+		dryRunBroker:         dry,
+		evaluatorCfg:         strategy.FromAppConfig(*cfg),
+		universeCfg:          scanner.FromAppConfig(cfg),
+		candles8h:            make(map[string][]model.Candle),
+		candles1d:            make(map[string][]model.Candle),
+		slv6LastManaged8hBar: make(map[string]time.Time),
+	}
+
+	barEndUTC := time.Date(2026, 8, 19, 8, 0, 0, 0, time.UTC)
+	expectedDayEnd := barEndUTC.UTC().Truncate(24 * time.Hour)
+	lastClosedOpen := expectedDayEnd.Add(-24 * time.Hour)
+
+	var requestedLimits []int
+	fetchFn := func(sym, interval string, limit int) []model.Candle {
+		if sym == "BTCUSDT" && interval == "1d" {
+			requestedLimits = append(requestedLimits, limit)
+			// Simulate Binance returning `limit` candles where the final bar is the still-forming daily bar.
+			out := make([]model.Candle, limit)
+			closedCount := limit - 1
+			for i := 0; i < limit; i++ {
+				op := lastClosedOpen.Add(-time.Duration(closedCount-1-i) * 24 * time.Hour)
+				px := 60000.0 + float64(i)*100.0
+				out[i] = model.Candle{
+					OpenTime:  op,
+					CloseTime: op.Add(24*time.Hour - time.Millisecond),
+					Open:      px - 50,
+					High:      px + 100,
+					Low:       px - 100,
+					Close:     px,
+				}
+			}
+			return out
+		}
+		return nil
+	}
+
+	scanRes := scanner.UniverseScanResult{}
+	inputs := eng.collectDuoCycleInputs(context.Background(), barEndUTC, barEndUTC.Add(6*time.Second), scanRes, true, true, true, fetchFn)
+	if len(requestedLimits) == 0 || requestedLimits[0] != strategy.SLV6BTC1dHistoryCap+1 {
+		t.Fatalf("expected 1d kline request limit=%d (cap+1 for forming bar), got %v", strategy.SLV6BTC1dHistoryCap+1, requestedLimits)
+	}
+	eng.barMu.Lock()
+	cachedLen := len(eng.candles1d["BTCUSDT"])
+	cachedLast := eng.candles1d["BTCUSDT"][cachedLen-1].OpenTime
+	eng.barMu.Unlock()
+	if cachedLen != strategy.SLV6BTC1dHistoryCap || !cachedLast.Equal(lastClosedOpen) || !inputs.btc1dValid {
+		t.Fatalf("expected exact %d closed BTC 1d bars ending at %v and valid=true, got len=%d last=%v valid=%v",
+			strategy.SLV6BTC1dHistoryCap, lastClosedOpen, cachedLen, cachedLast, inputs.btc1dValid)
+	}
+}
+
+func TestBotEngine_OpenSLV6PositionPrioritizedAndCatchesUpAfterFetchFailure(t *testing.T) {
+	t.Setenv("DRY_RUN_MODE", "true")
+	t.Setenv("SLV3_ENABLED", "true")
+	t.Setenv("SLV6_ENABLED", "true")
+	cfg, err := config.LoadConfigFile("")
+	if err != nil {
+		t.Fatalf("LoadConfigFile failed: %v", err)
+	}
+	db, err := storage.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	repo := storage.NewRepository(db)
+
+	dry := broker.NewDryRunBroker(decimal.NewFromFloat(200), broker.DryRunConfig{
+		MaxSlots:        cfg.MaxSlots,
+		AccountLeverage: cfg.Leverage,
+	})
+	defer dry.Close()
+
+	t0800 := time.Date(2026, 6, 12, 8, 0, 0, 0, time.UTC)
+	t1000 := t0800.Add(2 * time.Hour)
+
+	// Open SLV6 position from an earlier bar; Donch10 exit bar closes at 08:00 UTC.
+	dry.RestoreOpenPosition(&broker.VirtualOpenPosition{
+		ClientOrderID:  "SLV6_CATCHUP_1",
+		Symbol:         "XRPUSDT",
+		Side:           model.SideLong,
+		StrategyID:     strategy.StrategyIDSLV6H8TrendLong,
+		Qty:            decimal.NewFromInt(10),
+		InitialQty:     decimal.NewFromInt(10),
+		EntryPrice:     decimal.NewFromFloat(100.0),
+		CurrentSLPrice: decimal.NewFromFloat(80.0),
+		InitialSLPrice: decimal.NewFromFloat(80.0),
+		LastMarkPrice:  decimal.NewFromFloat(99.0),
+		OpenTime:       t0800.Add(-16 * time.Hour),
+	})
+
+	var closedMu sync.Mutex
+	var closed []broker.TradeClosedRecord
+	dry.OnTradeClosedFn = func(rec broker.TradeClosedRecord) {
+		closedMu.Lock()
+		closed = append(closed, rec)
+		closedMu.Unlock()
+	}
+
+	eng := &BotEngine{
+		cfg:                  cfg,
+		repo:                 repo,
+		broker:               dry,
+		dryRunBroker:         dry,
+		activeStates:         make(map[string]*model.SymbolState),
+		slv2Set:              make(map[string]bool),
+		slv3Set:              make(map[string]bool),
+		slv4Set:              make(map[string]bool),
+		slv5Set:              make(map[string]bool),
+		slv6Set:              make(map[string]bool),
+		duoQuoteCache:        make(map[string]duoCachedQuote),
+		exchangeFilters:      make(map[string]model.ExchangeFilter),
+		slGuard:              strategy.NewStoplossGuard(strategy.FromAppConfig(*cfg).StoplossGuard),
+		candles1h:            make(map[string][]model.Candle),
+		candles2h:            make(map[string][]model.Candle),
+		candles4h:            make(map[string][]model.Candle),
+		candles8h:            make(map[string][]model.Candle),
+		candles1d:            make(map[string][]model.Candle),
+		slv6LastManaged8hBar: make(map[string]time.Time),
+		evaluatorCfg:         strategy.FromAppConfig(*cfg),
+		universeCfg:          scanner.FromAppConfig(cfg),
+	}
+
+	barsXRP := make([]model.Candle, 60)
+	for i := range barsXRP {
+		op := t0800.Add(-time.Duration(60-i) * 8 * time.Hour)
+		c := 100.0 + float64(i)*0.5
+		if i < 59 {
+			barsXRP[i] = model.Candle{
+				OpenTime: op, CloseTime: op.Add(8*time.Hour - time.Millisecond),
+				Open: c - 0.1, High: c + 0.5, Low: c - 0.5, Close: c,
+				VolumeBase: 1000, QuoteVolumeUSDT: 15_000_000,
+			}
+			continue
+		}
+		exitClose := barsXRP[49].Low - 2.0
+		barsXRP[i] = model.Candle{
+			OpenTime: op, CloseTime: op.Add(8*time.Hour - time.Millisecond),
+			Open: exitClose + 1.0, High: exitClose + 1.5, Low: exitClose - 0.5, Close: exitClose,
+			VolumeBase: 1000, QuoteVolumeUSDT: 15_000_000,
+		}
+	}
+	fSym := model.ExchangeFilter{
+		TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.1),
+		MinQty: decimal.NewFromFloat(0.1), MinNotional: decimal.NewFromFloat(5.0),
+		OnboardDate: t0800.AddDate(-1, 0, 0),
+	}
+	filters := map[string]model.ExchangeFilter{"BTCUSDT": fSym, "SOLUSDT": fSym, "XRPUSDT": fSym}
+	volMap := map[string]float64{"BTCUSDT": 1_000_000_000, "SOLUSDT": 200_000_000, "XRPUSDT": 40_000_000}
+	exitRef := barsXRP[59].Close
+	bookMap := map[string]model.BookQuote{
+		"SOLUSDT": {BestBid: 99.95, BestAsk: 100.05},
+		"XRPUSDT": {BestBid: exitRef - 0.01, BestAsk: exitRef + 0.01},
+	}
+	premMap := map[string]exchange.PremiumIndexQuote{
+		"SOLUSDT": {MarkPrice: 100.0, LastFundingRate: 0.0001},
+		"XRPUSDT": {MarkPrice: exitRef, LastFundingRate: 0.0001},
+	}
+
+	// Cycle 1 at 08:00 UTC: open SLV6 XRPUSDT 8h fetch must run BEFORE scanner SLV3 SOLUSDT 2h fetch, and fail transiently.
+	var callOrder []string
+	var orderMu sync.Mutex
+	eng.evaluateDuoBarWithData(context.Background(), t0800, filters, volMap, bookMap, premMap, func(sym, interval string, limit int) []model.Candle {
+		orderMu.Lock()
+		callOrder = append(callOrder, sym+":"+interval)
+		orderMu.Unlock()
+		return nil // simulate transient 08:00 fetch outage
+	})
+
+	orderMu.Lock()
+	firstCall := ""
+	if len(callOrder) > 0 {
+		firstCall = callOrder[0]
+	}
+	orderMu.Unlock()
+	if firstCall != "XRPUSDT:8h" {
+		t.Fatalf("expected open SLV6 symbol XRPUSDT:8h prioritized before scanner fetches, got order=%v", callOrder)
+	}
+	if !dry.HasActiveOrderOrPosition("XRPUSDT") {
+		t.Fatalf("expected XRPUSDT still open after 08:00 kline outage")
+	}
+
+	// Cycle 2 at 10:00 UTC (non-8h boundary): must catch up missed 08:00 management and execute H8_DONCH10_EXIT.
+	eng.evaluateDuoBarWithData(context.Background(), t1000, filters, volMap, bookMap, premMap, func(sym, interval string, limit int) []model.Candle {
+		if sym == "XRPUSDT" && interval == "8h" {
+			return slices.Clone(barsXRP)
+		}
+		return nil
+	})
+
+	if dry.HasActiveOrderOrPosition("XRPUSDT") {
+		t.Fatalf("expected XRPUSDT SLV6 position closed via 10:00 UTC catch-up after 08:00 fetch failure")
+	}
+	closedMu.Lock()
+	defer closedMu.Unlock()
+	if len(closed) != 1 || closed[0].ExitReason != "H8_DONCH10_EXIT" {
+		t.Fatalf("expected H8_DONCH10_EXIT on catch-up close, got %+v", closed)
+	}
+}

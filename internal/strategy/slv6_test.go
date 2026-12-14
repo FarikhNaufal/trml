@@ -305,3 +305,50 @@ func TestSLV6_BarManagementPriority(t *testing.T) {
 		t.Fatalf("expected H8_DONCH10_EXIT priority over EMA50, got %+v", decDonch)
 	}
 }
+
+func TestSLV6_CoreReserveFailClosedAtExtremeSlotLimits(t *testing.T) {
+	cfg := makeSLV6EvalConfig()
+	slv6 := DuoCandidate{Symbol: "XRPUSDT", Side: model.SideLong, StrategyID: StrategyIDSLV6H8TrendLong, Score: 0.5}
+
+	// MaxDirectionalSlots=1, ReserveCoreSlots=1 -> 0 active long slots must still block SLV6
+	cfgDir1 := cfg
+	cfgDir1.MaxSlots = 6
+	cfgDir1.MaxDirectionalSlots = 1
+	in := PortfolioGateInput{ActiveSlots: 0, ActiveLongSlots: 0, HasActiveOwnSlots: true, ActiveOwnSlots: 0}
+	if ok, r, _ := EvaluatePortfolioCandidateGate(slv6, in, cfgDir1); ok || r != "COMPANION_CORE_DIR_RESERVE" {
+		t.Fatalf("expected COMPANION_CORE_DIR_RESERVE when MaxDirectionalSlots=1 & ReserveCoreSlots=1, got ok=%v r=%s", ok, r)
+	}
+
+	// MaxSlots=1, ReserveCoreSlots=1 -> 0 active global slots must block SLV6
+	cfgGlob1 := cfg
+	cfgGlob1.MaxSlots = 1
+	cfgGlob1.MaxDirectionalSlots = 5
+	if ok, r, _ := EvaluatePortfolioCandidateGate(slv6, in, cfgGlob1); ok || r != "COMPANION_CORE_GLOBAL_RESERVE" {
+		t.Fatalf("expected COMPANION_CORE_GLOBAL_RESERVE when MaxSlots=1 & ReserveCoreSlots=1, got ok=%v r=%s", ok, r)
+	}
+}
+
+func TestSLV6_ClassifyBTC1dBullTrendUsesExact120BarTail(t *testing.T) {
+	evalClose := time.Date(2026, 8, 19, 0, 0, 0, 0, time.UTC)
+	lastOpen := evalClose.Add(-24 * time.Hour)
+	bars120 := make([]model.Candle, SLV6BTC1dHistoryCap)
+	for i := range bars120 {
+		op := lastOpen.Add(-time.Duration(SLV6BTC1dHistoryCap-1-i) * 24 * time.Hour)
+		px := 50000.0 + float64(i)*100.0
+		bars120[i] = model.Candle{OpenTime: op, CloseTime: op.Add(24*time.Hour - time.Millisecond), Open: px, High: px + 50, Low: px - 50, Close: px}
+	}
+	// Prepend 30 older bars with wildly different prices; tail truncation must make EMA50 identical to exact 120-bar slice.
+	bars150 := make([]model.Candle, 30, 150)
+	for i := range bars150 {
+		op := bars120[0].OpenTime.Add(-time.Duration(30-i) * 24 * time.Hour)
+		bars150[i] = model.Candle{OpenTime: op, CloseTime: op.Add(24*time.Hour - time.Millisecond), Open: 1000, High: 1050, Low: 950, Close: 1000}
+	}
+	bars150 = append(bars150, bars120...)
+
+	b1, v1, _, ema1 := ClassifyBTC1dBullTrend(bars120, evalClose)
+	b2, v2, _, ema2 := ClassifyBTC1dBullTrend(bars150, evalClose)
+	if !v1 || !v2 || b1 != b2 || ema1 != ema2 {
+		t.Fatalf("expected identical EMA50 for 120-bar vs 150-bar slices: (bull=%v valid=%v ema=%.6f) vs (bull=%v valid=%v ema=%.6f)",
+			b1, v1, ema1, b2, v2, ema2)
+	}
+}

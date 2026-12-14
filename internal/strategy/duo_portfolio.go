@@ -56,10 +56,10 @@ func EvaluatePortfolioCandidateGate(cand DuoCandidate, in PortfolioGateInput, cf
 	if spec, ok := LookupSleeveSpec(cand.StrategyID); ok && spec.IsCompanion {
 		reserve := spec.Config(cfg).ReserveCoreSlots
 		if reserve > 0 {
-			if maxSlots > reserve && in.ActiveSlots >= maxSlots-reserve {
+			if maxSlots > 0 && in.ActiveSlots >= maxSlots-reserve {
 				return false, "COMPANION_CORE_GLOBAL_RESERVE", fmt.Sprintf("SLOTS_%d_MAX_%d_RES_%d", in.ActiveSlots, maxSlots, reserve)
 			}
-			if cfg.MaxDirectionalSlots > reserve {
+			if cfg.MaxDirectionalSlots > 0 {
 				sideSlots := in.ActiveShortSlots
 				if cand.Side == model.SideLong {
 					sideSlots = in.ActiveLongSlots

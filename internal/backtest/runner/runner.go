@@ -1086,7 +1086,9 @@ func ComputePreFromWarmupLead(appCfg *config.Config, candleDur time.Duration) ti
 	if barLead := time.Duration(200) * candleDur; barLead > minLead {
 		minLead = barLead
 	}
-	if appCfg != nil && (appCfg.Duo.SLV2.Enabled || appCfg.Duo.SLV4.Enabled || appCfg.Duo.SLV5.Enabled || appCfg.Duo.SLV6.Enabled) && minLead < 100*24*time.Hour {
+	if appCfg != nil && appCfg.Duo.SLV6.Enabled && minLead < 125*24*time.Hour {
+		minLead = 125 * 24 * time.Hour
+	} else if appCfg != nil && (appCfg.Duo.SLV2.Enabled || appCfg.Duo.SLV4.Enabled || appCfg.Duo.SLV5.Enabled) && minLead < 100*24*time.Hour {
 		minLead = 100 * 24 * time.Hour
 	} else if appCfg != nil && appCfg.Duo.SLV3.Enabled && minLead < 50*24*time.Hour {
 		minLead = 50 * 24 * time.Hour

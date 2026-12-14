@@ -185,11 +185,95 @@ func (e *BotEngine) openSLV6Symbols() []string {
 	return out
 }
 
+func (e *BotEngine) pendingOpenSLV6Symbols(barEndUTC time.Time) []string {
+	if e == nil || e.broker == nil || barEndUTC.IsZero() {
+		return nil
+	}
+	positions := e.broker.GetActivePositions()
+	if len(positions) == 0 {
+		return nil
+	}
+	latest8hEnd := barEndUTC.UTC().Truncate(8 * time.Hour)
+	expectedBarOpen := latest8hEnd.Add(-8 * time.Hour)
+	e.slv6ManageMu.Lock()
+	defer e.slv6ManageMu.Unlock()
+	seen := make(map[string]bool, len(positions))
+	var out []string
+	for _, pos := range positions {
+		if !strategy.IsSLV6Strategy(pos.StrategyID) || pos.Symbol == "" || seen[pos.Symbol] {
+			continue
+		}
+		if pos.OpenTimeUTC != "" {
+			openT, err := time.Parse(time.RFC3339Nano, pos.OpenTimeUTC)
+			if err != nil {
+				openT, err = time.Parse(time.RFC3339, pos.OpenTimeUTC)
+			}
+			if err == nil && !openT.IsZero() && !openT.Before(latest8hEnd) {
+				continue
+			}
+		}
+		if e.slv6LastManaged8hBar != nil && e.slv6LastManaged8hBar[pos.Symbol].Equal(expectedBarOpen) {
+			continue
+		}
+		seen[pos.Symbol] = true
+		out = append(out, pos.Symbol)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (e *BotEngine) managePendingOpenSLV6Fallback(ctx context.Context, barEndUTC time.Time) {
+	if e == nil || e.client == nil || e.broker == nil {
+		return
+	}
+	pending := e.pendingOpenSLV6Symbols(barEndUTC)
+	if len(pending) == 0 {
+		return
+	}
+	latest8hEnd := barEndUTC.UTC().Truncate(8 * time.Hour)
+	baseCtx := ctx
+	if e.rootCtx != nil {
+		baseCtx = e.rootCtx
+	}
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	fbCtx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
+	defer cancel()
+
+	e.barMu.Lock()
+	if e.candles8h == nil {
+		e.candles8h = make(map[string][]model.Candle)
+	}
+	e.barMu.Unlock()
+
+	fetchFn := func(sym, interval string, limit int) []model.Candle {
+		k, kErr := retryOnceWithBackoff(fbCtx, time.Second, func() ([]model.Candle, error) {
+			return e.client.FetchKlines(fbCtx, sym, interval, limit)
+		})
+		if kErr != nil {
+			slog.Warn("duo cycle: open SLV6 fallback kline fetch failed", "symbol", sym, "interval", interval, "err", kErr)
+			return nil
+		}
+		return k
+	}
+	data8h := e.fetchAndMergeBarHistory(fbCtx, pending, "8h", 8*time.Hour, latest8hEnd, strategy.SLV6HistoryCap, e.candles8h, fetchFn)
+	if len(data8h) == 0 {
+		return
+	}
+	var qw duoQuoteWindow
+	if premMap, err := e.client.FetchPremiumIndexMap(fbCtx); err == nil && len(premMap) > 0 {
+		qw.premMap = premMap
+		qw.fundingFetchedAt = e.exchangeNow()
+	}
+	e.manageOpenSLV6Positions(latest8hEnd, data8h, qw)
+}
+
 func (e *BotEngine) refreshBTC1dTrend(ctx context.Context) {
 	if e == nil || e.client == nil || !e.evaluatorCfg.SLV6.Enabled {
 		return
 	}
-	btc1d, err := e.client.FetchKlines(ctx, BenchmarkSymbol, "1d", strategy.SLV6BTC1dHistoryCap)
+	btc1d, err := e.client.FetchKlines(ctx, BenchmarkSymbol, "1d", strategy.SLV6BTC1dHistoryCap+1)
 	if err != nil || len(btc1d) == 0 {
 		if err != nil {
 			slog.Warn("universe refresh: BTC 1d kline fetch failed; preserving prior trend", "err", err)
@@ -404,6 +488,7 @@ func (e *BotEngine) evaluateDuoCycle(ctx context.Context) {
 	})
 	if err != nil {
 		slog.Warn("duo cycle: FetchExchangeInfo failed", "err", err)
+		e.managePendingOpenSLV6Fallback(ctx, barEndUTC)
 		e.lastEvalBarUnix.CompareAndSwap(barKey, lastKey)
 		return
 	}
@@ -416,6 +501,7 @@ func (e *BotEngine) evaluateDuoCycle(ctx context.Context) {
 	})
 	if err != nil {
 		slog.Warn("duo cycle: Fetch24hTickers failed", "err", err)
+		e.managePendingOpenSLV6Fallback(ctx, barEndUTC)
 		e.lastEvalBarUnix.CompareAndSwap(barKey, lastKey)
 		return
 	}
@@ -424,6 +510,7 @@ func (e *BotEngine) evaluateDuoCycle(ctx context.Context) {
 	})
 	if err != nil {
 		slog.Warn("duo cycle: initial FetchBookTickers failed", "err", err)
+		e.managePendingOpenSLV6Fallback(ctx, barEndUTC)
 		e.lastEvalBarUnix.CompareAndSwap(barKey, lastKey)
 		return
 	}
@@ -514,7 +601,7 @@ func (e *BotEngine) fetchAndMergeBarHistory(
 					existing := slices.Clone(storeMap[sym])
 					e.barMu.Unlock()
 
-					needFull := len(existing) < capBars-20
+					needFull := len(existing) < capBars-20 || (barDur >= 24*time.Hour && len(existing) < capBars)
 					if !needFull && len(existing) > 0 {
 						lastOpen := existing[len(existing)-1].OpenTime
 						if barOpenUTC.Sub(lastOpen) > 12*barDur {
@@ -523,11 +610,15 @@ func (e *BotEngine) fetchAndMergeBarHistory(
 					}
 					limit := 24
 					if needFull {
-						limit = capBars
+						limit = capBars + 1
 					}
 
+					minCachedForSkip := capBars - 20
+					if barDur >= 24*time.Hour {
+						minCachedForSkip = capBars
+					}
 					var merged []model.Candle
-					if len(existing) > 0 && existing[len(existing)-1].OpenTime.Equal(barOpenUTC) && len(existing) >= capBars-20 {
+					if len(existing) > 0 && existing[len(existing)-1].OpenTime.Equal(barOpenUTC) && len(existing) >= minCachedForSkip {
 						merged = existing
 					} else {
 						raw := fetchKlinesFn(sym, interval, limit)
@@ -965,8 +1056,8 @@ func (e *BotEngine) evaluateDuoBarWithData(
 	e.evalSubmitMu.Unlock()
 
 	acceptedRecs := e.dispatchAndPersistDuoResults(ctx, barEndUTC, finalResults)
-	if is8hClose {
-		e.manageOpenSLV6Positions(barEndUTC, inputs.data8h, qw)
+	if is8hClose || len(inputs.pendingSLV6ManageSyms) > 0 {
+		e.manageOpenSLV6Positions(barEndUTC.UTC().Truncate(8*time.Hour), inputs.data8h, qw)
 	}
 
 	e.lastCycleCompletedAtUnix.Store(time.Now().UTC().Unix())
@@ -1245,6 +1336,9 @@ func (e *BotEngine) recordSymbolExitForStrategy(symbol, strategyID string, close
 		upsertCooldownExitLocked(&e.slv5CooldownExits, symbol, strategyID, closedAt, exitReason)
 	case strategy.IsSLV6Strategy(strategyID):
 		upsertCooldownExitLocked(&e.slv6CooldownExits, symbol, strategyID, closedAt, exitReason)
+		e.slv6ManageMu.Lock()
+		delete(e.slv6LastManaged8hBar, symbol)
+		e.slv6ManageMu.Unlock()
 	default:
 		upsertCooldownExitLocked(&e.slv2CooldownExits, symbol, strategyID, closedAt, exitReason)
 		upsertCooldownExitLocked(&e.slv3CooldownExits, symbol, strategyID, closedAt, exitReason)

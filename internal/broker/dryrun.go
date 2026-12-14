@@ -1818,9 +1818,9 @@ func (d *DryRunBroker) ClosePositionByStrategy(symbol, strategyID, reason string
 		d.Mu.Unlock()
 		return false
 	}
-	refPrice := pos.LastMarkPrice
+	refPrice := fallbackPrice
 	if refPrice.LessThanOrEqual(decimal.Zero) {
-		refPrice = fallbackPrice
+		refPrice = pos.LastMarkPrice
 	}
 	if refPrice.LessThanOrEqual(decimal.Zero) {
 		d.Mu.Unlock()
