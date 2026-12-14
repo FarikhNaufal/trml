@@ -166,3 +166,43 @@ func TestFundingManager_RESTPaginationAndIntervalInference(t *testing.T) {
 		t.Fatalf("expected paginated REST 1h interval inference iv=1.0 rate=-0.00005, got ok=%v iv=%v rate=%v", ok, iv, rate)
 	}
 }
+
+func TestFundingManager_CheckSettlementBinarySearchAndUnsortedRates(t *testing.T) {
+	fm := NewFundingManager("")
+	t0 := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	t8 := time.Date(2026, 10, 1, 8, 0, 0, 0, time.UTC)
+	t16 := time.Date(2026, 10, 1, 16, 0, 0, 0, time.UTC)
+
+	// Intentionally pass unsorted rates; SetRatesForTesting must copy & sort without mutating input.
+	unsorted := []HistoricalFundingRate{
+		{FundingTime: t16, FundingRate: 0.0003, IntervalHours: 8},
+		{FundingTime: t0, FundingRate: 0.0001, IntervalHours: 8},
+		{FundingTime: t8, FundingRate: -0.0002, IntervalHours: 8},
+	}
+	fm.SetRatesForTesting("BTCUSDT", unsorted)
+	if !unsorted[0].FundingTime.Equal(t16) {
+		t.Fatalf("expected input slice not to be mutated in-place")
+	}
+
+	// Exact-second closeTime triggers half-open [openSec, closeSec): 00:00..08:00 does NOT settle t8, 07:45..08:00 DOES NOT settle t8.
+	if r, ok := fm.CheckSettlement("BTCUSDT", t0.Add(7*time.Hour+45*time.Minute), t8); ok || r != 0 {
+		t.Fatalf("expected exclusive upper bound at exact-second closeTime not to match t8, got ok=%v r=%v", ok, r)
+	}
+	// Millisecond closeTime (..:59.999) triggers inclusive bound: 00:00..08:00:00.000 vs 07:45..08:00:00.999.
+	cOpenInc := t8.Add(-15 * time.Minute)
+	cCloseInc := t8.Add(999 * time.Millisecond)
+	if r, ok := fm.CheckSettlement("BTCUSDT", cOpenInc, cCloseInc); !ok || r != -0.0002 {
+		t.Fatalf("expected inclusive upper bound at millisecond closeTime to match t8=-0.0002, got ok=%v r=%v", ok, r)
+	}
+	// Candle before first settlement and after last settlement must return false.
+	if _, ok := fm.CheckSettlement("BTCUSDT", t0.Add(-15*time.Minute), t0); ok {
+		t.Fatalf("did not expect settlement strictly before t0 with exact-second close")
+	}
+	if _, ok := fm.CheckSettlement("BTCUSDT", t16.Add(15*time.Minute), t16.Add(30*time.Minute-time.Millisecond)); ok {
+		t.Fatalf("did not expect settlement after last funding timestamp t16")
+	}
+	// Exact start boundary [t16, t16+15m) must settle t16.
+	if r, ok := fm.CheckSettlement("BTCUSDT", t16, t16.Add(15*time.Minute)); !ok || r != 0.0003 {
+		t.Fatalf("expected settlement at t16=0.0003, got ok=%v r=%v", ok, r)
+	}
+}

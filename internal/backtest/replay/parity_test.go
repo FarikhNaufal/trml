@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/shopspring/decimal"
+	"trml/internal/analytics"
 	"trml/internal/backtest/data"
 	"trml/internal/backtest/metrics"
 	"trml/internal/backtest/simbroker"
@@ -595,5 +596,136 @@ func TestReplayEngine_SLV6EntryTrailingAndDonch10ExitParity(t *testing.T) {
 	}
 	if eng.DetailedRejectReasons["SLV6_EXIT_SCHED:H8_DONCH10_EXIT"] == 0 {
 		t.Fatalf("expected H8_DONCH10_EXIT schedule on reversal, got details=%+v trades=%+v", eng.DetailedRejectReasons, xrpTrades)
+	}
+}
+
+func TestReplayEngine_PassiveTelemetryParity(t *testing.T) {
+	t0 := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	total1h := 185 * 8
+	btcBars := make([]data.HistoricalCandle, total1h)
+	xrpBars := make([]data.HistoricalCandle, total1h)
+	for i := 0; i < total1h; i++ {
+		op := t0.Add(time.Duration(i) * time.Hour)
+		cl := op.Add(time.Hour - time.Millisecond)
+		h8Idx := i / 8
+		subH8 := i % 8
+
+		btcPx := 60000.0 + float64(i)*8.0
+		btcBars[i] = data.HistoricalCandle{
+			Symbol: "BTCUSDT", OpenTime: op, CloseTime: cl,
+			Open: btcPx - 5, High: btcPx + 20, Low: btcPx - 20, Close: btcPx,
+			Volume: 100, QuoteVolume: 50_000_000,
+		}
+		xrpPx := 100.0 + float64(h8Idx)*0.05 + float64(subH8)*0.002
+		hiOff, loOff := 0.15, 0.15
+		if h8Idx == 165 {
+			xrpPx = 111.0
+		} else if h8Idx >= 166 && h8Idx <= 175 {
+			hiOff, loOff = 0.4, 0.4
+			xrpPx = 111.7 + float64(h8Idx-166)*0.12
+		} else if h8Idx >= 176 {
+			hiOff, loOff = 0.15, 0.15
+			xrpPx = 111.0
+		}
+		xrpBars[i] = data.HistoricalCandle{
+			Symbol: "XRPUSDT", OpenTime: op, CloseTime: cl,
+			Open: xrpPx - 0.05, High: xrpPx + hiOff, Low: xrpPx - loOff, Close: xrpPx,
+			Volume: 1000, QuoteVolume: 2_000_000,
+		}
+	}
+
+	appCfg, err := config.LoadConfigFile("")
+	if err != nil {
+		t.Fatalf("LoadConfigFile: %v", err)
+	}
+	appCfg.CandleDuration = time.Hour
+	appCfg.Duo.SLV2.Enabled = false
+	appCfg.Duo.SLV3.Enabled = false
+	appCfg.Duo.SLV4.Enabled = false
+	appCfg.Duo.SLV5.Enabled = false
+	appCfg.Duo.SLV6.Enabled = true
+	appCfg.Duo.SLV6.MinVolume24hUSDT = 25_000_000
+
+	evalCfg := strategy.FromAppConfig(*appCfg)
+	evalCfg.Sizing.RiskPerTradePct = decimal.NewFromFloat(0.01)
+	mature := t0.AddDate(-1, 0, 0)
+	flt := model.ExchangeFilter{
+		TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.1),
+		MinQty: decimal.NewFromFloat(0.1), MinNotional: decimal.NewFromFloat(5.0), OnboardDate: mature,
+	}
+
+	runOnce := func(withTelemetry bool) (*simbroker.SimBroker, *analytics.Collector, *ReplayEngine) {
+		sim := simbroker.NewSimBroker(simbroker.SimBrokerConfig{
+			InitialEquityUSDT:    decimal.NewFromFloat(500.0),
+			CandleDuration:       time.Hour,
+			MaxSlots:             6,
+			AccountLeverage:      5.0,
+			EntryOrderType:       "MARKET",
+			SlippageRate:         decimal.NewFromFloat(0.0002),
+			TakerFeeRate:         decimal.NewFromFloat(0.0005),
+			StrategyExitProfiles: strategy.BuildDuoExitProfiles(appCfg),
+		})
+		rc := ReplayConfig{
+			WarmupBars:               54 * 24,
+			SettleOpenPositionsAtEnd: true,
+			ListingTimes:             map[string]time.Time{"XRPUSDT": mature},
+		}
+		var col *analytics.Collector
+		if withTelemetry {
+			col = analytics.NewCollector()
+			rc.OnBarState = func(barCloseUTC time.Time, eq float64, openSlots int, usedMargin float64) {
+				col.RecordBarState(barCloseUTC, time.Hour, eq, openSlots, 6, usedMargin)
+			}
+			rc.OnCycleStart = func(barCloseUTC time.Time, approvedCount int, freeSlots int) {
+				col.RecordCycleCompetition(barCloseUTC, approvedCount, freeSlots)
+			}
+			rc.OnCandidateEvent = func(ev CandidateEvent) {
+				col.RecordDecision(analytics.DecisionEvent{
+					BarCloseUTC:        ev.BarCloseUTC,
+					Symbol:             ev.Symbol,
+					Side:               ev.Side,
+					StrategyID:         ev.StrategyID,
+					Stage:              ev.Stage,
+					Reason:             ev.Reason,
+					SubReason:          ev.SubReason,
+					SignalClose:        ev.Close,
+					EstSLDistPct:       ev.EstSLDistPct,
+					ShadowSizingOK:     ev.ShadowSizingOK,
+					ShadowSizingReason: ev.ShadowSizingReason,
+					ActiveSlots:        ev.ActiveSlots,
+				})
+			}
+		}
+		eng := NewReplayEngine(rc, evalCfg, sim, map[string][]data.HistoricalCandle{
+			"BTCUSDT": btcBars, "XRPUSDT": xrpBars,
+		}, map[string]model.ExchangeFilter{
+			"BTCUSDT": flt, "XRPUSDT": flt,
+		})
+		if err := eng.Run(context.Background()); err != nil {
+			t.Fatalf("ReplayEngine.Run(telemetry=%v): %v", withTelemetry, err)
+		}
+		return sim, col, eng
+	}
+
+	simPlain, _, engPlain := runOnce(false)
+	simTel, col, engTel := runOnce(true)
+
+	if len(simPlain.ClosedTrades) != len(simTel.ClosedTrades) || len(simTel.ClosedTrades) == 0 {
+		t.Fatalf("trade count mismatch: plain=%d telemetry=%d", len(simPlain.ClosedTrades), len(simTel.ClosedTrades))
+	}
+	for i := range simPlain.ClosedTrades {
+		if !simPlain.ClosedTrades[i].NetPnL.Equal(simTel.ClosedTrades[i].NetPnL) {
+			t.Fatalf("trade[%d] NetPnL mismatch: plain=%s telemetry=%s", i, simPlain.ClosedTrades[i].NetPnL, simTel.ClosedTrades[i].NetPnL)
+		}
+	}
+	if engPlain.SignalsApproved != engTel.SignalsApproved || engPlain.SignalsRejected != engTel.SignalsRejected {
+		t.Fatalf("signal counters mismatch: plain=(%d,%d) telemetry=(%d,%d)",
+			engPlain.SignalsApproved, engPlain.SignalsRejected, engTel.SignalsApproved, engTel.SignalsRejected)
+	}
+
+	rep := col.Finalize(simTel.ClosedTrades, map[string][]data.HistoricalCandle{"BTCUSDT": btcBars, "XRPUSDT": xrpBars})
+	if rep.Efficiency.TotalBars == 0 || rep.Efficiency.TotalEvalCycles == 0 || len(rep.Decisions) == 0 || len(rep.TradeMarkouts) == 0 {
+		t.Fatalf("expected populated passive telemetry report, got bars=%d cycles=%d decisions=%d markouts=%d",
+			rep.Efficiency.TotalBars, rep.Efficiency.TotalEvalCycles, len(rep.Decisions), len(rep.TradeMarkouts))
 	}
 }

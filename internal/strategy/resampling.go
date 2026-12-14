@@ -241,22 +241,65 @@ func mergeCompletedIntervalCandle(existing, recentSubCandles []model.Candle, tar
 	}
 	if appended == 0 {
 		if maxBars > 0 && len(existing) > maxBars {
-			return append([]model.Candle(nil), existing[len(existing)-maxBars:]...)
+			copy(existing[:maxBars], existing[len(existing)-maxBars:])
+			return existing[:maxBars]
 		}
 		return existing
 	}
 
-	out := make([]model.Candle, len(existing), len(existing)+appended)
-	copy(out, existing)
+	if maxBars <= 0 {
+		for _, c := range completed {
+			if !lastOpen.IsZero() && !c.OpenTime.After(lastOpen) {
+				continue
+			}
+			existing = append(existing, c)
+			lastOpen = c.OpenTime
+		}
+		return existing
+	}
+
+	origLastOpen := lastOpen
+	total := len(existing) + appended
+	var out []model.Candle
+	skipNew := 0
+	if total <= maxBars {
+		if cap(existing) < maxBars {
+			buf := make([]model.Candle, len(existing), maxBars)
+			copy(buf, existing)
+			out = buf
+		} else {
+			out = existing
+		}
+	} else {
+		keep := maxBars - appended
+		if keep <= 0 {
+			skipNew = appended - maxBars
+			if cap(existing) < maxBars {
+				out = make([]model.Candle, 0, maxBars)
+			} else {
+				out = existing[:0]
+			}
+		} else {
+			if cap(existing) < maxBars {
+				buf := make([]model.Candle, keep, maxBars)
+				copy(buf, existing[len(existing)-keep:])
+				out = buf
+			} else {
+				copy(existing[:keep], existing[len(existing)-keep:])
+				out = existing[:keep]
+			}
+		}
+	}
 	for _, c := range completed {
-		if !lastOpen.IsZero() && !c.OpenTime.After(lastOpen) {
+		if !origLastOpen.IsZero() && !c.OpenTime.After(origLastOpen) {
+			continue
+		}
+		origLastOpen = c.OpenTime
+		if skipNew > 0 {
+			skipNew--
 			continue
 		}
 		out = append(out, c)
-		lastOpen = c.OpenTime
-	}
-	if maxBars > 0 && len(out) > maxBars {
-		out = append([]model.Candle(nil), out[len(out)-maxBars:]...)
 	}
 	return out
 }
@@ -365,13 +408,31 @@ func MergeCompletedMulti4hBar(existing, sym4h []model.Candle, barClose time.Time
 		QuoteVolumeUSDT:   sumQV,
 		TakerBuyQuoteUSDT: sumTQ,
 	}
-	out := make([]model.Candle, len(existing), len(existing)+1)
-	copy(out, existing)
-	out = append(out, outBar)
-	if maxBars > 0 && len(out) > maxBars {
-		out = append([]model.Candle(nil), out[len(out)-maxBars:]...)
+	if maxBars <= 0 {
+		return append(existing, outBar)
 	}
-	return out
+	if len(existing) < maxBars {
+		if cap(existing) < maxBars {
+			buf := make([]model.Candle, len(existing), maxBars)
+			copy(buf, existing)
+			existing = buf
+		}
+		return append(existing, outBar)
+	}
+	keep := maxBars - 1
+	if cap(existing) < maxBars {
+		buf := make([]model.Candle, keep, maxBars)
+		if keep > 0 {
+			copy(buf, existing[len(existing)-keep:])
+		}
+		existing = buf
+	} else {
+		if keep > 0 {
+			copy(existing[:keep], existing[len(existing)-keep:])
+		}
+		existing = existing[:keep]
+	}
+	return append(existing, outBar)
 }
 
 // MergeCompleted8HourlyFrom4h appends a completed UTC 8h bar (00/08/16 close) built from 2 contiguous 4h bars.

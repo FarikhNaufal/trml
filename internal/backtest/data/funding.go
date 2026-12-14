@@ -202,11 +202,12 @@ func (fm *FundingManager) CheckSettlement(symbol string, openTime, closeTime tim
 	// If closeTime is exact second (e.g. openTime + 5m), treat upper boundary as half-open [openSec, closeSec).
 	exclusiveUpper := closeTime.UnixMilli()%1000 == 0 && closeSec > openSec
 
-	for _, f := range list {
+	idx := sort.Search(len(list), func(i int) bool {
+		return list[i].FundingTime.Unix() >= openSec
+	})
+	for i := idx; i < len(list); i++ {
+		f := list[i]
 		fSec := f.FundingTime.Unix()
-		if fSec < openSec {
-			continue
-		}
 		if exclusiveUpper {
 			if fSec < closeSec {
 				return f.FundingRate, true
@@ -224,7 +225,11 @@ func (fm *FundingManager) CheckSettlement(symbol string, openTime, closeTime tim
 
 // SetRatesForTesting memungkinkan penyuntikan data untuk keperluan unit testing.
 func (fm *FundingManager) SetRatesForTesting(symbol string, rates []HistoricalFundingRate) {
-	fm.rates[symbol] = rates
+	cp := append([]HistoricalFundingRate(nil), rates...)
+	sort.Slice(cp, func(i, j int) bool {
+		return cp[i].FundingTime.Before(cp[j].FundingTime)
+	})
+	fm.rates[symbol] = cp
 }
 
 func (fm *FundingManager) fetchSymbolFunding(ctx context.Context, symbol string, from, to time.Time) ([]HistoricalFundingRate, error) {

@@ -42,6 +42,7 @@ type CommonOptions struct {
 	AllowRESTFallback   bool
 	DynamicUniverse     bool
 	WarmupBars          int
+	PreFromWarmupDays   int
 	TodayMode           bool
 	TodayStartUTC       time.Time
 	OverrideCompounding *bool
@@ -174,6 +175,11 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 	requestedFrom := opts.From
 	loadFrom := opts.From
 	minLead := ComputePreFromWarmupLead(appCfg, candleDur)
+	if opts.PreFromWarmupDays > 0 {
+		if overrideLead := time.Duration(opts.PreFromWarmupDays) * 24 * time.Hour; overrideLead > minLead {
+			minLead = overrideLead
+		}
+	}
 
 	todayStart := opts.TodayStartUTC
 	if opts.TodayMode {

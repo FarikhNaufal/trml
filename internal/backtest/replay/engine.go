@@ -3,6 +3,7 @@ package replay
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -31,6 +32,9 @@ type CandidateEvent struct {
 	FundingRate        float64
 	Vol24hUSDT         float64
 	Score              float64
+	EstSLDistPct       float64
+	ShadowSizingOK     bool
+	ShadowSizingReason string
 	Candidate          strategy.DuoCandidate
 	ActiveSlots        int
 	ActiveLongSlots    int
@@ -54,6 +58,8 @@ type ReplayConfig struct {
 	EquityModeCompounding    bool                               // compounding vs fixed initial equity
 	SettleOpenPositionsAtEnd bool                               // force-close open positions at WFA window boundary
 	OnCandidateEvent         func(CandidateEvent)               // optional read-only hook for rejected/accepted candidate diagnostics
+	OnBarState               func(barCloseUTC time.Time, equityUSDT float64, openSlots int, usedMarginUSDT float64)
+	OnCycleStart             func(barCloseUTC time.Time, approvedCount int, freeSlots int)
 }
 
 // ReplayStats captures execution and delisting telemetry produced by a ReplayEngine run.
@@ -193,6 +199,7 @@ func (r *ReplayEngine) Run(ctx context.Context) error {
 	daily1dCandles := make(map[string][]model.Candle)
 	lastClosedTradeIdx := 0
 	var prevSimTime time.Time
+	closedAtSimTime := make(map[string]bool, len(sortedSymbols))
 
 	for barIdx, simTime := range timeline {
 		select {
@@ -201,7 +208,7 @@ func (r *ReplayEngine) Run(ctx context.Context) error {
 		default:
 		}
 
-		closedAtSimTime := make(map[string]bool, len(sortedSymbols))
+		clear(closedAtSimTime)
 		for _, sym := range sortedSymbols {
 			if r.stepSymbolAtTime(
 				sym, simTime, prevSimTime, int64(barIdx), bufferCap,
@@ -289,6 +296,15 @@ func (r *ReplayEngine) Run(ctx context.Context) error {
 
 		if barIdx >= r.cfg.WarmupBars {
 			r.broker.RecordTimelineEquity(simTime)
+			if r.cfg.OnBarState != nil {
+				var eqF, usedMarginF float64
+				if nEq := len(r.broker.EquityCurve); nEq > 0 {
+					lastEq := r.broker.EquityCurve[nEq-1]
+					eqF = lastEq.EffectiveEquity
+					usedMarginF = lastEq.UsedMargin
+				}
+				r.cfg.OnBarState(simTime, eqF, r.broker.GetActiveSlotCount(), usedMarginF)
+			}
 			if is1hClose || is2hClose || is4hClose {
 				r.evaluateDuoAtBarClose(
 					simTime, int64(barIdx), is1hClose, is2hClose, is4hClose, is8hClose, sortedSymbols, closedAtSimTime,
@@ -369,7 +385,7 @@ func (r *ReplayEngine) stepSymbolAtTime(
 		lastSeenBarTime[sym] = c.CloseTime
 		lastSeenClose[sym] = c.Close
 
-		if r.fundingMgr != nil {
+		if r.fundingMgr != nil && r.broker.HasActiveOrderOrPosition(sym) {
 			if rate, isSettlement := r.fundingMgr.CheckSettlement(sym, c.OpenTime, c.CloseTime); isSettlement {
 				fundMark := c.Open
 				if fundMark <= 0 {
@@ -383,10 +399,19 @@ func (r *ReplayEngine) stepSymbolAtTime(
 			r.broker.ProcessCandle(c, barIndex)
 		}
 
-		rollingCandles[sym] = append(rollingCandles[sym], c.ToModelCandle())
-		if len(rollingCandles[sym]) > bufferCap {
-			rollingCandles[sym] = rollingCandles[sym][len(rollingCandles[sym])-bufferCap:]
+		rc := rollingCandles[sym]
+		if len(rc) < bufferCap {
+			if cap(rc) < bufferCap {
+				buf := make([]model.Candle, len(rc), bufferCap)
+				copy(buf, rc)
+				rc = buf
+			}
+			rc = append(rc, c.ToModelCandle())
+		} else {
+			copy(rc[:bufferCap-1], rc[1:])
+			rc[bufferCap-1] = c.ToModelCandle()
 		}
+		rollingCandles[sym] = rc
 		candleIndices[sym]++
 		return true
 	}
@@ -912,6 +937,18 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 		}
 	}
 
+	if r.cfg.OnCycleStart != nil && (is2hClose || is4hClose || is8hClose || (is1hClose && r.evaluatorCfg.SLV5.Enabled)) {
+		maxSlots := r.evaluatorCfg.MaxSlots
+		if maxSlots <= 0 {
+			maxSlots = 6
+		}
+		freeSlots := maxSlots - r.broker.GetActiveSlotCount()
+		if freeSlots < 0 {
+			freeSlots = 0
+		}
+		r.cfg.OnCycleStart(simClose, len(approved), freeSlots)
+	}
+
 	if len(approved) > 0 {
 		sort.Slice(approved, func(i, j int) bool {
 			return strategy.CompareDuoCandidates(approved[i].cand, approved[j].cand) < 0
@@ -936,13 +973,14 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 			availBal = decimal.NewFromFloat(1_000_000.0)
 		}
 
-		acceptedInCycle := 0
-		baseAcceptedInCycle := false
-
 		var eqF float64
 		if r.cfg.OnCandidateEvent != nil {
 			eqF, _ = totEq.Float64()
 		}
+		unconstrainedBal := decimal.NewFromFloat(1_000_000.0)
+
+		acceptedInCycle := 0
+		baseAcceptedInCycle := false
 
 		for _, item := range approved {
 			slvTag := sleeveDetailTag(item.cand.StrategyID)
@@ -977,7 +1015,12 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 					r.SignalsRejected++
 					r.RejectReasons[reason]++
 					r.DetailedRejectReasons[reason+":"+slvTag]++
-					r.emitCandidateEvent(simClose, item.cand, "PORTFOLIO", reason, subReason, activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots, eqF)
+					if r.cfg.OnCandidateEvent != nil {
+						_, _, estSLDist, _, _ := strategy.EstimateDuoPreSizingSL(item.cand, item.snap, r.evaluatorCfg)
+						_, shadowOK, _, shadowSub := strategy.BuildDuoOrderIntentDetailed(item.cand, item.snap, totEq, unconstrainedBal, r.evaluatorCfg)
+						r.emitCandidateEventExt(simClose, item.cand, "PORTFOLIO", reason, subReason,
+							estSLDist, shadowOK, shadowSub, activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots, eqF)
+					}
 					continue
 				}
 			}
@@ -986,11 +1029,28 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 				r.SignalsRejected++
 				r.RejectReasons[buildReason]++
 				r.DetailedRejectReasons[buildReason+":"+slvTag+":"+buildSubReason]++
-				r.emitCandidateEvent(simClose, item.cand, "SIZING", buildReason, buildSubReason, activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots, eqF)
+				if r.cfg.OnCandidateEvent != nil {
+					_, _, estSLDist, _, _ := strategy.EstimateDuoPreSizingSL(item.cand, item.snap, r.evaluatorCfg)
+					r.emitCandidateEventExt(simClose, item.cand, "SIZING", buildReason, buildSubReason,
+						estSLDist, false, buildSubReason, activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots, eqF)
+				}
 				continue
 			}
+
+			var intentSLDist float64
+			if r.cfg.OnCandidateEvent != nil {
+				intentEntryF, _ := intent.LimitPrice.Float64()
+				intentSLF, _ := intent.SLPrice.Float64()
+				if intentEntryF > 0 && intentSLF > 0 {
+					intentSLDist = math.Abs(intentEntryF-intentSLF) / intentEntryF
+				}
+			}
+
 			if okSub, subErr := r.broker.SubmitLimitEntry(intent); okSub {
-				r.emitCandidateEvent(simClose, item.cand, "SUBMITTED", "SIGNAL_APPROVED", item.cand.SubReason, activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots, eqF)
+				if r.cfg.OnCandidateEvent != nil {
+					r.emitCandidateEventExt(simClose, item.cand, "SUBMITTED", "SIGNAL_APPROVED", item.cand.SubReason,
+						intentSLDist, true, "", activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots, eqF)
+				}
 				r.SignalsApproved++
 				acceptedInCycle++
 				effOrderType := strings.TrimSpace(intent.EntryOrderType)
@@ -1025,7 +1085,10 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 				if subErr != nil {
 					subReason = subErr.Error()
 				}
-				r.emitCandidateEvent(simClose, item.cand, "BROKER", "BROKER_SUBMIT_REJECTED", subReason, activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots, eqF)
+				if r.cfg.OnCandidateEvent != nil {
+					r.emitCandidateEventExt(simClose, item.cand, "BROKER", "BROKER_SUBMIT_REJECTED", subReason,
+						intentSLDist, true, "", activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots, eqF)
+				}
 			}
 		}
 	}
@@ -1073,6 +1136,20 @@ func (r *ReplayEngine) emitCandidateEvent(
 	activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots int,
 	sizingEqUSDT float64,
 ) {
+	r.emitCandidateEventExt(barCloseUTC, cand, stage, reason, subReason, 0, false, "",
+		activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots, sizingEqUSDT)
+}
+
+func (r *ReplayEngine) emitCandidateEventExt(
+	barCloseUTC time.Time,
+	cand strategy.DuoCandidate,
+	stage, reason, subReason string,
+	estSLDistPct float64,
+	shadowOK bool,
+	shadowReason string,
+	activeSlots, activeLongSlots, activeShortSlots, activeStandbySlots, activeBaseSlots int,
+	sizingEqUSDT float64,
+) {
 	if r == nil || r.cfg.OnCandidateEvent == nil {
 		return
 	}
@@ -1091,6 +1168,9 @@ func (r *ReplayEngine) emitCandidateEvent(
 		FundingRate:        cand.FundingRate,
 		Vol24hUSDT:         cand.Vol24hUSDT,
 		Score:              cand.Score,
+		EstSLDistPct:       estSLDistPct,
+		ShadowSizingOK:     shadowOK,
+		ShadowSizingReason: shadowReason,
 		Candidate:          cand,
 		ActiveSlots:        activeSlots,
 		ActiveLongSlots:    activeLongSlots,
