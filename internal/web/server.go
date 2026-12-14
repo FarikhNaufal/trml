@@ -34,14 +34,17 @@ type ScannerCoinDTO struct {
 }
 
 type ActivePodDTO struct {
-	ID         string   `json:"id"`
-	Label      string   `json:"label"`
-	Timeframe  string   `json:"timeframe"`
-	Side       string   `json:"side"`
-	Strategies []string `json:"strategies"`
-	MaxSlots   int      `json:"max_slots"`
-	UsedSlots  int      `json:"used_slots"`
-	Universe   int      `json:"universe"`
+	ID             string   `json:"id"`
+	Label          string   `json:"label"`
+	Timeframe      string   `json:"timeframe"`
+	Side           string   `json:"side"`
+	Strategies     []string `json:"strategies"`
+	MaxSlots       int      `json:"max_slots"`
+	UsedSlots      int      `json:"used_slots"`
+	Universe       int      `json:"universe"`
+	EntryOrderType string   `json:"entry_order_type,omitempty"`
+	LimitTTL       string   `json:"limit_ttl,omitempty"`
+	RiskPct        float64  `json:"risk_pct,omitempty"`
 }
 
 type TelemetryDTO struct {

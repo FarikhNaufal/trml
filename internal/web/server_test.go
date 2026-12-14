@@ -1403,10 +1403,10 @@ func TestWeb_SignalAllowlist_OutcomeFilters_Tier3Trailing_AndDynamicRateLimit(t 
 		t.Fatalf("expected 429 with dynamic '4 req/menit', got code=%d body=%s", rec429.Code, rec429.Body.String())
 	}
 
-	// Verify static UI contains updated cache version v28 without /index.html precache, plus SLV5 & SLV6 UI wiring
+	// Verify static UI contains updated cache version v29 without /index.html precache, plus S5A & SLV5/SLV6 UI wiring
 	swRec := httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(swRec, httptest.NewRequest("GET", "/sw.js", nil))
-	if swRec.Code != http.StatusOK || !strings.Contains(swRec.Body.String(), "trml-webtui-v28") || strings.Contains(swRec.Body.String(), "'/index.html'") {
+	if swRec.Code != http.StatusOK || !strings.Contains(swRec.Body.String(), "trml-webtui-v29") || strings.Contains(swRec.Body.String(), "'/index.html'") {
 		t.Fatalf("unexpected sw.js response: code=%d body=%s", swRec.Code, swRec.Body.String())
 	}
 	indexRec := httptest.NewRecorder()
@@ -1415,8 +1415,10 @@ func TestWeb_SignalAllowlist_OutcomeFilters_Tier3Trailing_AndDynamicRateLimit(t 
 		!strings.Contains(indexRec.Body.String(), `data-scan-pod="SLV5"`) ||
 		!strings.Contains(indexRec.Body.String(), `value="SLV5_PULLBACK1H_S"`) ||
 		!strings.Contains(indexRec.Body.String(), `data-scan-pod="SLV6"`) ||
-		!strings.Contains(indexRec.Body.String(), `value="SLV6_H8TREND_L"`) {
-		t.Fatalf("expected SLV5 and SLV6 filter and strategy options in index.html, code=%d", indexRec.Code)
+		!strings.Contains(indexRec.Body.String(), `value="SLV6_H8TREND_L"`) ||
+		!strings.Contains(indexRec.Body.String(), `/app.js?v=29`) ||
+		!strings.Contains(indexRec.Body.String(), `/style.css?v=29`) {
+		t.Fatalf("expected SLV5 and SLV6 filter, strategy options, and v29 cache busting in index.html, code=%d", indexRec.Code)
 	}
 	appRec := httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(appRec, httptest.NewRequest("GET", "/app.js", nil))
@@ -1424,10 +1426,14 @@ func TestWeb_SignalAllowlist_OutcomeFilters_Tier3Trailing_AndDynamicRateLimit(t 
 	if appRec.Code != http.StatusOK ||
 		!strings.Contains(appJS, "SLV5_PULLBACK1H_S") ||
 		!strings.Contains(appJS, "SLV6_H8TREND_L") ||
+		!strings.Contains(appJS, "slv6_eligible") ||
+		!strings.Contains(appJS, "H8_DONCH10_EXIT") ||
+		!strings.Contains(appJS, "H8_EMA50_EXIT") ||
+		!strings.Contains(appJS, "seg-bo") ||
 		!strings.Contains(appJS, "isDecisionApproved") ||
 		!strings.Contains(appJS, "EMA50 (1H)") ||
 		!strings.Contains(appJS, "ER20 (8H) / SCORE") {
-		t.Fatalf("expected SLV5/SLV6 metadata, EXECUTED decision helper, and EMA50/ER20 labels in app.js, code=%d", appRec.Code)
+		t.Fatalf("expected SLV5/SLV6 metadata, slv6_eligible diagnostics, H8 exit tags, seg-bo, EXECUTED decision helper, and EMA50/ER20 labels in app.js, code=%d", appRec.Code)
 	}
 	_ = ai.AIResponse{}
 }
@@ -1638,5 +1644,96 @@ func TestWebServer_HealthCheckDegraded503(t *testing.T) {
 	}
 	if !strings.Contains(recFail.Body.String(), "cycle_stalled") {
 		t.Fatalf("expected detail cycle_stalled in /health 503 body, got %s", recFail.Body.String())
+	}
+}
+
+func TestWebReader_SLV6H8ExitFiltersAndActivePodExecMetaJSON(t *testing.T) {
+	db, err := storage.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	repo := storage.NewRepository(db)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+
+	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "SLV6_WIN_1", "AVAXUSDT", "LONG", decimal.NewFromInt(2), decimal.NewFromInt(20), decimal.NewFromInt(24), decimal.NewFromInt(18), decimal.Zero, decimal.NewFromFloat(8.0), "H8_DONCH10_EXIT", t0, t0.Add(24*time.Hour), 0.5, 22.0, 1, "SLV6_H8TREND_L")
+	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "SLV6_LOSS_1", "DOTUSDT", "LONG", decimal.NewFromInt(4), decimal.NewFromInt(10), decimal.NewFromFloat(9.5), decimal.NewFromInt(9), decimal.Zero, decimal.NewFromFloat(-2.0), "H8_EMA50_EXIT", t0.Add(time.Hour), t0.Add(16*time.Hour), 5.0, 1.0, 2, "SLV6_H8TREND_L")
+
+	reader := &WebReader{db: db.RawConn(), leverage: 5.0, mode: "DRY_RUN"}
+	wins, winTot, err := reader.GetTradesPaginated(ctx, 1, 10, "WIN")
+	if err != nil || winTot != 1 || wins[0].ClientOrderID != "SLV6_WIN_1" {
+		t.Fatalf("expected WIN filter to capture positive H8_DONCH10_EXIT, got tot=%d rows=%+v err=%v", winTot, wins, err)
+	}
+	losses, lossTot, err := reader.GetTradesPaginated(ctx, 1, 10, "LOSS")
+	if err != nil || lossTot != 1 || losses[0].ClientOrderID != "SLV6_LOSS_1" {
+		t.Fatalf("expected LOSS filter to capture negative H8_EMA50_EXIT, got tot=%d rows=%+v err=%v", lossTot, losses, err)
+	}
+	stats, err := reader.GetOverallStats(ctx)
+	if err != nil || stats.TotalTrades != 2 || stats.WinsCount != 1 || stats.LossesCount != 1 {
+		t.Fatalf("expected 2 trades (1W/1L) for SLV6 exits, got %+v err=%v", stats, err)
+	}
+
+	srv, err := NewServer(ServerConfig{
+		Port:   "0",
+		Env:    "DRY-RUN",
+		Broker: &mockBroker{},
+		GetTelemetryFn: func() *TelemetryDTO {
+			return &TelemetryDTO{
+				SLV2Enabled: true,
+				SLV3Enabled: true,
+				SLV6Enabled: true,
+				ActivePods: []ActivePodDTO{
+					{
+						ID:             "SLV2",
+						Label:          "SLV2 CTA 4H LONG",
+						Timeframe:      "4h",
+						Side:           "LONG",
+						Strategies:     []string{"SLV2_CTA4H_L_100M"},
+						MaxSlots:       6,
+						UsedSlots:      1,
+						Universe:       35,
+						EntryOrderType: "LIMIT",
+						LimitTTL:       "4h",
+						RiskPct:        1.0,
+					},
+					{
+						ID:             "SLV6",
+						Label:          "SLV6 TREND 8H LONG",
+						Timeframe:      "8h",
+						Side:           "LONG",
+						Strategies:     []string{"SLV6_H8TREND_L"},
+						MaxSlots:       2,
+						UsedSlots:      0,
+						Universe:       20,
+						EntryOrderType: "MARKET",
+						RiskPct:        0.5,
+					},
+				},
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	srv.httpServer.Handler.ServeHTTP(rec, httptest.NewRequest("GET", "/api/summary", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 /api/summary, got %d", rec.Code)
+	}
+	var sum struct {
+		Telemetry TelemetryDTO `json:"telemetry"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &sum); err != nil {
+		t.Fatalf("decode /api/summary: %v", err)
+	}
+	if len(sum.Telemetry.ActivePods) != 2 {
+		t.Fatalf("expected 2 active pods, got %+v", sum.Telemetry.ActivePods)
+	}
+	if sum.Telemetry.ActivePods[0].EntryOrderType != "LIMIT" || sum.Telemetry.ActivePods[0].LimitTTL != "4h" || sum.Telemetry.ActivePods[0].RiskPct != 1.0 {
+		t.Fatalf("unexpected SLV2 pod metadata: %+v", sum.Telemetry.ActivePods[0])
+	}
+	if sum.Telemetry.ActivePods[1].EntryOrderType != "MARKET" || sum.Telemetry.ActivePods[1].LimitTTL != "" || sum.Telemetry.ActivePods[1].RiskPct != 0.5 {
+		t.Fatalf("unexpected SLV6 pod metadata: %+v", sum.Telemetry.ActivePods[1])
 	}
 }

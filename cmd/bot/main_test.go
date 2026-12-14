@@ -2516,3 +2516,55 @@ func TestBotEngine_OpenSLV6PositionPrioritizedAndCatchesUpAfterFetchFailure(t *t
 		t.Fatalf("expected H8_DONCH10_EXIT on catch-up close, got %+v", closed)
 	}
 }
+
+func TestBotEngine_GetTelemetry_S5AActivePodsMeta(t *testing.T) {
+	cfg := &config.Config{
+		DryRun:                      true,
+		Timeframe:                   "15m",
+		ScannerInterval:             15 * time.Minute,
+		EntryOrderType:              "LIMIT",
+		LimitOrderTimeout:           4 * time.Hour,
+		RiskPerTradePct:             decimal.NewFromFloat(0.010),
+		MaxEffectiveRiskPerTradePct: 0.010,
+		MaxSlots:                    6,
+		Duo: config.DuoStrategyConfig{
+			SLV2: config.DuoSleeveConfig{
+				Enabled:        true,
+				EntryOrderType: "LIMIT",
+				LimitTTL:       4 * time.Hour,
+			},
+			SLV3: config.DuoSleeveConfig{
+				Enabled:        true,
+				EntryOrderType: "LIMIT",
+				LimitTTL:       4 * time.Hour,
+			},
+			SLV4: config.DuoSleeveConfig{Enabled: false, RiskScale: 0.50},
+			SLV5: config.DuoSleeveConfig{Enabled: false, RiskScale: 0.50},
+			SLV6: config.DuoSleeveConfig{
+				Enabled:        true,
+				EntryOrderType: "MARKET",
+				RiskScale:      0.50,
+				MaxOwnSlots:    2,
+			},
+		},
+	}
+	eng := &BotEngine{cfg: cfg}
+	telem := eng.getTelemetry()
+	if telem.AllowedSide != "BOTH" {
+		t.Fatalf("expected AllowedSide=BOTH, got %s", telem.AllowedSide)
+	}
+	if len(telem.ActivePods) != 3 {
+		t.Fatalf("expected 3 active S5A pods (SLV2, SLV3, SLV6), got %+v", telem.ActivePods)
+	}
+
+	p2, p3, p6 := telem.ActivePods[0], telem.ActivePods[1], telem.ActivePods[2]
+	if p2.ID != "SLV2" || p2.EntryOrderType != "LIMIT" || p2.LimitTTL != "4h" || p2.RiskPct != 1.0 || p2.MaxSlots != 6 {
+		t.Fatalf("unexpected SLV2 pod meta: %+v", p2)
+	}
+	if p3.ID != "SLV3" || p3.EntryOrderType != "LIMIT" || p3.LimitTTL != "4h" || p3.RiskPct != 1.0 || p3.MaxSlots != 6 {
+		t.Fatalf("unexpected SLV3 pod meta: %+v", p3)
+	}
+	if p6.ID != "SLV6" || p6.EntryOrderType != "MARKET" || p6.LimitTTL != "" || p6.RiskPct != 0.5 || p6.MaxSlots != 2 {
+		t.Fatalf("unexpected SLV6 pod meta: %+v", p6)
+	}
+}

@@ -696,6 +696,11 @@ body {
   border-color: var(--amber);
 }
 
+.slot-seg.is-used.seg-bo {
+  background: var(--green);
+  border-color: var(--green);
+}
+
 .metric-cell {
   display: flex;
   flex-direction: column;

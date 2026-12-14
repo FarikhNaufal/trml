@@ -17,7 +17,7 @@ const state = {
 
   activeTab: 'desk', // 'desk' | 'signals' | 'ledger' | 'copilot'
   activeSlotsCount: 0,
-  maxSlots: 3,
+  maxSlots: 6,
   selectedPosSymbol: '',
   posLastTickMap: new Map(),
   posFlashTimer: null,
@@ -145,11 +145,11 @@ function fmtShortTimeUTC(iso) {
 }
 
 const STRATEGY_META = {
-  SLV2_CTA4H_L_100M: { short: 'SLV2_L', name: 'SLV2 CTA 4h Trend Following LONG ($100M+)',          pod: 'SLV2', tf: '4h', tagCls: 'tag-strat-core' },
-  SLV3_TREND2H_S:    { short: 'SLV3_S', name: 'SLV3 2h Trend Following SHORT ($25M+)',              pod: 'SLV3', tf: '2h', tagCls: 'tag-pod-cta' },
-  SLV4_CARRY4H_L:    { short: 'SLV4_L', name: 'SLV4 4h Negative-Carry Squeeze LONG ($25M+)',        pod: 'SLV4', tf: '4h', tagCls: 'tag-strat-core' },
-  SLV5_PULLBACK1H_S: { short: 'SLV5_S', name: 'SLV5 1h EMA20 Pullback Rejection SHORT (Standby)',   pod: 'SLV5', tf: '1h', tagCls: 'tag-pod-maj' },
-  SLV6_H8TREND_L:    { short: 'SLV6_L', name: 'SLV6 8h Slow Trend Breakout LONG (Companion)',      pod: 'SLV6', tf: '8h', tagCls: 'tag-strat-core' }
+  SLV2_CTA4H_L_100M: { short: 'SLV2_L', name: 'SLV2 CTA 4h Trend Following LONG ($100M+, LIMIT 4h)',  pod: 'SLV2', tf: '4h', tagCls: 'tag-strat-core' },
+  SLV3_TREND2H_S:    { short: 'SLV3_S', name: 'SLV3 2h Trend Following SHORT ($25M+, LIMIT 4h)',       pod: 'SLV3', tf: '2h', tagCls: 'tag-pod-cta' },
+  SLV4_CARRY4H_L:    { short: 'SLV4_L', name: 'SLV4 4h Negative-Carry Squeeze LONG ($25M+)',           pod: 'SLV4', tf: '4h', tagCls: 'tag-strat-core' },
+  SLV5_PULLBACK1H_S: { short: 'SLV5_S', name: 'SLV5 1h EMA20 Pullback Rejection SHORT (Standby)',      pod: 'SLV5', tf: '1h', tagCls: 'tag-pod-maj' },
+  SLV6_H8TREND_L:    { short: 'SLV6_L', name: 'SLV6 8h Slow Trend Breakout LONG (Companion, MARKET)',  pod: 'SLV6', tf: '8h', tagCls: 'tag-strat-bo' }
 };
 
 function getStrategyMeta(raw) {
@@ -210,6 +210,8 @@ function fmtExitReasonTag(raw, netPnl = 0) {
     key === 'TRAILING_STOP' ||
     key === 'TIME_STOP_MAX_HOLDING' ||
     key === 'TIME_STOP_STALE_LOSS' ||
+    key === 'H8_DONCH10_EXIT' ||
+    key === 'H8_EMA50_EXIT' ||
     key === 'OFFLINE_CLOSED' ||
     key === 'STALE_LOSS_EXIT' ||
     key === 'MANUAL_CLOSE' ||
@@ -223,6 +225,8 @@ function fmtExitReasonTag(raw, netPnl = 0) {
       TRAILING_STOP: 'TRAIL',
       TIME_STOP_MAX_HOLDING: 'TIME_STOP',
       TIME_STOP_STALE_LOSS: 'STALE_EXIT',
+      H8_DONCH10_EXIT: 'DONCH10',
+      H8_EMA50_EXIT: 'EMA50_8H',
       STALE_LOSS_EXIT: 'STALE_EXIT',
       OFFLINE_CLOSED: 'OFFLINE',
       MANUAL_CLOSE: 'MANUAL',
@@ -530,12 +534,12 @@ function renderSummary(data) {
   if (!data) return;
   state.lastSummaryData = data;
   state.activeSlotsCount = Number(data.active_slots || 0);
-  state.maxSlots = Math.max(1, Number(data.max_slots || 3));
+  state.maxSlots = Math.max(1, Number(data.max_slots || 6));
 
   const equity = Number(data.equity || 0);
   const avail = Number(data.balance || 0);
   const ddPct = Number(data.daily_drawdown_pct || 0) * 100;
-  const maxDdPct = Number(data.max_daily_drawdown_pct || -0.05) * 100;
+  const maxDdPct = Number(data.max_daily_drawdown_pct || -0.03) * 100;
   const weeklyDdPct = Number(data.weekly_drawdown_pct || 0) * 100;
   const maxWeeklyDdPct = Number(data.max_weekly_drawdown_pct || 0) * 100;
   const peakDdPct = Number(data.drawdown_from_peak_pct || 0) * 100;
@@ -574,10 +578,12 @@ function renderSummary(data) {
       sidePill.textContent = `SIDE: S+L (${activeCount}-SLEEVE)`;
       sidePill.className = 'tui-pill pill-cyan';
     } else if (hasShort) {
-      sidePill.textContent = slv3On && slv5On ? 'SIDE: SHORT (SLV3+5)' : (slv5On ? 'SIDE: SHORT (SLV5)' : 'SIDE: SHORT (SLV3)');
+      const shortIds = [slv3On ? 'SLV3' : '', slv5On ? 'SLV5' : ''].filter(Boolean);
+      sidePill.textContent = `SIDE: SHORT (${shortIds.join('+')})`;
       sidePill.className = 'tui-pill pill-red';
     } else if (hasLong) {
-      sidePill.textContent = slv2On && slv4On ? 'SIDE: LONG (SLV2+4)' : (slv4On ? 'SIDE: LONG (SLV4)' : 'SIDE: LONG (SLV2)');
+      const longIds = [slv2On ? 'SLV2' : '', slv4On ? 'SLV4' : '', slv6On ? 'SLV6' : ''].filter(Boolean);
+      sidePill.textContent = `SIDE: LONG (${longIds.join('+')})`;
       sidePill.className = 'tui-pill pill-green';
     } else {
       const side = String(telem.allowed_side || 'D1_DUO_PURE').toUpperCase();
@@ -656,17 +662,20 @@ function renderSummary(data) {
   });
 
   setText('val-slots', `${state.activeSlotsCount} / ${state.maxSlots}`);
-  const tipParts = [`S2:${slv2Used}`, `S3:${slv3Used}`];
+  const tipParts = [];
+  if (telem.slv2_enabled || slv2Used > 0) tipParts.push(`S2:${slv2Used}`);
+  if (telem.slv3_enabled || slv3Used > 0) tipParts.push(`S3:${slv3Used}`);
   if (telem.slv4_enabled || slv4Used > 0) tipParts.push(`S4:${slv4Used}`);
   if (telem.slv5_enabled || slv5Used > 0) tipParts.push(`S5:${slv5Used}`);
   if (telem.slv6_enabled || slv6Used > 0) tipParts.push(`S6:${slv6Used}`);
+  if (tipParts.length === 0) tipParts.push(`S2:${slv2Used}`, `S3:${slv3Used}`, `S6:${slv6Used}`);
   const slotMeterEl = document.getElementById('slot-seg-meter');
   if (slotMeterEl) {
     const totalPool = Math.max(1, state.maxSlots);
     const usedClasses = [];
     for (let i = 0; i < slv2Used; i++) usedClasses.push('is-used seg-core');
     for (let i = 0; i < slv4Used; i++) usedClasses.push('is-used seg-core');
-    for (let i = 0; i < slv6Used; i++) usedClasses.push('is-used seg-core');
+    for (let i = 0; i < slv6Used; i++) usedClasses.push('is-used seg-bo');
     for (let i = 0; i < slv3Used; i++) usedClasses.push('is-used seg-cta');
     for (let i = 0; i < slv5Used; i++) usedClasses.push('is-used seg-maj');
     while (usedClasses.length < state.activeSlotsCount) usedClasses.push('is-used seg-core');
@@ -736,9 +745,13 @@ function renderSummary(data) {
       podsEl.textContent = `${activePods.length} SLEEVES · ${state.maxSlots} SLOTS`;
       podsEl.className = 'mono-val c-cyan';
     } else {
-      const s2Cnt = Number(telem.slv2_count || 0);
-      const s3Cnt = Number(telem.slv3_count || 0);
-      podsEl.textContent = `SLV2(${s2Cnt}c) + SLV3(${s3Cnt}c) · ${state.maxSlots}S`;
+      const podParts = [];
+      if (telem.slv2_enabled || Number(telem.slv2_count || 0) > 0) podParts.push(`S2(${Number(telem.slv2_count || 0)}c)`);
+      if (telem.slv3_enabled || Number(telem.slv3_count || 0) > 0) podParts.push(`S3(${Number(telem.slv3_count || 0)}c)`);
+      if (telem.slv4_enabled || Number(telem.slv4_count || 0) > 0) podParts.push(`S4(${Number(telem.slv4_count || 0)}c)`);
+      if (telem.slv5_enabled || Number(telem.slv5_count || 0) > 0) podParts.push(`S5(${Number(telem.slv5_count || 0)}c)`);
+      if (telem.slv6_enabled || Number(telem.slv6_count || 0) > 0) podParts.push(`S6(${Number(telem.slv6_count || 0)}c)`);
+      podsEl.textContent = podParts.length > 0 ? `${podParts.join(' · ')} · ${state.maxSlots}S` : `3-SLEEVE · ${state.maxSlots}S`;
       podsEl.className = 'mono-val c-cyan';
     }
   }
@@ -748,19 +761,26 @@ function renderSummary(data) {
     if (activePods.length > 0) {
       podsListEl.innerHTML = activePods.map((pod) => {
         const pid = String(pod.id || 'DUO').toUpperCase();
-        const badgeCls = pid === 'SLV5' ? 'tag-pod-maj' : pid === 'SLV3' ? 'tag-pod-cta' : 'tag-strat-core';
+        const badgeCls = pid === 'SLV5' ? 'tag-pod-maj' : pid === 'SLV3' ? 'tag-pod-cta' : pid === 'SLV6' ? 'tag-strat-bo' : 'tag-strat-core';
         const strats = Array.isArray(pod.strategies) ? pod.strategies : [];
         const stratHtml = strats.map((s) => renderStrategyTag(s, false)).join('');
         const used = Number(pod.used_slots || 0);
         const maxS = Number(pod.max_slots || state.maxSlots);
         const univ = Number(pod.universe || 0);
-        return `<div class="macro-pod-row">
+        const orderType = String(pod.entry_order_type || '').toUpperCase();
+        const orderShort = orderType === 'LIMIT' ? `LMT${pod.limit_ttl ? ` ${pod.limit_ttl}` : ''}` : (orderType === 'MARKET' ? 'MKT' : '');
+        const riskNum = Number(pod.risk_pct || 0);
+        const riskStr = riskNum > 0 ? `${Number(riskNum.toFixed(2))}%R` : '';
+        const execMeta = [orderShort, riskStr].filter(Boolean).join(' · ');
+        const execHtml = execMeta ? `<span class="tui-muted-xs">${escapeHtml(execMeta)}</span>` : '';
+        const rowTip = [pod.label || pid, orderType === 'LIMIT' ? `LIMIT${pod.limit_ttl ? ` (${pod.limit_ttl})` : ''}` : orderType, riskNum > 0 ? `Risk ${riskNum}%` : ''].filter(Boolean).join(' · ');
+        return `<div class="macro-pod-row" title="${escapeHtml(rowTip)}">
           <div class="macro-pod-head">
             <span class="tui-tag ${badgeCls}">${escapeHtml(pid)}</span>
             <span class="tui-muted-xs">${escapeHtml(pod.timeframe || '--')} ${escapeHtml(pod.side || '--')}</span>
             <span class="tui-muted-xs">${used}/${maxS} · ${univ}c</span>
           </div>
-          <div class="macro-pod-strats">${stratHtml}</div>
+          <div class="macro-pod-strats">${execHtml}${stratHtml}</div>
         </div>`;
       }).join('');
     } else {
@@ -768,13 +788,11 @@ function renderSummary(data) {
     }
   }
 
-  // Re-sync diagnostics & watchlist badges if scanner data arrived before summary
+  // Re-sync diagnostics & watchlist badges/buttons with current telemetry
   if (state.lastScanDiagnostics) {
     renderScanDiagnostics(state.lastScanDiagnostics);
   }
-  if (state.lastScannerCoins.length > 0) {
-    renderWatchlistTable();
-  }
+  renderWatchlistTable();
 
   // Active Positions Table & Copilot Selector
   const positions = Array.isArray(data.positions) ? data.positions : [];
@@ -994,6 +1012,12 @@ function renderActivePositions(positions, scanInterval) {
     const slTip = slTipParts.length ? ` title="${escapeHtml(slTipParts.join(' · '))}"` : '';
     const pnlCls = pnl > 0 ? 'c-green' : pnl < 0 ? 'c-red' : 'tui-muted';
     const sideTagCls = side === 'LONG' ? 'tag-long' : side === 'SHORT' ? 'tag-short' : 'tag-muted';
+    const isSLV6 = String(pos.strategy_id || '').toUpperCase() === 'SLV6_H8TREND_L';
+    const tpHtml = Number(pos.tp_price || 0) <= 0
+      ? (isSLV6
+        ? '<span class="tui-muted" title="8h bar-close exit (Donch10 / EMA50 / 3x ATR trail)">8H BAR</span>'
+        : '<span class="tui-muted">TRAIL</span>')
+      : fmtPrice(pos.tp_price);
 
     return `<tr data-pos-symbol="${sym}" class="${isSelected ? 'is-selected' : ''} ${baseTintCls} ${tickPulseCls}">
       <td class="cell-symbol">${sym}</td>
@@ -1003,7 +1027,7 @@ function renderActivePositions(positions, scanInterval) {
       <td class="num">${fmtPrice(pos.entry_price)}</td>
       <td class="num">${fmtPrice(pos.mark_price)}</td>
       <td${slTip}>${fmtPrice(pos.sl_price)}${slMetaHtml}</td>
-      <td class="num">${Number(pos.tp_price || 0) <= 0 ? '<span class="tui-muted">TRAIL</span>' : fmtPrice(pos.tp_price)}</td>
+      <td class="num">${tpHtml}</td>
       <td class="num ${pnlCls}">${fmtMoney(pnl, true)}</td>
       <td class="num ${pnlCls}">${fmtPct(roe, 1, true)}</td>
       <td class="num tui-muted">${fmtDuration(pos.duration_sec)}</td>
@@ -1069,6 +1093,7 @@ function renderScanDiagnostics(diag, fallbackAt) {
   const slv3Cnt = Number(diag.slv3_eligible || 0);
   const slv4Cnt = Number(diag.slv4_eligible || 0);
   const slv5Cnt = Number(diag.slv5_eligible || 0);
+  const slv6Cnt = Number(diag.slv6_eligible || 0);
   const bookMissing = Number(diag.book_missing || 0);
   const gridEl = document.getElementById('scan-diag-grid');
   if (gridEl) {
@@ -1080,21 +1105,62 @@ function renderScanDiagnostics(diag, fallbackAt) {
   setText('diag-side', String(Number(diag.vol_rejected || 0)));
   setText('diag-vwap', String(Number(diag.spread_rejected || 0)));
 
+  const longSleeves = [];
+  if (slv2Cnt > 0 || Boolean(telem.slv2_enabled) || !state.lastSummaryData) longSleeves.push({ key: 'S2', label: 'SLV2', cnt: slv2Cnt });
+  if (slv4Cnt > 0 || Boolean(telem.slv4_enabled)) longSleeves.push({ key: 'S4', label: 'SLV4', cnt: slv4Cnt });
+  if (slv6Cnt > 0 || Boolean(telem.slv6_enabled) || !state.lastSummaryData) longSleeves.push({ key: 'S6', label: 'SLV6', cnt: slv6Cnt });
+  if (longSleeves.length === 0) longSleeves.push({ key: 'S2', label: 'SLV2', cnt: slv2Cnt });
+
+  const longTotal = longSleeves.reduce((sum, s) => sum + s.cnt, 0);
   const kLong = document.getElementById('diag-k-long');
-  const showS4 = slv4Cnt > 0 || Boolean(telem.slv4_enabled);
-  if (kLong) kLong.textContent = showS4 ? 'S2/S4' : 'SLV2';
+  if (kLong) kLong.textContent = longSleeves.length === 1 ? longSleeves[0].label : longSleeves.map((s) => s.key).join('/');
   const errEl = document.getElementById('diag-err');
   if (errEl) {
-    errEl.textContent = showS4 ? `${slv2Cnt}/${slv4Cnt}` : String(slv2Cnt);
-    errEl.className = `metric-v ${(slv2Cnt + slv4Cnt) > 0 ? 'c-green' : 'tui-muted'}`;
+    errEl.textContent = longSleeves.map((s) => String(s.cnt)).join('/');
+    errEl.className = `metric-v ${longTotal > 0 ? 'c-green' : 'tui-muted'}`;
+    errEl.title = `Eligible LONG: ${longSleeves.map((s) => `${s.label}=${s.cnt}`).join(', ')}`;
   }
+
+  const shortSleeves = [];
+  if (slv3Cnt > 0 || Boolean(telem.slv3_enabled) || !state.lastSummaryData) shortSleeves.push({ key: 'S3', label: 'SLV3', cnt: slv3Cnt });
+  if (slv5Cnt > 0 || Boolean(telem.slv5_enabled)) shortSleeves.push({ key: 'S5', label: 'SLV5', cnt: slv5Cnt });
+  if (shortSleeves.length === 0) shortSleeves.push({ key: 'S3', label: 'SLV3', cnt: slv3Cnt });
+
+  const shortTotal = shortSleeves.reduce((sum, s) => sum + s.cnt, 0);
   const kShort = document.getElementById('diag-k-short');
-  const showS5 = slv5Cnt > 0 || Boolean(telem.slv5_enabled);
-  if (kShort) kShort.textContent = showS5 ? 'S3/S5' : 'SLV3';
+  if (kShort) kShort.textContent = shortSleeves.length === 1 ? shortSleeves[0].label : shortSleeves.map((s) => s.key).join('/');
   const selEl = document.getElementById('diag-sel');
   if (selEl) {
-    selEl.textContent = showS5 ? `${slv3Cnt}/${slv5Cnt}` : String(slv3Cnt);
-    selEl.className = `metric-v ${(slv3Cnt + slv5Cnt) > 0 ? 'c-cyan' : 'tui-muted'}`;
+    selEl.textContent = shortSleeves.map((s) => String(s.cnt)).join('/');
+    selEl.className = `metric-v ${shortTotal > 0 ? 'c-cyan' : 'tui-muted'}`;
+    selEl.title = `Eligible SHORT: ${shortSleeves.map((s) => `${s.label}=${s.cnt}`).join(', ')}`;
+  }
+}
+
+function syncWatchlistPodButtons(telem, counts) {
+  const hasSummary = Boolean(state.lastSummaryData);
+  const visibleMap = {
+    SLV2: hasSummary ? (Boolean(telem.slv2_enabled) || counts.SLV2 > 0) : true,
+    SLV3: hasSummary ? (Boolean(telem.slv3_enabled) || counts.SLV3 > 0) : true,
+    SLV4: hasSummary ? (Boolean(telem.slv4_enabled) || counts.SLV4 > 0) : counts.SLV4 > 0,
+    SLV5: hasSummary ? (Boolean(telem.slv5_enabled) || counts.SLV5 > 0) : counts.SLV5 > 0,
+    SLV6: hasSummary ? (Boolean(telem.slv6_enabled) || counts.SLV6 > 0) : true
+  };
+  let activeHidden = false;
+  document.querySelectorAll('[data-scan-pod]').forEach((btn) => {
+    const pod = String(btn.dataset.scanPod || 'ALL').toUpperCase();
+    if (pod === 'ALL') return;
+    const show = visibleMap[pod] !== false;
+    btn.classList.toggle('hidden', !show);
+    if (!show && state.scannerPodFilter === pod) {
+      activeHidden = true;
+    }
+  });
+  if (activeHidden) {
+    state.scannerPodFilter = 'ALL';
+    document.querySelectorAll('[data-scan-pod]').forEach((b) => {
+      b.classList.toggle('is-active', String(b.dataset.scanPod || '').toUpperCase() === 'ALL');
+    });
   }
 }
 
@@ -1102,7 +1168,7 @@ function renderWatchlistTable() {
   const tbody = document.getElementById('scanner-tbody');
   const badge = document.getElementById('scan-count-badge');
   const filter = state.scannerFilter.trim().toUpperCase();
-  const podFilter = String(state.scannerPodFilter || 'ALL').toUpperCase();
+  let podFilter = String(state.scannerPodFilter || 'ALL').toUpperCase();
 
   let slv2Count = 0;
   let slv3Count = 0;
@@ -1118,6 +1184,10 @@ function renderWatchlistTable() {
     if (pods.includes('SLV6')) slv6Count += 1;
   }
 
+  const telem = (state.lastSummaryData && state.lastSummaryData.telemetry) || {};
+  syncWatchlistPodButtons(telem, { SLV2: slv2Count, SLV3: slv3Count, SLV4: slv4Count, SLV5: slv5Count, SLV6: slv6Count });
+  podFilter = String(state.scannerPodFilter || 'ALL').toUpperCase();
+
   const list = state.lastScannerCoins.filter((c) => {
     const primaryPod = String(c.pod || 'DUO').toUpperCase();
     const pods = Array.isArray(c.pods) && c.pods.length > 0 ? c.pods.map((p) => String(p).toUpperCase()) : [primaryPod];
@@ -1131,12 +1201,13 @@ function renderWatchlistTable() {
   });
 
   if (badge) {
-    const telem = (state.lastSummaryData && state.lastSummaryData.telemetry) || {};
-    const parts = [`S2:${slv2Count}`, `S3:${slv3Count}`];
+    const parts = [];
+    if (slv2Count > 0 || telem.slv2_enabled || !state.lastSummaryData) parts.push(`S2:${slv2Count}`);
+    if (slv3Count > 0 || telem.slv3_enabled || !state.lastSummaryData) parts.push(`S3:${slv3Count}`);
     if (slv4Count > 0 || telem.slv4_enabled) parts.push(`S4:${slv4Count}`);
     if (slv5Count > 0 || telem.slv5_enabled) parts.push(`S5:${slv5Count}`);
-    if (slv6Count > 0 || telem.slv6_enabled) parts.push(`S6:${slv6Count}`);
-    badge.textContent = `[${state.lastScannerCoins.length} · ${parts.join(' ')}]`;
+    if (slv6Count > 0 || telem.slv6_enabled || !state.lastSummaryData) parts.push(`S6:${slv6Count}`);
+    badge.textContent = `[${state.lastScannerCoins.length}${parts.length ? ` · ${parts.join(' ')}` : ''}]`;
   }
   if (!tbody) return;
 

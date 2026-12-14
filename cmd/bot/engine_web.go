@@ -2,10 +2,12 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
 
+	"trml/internal/config"
 	"trml/internal/model"
 	"trml/internal/strategy"
 	"trml/internal/web"
@@ -227,73 +229,39 @@ func (e *BotEngine) getTelemetry() *web.TelemetryDTO {
 	}
 
 	var activePods []web.ActivePodDTO
-	if e.cfg.Duo.SLV2.Enabled {
+	appendPod := func(id, label, tf, side, stratID string, slv config.DuoSleeveConfig, used, maxOwn, universe int) {
+		if maxOwn <= 0 {
+			maxOwn = e.cfg.MaxSlots
+		}
+		orderType, limitTTL := podExecMeta(e.cfg, slv)
 		activePods = append(activePods, web.ActivePodDTO{
-			ID:         "SLV2",
-			Label:      "SLV2 CTA 4H LONG",
-			Timeframe:  "4h",
-			Side:       "LONG",
-			Strategies: []string{strategy.StrategyIDSLV2CTA4hLong},
-			MaxSlots:   e.cfg.MaxSlots,
-			UsedSlots:  slv2Used,
-			Universe:   slv2Count,
+			ID:             id,
+			Label:          label,
+			Timeframe:      tf,
+			Side:           side,
+			Strategies:     []string{stratID},
+			MaxSlots:       maxOwn,
+			UsedSlots:      used,
+			Universe:       universe,
+			EntryOrderType: orderType,
+			LimitTTL:       limitTTL,
+			RiskPct:        podRiskPct(e.cfg, slv.RiskScale),
 		})
+	}
+	if e.cfg.Duo.SLV2.Enabled {
+		appendPod("SLV2", "SLV2 CTA 4H LONG", "4h", "LONG", strategy.StrategyIDSLV2CTA4hLong, e.cfg.Duo.SLV2, slv2Used, e.cfg.MaxSlots, slv2Count)
 	}
 	if e.cfg.Duo.SLV3.Enabled {
-		activePods = append(activePods, web.ActivePodDTO{
-			ID:         "SLV3",
-			Label:      "SLV3 TREND 2H SHORT",
-			Timeframe:  "2h",
-			Side:       "SHORT",
-			Strategies: []string{strategy.StrategyIDSLV3Trend2hShort},
-			MaxSlots:   e.cfg.MaxSlots,
-			UsedSlots:  slv3Used,
-			Universe:   slv3Count,
-		})
+		appendPod("SLV3", "SLV3 TREND 2H SHORT", "2h", "SHORT", strategy.StrategyIDSLV3Trend2hShort, e.cfg.Duo.SLV3, slv3Used, e.cfg.MaxSlots, slv3Count)
 	}
 	if e.cfg.Duo.SLV4.Enabled {
-		activePods = append(activePods, web.ActivePodDTO{
-			ID:         "SLV4",
-			Label:      "SLV4 CARRY 4H LONG",
-			Timeframe:  "4h",
-			Side:       "LONG",
-			Strategies: []string{strategy.StrategyIDSLV4Carry4hLong},
-			MaxSlots:   e.cfg.MaxSlots,
-			UsedSlots:  slv4Used,
-			Universe:   slv4Count,
-		})
+		appendPod("SLV4", "SLV4 CARRY 4H LONG", "4h", "LONG", strategy.StrategyIDSLV4Carry4hLong, e.cfg.Duo.SLV4, slv4Used, e.cfg.MaxSlots, slv4Count)
 	}
 	if e.cfg.Duo.SLV5.Enabled {
-		maxOwn := e.cfg.Duo.SLV5.StandbyMaxOwnSlots
-		if maxOwn <= 0 {
-			maxOwn = e.cfg.MaxSlots
-		}
-		activePods = append(activePods, web.ActivePodDTO{
-			ID:         "SLV5",
-			Label:      "SLV5 PULLBACK 1H SHORT",
-			Timeframe:  "1h",
-			Side:       "SHORT",
-			Strategies: []string{strategy.StrategyIDSLV5Pullback1hShort},
-			MaxSlots:   maxOwn,
-			UsedSlots:  slv5Used,
-			Universe:   slv5Count,
-		})
+		appendPod("SLV5", "SLV5 PULLBACK 1H SHORT", "1h", "SHORT", strategy.StrategyIDSLV5Pullback1hShort, e.cfg.Duo.SLV5, slv5Used, e.cfg.Duo.SLV5.StandbyMaxOwnSlots, slv5Count)
 	}
 	if e.cfg.Duo.SLV6.Enabled {
-		maxOwn := e.cfg.Duo.SLV6.MaxOwnSlots
-		if maxOwn <= 0 {
-			maxOwn = e.cfg.MaxSlots
-		}
-		activePods = append(activePods, web.ActivePodDTO{
-			ID:         "SLV6",
-			Label:      "SLV6 TREND 8H LONG",
-			Timeframe:  "8h",
-			Side:       "LONG",
-			Strategies: []string{strategy.StrategyIDSLV6H8TrendLong},
-			MaxSlots:   maxOwn,
-			UsedSlots:  slv6Used,
-			Universe:   slv6Count,
-		})
+		appendPod("SLV6", "SLV6 TREND 8H LONG", "8h", "LONG", strategy.StrategyIDSLV6H8TrendLong, e.cfg.Duo.SLV6, slv6Used, e.cfg.Duo.SLV6.MaxOwnSlots, slv6Count)
 	}
 
 	side := "NONE"
@@ -328,6 +296,35 @@ func (e *BotEngine) getTelemetry() *web.TelemetryDTO {
 		SLV6Count:             slv6Count,
 		ActivePods:            activePods,
 	}
+}
+
+func podRiskPct(cfg *config.Config, scale float64) float64 {
+	if cfg == nil {
+		return 0
+	}
+	eff := cfg.RiskPerTradePct.InexactFloat64()
+	if scale > 0 && scale != 1.0 {
+		eff *= scale
+		if cfg.MaxEffectiveRiskPerTradePct > 0 && eff > cfg.MaxEffectiveRiskPerTradePct {
+			eff = cfg.MaxEffectiveRiskPerTradePct
+		}
+	}
+	return math.Round(eff*10000) / 100
+}
+
+func podExecMeta(cfg *config.Config, slv config.DuoSleeveConfig) (string, string) {
+	orderType := strings.ToUpper(strings.TrimSpace(slv.EntryOrderType))
+	if orderType == "" && cfg != nil {
+		orderType = strings.ToUpper(strings.TrimSpace(cfg.EntryOrderType))
+	}
+	if orderType != "LIMIT" {
+		return orderType, ""
+	}
+	ttl := slv.LimitTTL
+	if ttl <= 0 && cfg != nil {
+		ttl = cfg.LimitOrderTimeout
+	}
+	return orderType, formatCompactDuration(ttl)
 }
 
 func formatCompactDuration(d time.Duration) string {
