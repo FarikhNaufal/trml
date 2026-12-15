@@ -91,6 +91,8 @@ type LiveOrderRecord struct {
 	TP1Price            decimal.Decimal
 	ATRAtEntry          decimal.Decimal
 	CreatedAt           time.Time
+	PositionGeneration  uint64
+	PositionSide        Side
 	SignalAuditID       int64
 	SlippageLogged      bool
 }
@@ -241,6 +243,7 @@ type OrderTradeUpdateEvent struct {
 	ClientOrderID   string
 	ExchangeOrderID int64
 	Symbol          string
+	OrderSide       Side
 	Status          OrderLifecycleStatus
 	CumFilledQty    decimal.Decimal
 	LastFilledQty   decimal.Decimal

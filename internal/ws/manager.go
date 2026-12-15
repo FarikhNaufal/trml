@@ -1095,10 +1095,18 @@ func (m *StreamManager) ProcessMessage(msg []byte) {
 				status = model.OrderLifecycleStatus(otu.Order.Status)
 			}
 			if m.Handlers.OnOrderTradeUpdateDetailed != nil {
+				var orderSide model.Side
+				switch strings.ToUpper(strings.TrimSpace(otu.Order.Side)) {
+				case "BUY":
+					orderSide = model.SideLong
+				case "SELL":
+					orderSide = model.SideShort
+				}
 				m.Handlers.OnOrderTradeUpdateDetailed(model.OrderTradeUpdateEvent{
 					ClientOrderID:   otu.Order.ClientOrderID,
 					ExchangeOrderID: otu.Order.ExchangeOrderID,
 					Symbol:          otu.Order.Symbol,
+					OrderSide:       orderSide,
 					Status:          status,
 					CumFilledQty:    cumQty,
 					LastFilledQty:   lastQty,

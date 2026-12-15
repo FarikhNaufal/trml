@@ -369,32 +369,38 @@ func (b *BinanceLiveBroker) executeProtectionPlan(action model.ProtectionPlanAct
 		prot.TPStatus = model.ProtectionAcked
 	}
 
+	posGen := b.currentPositionGenerationLocked(action.Symbol)
+	posSide := b.PositionSides[action.Symbol]
 	b.OrdersByClient[action.ClientSLAlgoID] = &model.LiveOrderRecord{
-		ClientOrderID:   action.ClientSLAlgoID,
-		ExchangeOrderID: newSLOrderID,
-		Symbol:          action.Symbol,
-		Side:            action.ExitSide,
-		IsEntry:         false,
-		IsAlgo:          true,
-		Status:          model.StatusNew,
-		TargetQty:       action.TargetQty,
-		SLPrice:         action.SLPrice,
-		CreatedAt:       time.Now().UTC(),
+		ClientOrderID:      action.ClientSLAlgoID,
+		ExchangeOrderID:    newSLOrderID,
+		Symbol:             action.Symbol,
+		Side:               action.ExitSide,
+		IsEntry:            false,
+		IsAlgo:             true,
+		Status:             model.StatusNew,
+		TargetQty:          action.TargetQty,
+		SLPrice:            action.SLPrice,
+		PositionGeneration: posGen,
+		PositionSide:       posSide,
+		CreatedAt:          time.Now().UTC(),
 	}
 	b.OrdersByExchangeID[newSLOrderID] = b.OrdersByClient[action.ClientSLAlgoID]
 
 	if newTPOrderID != 0 {
 		b.OrdersByClient[action.ClientTPAlgoID] = &model.LiveOrderRecord{
-			ClientOrderID:   action.ClientTPAlgoID,
-			ExchangeOrderID: newTPOrderID,
-			Symbol:          action.Symbol,
-			Side:            action.ExitSide,
-			IsEntry:         false,
-			IsAlgo:          true,
-			Status:          model.StatusNew,
-			TargetQty:       action.TargetQty,
-			TPPrice:         action.TPPrice,
-			CreatedAt:       time.Now().UTC(),
+			ClientOrderID:      action.ClientTPAlgoID,
+			ExchangeOrderID:    newTPOrderID,
+			Symbol:             action.Symbol,
+			Side:               action.ExitSide,
+			IsEntry:            false,
+			IsAlgo:             true,
+			Status:             model.StatusNew,
+			TargetQty:          action.TargetQty,
+			TPPrice:            action.TPPrice,
+			PositionGeneration: posGen,
+			PositionSide:       posSide,
+			CreatedAt:          time.Now().UTC(),
 		}
 		b.OrdersByExchangeID[newTPOrderID] = b.OrdersByClient[action.ClientTPAlgoID]
 	}
@@ -403,16 +409,18 @@ func (b *BinanceLiveBroker) executeProtectionPlan(action model.ProtectionPlanAct
 		prot.TP1OrderID = newTP1OrderID
 		prot.TP1ClientOrderID = actualTP1ClientID
 		b.OrdersByClient[actualTP1ClientID] = &model.LiveOrderRecord{
-			ClientOrderID:   actualTP1ClientID,
-			ExchangeOrderID: newTP1OrderID,
-			Symbol:          action.Symbol,
-			Side:            action.ExitSide,
-			IsEntry:         false,
-			IsAlgo:          false,
-			Status:          model.StatusNew,
-			TargetQty:       action.TP1Qty,
-			LimitPrice:      action.TP1Price,
-			CreatedAt:       time.Now().UTC(),
+			ClientOrderID:      actualTP1ClientID,
+			ExchangeOrderID:    newTP1OrderID,
+			Symbol:             action.Symbol,
+			Side:               action.ExitSide,
+			IsEntry:            false,
+			IsAlgo:             false,
+			Status:             model.StatusNew,
+			TargetQty:          action.TP1Qty,
+			LimitPrice:         action.TP1Price,
+			PositionGeneration: posGen,
+			PositionSide:       posSide,
+			CreatedAt:          time.Now().UTC(),
 		}
 		b.OrdersByExchangeID[newTP1OrderID] = b.OrdersByClient[actualTP1ClientID]
 	} else if action.CancelTP1ID != 0 && prot.TP1OrderID == action.CancelTP1ID {
@@ -738,16 +746,18 @@ func (b *BinanceLiveBroker) RepairFailedProtections(now time.Time) {
 		b.LastSentSLPrices[tgt.symbol] = slPrice
 
 		b.OrdersByClient[tgt.clientSLAlgoID] = &model.LiveOrderRecord{
-			ClientOrderID:   tgt.clientSLAlgoID,
-			ExchangeOrderID: newSLID,
-			Symbol:          tgt.symbol,
-			Side:            tgt.exitSide,
-			IsEntry:         false,
-			IsAlgo:          true,
-			Status:          model.StatusNew,
-			TargetQty:       tgt.qty,
-			SLPrice:         slPrice,
-			CreatedAt:       now,
+			ClientOrderID:      tgt.clientSLAlgoID,
+			ExchangeOrderID:    newSLID,
+			Symbol:             tgt.symbol,
+			Side:               tgt.exitSide,
+			IsEntry:            false,
+			IsAlgo:             true,
+			Status:             model.StatusNew,
+			TargetQty:          tgt.qty,
+			SLPrice:            slPrice,
+			PositionGeneration: b.currentPositionGenerationLocked(tgt.symbol),
+			PositionSide:       b.PositionSides[tgt.symbol],
+			CreatedAt:          now,
 		}
 		b.OrdersByExchangeID[newSLID] = b.OrdersByClient[tgt.clientSLAlgoID]
 		b.notifyPositionSavedLocked(tgt.symbol)
@@ -897,16 +907,18 @@ func (b *BinanceLiveBroker) RepairFailedProtections(now time.Time) {
 		prot.LastError = ""
 
 		b.OrdersByClient[tgt.clientTPAlgoID] = &model.LiveOrderRecord{
-			ClientOrderID:   tgt.clientTPAlgoID,
-			ExchangeOrderID: newTPID,
-			Symbol:          tgt.symbol,
-			Side:            tgt.exitSide,
-			IsEntry:         false,
-			IsAlgo:          true,
-			Status:          model.StatusNew,
-			TargetQty:       tgt.qty,
-			TPPrice:         tpPrice,
-			CreatedAt:       now,
+			ClientOrderID:      tgt.clientTPAlgoID,
+			ExchangeOrderID:    newTPID,
+			Symbol:             tgt.symbol,
+			Side:               tgt.exitSide,
+			IsEntry:            false,
+			IsAlgo:             true,
+			Status:             model.StatusNew,
+			TargetQty:          tgt.qty,
+			TPPrice:            tpPrice,
+			PositionGeneration: b.currentPositionGenerationLocked(tgt.symbol),
+			PositionSide:       b.PositionSides[tgt.symbol],
+			CreatedAt:          now,
 		}
 		b.OrdersByExchangeID[newTPID] = b.OrdersByClient[tgt.clientTPAlgoID]
 		b.notifyPositionSavedLocked(tgt.symbol)
@@ -1134,16 +1146,18 @@ func (b *BinanceLiveBroker) replaceStopLossAsync(req slReplaceRequest) {
 						b.ProtectionTiers[req.symbol] = req.targetTier
 					}
 					b.OrdersByClient[req.clientSLAlgoID] = &model.LiveOrderRecord{
-						ClientOrderID:   req.clientSLAlgoID,
-						ExchangeOrderID: newID,
-						Symbol:          req.symbol,
-						Side:            req.exitSide,
-						TargetQty:       req.targetQty,
-						SLPrice:         req.targetSL,
-						Status:          model.StatusNew,
-						IsEntry:         false,
-						IsAlgo:          true,
-						CreatedAt:       time.Now().UTC(),
+						ClientOrderID:      req.clientSLAlgoID,
+						ExchangeOrderID:    newID,
+						Symbol:             req.symbol,
+						Side:               req.exitSide,
+						TargetQty:          req.targetQty,
+						SLPrice:            req.targetSL,
+						Status:             model.StatusNew,
+						IsEntry:            false,
+						IsAlgo:             true,
+						PositionGeneration: b.currentPositionGenerationLocked(req.symbol),
+						PositionSide:       b.PositionSides[req.symbol],
+						CreatedAt:          time.Now().UTC(),
 					}
 					b.OrdersByExchangeID[newID] = b.OrdersByClient[req.clientSLAlgoID]
 					b.notifyPositionSavedLocked(req.symbol)

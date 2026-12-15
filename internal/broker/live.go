@@ -110,6 +110,7 @@ type pendingStrategyExit struct {
 type brokerOpsState struct {
 	ignoredOrphanSymbols    map[string]bool                 // symbol -> unmanaged orphan ignored per ORPHAN_POSITION_POLICY=IGNORE
 	recentlyClosedClientIDs map[string]time.Time            // clientOrderID -> timestamp closed to ignore late WS/Query replays
+	staleExitExchangeIDs    map[int64]time.Time             // exchangeOrderID -> timestamp detached on close/flip to fence late WS exit frames
 	emergencyFailBackoff    map[string]time.Time            // symbol -> backoff timestamp after failed 3x emergency close attempts
 	pendingStrategyExits    map[string]*pendingStrategyExit // symbol -> durable structural exit awaiting position flat confirmation
 	positionGenerations     map[string]uint64               // symbol -> monotonic generation bumped on flat/side-flip to fence stale intents
@@ -591,11 +592,63 @@ func (b *BinanceLiveBroker) recentlyClosedClientIDLocked(clientOrderID string, n
 	return true
 }
 
+func (b *BinanceLiveBroker) markStaleExitOrderLocked(clientOrderID string, exchangeOrderID int64, now time.Time) {
+	if clientOrderID != "" {
+		b.recordRecentlyClosedLocked(clientOrderID, now)
+	}
+	if exchangeOrderID != 0 {
+		if b.ops.staleExitExchangeIDs == nil {
+			b.ops.staleExitExchangeIDs = make(map[int64]time.Time)
+		}
+		if len(b.ops.staleExitExchangeIDs) > 1000 {
+			for id, ts := range b.ops.staleExitExchangeIDs {
+				if now.Sub(ts) > 10*time.Minute {
+					delete(b.ops.staleExitExchangeIDs, id)
+				}
+			}
+		}
+		b.ops.staleExitExchangeIDs[exchangeOrderID] = now
+	}
+}
+
+func (b *BinanceLiveBroker) isStaleExitExchangeIDLocked(exchangeOrderID int64, now time.Time) bool {
+	if exchangeOrderID == 0 || b.ops.staleExitExchangeIDs == nil {
+		return false
+	}
+	ts, ok := b.ops.staleExitExchangeIDs[exchangeOrderID]
+	if !ok {
+		return false
+	}
+	if now.Sub(ts) > 10*time.Minute {
+		delete(b.ops.staleExitExchangeIDs, exchangeOrderID)
+		return false
+	}
+	return true
+}
+
+func (b *BinanceLiveBroker) detachStaleExitOrdersForSymbolLocked(symbol string, now time.Time) {
+	if prot := b.Protections[symbol]; prot != nil {
+		b.markStaleExitOrderLocked(prot.SLClientAlgoID, prot.SLOrderID, now)
+		b.markStaleExitOrderLocked(prot.TPClientAlgoID, prot.TPOrderID, now)
+		b.markStaleExitOrderLocked(prot.TP1ClientOrderID, prot.TP1OrderID, now)
+	}
+	for cID, ord := range b.OrdersByClient {
+		if ord != nil && ord.Symbol == symbol && !ord.IsEntry {
+			b.markStaleExitOrderLocked(cID, ord.ExchangeOrderID, now)
+			if ord.ExchangeOrderID != 0 {
+				delete(b.OrdersByExchangeID, ord.ExchangeOrderID)
+			}
+			delete(b.OrdersByClient, cID)
+		}
+	}
+}
+
 func (b *BinanceLiveBroker) cleanupClosedPositionLocked(symbol string) []model.LiveOrderRecord {
 	now := time.Now().UTC()
 	if baseCID := b.PositionClientOrderIDs[symbol]; baseCID != "" {
 		b.recordRecentlyClosedLocked(baseCID, now)
 	}
+	b.detachStaleExitOrdersForSymbolLocked(symbol, now)
 	var entryOrdersToCancel []model.LiveOrderRecord
 	for _, ord := range b.OrdersByClient {
 		if ord != nil && ord.Symbol == symbol && ord.IsEntry {
@@ -686,6 +739,7 @@ func (b *BinanceLiveBroker) resetForPositionSideFlipLocked(symbol string, newSid
 	}
 	slog.Warn("live: detected position side flip without flat snapshot; clearing stale state and protections",
 		"symbol", symbol, "prevSide", b.PositionSides[symbol], "newSide", newSide, "qty", newQty)
+	b.detachStaleExitOrdersForSymbolLocked(symbol, eventTime)
 	delete(b.Protections, symbol)
 	delete(b.PositionClientOrderIDs, symbol)
 	delete(b.PositionStrategyIDs, symbol)
@@ -706,6 +760,7 @@ func (b *BinanceLiveBroker) resetForPositionSideFlipLocked(symbol string, newSid
 }
 
 func (b *BinanceLiveBroker) clearSymbolStateLocked(symbol string) {
+	b.detachStaleExitOrdersForSymbolLocked(symbol, time.Now().UTC())
 	delete(b.ActivePositions, symbol)
 	delete(b.PositionOpenTimes, symbol)
 	delete(b.PositionSides, symbol)

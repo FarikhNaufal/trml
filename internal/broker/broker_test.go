@@ -11070,3 +11070,205 @@ func TestLiveBroker_HandleOrderUpdate_ExitPartialZeroConfirmAndTiers(t *testing.
 		}
 	})
 }
+
+func TestLiveBroker_WSOldExitAfterFlipDoesNotDeleteNewPositionOrCancelNewSL(t *testing.T) {
+	now := time.Now().UTC()
+
+	t.Run("tracked_and_untracked_old_exit_after_flip_ignored", func(t *testing.T) {
+		b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5.0})
+		defer b.Close()
+
+		var canceledSLs []int64
+		var mu sync.Mutex
+		b.CancelAlgoOrderFn = func(ctx context.Context, symbol string, algoID int64) error {
+			mu.Lock()
+			canceledSLs = append(canceledSLs, algoID)
+			mu.Unlock()
+			return nil
+		}
+
+		// Initial LONG 1 position with SL 400.
+		b.Mu.Lock()
+		b.ActivePositions["SOLUSDT"] = decimal.NewFromFloat(1.0)
+		b.PositionSides["SOLUSDT"] = model.SideLong
+		b.PositionEntryPrices["SOLUSDT"] = decimal.NewFromFloat(100.0)
+		b.Protections["SOLUSDT"] = &model.LivePositionProtection{
+			Symbol:         "SOLUSDT",
+			Side:           model.SideLong,
+			SLOrderID:      400,
+			SLClientAlgoID: "ALGO_SL_OLD_400",
+			SLPrice:        decimal.NewFromFloat(95.0),
+			SLStatus:       model.ProtectionAcked,
+			ProtectedQty:   decimal.NewFromFloat(1.0),
+		}
+		b.OrdersByClient["ALGO_SL_OLD_400"] = &model.LiveOrderRecord{
+			ClientOrderID:   "ALGO_SL_OLD_400",
+			ExchangeOrderID: 400,
+			Symbol:          "SOLUSDT",
+			Side:            model.SideShort,
+			IsEntry:         false,
+			IsAlgo:          true,
+			SLPrice:         decimal.NewFromFloat(95.0),
+			TargetQty:       decimal.NewFromFloat(1.0),
+			Status:          model.StatusNew,
+			PositionSide:    model.SideLong,
+		}
+		b.OrdersByExchangeID[400] = b.OrdersByClient["ALGO_SL_OLD_400"]
+		b.Mu.Unlock()
+
+		// Position flips LONG 1 -> SHORT 1 without flat snapshot, then new SL 500 is installed.
+		b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
+			WalletBalance:    decimal.NewFromFloat(200),
+			AvailableBalance: decimal.NewFromFloat(180),
+			EventTime:        now,
+			Positions: map[string]model.LivePosition{
+				"SOLUSDT": {Symbol: "SOLUSDT", Side: model.SideShort, Qty: decimal.NewFromFloat(1.0), EntryPrice: decimal.NewFromFloat(105.0)},
+			},
+		})
+		b.Mu.Lock()
+		genShort := b.currentPositionGenerationLocked("SOLUSDT")
+		b.Protections["SOLUSDT"] = &model.LivePositionProtection{
+			Symbol:         "SOLUSDT",
+			Side:           model.SideShort,
+			SLOrderID:      500,
+			SLClientAlgoID: "ALGO_SL_NEW_500",
+			SLPrice:        decimal.NewFromFloat(110.0),
+			SLStatus:       model.ProtectionAcked,
+			ProtectedQty:   decimal.NewFromFloat(1.0),
+		}
+		b.OrdersByClient["ALGO_SL_NEW_500"] = &model.LiveOrderRecord{
+			ClientOrderID:      "ALGO_SL_NEW_500",
+			ExchangeOrderID:    500,
+			Symbol:             "SOLUSDT",
+			Side:               model.SideLong,
+			IsEntry:            false,
+			IsAlgo:             true,
+			SLPrice:            decimal.NewFromFloat(110.0),
+			TargetQty:          decimal.NewFromFloat(1.0),
+			Status:             model.StatusNew,
+			PositionGeneration: genShort,
+			PositionSide:       model.SideShort,
+		}
+		b.OrdersByExchangeID[500] = b.OrdersByClient["ALGO_SL_NEW_500"]
+		b.Mu.Unlock()
+
+		// Late FILLED event for old LONG exit SL 400 AND untracked ALGO_SL_OLD_399 arrive.
+		b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
+			ClientOrderID:   "ALGO_SL_OLD_400",
+			ExchangeOrderID: 400,
+			Symbol:          "SOLUSDT",
+			OrderSide:       model.SideShort,
+			Status:          model.StatusFilled,
+			CumFilledQty:    decimal.NewFromFloat(1.0),
+			AvgPrice:        decimal.NewFromFloat(95.0),
+		})
+		b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
+			ClientOrderID:   "ALGO_SL_OLD_399",
+			ExchangeOrderID: 399,
+			Symbol:          "SOLUSDT",
+			OrderSide:       model.SideShort,
+			Status:          model.StatusFilled,
+			CumFilledQty:    decimal.NewFromFloat(1.0),
+			AvgPrice:        decimal.NewFromFloat(95.0),
+		})
+
+		b.Mu.Lock()
+		qty := b.ActivePositions["SOLUSDT"]
+		side := b.PositionSides["SOLUSDT"]
+		prot := b.Protections["SOLUSDT"]
+		b.Mu.Unlock()
+		mu.Lock()
+		canceled := append([]int64(nil), canceledSLs...)
+		mu.Unlock()
+		if !qty.Equal(decimal.NewFromFloat(1.0)) || side != model.SideShort || prot == nil || prot.SLOrderID != 500 || len(canceled) != 0 {
+			t.Fatalf("new SHORT position/protection clobbered: qty=%s side=%s prot=%+v canceled=%v", qty, side, prot, canceled)
+		}
+	})
+
+	t.Run("flip_during_ConfirmPositionZeroFn_aborts_stale_close", func(t *testing.T) {
+		b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5.0})
+		defer b.Close()
+
+		var canceledSLs []int64
+		var mu sync.Mutex
+		b.CancelAlgoOrderFn = func(ctx context.Context, symbol string, algoID int64) error {
+			mu.Lock()
+			canceledSLs = append(canceledSLs, algoID)
+			mu.Unlock()
+			return nil
+		}
+		b.ConfirmPositionZeroFn = func(ctx context.Context, symbol string) (bool, error) {
+			// Flip to SHORT 1 and install SL 500 while REST confirm is in flight!
+			b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
+				WalletBalance:    decimal.NewFromFloat(200),
+				AvailableBalance: decimal.NewFromFloat(180),
+				EventTime:        now.Add(time.Second),
+				Positions: map[string]model.LivePosition{
+					"SOLUSDT": {Symbol: "SOLUSDT", Side: model.SideShort, Qty: decimal.NewFromFloat(1.0), EntryPrice: decimal.NewFromFloat(105.0)},
+				},
+			})
+			b.Mu.Lock()
+			b.Protections["SOLUSDT"] = &model.LivePositionProtection{
+				Symbol:         "SOLUSDT",
+				Side:           model.SideShort,
+				SLOrderID:      500,
+				SLClientAlgoID: "ALGO_SL_NEW_500",
+				SLPrice:        decimal.NewFromFloat(110.0),
+				SLStatus:       model.ProtectionAcked,
+				ProtectedQty:   decimal.NewFromFloat(1.0),
+			}
+			b.Mu.Unlock()
+			return true, nil
+		}
+
+		b.Mu.Lock()
+		b.ActivePositions["SOLUSDT"] = decimal.NewFromFloat(1.0)
+		b.PositionSides["SOLUSDT"] = model.SideLong
+		b.PositionEntryPrices["SOLUSDT"] = decimal.NewFromFloat(100.0)
+		b.Protections["SOLUSDT"] = &model.LivePositionProtection{
+			Symbol:         "SOLUSDT",
+			Side:           model.SideLong,
+			SLOrderID:      400,
+			SLClientAlgoID: "ALGO_SL_OLD_400",
+			SLPrice:        decimal.NewFromFloat(95.0),
+			SLStatus:       model.ProtectionAcked,
+			ProtectedQty:   decimal.NewFromFloat(1.0),
+		}
+		b.OrdersByClient["ALGO_SL_OLD_400"] = &model.LiveOrderRecord{
+			ClientOrderID:   "ALGO_SL_OLD_400",
+			ExchangeOrderID: 400,
+			Symbol:          "SOLUSDT",
+			Side:            model.SideShort,
+			IsEntry:         false,
+			IsAlgo:          true,
+			SLPrice:         decimal.NewFromFloat(95.0),
+			TargetQty:       decimal.NewFromFloat(2.0),
+			Status:          model.StatusNew,
+			PositionSide:    model.SideLong,
+		}
+		b.OrdersByExchangeID[400] = b.OrdersByClient["ALGO_SL_OLD_400"]
+		b.Mu.Unlock()
+
+		// Oversized old exit triggers ConfirmPositionZeroFn.
+		b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
+			ClientOrderID:   "ALGO_SL_OLD_400",
+			ExchangeOrderID: 400,
+			Symbol:          "SOLUSDT",
+			Status:          model.StatusFilled,
+			CumFilledQty:    decimal.NewFromFloat(2.0),
+			AvgPrice:        decimal.NewFromFloat(95.0),
+		})
+
+		b.Mu.Lock()
+		qty := b.ActivePositions["SOLUSDT"]
+		side := b.PositionSides["SOLUSDT"]
+		prot := b.Protections["SOLUSDT"]
+		b.Mu.Unlock()
+		mu.Lock()
+		canceled := append([]int64(nil), canceledSLs...)
+		mu.Unlock()
+		if !qty.Equal(decimal.NewFromFloat(1.0)) || side != model.SideShort || prot == nil || prot.SLOrderID != 500 || len(canceled) != 0 {
+			t.Fatalf("new SHORT position/protection clobbered during REST confirm: qty=%s side=%s prot=%+v canceled=%v", qty, side, prot, canceled)
+		}
+	})
+}

@@ -209,18 +209,21 @@ func (b *BinanceLiveBroker) RestoreOpenPosition(pos *LiveOpenPosition) {
 		}
 	}
 
+	posGen := b.currentPositionGenerationLocked(pos.Symbol)
 	if slClientAlgoID != "" {
 		b.OrdersByClient[slClientAlgoID] = &model.LiveOrderRecord{
-			ClientOrderID:   slClientAlgoID,
-			ExchangeOrderID: slOrderID,
-			Symbol:          pos.Symbol,
-			Side:            model.OppositeSide(pos.Side),
-			IsEntry:         false,
-			IsAlgo:          true,
-			Status:          model.StatusNew,
-			TargetQty:       pos.Qty,
-			SLPrice:         pos.SLPrice,
-			CreatedAt:       pos.OpenTime,
+			ClientOrderID:      slClientAlgoID,
+			ExchangeOrderID:    slOrderID,
+			Symbol:             pos.Symbol,
+			Side:               model.OppositeSide(pos.Side),
+			IsEntry:            false,
+			IsAlgo:             true,
+			Status:             model.StatusNew,
+			TargetQty:          pos.Qty,
+			SLPrice:            pos.SLPrice,
+			PositionGeneration: posGen,
+			PositionSide:       pos.Side,
+			CreatedAt:          pos.OpenTime,
 		}
 		if slOrderID != 0 {
 			b.OrdersByExchangeID[slOrderID] = b.OrdersByClient[slClientAlgoID]
@@ -229,16 +232,18 @@ func (b *BinanceLiveBroker) RestoreOpenPosition(pos *LiveOpenPosition) {
 
 	if tpClientAlgoID != "" {
 		b.OrdersByClient[tpClientAlgoID] = &model.LiveOrderRecord{
-			ClientOrderID:   tpClientAlgoID,
-			ExchangeOrderID: tpOrderID,
-			Symbol:          pos.Symbol,
-			Side:            model.OppositeSide(pos.Side),
-			IsEntry:         false,
-			IsAlgo:          true,
-			Status:          model.StatusNew,
-			TargetQty:       pos.Qty,
-			TPPrice:         pos.TPPrice,
-			CreatedAt:       pos.OpenTime,
+			ClientOrderID:      tpClientAlgoID,
+			ExchangeOrderID:    tpOrderID,
+			Symbol:             pos.Symbol,
+			Side:               model.OppositeSide(pos.Side),
+			IsEntry:            false,
+			IsAlgo:             true,
+			Status:             model.StatusNew,
+			TargetQty:          pos.Qty,
+			TPPrice:            pos.TPPrice,
+			PositionGeneration: posGen,
+			PositionSide:       pos.Side,
+			CreatedAt:          pos.OpenTime,
 		}
 		if tpOrderID != 0 {
 			b.OrdersByExchangeID[tpOrderID] = b.OrdersByClient[tpClientAlgoID]
@@ -247,15 +252,17 @@ func (b *BinanceLiveBroker) RestoreOpenPosition(pos *LiveOpenPosition) {
 
 	if pos.TP1ClientOrderID != "" {
 		b.OrdersByClient[pos.TP1ClientOrderID] = &model.LiveOrderRecord{
-			ClientOrderID:   pos.TP1ClientOrderID,
-			ExchangeOrderID: pos.TP1OrderID,
-			Symbol:          pos.Symbol,
-			Side:            model.OppositeSide(pos.Side),
-			IsEntry:         false,
-			IsAlgo:          false,
-			Status:          model.StatusNew,
-			LimitPrice:      pos.TP1Price,
-			CreatedAt:       pos.OpenTime,
+			ClientOrderID:      pos.TP1ClientOrderID,
+			ExchangeOrderID:    pos.TP1OrderID,
+			Symbol:             pos.Symbol,
+			Side:               model.OppositeSide(pos.Side),
+			IsEntry:            false,
+			IsAlgo:             false,
+			Status:             model.StatusNew,
+			LimitPrice:         pos.TP1Price,
+			PositionGeneration: posGen,
+			PositionSide:       pos.Side,
+			CreatedAt:          pos.OpenTime,
 		}
 		if pos.TP1OrderID != 0 {
 			b.OrdersByExchangeID[pos.TP1OrderID] = b.OrdersByClient[pos.TP1ClientOrderID]
@@ -765,10 +772,13 @@ func (b *BinanceLiveBroker) applyEntryFillLocked(
 ) (model.ProtectionPlanAction, bool) {
 	symbol := rec.Symbol
 	if prevSide := b.PositionSides[symbol]; prevSide != "" && rec.Side != "" && prevSide != rec.Side {
+		b.detachStaleExitOrdersForSymbolLocked(symbol, now)
 		delete(b.ops.pendingStrategyExits, symbol)
 		b.bumpPositionGenerationLocked(symbol)
 	} else if prevQty, existed := b.ActivePositions[symbol]; !existed || prevQty.LessThanOrEqual(decimal.Zero) {
+		b.detachStaleExitOrdersForSymbolLocked(symbol, now)
 		delete(b.ops.pendingStrategyExits, symbol)
+		b.bumpPositionGenerationLocked(symbol)
 	}
 	alreadyTP1 := b.TP1FilledQtys[symbol].Add(b.TP1CommittedQtys[symbol])
 	netQty := filledQty.Sub(alreadyTP1)
