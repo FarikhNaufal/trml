@@ -164,10 +164,12 @@ sync_env_file() {
     exit 1
   fi
 
-  local ts backup_file tmp_file line key val preserved_count emitted_keys
+  local old_umask ts backup_file tmp_file line val preserved_count emitted_keys
+  old_umask="$(umask)"
+  umask 077
   ts="$(date +%Y%m%d_%H%M%S)"
-  tmp_file=".env.tmp.$$"
-  trap 'rm -f "$tmp_file"' EXIT
+  tmp_file="$(mktemp .env.tmp.XXXXXX)"
+  trap 'rm -f "$tmp_file"; umask "'"$old_umask"'"' EXIT
 
   if [ -f .env ]; then
     backup_file=".env.bak.${ts}"
@@ -176,9 +178,12 @@ sync_env_file() {
     echo "📦 Backed up existing .env -> ${backup_file}"
 
     : > "$tmp_file"
+    chmod 600 "$tmp_file"
     preserved_count=0
     emitted_keys=" "
 
+    # Preserve EVERY key that exists in backup .env across the entire .env.example template
+    # so operational, leverage, margin, guard, and proxy overrides are never silently overwritten.
     while IFS= read -r line || [ -n "$line" ]; do
       line="${line%$'\r'}"
       case "$line" in
@@ -189,66 +194,68 @@ sync_env_file() {
       esac
 
       local line_key="${line%%=*}"
-      local matched=0
-      for key in "${PRESERVED_KEYS[@]}"; do
-        if [ "$line_key" = "$key" ]; then
-          emitted_keys="${emitted_keys}${key} "
-          if val="$(get_env_val "$backup_file" "$key")"; then
-            printf '%s=%s\n' "$key" "$val" >> "$tmp_file"
-            preserved_count=$((preserved_count + 1))
-          else
-            case "$key" in
-              SLV*_ENABLED)
-                local tmpl_val
-                tmpl_val="$(printf '%s' "${line#*=}" | tr '[:upper:]' '[:lower:]')"
-                if [ "$tmpl_val" = "true" ]; then
-                  printf '%s=false\n' "$key" >> "$tmp_file"
-                  echo "⚠️  New sleeve ${key} defaulted to false during existing .env migration (was unset in backup)."
-                else
-                  printf '%s\n' "$line" >> "$tmp_file"
-                fi
-                ;;
-              *)
-                printf '%s\n' "$line" >> "$tmp_file"
-                ;;
-            esac
-          fi
-          matched=1
-          break
-        fi
-      done
-      if [ "$matched" -eq 0 ]; then
-        if [ "$line_key" != "$line" ]; then
-          emitted_keys="${emitted_keys}${line_key} "
-        fi
+      if [ "$line_key" = "$line" ]; then
         printf '%s\n' "$line" >> "$tmp_file"
+        continue
+      fi
+      local clean_key
+      clean_key="${line_key#"${line_key%%[![:space:]]*}"}"
+      clean_key="${clean_key%"${clean_key##*[![:space:]]}"}"
+      emitted_keys="${emitted_keys}${clean_key} "
+
+      if val="$(get_env_val "$backup_file" "$clean_key")"; then
+        printf '%s=%s\n' "$clean_key" "$val" >> "$tmp_file"
+        preserved_count=$((preserved_count + 1))
+      else
+        case "$clean_key" in
+          SLV*_ENABLED)
+            local tmpl_val
+            tmpl_val="$(printf '%s' "${line#*=}" | tr '[:upper:]' '[:lower:]')"
+            if [ "$tmpl_val" = "true" ]; then
+              printf '%s=false\n' "$clean_key" >> "$tmp_file"
+              echo "⚠️  New sleeve ${clean_key} defaulted to false during existing .env migration (was unset in backup)."
+            else
+              printf '%s\n' "$line" >> "$tmp_file"
+            fi
+            ;;
+          *)
+            printf '%s\n' "$line" >> "$tmp_file"
+            ;;
+        esac
       fi
     done < .env.example
 
-    local appended_header=0
-    for key in "${PRESERVED_KEYS[@]}"; do
+    # Preserve custom TRML keys present in backup even if absent from .env.example.
+    local extra_key appended_header=0
+    for extra_key in "${PRESERVED_KEYS[@]}"; do
       case "$emitted_keys" in
-        *" ${key} "*)
+        *" ${extra_key} "*)
           continue
           ;;
       esac
-      if val="$(get_env_val "$backup_file" "$key")"; then
+      if val="$(get_env_val "$backup_file" "$extra_key")"; then
         if [ "$appended_header" -eq 0 ]; then
           printf '\n# Preserved Custom Overrides\n' >> "$tmp_file"
           appended_header=1
         fi
-        printf '%s=%s\n' "$key" "$val" >> "$tmp_file"
+        printf '%s=%s\n' "$extra_key" "$val" >> "$tmp_file"
         preserved_count=$((preserved_count + 1))
       fi
     done
 
+    # Default-deny redaction: only explicitly allowlisted non-secret operational keys print values.
     local diff_summary
     diff_summary="$(awk -F= '
-      function is_secret(k) { return (k ~ /KEY|SECRET|PIN|TOKEN|PASS/) }
+      function is_safe_display_key(k) {
+        return (k ~ /^(DRY_RUN_MODE|BINANCE_ENV|HTTP_PORT|WEB_BIND_HOST|INITIAL_EQUITY|ACCOUNT_LEVERAGE|RISK_PER_TRADE_PCT|MAX_EFFECTIVE_RISK_PER_TRADE_PCT|MAX_SLOTS|MAX_DIRECTIONAL_SLOTS|MAX_ENTRIES_PER_CYCLE|MAX_DAILY_DRAWDOWN_PCT|MAX_WEEKLY_DRAWDOWN_PCT|MAX_PEAK_DRAWDOWN_PCT|MAX_MARGIN_AVAILABLE_FRACTION|MAX_SLOT_MARGIN_FRACTION|MAX_HOLDING_DURATION|MAX_SL_DISTANCE_PCT|MIN_SL_DISTANCE_PCT|MIN_LISTING_AGE_DAYS|MAX_SPREAD_PCT|MAX_DATA_STALENESS|MAX_ACCOUNT_STALENESS|MAX_BOOK_STALENESS|MAX_MARK_STALENESS|DD_THROTTLE_THRESHOLD_PCT|DD_THROTTLE_RISK_MULT|DD_THROTTLE_TIER2_THRESHOLD_PCT|DD_THROTTLE_TIER2_RISK_MULT|STOPLOSS_GUARD_TRADE_LIMIT|STOPLOSS_GUARD_LOOKBACK|STOPLOSS_GUARD_STOP_DURATION|ORPHAN_POSITION_POLICY|TRUST_PROXY_HEADERS|RESET_PEAK_EQUITY_ON_BOOT|TIMEFRAME|SCANNER_INTERVAL|ENTRY_ORDER_TYPE|LIMIT_ORDER_TIMEOUT|ENTRY_REPEG_MAX_ATTEMPTS|ENTRY_REPEG_MAX_DRIFT_PCT|LOG_LEVEL|EQUITY_MODE_COMPOUNDING|TRAILING_ENABLED|TRAILING_ACTIVATE_ATR|TRAILING_DISTANCE_ATR|CHANDELIER_TRAILING|SL_ATR_MULTIPLIER|SL_GAP_FILL_ENABLED|TP_ATR_MULTIPLIER|MAKER_FEE_RATE|TAKER_FEE_RATE|SLIPPAGE_RATE|DEDUCT_PENDING_MARGIN|STALE_LOSS_EXIT_DURATION|RECV_WINDOW_MS|SQLITE_DB_PATH|AI_RATE_LIMIT_RPM|GEMINI_MODEL|GEMINI_TIMEOUT_SEC|SLV[0-9]+_[A-Z0-9_]+)$/)
+      }
+      function fmt_val(k, v) {
+        return (is_safe_display_key(k) ? v : "<REDACTED>")
+      }
       FNR == NR {
         gsub(/\r$/, "")
         if ($0 ~ /^[[:space:]]*#/ || $0 !~ /=/) next
-        k = $1; sub(/^[[:space:]]+/, "", k)
+        k = $1; gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
         v = substr($0, length($1) + 2)
         old[k] = v
         next
@@ -256,19 +263,19 @@ sync_env_file() {
       {
         gsub(/\r$/, "")
         if ($0 ~ /^[[:space:]]*#/ || $0 !~ /=/) next
-        k = $1; sub(/^[[:space:]]+/, "", k)
+        k = $1; gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
         v = substr($0, length($1) + 2)
         newk[k] = v
         if (!(k in old)) {
-          print "  + " k "=" (is_secret(k) ? "<REDACTED>" : v)
-        } else if (old[k] != v && !is_secret(k)) {
-          print "  ~ " k ": " old[k] " -> " v
+          print "  + " k "=" fmt_val(k, v)
+        } else if (old[k] != v) {
+          print "  ~ " k ": " fmt_val(k, old[k]) " -> " fmt_val(k, v)
         }
       }
       END {
         for (k in old) {
           if (!(k in newk)) {
-            print "  - " k "=" (is_secret(k) ? "<REDACTED>" : old[k])
+            print "  - " k "=" fmt_val(k, old[k])
           }
         }
       }
@@ -280,11 +287,15 @@ sync_env_file() {
 
     mv "$tmp_file" .env
     chmod 600 .env
+    umask "$old_umask"
     trap - EXIT
-    echo "✅ Synced .env from .env.example (preserved ${preserved_count} credential/deployment keys)"
+    echo "✅ Synced .env from .env.example (preserved ${preserved_count} existing configuration keys)"
   else
-    cp .env.example .env
-    chmod 600 .env
+    cp .env.example "$tmp_file"
+    chmod 600 "$tmp_file"
+    mv "$tmp_file" .env
+    umask "$old_umask"
+    trap - EXIT
     echo "✅ Created fresh .env from .env.example"
   fi
 }

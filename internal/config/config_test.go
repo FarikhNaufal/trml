@@ -390,7 +390,13 @@ func TestDockerDeploySyncEnv_PreservesRiskAndHostOverrides(t *testing.T) {
 		"BINANCE_API_KEY=super_secret_test_key",
 		"BINANCE_SECRET_KEY=super_secret_val",
 		"DASHBOARD_PIN=test_pin_1234",
+		"ACCOUNT_LEVERAGE=2.0",
 		"RISK_PER_TRADE_PCT=0.005",
+		"MAX_SLOT_MARGIN_FRACTION=0.15",
+		"MAX_MARGIN_AVAILABLE_FRACTION=0.50",
+		"STOPLOSS_GUARD_TRADE_LIMIT=3",
+		"ORPHAN_POSITION_POLICY=CLOSE_IMMEDIATELY",
+		"TRUST_PROXY_HEADERS=false",
 		"MAX_DAILY_DRAWDOWN_PCT=-0.02",
 		"MAX_PEAK_DRAWDOWN_PCT=-0.22",
 		"DD_THROTTLE_THRESHOLD_PCT=0.10",
@@ -398,6 +404,8 @@ func TestDockerDeploySyncEnv_PreservesRiskAndHostOverrides(t *testing.T) {
 		"WEB_BIND_HOST=127.0.0.1",
 		"SLV2_ENABLED=true",
 		"SLV3_ENABLED=true",
+		"db_password=my_secret_pw",
+		"TRML_WEBHOOK_URL=https://hooks.example/secret123",
 		// Omit SLV6_ENABLED deliberately to verify migration defaults new sleeve to false.
 	}, "\n") + "\n"
 	envPath := filepath.Join(tmpDir, ".env")
@@ -412,8 +420,15 @@ func TestDockerDeploySyncEnv_PreservesRiskAndHostOverrides(t *testing.T) {
 		t.Fatalf("docker-deploy.sh --sync-env failed: %v\noutput:\n%s", err, string(out))
 	}
 	outStr := string(out)
-	if strings.Contains(outStr, "super_secret_test_key") || strings.Contains(outStr, "super_secret_val") || strings.Contains(outStr, "test_pin_1234") {
-		t.Fatalf("expected secrets redacted in sync output, got:\n%s", outStr)
+	for _, secret := range []string{"super_secret_test_key", "super_secret_val", "test_pin_1234", "my_secret_pw", "https://hooks.example/secret123"} {
+		if strings.Contains(outStr, secret) {
+			t.Fatalf("expected secret %q redacted in sync output, got:\n%s", secret, outStr)
+		}
+	}
+
+	envInfo, err := os.Stat(envPath)
+	if err != nil || envInfo.Mode().Perm() != 0600 {
+		t.Fatalf("expected synced .env mode 0600, got %v err=%v", envInfo.Mode().Perm(), err)
 	}
 
 	os.Clearenv()
@@ -423,6 +438,11 @@ func TestDockerDeploySyncEnv_PreservesRiskAndHostOverrides(t *testing.T) {
 	}
 	if cfg.DryRun {
 		t.Fatalf("expected DRY_RUN_MODE=false preserved")
+	}
+	if cfg.Leverage != 2.0 || cfg.MaxSlotMarginFrac.String() != "0.15" || cfg.MaxMarginAvailFrac.String() != "0.5" ||
+		cfg.Duo.StoplossGuard.TradeLimit != 3 || cfg.OrphanPositionPolicy != "CLOSE_IMMEDIATELY" || cfg.TrustProxyHeaders {
+		t.Fatalf("expected operational/risk overrides preserved verbatim, got lev=%v slotMargin=%s availFrac=%s slGuard=%d orphan=%s trustProxy=%v",
+			cfg.Leverage, cfg.MaxSlotMarginFrac.String(), cfg.MaxMarginAvailFrac.String(), cfg.Duo.StoplossGuard.TradeLimit, cfg.OrphanPositionPolicy, cfg.TrustProxyHeaders)
 	}
 	if cfg.RiskPerTradePct.String() != "0.005" {
 		t.Fatalf("expected RISK_PER_TRADE_PCT=0.005 preserved, got %s", cfg.RiskPerTradePct.String())
@@ -437,8 +457,10 @@ func TestDockerDeploySyncEnv_PreservesRiskAndHostOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile(synced .env): %v", err)
 	}
-	if !strings.Contains(string(syncedRaw), "WEB_BIND_HOST=127.0.0.1") {
-		t.Fatalf("expected WEB_BIND_HOST=127.0.0.1 preserved in synced .env")
+	for _, wantLine := range []string{"WEB_BIND_HOST=127.0.0.1", "TRUST_PROXY_HEADERS=false"} {
+		if !strings.Contains(string(syncedRaw), wantLine) {
+			t.Fatalf("expected %s preserved in synced .env", wantLine)
+		}
 	}
 	if cfg.Duo.SLV6.Enabled {
 		t.Fatalf("expected newly introduced SLV6_ENABLED to default false when migrating existing .env without SLV6_ENABLED")
