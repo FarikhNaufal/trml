@@ -369,22 +369,38 @@ func ComputePostFillSLRiskAudit(slices [][]simbroker.SimTradeRecord, initEq floa
 	}
 
 	for _, sl := range slices {
-		ordered := append([]simbroker.SimTradeRecord(nil), sl...)
-		sort.SliceStable(ordered, func(i, j int) bool {
-			if !ordered[i].ExitTime.Equal(ordered[j].ExitTime) {
-				return ordered[i].ExitTime.Before(ordered[j].ExitTime)
+		entries := append([]simbroker.SimTradeRecord(nil), sl...)
+		sort.SliceStable(entries, func(i, j int) bool {
+			if !entries[i].EntryTime.Equal(entries[j].EntryTime) {
+				return entries[i].EntryTime.Before(entries[j].EntryTime)
 			}
-			return ordered[i].Symbol < ordered[j].Symbol
+			if !entries[i].ExitTime.Equal(entries[j].ExitTime) {
+				return entries[i].ExitTime.Before(entries[j].ExitTime)
+			}
+			return entries[i].Symbol < entries[j].Symbol
+		})
+		exits := append([]simbroker.SimTradeRecord(nil), sl...)
+		sort.SliceStable(exits, func(i, j int) bool {
+			if !exits[i].ExitTime.Equal(exits[j].ExitTime) {
+				return exits[i].ExitTime.Before(exits[j].ExitTime)
+			}
+			return exits[i].Symbol < exits[j].Symbol
 		})
 		eq := initEq
-		for _, tr := range ordered {
+		exitIdx := 0
+		for _, tr := range entries {
+			// Advance equity strictly with positions already closed by entry time to keep risk causal.
+			for exitIdx < len(exits) && !exits[exitIdx].ExitTime.After(tr.EntryTime) {
+				exPnL, _ := exits[exitIdx].NetPnL.Float64()
+				eq += exPnL
+				exitIdx++
+			}
 			entryF, _ := tr.EntryPrice.Float64()
 			slF, _ := tr.SLPrice.Float64()
 			qtyF, _ := tr.InitialQty.Float64()
 			if qtyF <= 0 {
 				qtyF, _ = tr.Qty.Float64()
 			}
-			pnlF, _ := tr.NetPnL.Float64()
 
 			var slDistPct, riskUSDT, riskPctEq float64
 			if entryF > 0 && slF > 0 && qtyF > 0 {
@@ -398,7 +414,6 @@ func ComputePostFillSLRiskAudit(slices [][]simbroker.SimTradeRecord, initEq floa
 					riskPctEq = (riskUSDT / eq) * 100.0
 				}
 			}
-			eq += pnlF
 
 			slv := metrics.SleeveShortTag(tr.StrategyID)
 			for _, key := range []string{slv, "ALL"} {

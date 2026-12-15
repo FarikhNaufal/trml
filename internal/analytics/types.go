@@ -21,7 +21,6 @@ type DecisionEvent struct {
 	ShadowSizingOK     bool
 	ShadowSizingReason string
 	ActiveSlots        int
-	CycleApprovedCount int
 }
 
 // TradeMarkout captures signal slippage and directional post-entry markouts (in bps, positive = favorable) for one executed trade.
@@ -52,12 +51,18 @@ type TradeMarkoutSummary struct {
 	Count                  int
 	MakerCount             int
 	TakerCount             int
+	SlippageCount          int
 	AvgSlippageVsSignalBps float64
+	Markout15mCount        int
 	AvgMarkout15mBps       float64
+	Markout1hCount         int
 	AvgMarkout1hBps        float64
+	Markout4hCount         int
 	AvgMarkout4hBps        float64
+	Markout24hCount        int
 	AvgMarkout24hBps       float64
 	TotalNetPnL            float64
+	RCount                 int
 	AvgR                   float64
 }
 

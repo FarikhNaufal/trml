@@ -318,11 +318,17 @@ func (c *Collector) Finalize(trades []simbroker.SimTradeRecord, candleMap map[st
 	for _, k := range stratKeys {
 		a := aggMap[k]
 		s := TradeMarkoutSummary{
-			StrategyID:  a.strat,
-			Count:       a.count,
-			MakerCount:  a.makerCount,
-			TakerCount:  a.takerCount,
-			TotalNetPnL: a.totalNetPnL,
+			StrategyID:      a.strat,
+			Count:           a.count,
+			MakerCount:      a.makerCount,
+			TakerCount:      a.takerCount,
+			SlippageCount:   a.slipCount,
+			Markout15mCount: a.c15,
+			Markout1hCount:  a.c1h,
+			Markout4hCount:  a.c4h,
+			Markout24hCount: a.c24,
+			TotalNetPnL:     a.totalNetPnL,
+			RCount:          a.rCount,
 		}
 		if a.slipCount > 0 {
 			s.AvgSlippageVsSignalBps = a.sumSlip / float64(a.slipCount)

@@ -196,6 +196,38 @@ func poolOutcomes(vID string, stress float64, outcomes []sliceOutcome, initEq fl
 	}
 	ps.MinNotional = ExtractMinNotionalBySleeve(mergedDetailed)
 	ps.ExBestYearNet = ps.NetPnL - bestYearNet
+	// In continuous single-slice mode, derive calendar-year consistency across UTC years instead of reporting 1/1.
+	if len(outcomes) == 1 {
+		calYears := make(map[int]struct{})
+		yearNet := make(map[int]float64)
+		for _, d := range ps.SortedDays {
+			if len(d) >= 4 {
+				if yr, err := strconv.Atoi(d[:4]); err == nil {
+					calYears[yr] = struct{}{}
+				}
+			}
+		}
+		for _, tr := range outcomes[0].Trades {
+			yr := tr.ExitTime.UTC().Year()
+			calYears[yr] = struct{}{}
+			yearNet[yr] += tr.NetPnL
+		}
+		if len(calYears) > 1 {
+			ps.TotalYears = len(calYears)
+			ps.PositiveYears = 0
+			bestCalNet := math.Inf(-1)
+			for yr := range calYears {
+				net := yearNet[yr]
+				if net > 0 {
+					ps.PositiveYears++
+				}
+				if net > bestCalNet {
+					bestCalNet = net
+				}
+			}
+			ps.ExBestYearNet = ps.NetPnL - bestCalNet
+		}
+	}
 	if lost > 0 {
 		ps.ProfitFactor = won / lost
 	} else if won > 0 {
@@ -258,9 +290,6 @@ func mergeReports(outcomes []sliceOutcome) analytics.Report {
 		strat, stage, reason string
 		shOK                 bool
 	}
-	type bandKey struct {
-		strat, band string
-	}
 	type rejM struct {
 		strat, stage, reason string
 		shOK                 bool
@@ -269,21 +298,14 @@ func mergeReports(outcomes []sliceOutcome) analytics.Report {
 		c1h, c4h, c24        int
 		s1h, s4h, pos4h, s24 float64
 	}
-	type bandM struct {
-		strat, band       string
-		count             int
-		slWeighted        float64
-		c4h, c24          int
-		s4h, s24, pos24   float64
-	}
 	type markM struct {
 		strat                          string
 		count, maker, taker            int
+		cSlip, c15, c1h, c4h, c24, cR  int
 		sSlip, s15, s1h, s4h, s24, net float64
 		sR                             float64
 	}
 	rejMap := make(map[rejKey]*rejM)
-	bandMap := make(map[bandKey]*bandM)
 	markMap := make(map[string]*markM)
 
 	for _, o := range outcomes {
@@ -319,38 +341,28 @@ func mergeReports(outcomes []sliceOutcome) analytics.Report {
 			a.c24 += r.Markout24hCount
 			a.s24 += r.AvgMarkout24hBps * float64(r.Markout24hCount)
 		}
-		for _, b := range o.Report.SLCapBands {
-			k := bandKey{b.StrategyID, b.Band}
-			a, ok := bandMap[k]
-			if !ok {
-				a = &bandM{strat: b.StrategyID, band: b.Band}
-				bandMap[k] = a
-			}
-			a.count += b.Count
-			a.slWeighted += b.AvgEstSLDistPct * float64(b.Count)
-			a.c4h += b.Markout4hCount
-			a.s4h += b.AvgMarkout4hBps * float64(b.Markout4hCount)
-			a.c24 += b.Markout24hCount
-			a.s24 += b.AvgMarkout24hBps * float64(b.Markout24hCount)
-			a.pos24 += (b.PctPos24h / 100.0) * float64(b.Markout24hCount)
-		}
 		for _, m := range o.Report.MarkoutSummary {
 			a, ok := markMap[m.StrategyID]
 			if !ok {
 				a = &markM{strat: m.StrategyID}
 				markMap[m.StrategyID] = a
 			}
-			fc := float64(m.Count)
 			a.count += m.Count
 			a.maker += m.MakerCount
 			a.taker += m.TakerCount
-			a.sSlip += m.AvgSlippageVsSignalBps * fc
-			a.s15 += m.AvgMarkout15mBps * fc
-			a.s1h += m.AvgMarkout1hBps * fc
-			a.s4h += m.AvgMarkout4hBps * fc
-			a.s24 += m.AvgMarkout24hBps * fc
+			a.cSlip += m.SlippageCount
+			a.sSlip += m.AvgSlippageVsSignalBps * float64(m.SlippageCount)
+			a.c15 += m.Markout15mCount
+			a.s15 += m.AvgMarkout15mBps * float64(m.Markout15mCount)
+			a.c1h += m.Markout1hCount
+			a.s1h += m.AvgMarkout1hBps * float64(m.Markout1hCount)
+			a.c4h += m.Markout4hCount
+			a.s4h += m.AvgMarkout4hBps * float64(m.Markout4hCount)
+			a.c24 += m.Markout24hCount
+			a.s24 += m.AvgMarkout24hBps * float64(m.Markout24hCount)
 			a.net += m.TotalNetPnL
-			a.sR += m.AvgR * fc
+			a.cR += m.RCount
+			a.sR += m.AvgR * float64(m.RCount)
 		}
 	}
 
@@ -407,41 +419,37 @@ func mergeReports(outcomes []sliceOutcome) analytics.Report {
 		return merged.Rejections[i].StrategyID+merged.Rejections[i].Reason < merged.Rejections[j].StrategyID+merged.Rejections[j].Reason
 	})
 
-	for _, a := range bandMap {
-		b := analytics.SLCapBandSummary{
-			StrategyID: a.strat, Band: a.band, Count: a.count, Markout4hCount: a.c4h, Markout24hCount: a.c24,
-		}
-		if a.count > 0 {
-			b.AvgEstSLDistPct = a.slWeighted / float64(a.count)
-		}
-		if a.c4h > 0 {
-			b.AvgMarkout4hBps = a.s4h / float64(a.c4h)
-		}
-		if a.c24 > 0 {
-			b.AvgMarkout24hBps = a.s24 / float64(a.c24)
-			b.PctPos24h = (a.pos24 / float64(a.c24)) * 100.0
-		}
-		merged.SLCapBands = append(merged.SLCapBands, b)
-	}
-	sort.Slice(merged.SLCapBands, func(i, j int) bool {
-		if merged.SLCapBands[i].StrategyID != merged.SLCapBands[j].StrategyID {
-			return merged.SLCapBands[i].StrategyID < merged.SLCapBands[j].StrategyID
-		}
-		return merged.SLCapBands[i].Band < merged.SLCapBands[j].Band
-	})
-
 	for _, a := range markMap {
 		m := analytics.TradeMarkoutSummary{
-			StrategyID: a.strat, Count: a.count, MakerCount: a.maker, TakerCount: a.taker, TotalNetPnL: a.net,
+			StrategyID:      a.strat,
+			Count:           a.count,
+			MakerCount:      a.maker,
+			TakerCount:      a.taker,
+			SlippageCount:   a.cSlip,
+			Markout15mCount: a.c15,
+			Markout1hCount:  a.c1h,
+			Markout4hCount:  a.c4h,
+			Markout24hCount: a.c24,
+			TotalNetPnL:     a.net,
+			RCount:          a.cR,
 		}
-		if a.count > 0 {
-			fc := float64(a.count)
-			m.AvgSlippageVsSignalBps = a.sSlip / fc
-			m.AvgMarkout15mBps = a.s15 / fc
-			m.AvgMarkout1hBps = a.s1h / fc
-			m.AvgMarkout4hBps = a.s4h / fc
-			m.AvgMarkout24hBps = a.s24 / fc
-			m.AvgR = a.sR / fc
+		if a.cSlip > 0 {
+			m.AvgSlippageVsSignalBps = a.sSlip / float64(a.cSlip)
+		}
+		if a.c15 > 0 {
+			m.AvgMarkout15mBps = a.s15 / float64(a.c15)
+		}
+		if a.c1h > 0 {
+			m.AvgMarkout1hBps = a.s1h / float64(a.c1h)
+		}
+		if a.c4h > 0 {
+			m.AvgMarkout4hBps = a.s4h / float64(a.c4h)
+		}
+		if a.c24 > 0 {
+			m.AvgMarkout24hBps = a.s24 / float64(a.c24)
+		}
+		if a.cR > 0 {
+			m.AvgR = a.sR / float64(a.cR)
 		}
 		merged.MarkoutSummary = append(merged.MarkoutSummary, m)
 	}

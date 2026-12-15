@@ -75,27 +75,6 @@ func make8hTrendBars(endUTC time.Time, count int, basePrice, step float64, volPe
 	return bars
 }
 
-func make1dBars(evalCloseUTC time.Time, count int, basePrice, step float64) []model.Candle {
-	lastDayOpen := evalCloseUTC.UTC().Truncate(24 * time.Hour).Add(-24 * time.Hour)
-	start := lastDayOpen.Add(-time.Duration(count-1) * 24 * time.Hour)
-	bars := make([]model.Candle, count)
-	for i := 0; i < count; i++ {
-		c := basePrice + float64(i)*step
-		op := start.Add(time.Duration(i) * 24 * time.Hour)
-		bars[i] = model.Candle{
-			OpenTime:        op,
-			CloseTime:       op.Add(24*time.Hour - time.Millisecond),
-			Open:            c - 1.0,
-			High:            c + 2.0,
-			Low:             c - 2.0,
-			Close:           c,
-			VolumeBase:      1000,
-			QuoteVolumeUSDT: 1_000_000_000,
-		}
-	}
-	return bars
-}
-
 func TestSLV6_EntryGuardsAnd200Sizing(t *testing.T) {
 	cfg := makeSLV6EvalConfig()
 	evalClose := time.Date(2026, 6, 10, 16, 0, 0, 0, time.UTC)

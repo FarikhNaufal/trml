@@ -19,6 +19,7 @@ import (
 	"trml/internal/backtest/replay"
 	"trml/internal/backtest/runner"
 	"trml/internal/backtest/simbroker"
+	"trml/internal/strategy"
 )
 
 func frozenVariants() []variantSpec {
@@ -56,20 +57,117 @@ func frozenVariants() []variantSpec {
 	}
 }
 
+func applyFrozenVariant(e *strategy.EvaluatorConfig, v variantSpec) error {
+	// Frozen baselines: SLV2 & SLV3 locked ON; SLV4 & SLV5 disabled.
+	e.SLV2.Enabled = true
+	e.SLV3.Enabled = true
+	e.SLV4.Enabled = false
+	e.SLV5.Enabled = false
+	e.SLV6.Enabled = v.EnableSLV6
+	if v.SLV2OrderType != "" {
+		e.SLV2.EntryOrderType = v.SLV2OrderType
+		if v.SLV2LimitTTL != "" {
+			dur, err := time.ParseDuration(v.SLV2LimitTTL)
+			if err != nil {
+				return fmt.Errorf("invalid SLV2LimitTTL %q for variant %s: %w", v.SLV2LimitTTL, v.ID, err)
+			}
+			e.SLV2.LimitTTL = dur
+		} else {
+			e.SLV2.LimitTTL = 0
+		}
+	}
+	if v.SLV3OrderType != "" {
+		e.SLV3.EntryOrderType = v.SLV3OrderType
+		if v.SLV3LimitTTL != "" {
+			dur, err := time.ParseDuration(v.SLV3LimitTTL)
+			if err != nil {
+				return fmt.Errorf("invalid SLV3LimitTTL %q for variant %s: %w", v.SLV3LimitTTL, v.ID, err)
+			}
+			e.SLV3.LimitTTL = dur
+		} else {
+			e.SLV3.LimitTTL = 0
+		}
+	}
+	if v.SLV6OrderType != "" {
+		e.SLV6.EntryOrderType = v.SLV6OrderType
+		e.SLV6.LimitTTL = 0
+	}
+	// Always overwrite DD-throttle fields so 0 disables any inherited backtest.env defaults.
+	e.DDThrottleThresholdPct = v.DDThrottleT1Pct
+	e.DDThrottleRiskMult = v.DDThrottleT1Mult
+	e.DDThrottleTier2ThresholdPct = v.DDThrottleT2Pct
+	e.DDThrottleTier2RiskMult = v.DDThrottleT2Mult
+	return nil
+}
+
+func resolveCanonicalSandboxPath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	// Walk upward until an existing ancestor resolves symlinks (handles non-existent leaf files too).
+	cur := abs
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{resolved}, tail...)
+			return filepath.Join(parts...), nil
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+	}
+}
+
 func validateSandboxDataDir(dataDir string) (string, error) {
 	clean := filepath.Clean(dataDir)
 	if strings.Contains(clean, filepath.Join("data", "backtest")) {
 		return "", fmt.Errorf("refusing repo data/backtest path (%s); pass isolated CoW sandbox (e.g. /tmp/trml-smartlab-data)", clean)
+	}
+	repoBacktest, _ := resolveCanonicalSandboxPath(filepath.Join("data", "backtest"))
+	checkInsideRepoBacktest := func(target string) error {
+		canon, err := resolveCanonicalSandboxPath(target)
+		if err != nil {
+			return fmt.Errorf("failed to resolve sandbox path %s: %w", target, err)
+		}
+		if strings.Contains(canon, filepath.Join("data", "backtest")) {
+			return fmt.Errorf("refusing path resolving inside data/backtest (%s -> %s)", target, canon)
+		}
+		if repoBacktest != "" {
+			rel, err := filepath.Rel(repoBacktest, canon)
+			if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return fmt.Errorf("refusing path resolving inside repo data/backtest (%s -> %s)", target, canon)
+			}
+		}
+		return nil
+	}
+	if err := checkInsideRepoBacktest(clean); err != nil {
+		return "", err
 	}
 	dbPath := filepath.Join(clean, "backtest.db")
 	if info, err := os.Lstat(dbPath); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return "", fmt.Errorf("refusing symlinked backtest.db at %s; sandbox must hold an independent CoW copy", dbPath)
 		}
+		if err := checkInsideRepoBacktest(dbPath); err != nil {
+			return "", err
+		}
 	}
 	cacheDir := filepath.Join(clean, "cache")
-	if _, err := os.Stat(cacheDir); err != nil {
+	info, err := os.Lstat(cacheDir)
+	if err != nil {
 		return "", fmt.Errorf("missing cache directory %s: %w", cacheDir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("refusing symlinked cache directory at %s; sandbox must hold an independent CoW copy", cacheDir)
+	}
+	if err := checkInsideRepoBacktest(cacheDir); err != nil {
+		return "", err
 	}
 	return cacheDir, nil
 }
@@ -98,27 +196,8 @@ func runSlice(
 	bc.LatencyAdverseBps *= stress
 	e.Sizing.SlippageRate = bc.SlippageRate
 
-	// Frozen baselines: SLV4 & SLV5 disabled; SLV2 & SLV3 locked ON.
-	e.SLV4.Enabled = false
-	e.SLV5.Enabled = false
-	e.SLV6.Enabled = v.EnableSLV6
-	if v.SLV2OrderType != "" {
-		e.SLV2.EntryOrderType = v.SLV2OrderType
-		if v.SLV2LimitTTL != "" {
-			if dur, err := time.ParseDuration(v.SLV2LimitTTL); err == nil {
-				e.SLV2.LimitTTL = dur
-			}
-		} else {
-			e.SLV2.LimitTTL = 0
-		}
-	}
-	if v.DDThrottleT1Pct > 0 {
-		e.DDThrottleThresholdPct = v.DDThrottleT1Pct
-		e.DDThrottleRiskMult = v.DDThrottleT1Mult
-	}
-	if v.DDThrottleT2Pct > 0 {
-		e.DDThrottleTier2ThresholdPct = v.DDThrottleT2Pct
-		e.DDThrottleTier2RiskMult = v.DDThrottleT2Mult
+	if err := applyFrozenVariant(&e, v); err != nil {
+		return sliceOutcome{}, 0, 0, err
 	}
 
 	var col *analytics.Collector
@@ -157,7 +236,6 @@ func runSlice(
 				ShadowSizingOK:     ev.ShadowSizingOK,
 				ShadowSizingReason: ev.ShadowSizingReason,
 				ActiveSlots:        ev.ActiveSlots,
-				CycleApprovedCount: ev.ActiveBaseSlots,
 			})
 		}
 	}
