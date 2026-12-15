@@ -35,10 +35,29 @@ func (e *BotEngine) reconcileMarketStreams(ctx context.Context, extraSymbols ...
 	e.statesMu.RLock()
 	slv2Copy := slices.Clone(e.slv2Symbols)
 	prevStream := slices.Clone(e.lastStreamSymbols)
+	prevActive := slices.Clone(e.lastActiveStreamSymbols)
 	e.statesMu.RUnlock()
 
-	desiredSet := make(map[string]bool, len(monitoredSet)+len(extraSymbols)+maxIdleStreamAltCoins+1)
-	desired := make([]string, 0, len(monitoredSet)+len(extraSymbols)+maxIdleStreamAltCoins+1)
+	activeSet := make(map[string]bool, len(monitoredSet)+len(extraSymbols))
+	activeList := make([]string, 0, len(monitoredSet)+len(extraSymbols))
+	addActive := func(sym string) {
+		up := strings.ToUpper(strings.TrimSpace(sym))
+		if up == "" || activeSet[up] {
+			return
+		}
+		activeSet[up] = true
+		activeList = append(activeList, up)
+	}
+	for sym := range monitoredSet {
+		addActive(sym)
+	}
+	for _, sym := range extraSymbols {
+		addActive(sym)
+	}
+	slices.Sort(activeList)
+
+	desiredSet := make(map[string]bool, len(activeList)+maxIdleStreamAltCoins+1)
+	desired := make([]string, 0, len(activeList)+maxIdleStreamAltCoins+1)
 	addSym := func(sym string) {
 		up := strings.ToUpper(strings.TrimSpace(sym))
 		if up == "" || desiredSet[up] {
@@ -48,10 +67,7 @@ func (e *BotEngine) reconcileMarketStreams(ctx context.Context, extraSymbols ...
 		desired = append(desired, up)
 	}
 	addSym(BenchmarkSymbol)
-	for sym := range monitoredSet {
-		addSym(sym)
-	}
-	for _, sym := range extraSymbols {
+	for _, sym := range activeList {
 		addSym(sym)
 	}
 	addedIdle := 0
@@ -66,9 +82,12 @@ func (e *BotEngine) reconcileMarketStreams(ctx context.Context, extraSymbols ...
 	}
 	slices.Sort(desired)
 
+	publicNeeded := len(activeList) > 0
+	publicAlive := !publicNeeded || e.publicDynStream != nil
+	streamAlive := publicAlive && e.marketDynStream != nil && (e.streamCtx == nil || e.streamCtx.Err() == nil)
+
 	e.statesMu.Lock()
-	streamAlive := e.publicDynStream != nil && e.marketDynStream != nil && (e.streamCtx == nil || e.streamCtx.Err() == nil)
-	unchanged := slices.Equal(prevStream, desired) && streamAlive
+	unchanged := slices.Equal(prevStream, desired) && slices.Equal(prevActive, activeList) && streamAlive
 	for sym := range e.activeStates {
 		if !desiredSet[sym] {
 			delete(e.activeStates, sym)
@@ -83,12 +102,13 @@ func (e *BotEngine) reconcileMarketStreams(ctx context.Context, extraSymbols ...
 		}
 	}
 	e.lastStreamSymbols = desired
+	e.lastActiveStreamSymbols = activeList
 	e.statesMu.Unlock()
 
 	if unchanged || ctx == nil || ctx.Err() != nil || e.cfg == nil || e.cfg.WSPublicURL == "" {
 		return
 	}
-	e.applyMarketStreamUpdateLocked(ctx, desired)
+	e.applyMarketStreamUpdateLocked(ctx, activeList, desired)
 }
 
 func buildMarketStreamSubscriptions(symbols []string, includeAggTrade bool) (publicStreams, marketStreams []string) {
@@ -117,9 +137,52 @@ func buildMarketStreamSubscriptions(symbols []string, includeAggTrade bool) (pub
 	return publicStreams, marketStreams
 }
 
+// buildTieredMarketStreamSubscriptions subscribes heavy orderbook/tick streams (@bookTicker, @aggTrade)
+// only for actively traded/monitored symbols, while keeping lightweight @markPrice@1s for display/benchmark symbols.
+func buildTieredMarketStreamSubscriptions(activeSymbols, displaySymbols []string, includeAggTrade bool) (publicStreams, marketStreams []string) {
+	activeSeen := make(map[string]bool, len(activeSymbols))
+	active := make([]string, 0, len(activeSymbols))
+	for _, s := range activeSymbols {
+		up := strings.ToUpper(strings.TrimSpace(s))
+		if up == "" || activeSeen[up] {
+			continue
+		}
+		activeSeen[up] = true
+		active = append(active, up)
+	}
+
+	displaySeen := make(map[string]bool, len(displaySymbols)+1)
+	idle := make([]string, 0, len(displaySymbols)+1)
+	addIdle := func(s string) {
+		up := strings.ToUpper(strings.TrimSpace(s))
+		if up == "" || activeSeen[up] || displaySeen[up] {
+			return
+		}
+		displaySeen[up] = true
+		idle = append(idle, up)
+	}
+	addIdle(BenchmarkSymbol)
+	for _, s := range displaySymbols {
+		addIdle(s)
+	}
+
+	for _, sym := range active {
+		lower := strings.ToLower(sym)
+		publicStreams = append(publicStreams, fmt.Sprintf("%s@bookTicker", lower))
+		marketStreams = append(marketStreams, fmt.Sprintf("%s@markPrice@1s", lower))
+		if includeAggTrade {
+			marketStreams = append(marketStreams, fmt.Sprintf("%s@aggTrade", lower))
+		}
+	}
+	for _, sym := range idle {
+		lower := strings.ToLower(sym)
+		marketStreams = append(marketStreams, fmt.Sprintf("%s@markPrice@1s", lower))
+	}
+	return publicStreams, marketStreams
+}
+
 // applyMarketStreamUpdateLocked must be called with e.streamMu held.
-// applyMarketStreamUpdateLocked must be called with e.streamMu held.
-func (e *BotEngine) applyMarketStreamUpdateLocked(parentCtx context.Context, symbols []string) {
+func (e *BotEngine) applyMarketStreamUpdateLocked(parentCtx context.Context, activeSymbols, displaySymbols []string) {
 	opCtx := parentCtx
 	if opCtx == nil {
 		if e.rootCtx != nil {
@@ -143,11 +206,16 @@ func (e *BotEngine) applyMarketStreamUpdateLocked(parentCtx context.Context, sym
 		return
 	}
 	includeAggTrade := e.cfg == nil || e.cfg.DryRun
-	publicStreams, marketStreams := buildMarketStreamSubscriptions(symbols, includeAggTrade)
+	publicStreams, marketStreams := buildTieredMarketStreamSubscriptions(activeSymbols, displaySymbols, includeAggTrade)
 
-	streamAlive := e.publicDynStream != nil && e.marketDynStream != nil && e.streamCancel != nil && (e.streamCtx == nil || e.streamCtx.Err() == nil)
-	if streamAlive {
-		pubErr := e.publicDynStream.UpdateStreams(opCtx, publicStreams)
+	needPublic := len(publicStreams) > 0
+	hasPublic := e.publicDynStream != nil
+	streamAlive := e.marketDynStream != nil && e.streamCancel != nil && (e.streamCtx == nil || e.streamCtx.Err() == nil)
+	if streamAlive && needPublic == hasPublic {
+		var pubErr error
+		if needPublic {
+			pubErr = e.publicDynStream.UpdateStreams(opCtx, publicStreams)
+		}
 		mktErr := e.marketDynStream.UpdateStreams(opCtx, marketStreams)
 		if pubErr == nil && mktErr == nil {
 			return
@@ -219,18 +287,22 @@ func (e *BotEngine) applyMarketStreamUpdateLocked(parentCtx context.Context, sym
 		},
 	}
 
-	publicMgr := ws.NewStreamManager(handlers)
-	publicMgr.NowFn = e.exchangeNow
-	publicMgr.IdleTimeout = 20 * time.Second
-	publicMgr.PingInterval = 8 * time.Second
-	publicMgr.PingTimeout = 4 * time.Second
-	publicDyn := ws.NewShardedDynamicStream(publicMgr, e.cfg.WSPublicURL, publicStreams, maxBookTickerStreamsPerConn)
-	e.publicDynStream = publicDyn
-	e.streamWg.Add(1)
-	go func() {
-		defer e.streamWg.Done()
-		publicDyn.Start(publicCtx)
-	}()
+	if len(publicStreams) > 0 {
+		publicMgr := ws.NewStreamManager(handlers)
+		publicMgr.NowFn = e.exchangeNow
+		publicMgr.IdleTimeout = 30 * time.Second
+		publicMgr.PingInterval = 15 * time.Second
+		publicMgr.PingTimeout = 6 * time.Second
+		publicDyn := ws.NewShardedDynamicStream(publicMgr, e.cfg.WSPublicURL, publicStreams, maxBookTickerStreamsPerConn)
+		e.publicDynStream = publicDyn
+		e.streamWg.Add(1)
+		go func() {
+			defer e.streamWg.Done()
+			publicDyn.Start(publicCtx)
+		}()
+	} else {
+		e.publicDynStream = nil
+	}
 
 	marketMgr := ws.NewStreamManager(handlers)
 	marketMgr.NowFn = e.exchangeNow

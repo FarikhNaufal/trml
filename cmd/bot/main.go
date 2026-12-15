@@ -26,7 +26,7 @@ import (
 
 const (
 	BenchmarkSymbol             = scanner.BenchmarkSymbol
-	maxBookTickerStreamsPerConn = 24
+	maxBookTickerStreamsPerConn = 8
 	maxMarketStreamsPerConn     = 90
 	maxIdleStreamAltCoins       = 16
 )
@@ -69,23 +69,24 @@ type BotEngine struct {
 	dryRunBroker *broker.DryRunBroker
 	liveBroker   *broker.BinanceLiveBroker
 
-	statesMu          sync.RWMutex
-	activeStates      map[string]*model.SymbolState
-	slv2Symbols       []string
-	slv2Set           map[string]bool
-	slv3Symbols       []string
-	slv3Set           map[string]bool
-	slv4Symbols       []string
-	slv4Set           map[string]bool
-	slv5Symbols       []string
-	slv5Set           map[string]bool
-	slv6Symbols       []string
-	slv6Set           map[string]bool
-	duoQuoteCache     map[string]duoCachedQuote
-	lastStreamSymbols []string
-	lastScanDiag      scanner.UniverseDiagnostics
-	lastScanAt        time.Time
-	hasScanDiag       bool
+	statesMu                sync.RWMutex
+	activeStates            map[string]*model.SymbolState
+	slv2Symbols             []string
+	slv2Set                 map[string]bool
+	slv3Symbols             []string
+	slv3Set                 map[string]bool
+	slv4Symbols             []string
+	slv4Set                 map[string]bool
+	slv5Symbols             []string
+	slv5Set                 map[string]bool
+	slv6Symbols             []string
+	slv6Set                 map[string]bool
+	duoQuoteCache           map[string]duoCachedQuote
+	lastStreamSymbols       []string
+	lastActiveStreamSymbols []string
+	lastScanDiag            scanner.UniverseDiagnostics
+	lastScanAt              time.Time
+	hasScanDiag             bool
 
 	lastBTCRegime        strategy.BTC4hRegime
 	lastBTCRegimeValid   bool
@@ -208,33 +209,33 @@ func main() {
 	evalCfg := strategy.FromAppConfig(*cfg)
 	allExitProfiles := strategy.BuildDuoExitProfiles(cfg)
 	engine := &BotEngine{
-		cfg:               cfg,
-		repo:              repo,
-		client:            client,
-		rootCtx:           ctx,
-		activeStates:      make(map[string]*model.SymbolState),
-		slv2Set:           make(map[string]bool),
-		slv3Set:           make(map[string]bool),
-		slv4Set:           make(map[string]bool),
-		slv5Set:           make(map[string]bool),
-		slv6Set:           make(map[string]bool),
-		duoQuoteCache:     make(map[string]duoCachedQuote),
-		exchangeFilters:   make(map[string]model.ExchangeFilter),
-		slv2CooldownExits: make(map[string]storage.RecentExitRecord),
-		slv3CooldownExits: make(map[string]storage.RecentExitRecord),
-		slv4CooldownExits: make(map[string]storage.RecentExitRecord),
-		slv5CooldownExits: make(map[string]storage.RecentExitRecord),
-		slv6CooldownExits: make(map[string]storage.RecentExitRecord),
-		slGuard:           strategy.NewStoplossGuard(evalCfg.StoplossGuard),
-		verifiedSymbols:   make(map[string]time.Time),
+		cfg:                  cfg,
+		repo:                 repo,
+		client:               client,
+		rootCtx:              ctx,
+		activeStates:         make(map[string]*model.SymbolState),
+		slv2Set:              make(map[string]bool),
+		slv3Set:              make(map[string]bool),
+		slv4Set:              make(map[string]bool),
+		slv5Set:              make(map[string]bool),
+		slv6Set:              make(map[string]bool),
+		duoQuoteCache:        make(map[string]duoCachedQuote),
+		exchangeFilters:      make(map[string]model.ExchangeFilter),
+		slv2CooldownExits:    make(map[string]storage.RecentExitRecord),
+		slv3CooldownExits:    make(map[string]storage.RecentExitRecord),
+		slv4CooldownExits:    make(map[string]storage.RecentExitRecord),
+		slv5CooldownExits:    make(map[string]storage.RecentExitRecord),
+		slv6CooldownExits:    make(map[string]storage.RecentExitRecord),
+		slGuard:              strategy.NewStoplossGuard(evalCfg.StoplossGuard),
+		verifiedSymbols:      make(map[string]time.Time),
 		candles1h:            make(map[string][]model.Candle),
 		candles2h:            make(map[string][]model.Candle),
 		candles4h:            make(map[string][]model.Candle),
 		candles8h:            make(map[string][]model.Candle),
 		candles1d:            make(map[string][]model.Candle),
 		slv6LastManaged8hBar: make(map[string]time.Time),
-		evaluatorCfg:      evalCfg,
-		universeCfg:       scanner.FromAppConfig(cfg),
+		evaluatorCfg:         evalCfg,
+		universeCfg:          scanner.FromAppConfig(cfg),
 	}
 
 	nowUTC := time.Now().UTC()

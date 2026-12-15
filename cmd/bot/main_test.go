@@ -87,6 +87,122 @@ func TestBuildMarketStreamSubscriptions_NoKlineAndRespectsDryRunAggTrade(t *test
 	}
 }
 
+func TestBuildTieredMarketStreamSubscriptions_ActiveVsIdleDisplay(t *testing.T) {
+	pub, mkt := buildTieredMarketStreamSubscriptions([]string{"ETHUSDT"}, []string{"BTCUSDT", "ETHUSDT", "SOLUSDT"}, true)
+	if !slices.Equal(pub, []string{"ethusdt@bookTicker"}) {
+		t.Fatalf("expected only active symbol @bookTicker, got %v", pub)
+	}
+	wantMkt := []string{
+		"ethusdt@markPrice@1s",
+		"ethusdt@aggTrade",
+		"btcusdt@markPrice@1s",
+		"solusdt@markPrice@1s",
+	}
+	if !slices.Equal(mkt, wantMkt) {
+		t.Fatalf("unexpected tiered market streams:\ngot:  %v\nwant: %v", mkt, wantMkt)
+	}
+
+	pubLive, mktLive := buildTieredMarketStreamSubscriptions([]string{"SOLUSDT"}, []string{"BTCUSDT", "SOLUSDT", "ADAUSDT"}, false)
+	if !slices.Equal(pubLive, []string{"solusdt@bookTicker"}) {
+		t.Fatalf("expected active live @bookTicker only, got %v", pubLive)
+	}
+	for _, s := range mktLive {
+		if strings.Contains(s, "@aggTrade") {
+			t.Fatalf("live tiered mode must not subscribe to @aggTrade: %v", mktLive)
+		}
+	}
+
+	pubEmpty, mktEmpty := buildTieredMarketStreamSubscriptions(nil, []string{"SOLUSDT"}, true)
+	if len(pubEmpty) != 0 {
+		t.Fatalf("expected zero @bookTicker streams with no active symbols, got %v", pubEmpty)
+	}
+	if !slices.Equal(mktEmpty, []string{"btcusdt@markPrice@1s", "solusdt@markPrice@1s"}) {
+		t.Fatalf("expected only @markPrice@1s for idle display symbols, got %v", mktEmpty)
+	}
+}
+
+func TestReconcileMarketStreams_UpgradesIdleSymbolToActiveAndDowngradesBack(t *testing.T) {
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	defer rootCancel()
+
+	dry := broker.NewDryRunBroker(decimal.NewFromFloat(200), broker.DryRunConfig{MaxSlots: 6, AccountLeverage: 5})
+	defer dry.Close()
+
+	eng := &BotEngine{
+		cfg: &config.Config{
+			DryRun:      true,
+			WSPublicURL: "ws://127.0.0.1:1/public",
+			WSMarketURL: "ws://127.0.0.1:1/market",
+		},
+		rootCtx:         rootCtx,
+		broker:          dry,
+		dryRunBroker:    dry,
+		activeStates:    make(map[string]*model.SymbolState),
+		slv2Symbols:     []string{"ETHUSDT", "SOLUSDT"},
+		exchangeFilters: make(map[string]model.ExchangeFilter),
+	}
+
+	// Step 1: Idle only (no open positions/orders) -> active list empty, publicDynStream nil, marketDynStream alive
+	eng.reconcileMarketStreams(rootCtx)
+	eng.statesMu.RLock()
+	active1 := slices.Clone(eng.lastActiveStreamSymbols)
+	disp1 := slices.Clone(eng.lastStreamSymbols)
+	eng.statesMu.RUnlock()
+	eng.streamMu.Lock()
+	pub1 := eng.publicDynStream
+	mkt1 := eng.marketDynStream
+	eng.streamMu.Unlock()
+	if len(active1) != 0 || !slices.Contains(disp1, "ETHUSDT") || pub1 != nil || mkt1 == nil {
+		t.Fatalf("step 1 mismatch: active=%v disp=%v pub=%v mkt=%v", active1, disp1, pub1, mkt1)
+	}
+
+	// Step 2: Open/pending symbol via SubmitLimitEntry -> upgraded to active, publicDynStream created
+	if ok, err := dry.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID:  "TEST_UPGRADE_1",
+		Symbol:         "XRPUSDT",
+		Side:           model.SideShort,
+		StrategyID:     strategy.StrategyIDSLV3Trend2hShort,
+		EntryOrderType: "LIMIT",
+		LimitPrice:     decimal.NewFromFloat(1.0),
+		SLPrice:        decimal.NewFromFloat(1.05),
+		Qty:            decimal.NewFromFloat(10),
+		CreatedAt:      time.Now().UTC(),
+	}); !ok || err != nil {
+		t.Fatalf("SubmitLimitEntry failed: ok=%v err=%v", ok, err)
+	}
+
+	eng.reconcileMarketStreams(rootCtx)
+	eng.statesMu.RLock()
+	active2 := slices.Clone(eng.lastActiveStreamSymbols)
+	eng.statesMu.RUnlock()
+	eng.streamMu.Lock()
+	pub2 := eng.publicDynStream
+	eng.streamMu.Unlock()
+	if !slices.Equal(active2, []string{"XRPUSDT"}) || pub2 == nil {
+		t.Fatalf("step 2 mismatch: active=%v pub=%v", active2, pub2)
+	}
+
+	// Step 3: Pending order expires/closes -> downgraded back, publicDynStream cleared
+	dry.Mu.Lock()
+	delete(dry.PendingOrders, "XRPUSDT")
+	dry.Mu.Unlock()
+
+	eng.reconcileMarketStreams(rootCtx)
+	eng.statesMu.RLock()
+	active3 := slices.Clone(eng.lastActiveStreamSymbols)
+	eng.statesMu.RUnlock()
+	eng.streamMu.Lock()
+	pub3 := eng.publicDynStream
+	mkt3 := eng.marketDynStream
+	eng.streamMu.Unlock()
+	if len(active3) != 0 || pub3 != nil || mkt3 == nil {
+		t.Fatalf("step 3 mismatch: active=%v pub=%v mkt=%v", active3, pub3, mkt3)
+	}
+
+	rootCancel()
+	eng.streamWg.Wait()
+}
+
 func TestRecordSymbolExitForStrategy_IsolatedCooldownsAndStoplossGuard(t *testing.T) {
 	t0 := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 	eng := &BotEngine{
