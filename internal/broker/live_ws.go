@@ -285,14 +285,132 @@ func (b *BinanceLiveBroker) HandleUserDataOrderUpdate(
 }
 
 // HandleUserDataOrderUpdateDetailed merekonsiliasi event ORDER_TRADE_UPDATE beserta komisi & flag maker/taker aktual.
+type orderPartialExitOutcome int
+
+const (
+	partialExitNone orderPartialExitOutcome = iota
+	partialExitConsumed
+	partialExitNeedsZeroConfirm
+)
+
+type exitCloseSideEffects struct {
+	exitSlipRec          *model.ExecutionSlippageRecord
+	tradeRec             *TradeClosedRecord
+	fallbackClosedSymbol string
+	fallbackClosedStrat  string
+	fallbackClosedReason string
+	algoOrdersToCancel   []int64
+	cancelSymbol         string
+	tp1OrderToCancel     int64
+	tp1ClientOrder       string
+	entryOrdersToCancel  []model.LiveOrderRecord
+}
+
 func (b *BinanceLiveBroker) HandleUserDataOrderUpdateDetailed(evt model.OrderTradeUpdateEvent) {
+	if b.handleTP1OrderUpdate(evt) {
+		return
+	}
+
+	b.Mu.Lock()
+	if b.recentlyClosedClientIDLocked(evt.ClientOrderID, time.Now().UTC()) {
+		b.Mu.Unlock()
+		return
+	}
+	rec, exists := b.findTrackedOrderLocked(evt.ClientOrderID, evt.ExchangeOrderID)
+	if !exists {
+		b.Mu.Unlock()
+		queriedRec := b.queryMissingOrderForUpdate(evt.Symbol, evt.ClientOrderID)
+		b.Mu.Lock()
+		if b.recentlyClosedClientIDLocked(evt.ClientOrderID, time.Now().UTC()) {
+			b.Mu.Unlock()
+			return
+		}
+		rec, exists = b.findTrackedOrderLocked(evt.ClientOrderID, evt.ExchangeOrderID)
+		if !exists {
+			rec, exists = b.resolveMissingOrderLocked(evt, queriedRec)
+		}
+		if !exists {
+			b.Mu.Unlock()
+			return
+		}
+	}
+
+	deltaFilled := b.applyOrderUpdateMetaLocked(rec, evt)
+
+	// SKENARIO 1: Update Order Entry
+	if rec.IsEntry {
+		entrySlipRec, plan, needPlanExecution, ignored := b.processEntryOrderUpdateLocked(evt, rec)
+		b.Mu.Unlock()
+		if !ignored {
+			b.dispatchEntryOrderSideEffects(entrySlipRec, plan, needPlanExecution)
+		}
+		return
+	}
+
+	// SKENARIO 2: Update Order Exit
+	if evt.Status == model.StatusPartiallyFilled && deltaFilled.GreaterThan(decimal.Zero) {
+		b.recordPartialExitChunkLocked(evt, deltaFilled)
+		b.Mu.Unlock()
+		return
+	}
+
+	if evt.Status == model.StatusFilled {
+		prot, hasProt, isTrackedSL, isTrackedTP, isSystemClose := b.classifyExitOrderLocked(evt, rec)
+		outcome, prevPosQty := b.handlePartialExitLocked(evt, rec, deltaFilled, prot, hasProt, isTrackedSL, isTrackedTP, isSystemClose)
+		if outcome == partialExitConsumed {
+			b.Mu.Unlock()
+			return
+		}
+		if outcome == partialExitNeedsZeroConfirm {
+			confirmFn := b.ConfirmPositionZeroFn
+			fetchFn := b.FetchAccountFn
+			recClientID := rec.ClientOrderID
+			b.Mu.Unlock()
+
+			cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			isZero, cErr := confirmFn(cCtx, evt.Symbol)
+			cCancel()
+			if cErr != nil || !isZero {
+				slog.Warn("live: exit fill exceeded local qty; REST confirmation shows open/unknown position so retaining SL/TP",
+					"symbol", evt.Symbol, "prevPosQty", prevPosQty, "cumFilledQty", evt.CumFilledQty, "isSystemClose", isSystemClose, "isZero", isZero, "err", cErr)
+				b.Mu.Lock()
+				b.retainOpenPositionAfterUnconfirmedExitLocked(evt.Symbol, evt.ExchangeOrderID, recClientID, isTrackedSL)
+				b.Mu.Unlock()
+				if fetchFn != nil {
+					b.goAsync(func() {
+						rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+						defer rCancel()
+						_ = b.RefreshAccount(rCtx)
+					})
+				}
+				return
+			}
+
+			b.Mu.Lock()
+			prot, hasProt = b.Protections[evt.Symbol]
+			_, hadPos := b.ActivePositions[evt.Symbol]
+			if !hadPos && !hasProt {
+				b.Mu.Unlock()
+				return
+			}
+		}
+
+		effects := b.finalizeFullExitLocked(evt, rec, deltaFilled, prot, hasProt, isTrackedSL, isTrackedTP)
+		b.Mu.Unlock()
+		b.dispatchExitCloseSideEffects(effects)
+		return
+	}
+
+	b.Mu.Unlock()
+}
+
+func (b *BinanceLiveBroker) handleTP1OrderUpdate(evt model.OrderTradeUpdateEvent) bool {
 	clientOrderID := evt.ClientOrderID
 	exchangeOrderID := evt.ExchangeOrderID
 	symbol := evt.Symbol
 	status := evt.Status
 	cumFilledQty := evt.CumFilledQty
 	avgPrice := evt.AvgPrice
-	realizedProfit := evt.RealizedProfit
 
 	// Guard Kritis MISS #1: Order Partial TP1 ("ALGO_TP1_..." atau Limit Maker TP1)
 	// Order penutupan TP1 reduceOnly tidak boleh masuk ke Skenario 2 (penutupan posisi penuh),
@@ -305,805 +423,806 @@ func (b *BinanceLiveBroker) HandleUserDataOrderUpdateDetailed(evt model.OrderTra
 		}
 		b.Mu.Unlock()
 	}
-	if isTP1Order {
-		tp1IsMaker := true
-		if evt.HasFillMeta {
-			tp1IsMaker = evt.IsMaker
-		}
-		if status == model.StatusPartiallyFilled && cumFilledQty.GreaterThan(decimal.Zero) {
-			b.recordTP1PartialChunkWithFee(symbol, clientOrderID, cumFilledQty, avgPrice, evt.Commission, evt.CommissionAsset)
-		} else if status == model.StatusFilled {
-			b.processTP1ExecutedWithFee(symbol, cumFilledQty, avgPrice, clientOrderID, tp1IsMaker, evt.Commission, evt.CommissionAsset)
-		} else if status == model.StatusCanceled || status == model.StatusExpired || status == model.StatusRejected {
-			var canceledPartialRec *TradeClosedRecord
-			var fullClose bool
-			var siblingAlgoIDs []int64
-			var entryOrdersToCancel []model.LiveOrderRecord
-			b.Mu.Lock()
-			if prot, ok := b.Protections[symbol]; ok && (prot.TP1OrderID == exchangeOrderID || (clientOrderID != "" && prot.TP1ClientOrderID == clientOrderID)) {
-				prot.TP1OrderID = 0
-				prot.TP1ClientOrderID = ""
-			}
-			if !b.IsTP1Hits[symbol] {
-				prevFilled := b.TP1FilledQtys[symbol]
-				prevCommitted := b.TP1CommittedQtys[symbol]
-				if cumFilledQty.GreaterThan(prevFilled) {
-					rem, recordedCum, hasPos, hasProt := b.deductTP1QtyLocked(symbol, prevCommitted, prevFilled, cumFilledQty)
-					if hasPos || hasProt {
-						if hasPos && b.ActivePositions[symbol].GreaterThan(decimal.Zero) {
-							b.ActivePositions[symbol] = rem
-						}
-						if evt.Commission.GreaterThan(decimal.Zero) && isUSDCommissionAsset(evt.CommissionAsset) {
-							b.TP1FeesUSDT[symbol] = b.TP1FeesUSDT[symbol].Add(evt.Commission)
-						}
-						prevFilled = recordedCum
-					}
-				}
-				if prevFilled.GreaterThan(decimal.Zero) {
-					exitP := avgPrice
-					if exitP.IsZero() {
-						exitP = b.TP1LastFillPrices[symbol]
-					}
-					if exitP.IsZero() {
-						exitP = b.TP1Prices[symbol]
-					}
-					remAfter, hasPos := b.ActivePositions[symbol]
-					_, hasProt := b.Protections[symbol]
-					initQty := b.InitialQtys[symbol]
-					// Anggap full close hanya jika sisa posisi benar-benar nol DAN memang tidak ada runner tersisa
-					// (cegah double-deduction/false full close saat ACCOUNT_UPDATE datang lebih dulu untuk partial TP1).
-					isZeroAfterTP1 := !hasPos || remAfter.LessThanOrEqual(decimal.Zero)
-					if hasProt && isZeroAfterTP1 && (hasPos || initQty.LessThanOrEqual(decimal.Zero) || prevCommitted.Add(prevFilled).GreaterThanOrEqual(initQty)) {
-						var fullRec TradeClosedRecord
-						fullRec, siblingAlgoIDs, entryOrdersToCancel = b.finalizeTP1FullCloseLocked(symbol, prevFilled, exitP, clientOrderID, tp1IsMaker)
-						canceledPartialRec = &fullRec
-						fullClose = true
-					} else {
-						recVal := b.buildTP1TradeRecordLocked(symbol, prevFilled, exitP, clientOrderID, tp1IsMaker)
-						canceledPartialRec = &recVal
-						b.TP1CommittedQtys[symbol] = b.TP1CommittedQtys[symbol].Add(prevFilled)
-						delete(b.TP1FilledQtys, symbol)
-						delete(b.TP1LastFillPrices, symbol)
-						b.notifyPositionSavedLocked(symbol)
-					}
-				}
-			}
-			b.Mu.Unlock()
-			if fullClose && canceledPartialRec != nil {
-				b.dispatchTP1FullClose(*canceledPartialRec, siblingAlgoIDs, entryOrdersToCancel)
-			} else if canceledPartialRec != nil && b.OnTradeClosedFn != nil {
-				recCopy := *canceledPartialRec
-				cb := b.OnTradeClosedFn
-				b.goAsync(func() { cb(recCopy) })
-			}
-		}
-		return
+	if !isTP1Order {
+		return false
 	}
 
-	var plan model.ProtectionPlanAction
-	var needPlanExecution bool
-
-	b.Mu.Lock()
-	if b.recentlyClosedClientIDLocked(clientOrderID, time.Now().UTC()) {
+	tp1IsMaker := true
+	if evt.HasFillMeta {
+		tp1IsMaker = evt.IsMaker
+	}
+	if status == model.StatusPartiallyFilled && cumFilledQty.GreaterThan(decimal.Zero) {
+		b.recordTP1PartialChunkWithFee(symbol, clientOrderID, cumFilledQty, avgPrice, evt.Commission, evt.CommissionAsset)
+	} else if status == model.StatusFilled {
+		b.processTP1ExecutedWithFee(symbol, cumFilledQty, avgPrice, clientOrderID, tp1IsMaker, evt.Commission, evt.CommissionAsset)
+	} else if status == model.StatusCanceled || status == model.StatusExpired || status == model.StatusRejected {
+		var canceledPartialRec *TradeClosedRecord
+		var fullClose bool
+		var siblingAlgoIDs []int64
+		var entryOrdersToCancel []model.LiveOrderRecord
+		b.Mu.Lock()
+		if prot, ok := b.Protections[symbol]; ok && (prot.TP1OrderID == exchangeOrderID || (clientOrderID != "" && prot.TP1ClientOrderID == clientOrderID)) {
+			prot.TP1OrderID = 0
+			prot.TP1ClientOrderID = ""
+		}
+		if !b.IsTP1Hits[symbol] {
+			prevFilled := b.TP1FilledQtys[symbol]
+			prevCommitted := b.TP1CommittedQtys[symbol]
+			if cumFilledQty.GreaterThan(prevFilled) {
+				rem, recordedCum, hasPos, hasProt := b.deductTP1QtyLocked(symbol, prevCommitted, prevFilled, cumFilledQty)
+				if hasPos || hasProt {
+					if hasPos && b.ActivePositions[symbol].GreaterThan(decimal.Zero) {
+						b.ActivePositions[symbol] = rem
+					}
+					if evt.Commission.GreaterThan(decimal.Zero) && isUSDCommissionAsset(evt.CommissionAsset) {
+						b.TP1FeesUSDT[symbol] = b.TP1FeesUSDT[symbol].Add(evt.Commission)
+					}
+					prevFilled = recordedCum
+				}
+			}
+			if prevFilled.GreaterThan(decimal.Zero) {
+				exitP := avgPrice
+				if exitP.IsZero() {
+					exitP = b.TP1LastFillPrices[symbol]
+				}
+				if exitP.IsZero() {
+					exitP = b.TP1Prices[symbol]
+				}
+				remAfter, hasPos := b.ActivePositions[symbol]
+				_, hasProt := b.Protections[symbol]
+				initQty := b.InitialQtys[symbol]
+				// Anggap full close hanya jika sisa posisi benar-benar nol DAN memang tidak ada runner tersisa
+				// (cegah double-deduction/false full close saat ACCOUNT_UPDATE datang lebih dulu untuk partial TP1).
+				isZeroAfterTP1 := !hasPos || remAfter.LessThanOrEqual(decimal.Zero)
+				if hasProt && isZeroAfterTP1 && (hasPos || initQty.LessThanOrEqual(decimal.Zero) || prevCommitted.Add(prevFilled).GreaterThanOrEqual(initQty)) {
+					var fullRec TradeClosedRecord
+					fullRec, siblingAlgoIDs, entryOrdersToCancel = b.finalizeTP1FullCloseLocked(symbol, prevFilled, exitP, clientOrderID, tp1IsMaker)
+					canceledPartialRec = &fullRec
+					fullClose = true
+				} else {
+					recVal := b.buildTP1TradeRecordLocked(symbol, prevFilled, exitP, clientOrderID, tp1IsMaker)
+					canceledPartialRec = &recVal
+					b.TP1CommittedQtys[symbol] = b.TP1CommittedQtys[symbol].Add(prevFilled)
+					delete(b.TP1FilledQtys, symbol)
+					delete(b.TP1LastFillPrices, symbol)
+					b.notifyPositionSavedLocked(symbol)
+				}
+			}
+		}
 		b.Mu.Unlock()
-		return
+		if fullClose && canceledPartialRec != nil {
+			b.dispatchTP1FullClose(*canceledPartialRec, siblingAlgoIDs, entryOrdersToCancel)
+		} else if canceledPartialRec != nil && b.OnTradeClosedFn != nil {
+			recCopy := *canceledPartialRec
+			cb := b.OnTradeClosedFn
+			b.goAsync(func() { cb(recCopy) })
+		}
 	}
+	return true
+}
+
+func (b *BinanceLiveBroker) findTrackedOrderLocked(clientOrderID string, exchangeOrderID int64) (*model.LiveOrderRecord, bool) {
 	rec, exists := b.OrdersByClient[clientOrderID]
 	if !exists && exchangeOrderID != 0 {
 		rec, exists = b.OrdersByExchangeID[exchangeOrderID]
 	}
+	return rec, exists
+}
 
-	if !exists {
-		b.Mu.Unlock()
-		var queriedRec *model.LiveOrderRecord
-		if b.QueryOrderFn != nil && strings.TrimSpace(clientOrderID) != "" {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			qRec, err := b.QueryOrderFn(ctx, symbol, clientOrderID)
-			cancel()
-			if err == nil && qRec != nil {
-				queriedRec = qRec
-			}
-		}
+func (b *BinanceLiveBroker) queryMissingOrderForUpdate(symbol, clientOrderID string) *model.LiveOrderRecord {
+	if b.QueryOrderFn == nil || strings.TrimSpace(clientOrderID) == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	qRec, err := b.QueryOrderFn(ctx, symbol, clientOrderID)
+	cancel()
+	if err == nil && qRec != nil {
+		return qRec
+	}
+	return nil
+}
 
-		b.Mu.Lock()
-		if b.recentlyClosedClientIDLocked(clientOrderID, time.Now().UTC()) {
-			b.Mu.Unlock()
-			return
-		}
-		rec, exists = b.OrdersByClient[clientOrderID]
-		if !exists && exchangeOrderID != 0 {
-			rec, exists = b.OrdersByExchangeID[exchangeOrderID]
-		}
-		if !exists && queriedRec != nil {
-			// Nolkan CumulativeFilledQty sebelum assignment agar deltaFilled == cumFilledQty event ini.
-			queriedRec.CumulativeFilledQty = decimal.Zero
-			if queriedRec.IsEntry {
-				if queriedRec.SLPrice.IsZero() {
-					if !b.InitialSLPrices[symbol].IsZero() {
-						queriedRec.SLPrice = b.InitialSLPrices[symbol]
-						queriedRec.InitialSLPrice = b.InitialSLPrices[symbol]
-					} else if p, ok := b.Protections[symbol]; ok && p != nil && p.SLPrice.GreaterThan(decimal.Zero) {
-						queriedRec.SLPrice = p.SLPrice
-						queriedRec.InitialSLPrice = p.InitialSLPrice
-					}
-				}
-				if queriedRec.TPPrice.IsZero() {
-					if p, ok := b.Protections[symbol]; ok && p != nil && p.TPPrice.GreaterThan(decimal.Zero) {
-						queriedRec.TPPrice = p.TPPrice
-					}
-				}
-				if queriedRec.TP1Price.IsZero() && b.TP1Prices[symbol].GreaterThan(decimal.Zero) {
-					queriedRec.TP1Price = b.TP1Prices[symbol]
-				}
-				if queriedRec.ATRAtEntry.IsZero() && b.ATRAtEntry[symbol].GreaterThan(decimal.Zero) {
-					queriedRec.ATRAtEntry = b.ATRAtEntry[symbol]
-				}
-				if queriedRec.SignalAuditID == 0 {
-					if p, ok := b.Protections[symbol]; ok && p != nil && p.SignalAuditID > 0 {
-						queriedRec.SignalAuditID = p.SignalAuditID
-					}
-				}
-				if queriedRec.StrategyID == "" && b.PositionStrategyIDs[symbol] != "" {
-					queriedRec.StrategyID = b.PositionStrategyIDs[symbol]
+func (b *BinanceLiveBroker) resolveMissingOrderLocked(evt model.OrderTradeUpdateEvent, queriedRec *model.LiveOrderRecord) (*model.LiveOrderRecord, bool) {
+	symbol := evt.Symbol
+	if queriedRec != nil {
+		// Nolkan CumulativeFilledQty sebelum assignment agar deltaFilled == cumFilledQty event ini.
+		queriedRec.CumulativeFilledQty = decimal.Zero
+		if queriedRec.IsEntry {
+			if queriedRec.SLPrice.IsZero() {
+				if !b.InitialSLPrices[symbol].IsZero() {
+					queriedRec.SLPrice = b.InitialSLPrices[symbol]
+					queriedRec.InitialSLPrice = b.InitialSLPrices[symbol]
+				} else if p, ok := b.Protections[symbol]; ok && p != nil && p.SLPrice.GreaterThan(decimal.Zero) {
+					queriedRec.SLPrice = p.SLPrice
+					queriedRec.InitialSLPrice = p.InitialSLPrice
 				}
 			}
-			b.OrdersByClient[queriedRec.ClientOrderID] = queriedRec
-			if queriedRec.ExchangeOrderID != 0 {
-				b.OrdersByExchangeID[queriedRec.ExchangeOrderID] = queriedRec
+			if queriedRec.TPPrice.IsZero() {
+				if p, ok := b.Protections[symbol]; ok && p != nil && p.TPPrice.GreaterThan(decimal.Zero) {
+					queriedRec.TPPrice = p.TPPrice
+				}
 			}
-			rec = queriedRec
-			exists = true
-		}
-		if !exists {
-			_, hasPos := b.ActivePositions[symbol]
-			_, hasProt := b.Protections[symbol]
-			if (hasPos || hasProt) && (status == model.StatusFilled || status == model.StatusPartiallyFilled) {
-				posSide := b.PositionSides[symbol]
-				rec = &model.LiveOrderRecord{
-					ClientOrderID:       clientOrderID,
-					ExchangeOrderID:     exchangeOrderID,
-					Symbol:              symbol,
-					Side:                model.OppositeSide(posSide),
-					IsEntry:             false,
-					Status:              status,
-					TargetQty:           cumFilledQty,
-					CumulativeFilledQty: decimal.Zero,
-					AvgPrice:            avgPrice,
-					CreatedAt:           time.Now().UTC(),
+			if queriedRec.TP1Price.IsZero() && b.TP1Prices[symbol].GreaterThan(decimal.Zero) {
+				queriedRec.TP1Price = b.TP1Prices[symbol]
+			}
+			if queriedRec.ATRAtEntry.IsZero() && b.ATRAtEntry[symbol].GreaterThan(decimal.Zero) {
+				queriedRec.ATRAtEntry = b.ATRAtEntry[symbol]
+			}
+			if queriedRec.SignalAuditID == 0 {
+				if p, ok := b.Protections[symbol]; ok && p != nil && p.SignalAuditID > 0 {
+					queriedRec.SignalAuditID = p.SignalAuditID
 				}
-				b.OrdersByClient[clientOrderID] = rec
-				if exchangeOrderID != 0 {
-					b.OrdersByExchangeID[exchangeOrderID] = rec
-				}
-				exists = true
+			}
+			if queriedRec.StrategyID == "" && b.PositionStrategyIDs[symbol] != "" {
+				queriedRec.StrategyID = b.PositionStrategyIDs[symbol]
 			}
 		}
-		if !exists {
-			b.Mu.Unlock()
-			return
+		b.OrdersByClient[queriedRec.ClientOrderID] = queriedRec
+		if queriedRec.ExchangeOrderID != 0 {
+			b.OrdersByExchangeID[queriedRec.ExchangeOrderID] = queriedRec
 		}
+		return queriedRec, true
 	}
 
+	_, hasPos := b.ActivePositions[symbol]
+	_, hasProt := b.Protections[symbol]
+	if (hasPos || hasProt) && (evt.Status == model.StatusFilled || evt.Status == model.StatusPartiallyFilled) {
+		posSide := b.PositionSides[symbol]
+		rec := &model.LiveOrderRecord{
+			ClientOrderID:       evt.ClientOrderID,
+			ExchangeOrderID:     evt.ExchangeOrderID,
+			Symbol:              symbol,
+			Side:                model.OppositeSide(posSide),
+			IsEntry:             false,
+			Status:              evt.Status,
+			TargetQty:           evt.CumFilledQty,
+			CumulativeFilledQty: decimal.Zero,
+			AvgPrice:            evt.AvgPrice,
+			CreatedAt:           time.Now().UTC(),
+		}
+		b.OrdersByClient[evt.ClientOrderID] = rec
+		if evt.ExchangeOrderID != 0 {
+			b.OrdersByExchangeID[evt.ExchangeOrderID] = rec
+		}
+		return rec, true
+	}
+	return nil, false
+}
+
+func (b *BinanceLiveBroker) applyOrderUpdateMetaLocked(rec *model.LiveOrderRecord, evt model.OrderTradeUpdateEvent) decimal.Decimal {
 	prevCumFilled := rec.CumulativeFilledQty
-	deltaFilled := cumFilledQty.Sub(prevCumFilled)
+	deltaFilled := evt.CumFilledQty.Sub(prevCumFilled)
 
-	rec.ExchangeOrderID = exchangeOrderID
-	rec.Status = status
+	rec.ExchangeOrderID = evt.ExchangeOrderID
+	rec.Status = evt.Status
 	// Jangan turunkan CumulativeFilledQty bila WS PARTIALLY_FILLED datang setelah REST RESULT MARKET fill penuh.
-	if cumFilledQty.GreaterThan(prevCumFilled) {
-		rec.CumulativeFilledQty = cumFilledQty
+	if evt.CumFilledQty.GreaterThan(prevCumFilled) {
+		rec.CumulativeFilledQty = evt.CumFilledQty
 	} else if !rec.IsEntry {
-		rec.CumulativeFilledQty = cumFilledQty
+		rec.CumulativeFilledQty = evt.CumFilledQty
 	}
-	if avgPrice.GreaterThan(decimal.Zero) {
-		rec.AvgPrice = avgPrice
+	if evt.AvgPrice.GreaterThan(decimal.Zero) {
+		rec.AvgPrice = evt.AvgPrice
 	}
-	b.OrdersByExchangeID[exchangeOrderID] = rec
+	b.OrdersByExchangeID[evt.ExchangeOrderID] = rec
+	return deltaFilled
+}
 
-	// SKENARIO 1: Update Order Entry
-	if rec.IsEntry {
-		// Jika posisi sudah mencapai TP1 milestone, tolak penambahan fill ke runner
-		if b.IsTP1Hits[symbol] {
-			slog.Warn("live: received entry fill after TP1 milestone reached; ignoring to protect runner state", "symbol", symbol, "orderID", exchangeOrderID)
-			b.Mu.Unlock()
-			return
-		}
-
-		recordEntryFeeLocked := func() {
-			if b.EntryFeesUSDT == nil {
-				b.EntryFeesUSDT = make(map[string]decimal.Decimal)
-			}
-			if b.EntryWasMaker == nil {
-				b.EntryWasMaker = make(map[string]bool)
-			}
-			if evt.HasFillMeta {
-				b.EntryWasMaker[symbol] = evt.IsMaker
-				// Hitung delta komisi terhadap CumulativeFeeQty agar WS commission tetap tercatat walau REST MARKET RESULT lebih dulu mengisi CumulativeFilledQty.
-				feeDelta := cumFilledQty.Sub(rec.CumulativeFeeQty)
-				if feeDelta.GreaterThan(decimal.Zero) {
-					if evt.Commission.GreaterThan(decimal.Zero) && isUSDCommissionAsset(evt.CommissionAsset) {
-						b.EntryFeesUSDT[symbol] = b.EntryFeesUSDT[symbol].Add(evt.Commission)
-					} else if avgPrice.GreaterThan(decimal.Zero) {
-						chunkQty := evt.LastFilledQty
-						if chunkQty.LessThanOrEqual(decimal.Zero) || chunkQty.GreaterThan(feeDelta) {
-							chunkQty = feeDelta
-						}
-						rate := b.effectiveFeeRate(evt.IsMaker)
-						b.EntryFeesUSDT[symbol] = b.EntryFeesUSDT[symbol].Add(chunkQty.Mul(avgPrice).Mul(decimal.NewFromFloat(rate)))
-					}
-					rec.CumulativeFeeQty = cumFilledQty
+func (b *BinanceLiveBroker) recordEntryFeeLocked(rec *model.LiveOrderRecord, evt model.OrderTradeUpdateEvent) {
+	symbol := evt.Symbol
+	if b.EntryFeesUSDT == nil {
+		b.EntryFeesUSDT = make(map[string]decimal.Decimal)
+	}
+	if b.EntryWasMaker == nil {
+		b.EntryWasMaker = make(map[string]bool)
+	}
+	if evt.HasFillMeta {
+		b.EntryWasMaker[symbol] = evt.IsMaker
+		// Hitung delta komisi terhadap CumulativeFeeQty agar WS commission tetap tercatat walau REST MARKET RESULT lebih dulu mengisi CumulativeFilledQty.
+		feeDelta := evt.CumFilledQty.Sub(rec.CumulativeFeeQty)
+		if feeDelta.GreaterThan(decimal.Zero) {
+			if evt.Commission.GreaterThan(decimal.Zero) && isUSDCommissionAsset(evt.CommissionAsset) {
+				b.EntryFeesUSDT[symbol] = b.EntryFeesUSDT[symbol].Add(evt.Commission)
+			} else if evt.AvgPrice.GreaterThan(decimal.Zero) {
+				chunkQty := evt.LastFilledQty
+				if chunkQty.LessThanOrEqual(decimal.Zero) || chunkQty.GreaterThan(feeDelta) {
+					chunkQty = feeDelta
 				}
-			} else if _, set := b.EntryWasMaker[symbol]; !set {
-				effOrderType := effectiveEntryOrderType(rec.EntryOrderType, b.Cfg.EntryOrderType)
-				b.EntryWasMaker[symbol] = strings.EqualFold(effOrderType, "LIMIT")
+				rate := b.effectiveFeeRate(evt.IsMaker)
+				b.EntryFeesUSDT[symbol] = b.EntryFeesUSDT[symbol].Add(chunkQty.Mul(evt.AvgPrice).Mul(decimal.NewFromFloat(rate)))
 			}
+			rec.CumulativeFeeQty = evt.CumFilledQty
 		}
+	} else if _, set := b.EntryWasMaker[symbol]; !set {
+		effOrderType := effectiveEntryOrderType(rec.EntryOrderType, b.Cfg.EntryOrderType)
+		b.EntryWasMaker[symbol] = strings.EqualFold(effOrderType, "LIMIT")
+	}
+}
 
-		var entrySlipRec *model.ExecutionSlippageRecord
-		captureEntrySlippageLocked := func() {
-			if rec.SlippageLogged || avgPrice.LessThanOrEqual(decimal.Zero) {
-				return
-			}
-			refP := rec.RefPrice
-			refSrc := rec.RefSource
-			effType := effectiveEntryOrderType(rec.EntryOrderType, b.Cfg.EntryOrderType)
-			isMarket := strings.EqualFold(effType, "MARKET")
-			if refP.LessThanOrEqual(decimal.Zero) {
-				if !isMarket && rec.LimitPrice.GreaterThan(decimal.Zero) {
-					refP = rec.LimitPrice
-					refSrc = "LIMIT_PRICE"
-				} else if mark := b.LastMarkPrices[symbol]; mark.GreaterThan(decimal.Zero) {
-					refP = mark
-					refSrc = "MARK"
-				}
-			}
-			execSide := model.ExecSideForEntry(rec.Side)
-			bps, ok := model.ComputeSlippageBps(execSide, refP, avgPrice)
-			if !ok {
-				return
-			}
-			kind := "ENTRY_LIMIT"
-			orderType := "LIMIT"
-			if isMarket {
-				kind = "ENTRY_MARKET"
-				orderType = "MARKET"
-			}
-			stratID := normalizeBrokerStrategyID(rec.StrategyID)
-			posSide := "LONG"
-			if rec.Side == model.SideShort {
-				posSide = "SHORT"
-			}
-			qty := rec.CumulativeFilledQty
-			if qty.LessThanOrEqual(decimal.Zero) {
-				qty = cumFilledQty
-			}
-			rec.SlippageLogged = true
-			entrySlipRec = &model.ExecutionSlippageRecord{
-				Mode:            "LIVE",
-				ClientOrderID:   rec.ClientOrderID,
-				ExchangeOrderID: exchangeOrderID,
-				Symbol:          symbol,
-				StrategyID:      stratID,
-				Sleeve:          model.SleeveFromStrategyID(stratID),
-				PositionSide:    posSide,
-				ExecSide:        execSide,
-				Kind:            kind,
-				OrderType:       orderType,
-				RefSource:       refSrc,
-				RefPrice:        refP,
-				FillPrice:       avgPrice,
-				Qty:             qty,
-				NotionalUSDT:    avgPrice.Mul(qty),
-				SlippageBps:     bps,
-				ExecutedAt:      time.Now().UTC(),
-			}
+func (b *BinanceLiveBroker) buildEntrySlippageRecordLocked(rec *model.LiveOrderRecord, evt model.OrderTradeUpdateEvent) *model.ExecutionSlippageRecord {
+	if rec.SlippageLogged || evt.AvgPrice.LessThanOrEqual(decimal.Zero) {
+		return nil
+	}
+	symbol := evt.Symbol
+	refP := rec.RefPrice
+	refSrc := rec.RefSource
+	effType := effectiveEntryOrderType(rec.EntryOrderType, b.Cfg.EntryOrderType)
+	isMarket := strings.EqualFold(effType, "MARKET")
+	if refP.LessThanOrEqual(decimal.Zero) {
+		if !isMarket && rec.LimitPrice.GreaterThan(decimal.Zero) {
+			refP = rec.LimitPrice
+			refSrc = "LIMIT_PRICE"
+		} else if mark := b.LastMarkPrices[symbol]; mark.GreaterThan(decimal.Zero) {
+			refP = mark
+			refSrc = "MARK"
 		}
+	}
+	execSide := model.ExecSideForEntry(rec.Side)
+	bps, ok := model.ComputeSlippageBps(execSide, refP, evt.AvgPrice)
+	if !ok {
+		return nil
+	}
+	kind := "ENTRY_LIMIT"
+	orderType := "LIMIT"
+	if isMarket {
+		kind = "ENTRY_MARKET"
+		orderType = "MARKET"
+	}
+	stratID := normalizeBrokerStrategyID(rec.StrategyID)
+	posSide := "LONG"
+	if rec.Side == model.SideShort {
+		posSide = "SHORT"
+	}
+	qty := rec.CumulativeFilledQty
+	if qty.LessThanOrEqual(decimal.Zero) {
+		qty = evt.CumFilledQty
+	}
+	rec.SlippageLogged = true
+	return &model.ExecutionSlippageRecord{
+		Mode:            "LIVE",
+		ClientOrderID:   rec.ClientOrderID,
+		ExchangeOrderID: evt.ExchangeOrderID,
+		Symbol:          symbol,
+		StrategyID:      stratID,
+		Sleeve:          model.SleeveFromStrategyID(stratID),
+		PositionSide:    posSide,
+		ExecSide:        execSide,
+		Kind:            kind,
+		OrderType:       orderType,
+		RefSource:       refSrc,
+		RefPrice:        refP,
+		FillPrice:       evt.AvgPrice,
+		Qty:             qty,
+		NotionalUSDT:    evt.AvgPrice.Mul(qty),
+		SlippageBps:     bps,
+		ExecutedAt:      time.Now().UTC(),
+	}
+}
 
-		switch status {
-		case model.StatusPartiallyFilled, model.StatusFilled:
-			if cumFilledQty.GreaterThan(decimal.Zero) {
-				recordEntryFeeLocked()
-				if status == model.StatusFilled {
-					delete(b.ReservedEntryMargins, rec.ClientOrderID)
-					captureEntrySlippageLocked()
-				} else {
-					lev := b.Cfg.AccountLeverage
-					if lev <= 0 {
-						lev = 8.0
-					}
-					if remQty := rec.TargetQty.Sub(rec.CumulativeFilledQty); remQty.GreaterThan(decimal.Zero) {
-						refPrice := rec.LimitPrice
-						if refPrice.LessThanOrEqual(decimal.Zero) {
-							refPrice = avgPrice
-						}
-						if refPrice.GreaterThan(decimal.Zero) {
-							b.ReservedEntryMargins[rec.ClientOrderID] = refPrice.Mul(remQty).Div(decimal.NewFromFloat(lev))
-						}
-					} else {
-						delete(b.ReservedEntryMargins, rec.ClientOrderID)
-					}
-				}
-				plan, needPlanExecution = b.applyEntryFillLocked(rec, rec.CumulativeFilledQty, avgPrice, time.Now().UTC())
-			}
-		case model.StatusCanceled, model.StatusExpired:
-			delete(b.ReservedEntryMargins, rec.ClientOrderID)
-			if cumFilledQty.GreaterThan(decimal.Zero) {
-				recordEntryFeeLocked()
-				b.InitialQtys[symbol] = cumFilledQty
-				captureEntrySlippageLocked()
-				plan, needPlanExecution = b.applyEntryFillLocked(rec, cumFilledQty, avgPrice, time.Now().UTC())
+func (b *BinanceLiveBroker) processEntryOrderUpdateLocked(evt model.OrderTradeUpdateEvent, rec *model.LiveOrderRecord) (*model.ExecutionSlippageRecord, model.ProtectionPlanAction, bool, bool) {
+	symbol := evt.Symbol
+	// Jika posisi sudah mencapai TP1 milestone, tolak penambahan fill ke runner
+	if b.IsTP1Hits[symbol] {
+		slog.Warn("live: received entry fill after TP1 milestone reached; ignoring to protect runner state", "symbol", symbol, "orderID", evt.ExchangeOrderID)
+		return nil, model.ProtectionPlanAction{}, false, true
+	}
+
+	var entrySlipRec *model.ExecutionSlippageRecord
+	var plan model.ProtectionPlanAction
+	var needPlanExecution bool
+
+	switch evt.Status {
+	case model.StatusPartiallyFilled, model.StatusFilled:
+		if evt.CumFilledQty.GreaterThan(decimal.Zero) {
+			b.recordEntryFeeLocked(rec, evt)
+			if evt.Status == model.StatusFilled {
+				delete(b.ReservedEntryMargins, rec.ClientOrderID)
+				entrySlipRec = b.buildEntrySlippageRecordLocked(rec, evt)
 			} else {
-				delete(b.OrdersByExchangeID, exchangeOrderID)
-				b.rollbackReservedEntryLocked(symbol, rec.ClientOrderID)
+				lev := b.Cfg.AccountLeverage
+				if lev <= 0 {
+					lev = 8.0
+				}
+				if remQty := rec.TargetQty.Sub(rec.CumulativeFilledQty); remQty.GreaterThan(decimal.Zero) {
+					refPrice := rec.LimitPrice
+					if refPrice.LessThanOrEqual(decimal.Zero) {
+						refPrice = evt.AvgPrice
+					}
+					if refPrice.GreaterThan(decimal.Zero) {
+						b.ReservedEntryMargins[rec.ClientOrderID] = refPrice.Mul(remQty).Div(decimal.NewFromFloat(lev))
+					}
+				} else {
+					delete(b.ReservedEntryMargins, rec.ClientOrderID)
+				}
 			}
-		case model.StatusRejected:
-			delete(b.ReservedEntryMargins, rec.ClientOrderID)
-			delete(b.OrdersByExchangeID, exchangeOrderID)
+			plan, needPlanExecution = b.applyEntryFillLocked(rec, rec.CumulativeFilledQty, evt.AvgPrice, time.Now().UTC())
+		}
+	case model.StatusCanceled, model.StatusExpired:
+		delete(b.ReservedEntryMargins, rec.ClientOrderID)
+		if evt.CumFilledQty.GreaterThan(decimal.Zero) {
+			b.recordEntryFeeLocked(rec, evt)
+			b.InitialQtys[symbol] = evt.CumFilledQty
+			entrySlipRec = b.buildEntrySlippageRecordLocked(rec, evt)
+			plan, needPlanExecution = b.applyEntryFillLocked(rec, evt.CumFilledQty, evt.AvgPrice, time.Now().UTC())
+		} else {
+			delete(b.OrdersByExchangeID, evt.ExchangeOrderID)
 			b.rollbackReservedEntryLocked(symbol, rec.ClientOrderID)
 		}
-		b.Mu.Unlock()
+	case model.StatusRejected:
+		delete(b.ReservedEntryMargins, rec.ClientOrderID)
+		delete(b.OrdersByExchangeID, evt.ExchangeOrderID)
+		b.rollbackReservedEntryLocked(symbol, rec.ClientOrderID)
+	}
+	return entrySlipRec, plan, needPlanExecution, false
+}
 
-		if entrySlipRec != nil {
-			b.emitSlippageRecord(*entrySlipRec)
+func (b *BinanceLiveBroker) dispatchEntryOrderSideEffects(entrySlipRec *model.ExecutionSlippageRecord, plan model.ProtectionPlanAction, needPlanExecution bool) {
+	if entrySlipRec != nil {
+		b.emitSlippageRecord(*entrySlipRec)
+	}
+	if needPlanExecution {
+		p := plan
+		b.goAsync(func() { b.executeProtectionPlan(p) })
+	}
+}
+
+func (b *BinanceLiveBroker) recordPartialExitChunkLocked(evt model.OrderTradeUpdateEvent, deltaFilled decimal.Decimal) {
+	symbol := evt.Symbol
+	if b.ExitRealizedProfits == nil {
+		b.ExitRealizedProfits = make(map[string]decimal.Decimal)
+	}
+	if b.ExitFeesUSDT == nil {
+		b.ExitFeesUSDT = make(map[string]decimal.Decimal)
+	}
+	b.ExitRealizedProfits[symbol] = b.ExitRealizedProfits[symbol].Add(evt.RealizedProfit)
+	if evt.Commission.GreaterThan(decimal.Zero) && isUSDCommissionAsset(evt.CommissionAsset) {
+		b.ExitFeesUSDT[symbol] = b.ExitFeesUSDT[symbol].Add(evt.Commission)
+	} else if evt.HasFillMeta && evt.AvgPrice.GreaterThan(decimal.Zero) {
+		chunkQty := evt.LastFilledQty
+		if chunkQty.LessThanOrEqual(decimal.Zero) {
+			chunkQty = deltaFilled
 		}
-		if needPlanExecution {
-			p := plan
-			b.goAsync(func() { b.executeProtectionPlan(p) })
-		}
-		return
+		rate := b.effectiveFeeRate(evt.IsMaker)
+		b.ExitFeesUSDT[symbol] = b.ExitFeesUSDT[symbol].Add(chunkQty.Mul(evt.AvgPrice).Mul(decimal.NewFromFloat(rate)))
+	}
+}
+
+func (b *BinanceLiveBroker) classifyExitOrderLocked(evt model.OrderTradeUpdateEvent, rec *model.LiveOrderRecord) (*model.LivePositionProtection, bool, bool, bool, bool) {
+	symbol := evt.Symbol
+	prot, hasProt := b.Protections[symbol]
+	isTrackedSL := hasProt && prot != nil && ((evt.ExchangeOrderID != 0 && evt.ExchangeOrderID == prot.SLOrderID) || (evt.ClientOrderID != "" && evt.ClientOrderID == prot.SLClientAlgoID))
+	isTrackedTP := hasProt && prot != nil && ((evt.ExchangeOrderID != 0 && evt.ExchangeOrderID == prot.TPOrderID) || (evt.ClientOrderID != "" && evt.ClientOrderID == prot.TPClientAlgoID))
+	if !isTrackedSL && rec != nil && !rec.IsEntry && rec.SLPrice.GreaterThan(decimal.Zero) &&
+		(strings.HasPrefix(rec.ClientOrderID, "ALGO_SL_") || strings.HasPrefix(rec.ClientOrderID, "ALGOSL_") || strings.HasPrefix(rec.ClientOrderID, "live_sl")) {
+		isTrackedSL = true
+	}
+	if !isTrackedTP && rec != nil && !rec.IsEntry && rec.TPPrice.GreaterThan(decimal.Zero) &&
+		(strings.HasPrefix(rec.ClientOrderID, "ALGO_TP_") || strings.HasPrefix(rec.ClientOrderID, "ALGOTP_")) {
+		isTrackedTP = true
+	}
+	isSystemClose := isTrackedSL || isTrackedTP || b.ClosingInFlight[symbol] || strings.HasPrefix(evt.ClientOrderID, "live_emg_")
+	return prot, hasProt, isTrackedSL, isTrackedTP, isSystemClose
+}
+
+func (b *BinanceLiveBroker) handlePartialExitLocked(
+	evt model.OrderTradeUpdateEvent,
+	rec *model.LiveOrderRecord,
+	deltaFilled decimal.Decimal,
+	prot *model.LivePositionProtection,
+	hasProt, isTrackedSL, isTrackedTP, isSystemClose bool,
+) (orderPartialExitOutcome, decimal.Decimal) {
+	symbol := evt.Symbol
+	prevPosQty, hadPos := b.ActivePositions[symbol]
+	if !hadPos || !evt.CumFilledQty.GreaterThan(decimal.Zero) {
+		return partialExitNone, prevPosQty
 	}
 
-	// SKENARIO 2: Update Order Exit
-	if status == model.StatusPartiallyFilled && deltaFilled.GreaterThan(decimal.Zero) {
-		if b.ExitRealizedProfits == nil {
-			b.ExitRealizedProfits = make(map[string]decimal.Decimal)
-		}
-		if b.ExitFeesUSDT == nil {
-			b.ExitFeesUSDT = make(map[string]decimal.Decimal)
-		}
-		b.ExitRealizedProfits[symbol] = b.ExitRealizedProfits[symbol].Add(realizedProfit)
-		if evt.Commission.GreaterThan(decimal.Zero) && isUSDCommissionAsset(evt.CommissionAsset) {
-			b.ExitFeesUSDT[symbol] = b.ExitFeesUSDT[symbol].Add(evt.Commission)
-		} else if evt.HasFillMeta && avgPrice.GreaterThan(decimal.Zero) {
-			chunkQty := evt.LastFilledQty
-			if chunkQty.LessThanOrEqual(decimal.Zero) {
-				chunkQty = deltaFilled
-			}
-			rate := b.effectiveFeeRate(evt.IsMaker)
-			b.ExitFeesUSDT[symbol] = b.ExitFeesUSDT[symbol].Add(chunkQty.Mul(avgPrice).Mul(decimal.NewFromFloat(rate)))
-		}
-		b.Mu.Unlock()
-		return
+	// Tangani ketiga kasus pengurutan event apabila penutupan ini hanya parsial (masih ada sisa posisi aktif),
+	// baik untuk close eksternal/manual maupun system exit (misal SL lama qty lebih kecil saat limit masih mengisi, atau partial emergency close):
+	// 1) ACCOUNT_UPDATE tiba lebih dulu dengan pengurangan sementara posisi tersisa > 0,
+	// 2) ORDER_TRADE_UPDATE tiba lebih dulu sehingga prevPosQty > deltaSub,
+	// 3) Ambigu (prevPosQty < deltaSub tanpa jejak LastAccountPosPrevQty) -> konfirmasi REST PositionRisk dulu sebelum membatalkan SL/TP.
+	deltaSub := deltaFilled
+	if deltaSub.LessThanOrEqual(decimal.Zero) {
+		deltaSub = evt.CumFilledQty
 	}
-
-	var tradeRec *TradeClosedRecord
-	var exitSlipRec *model.ExecutionSlippageRecord
-	var fallbackClosedSymbol, fallbackClosedStrat, fallbackClosedReason string
-	var algoOrdersToCancel []int64
-	var cancelSymbol string
-	var tp1OrderToCancel int64
-	var tp1ClientOrderToCancel string
-	var entryOrdersToCancel []model.LiveOrderRecord
-	if status == model.StatusFilled {
-		prot, hasProt := b.Protections[symbol]
-		isTrackedSL := hasProt && prot != nil && ((exchangeOrderID != 0 && exchangeOrderID == prot.SLOrderID) || (clientOrderID != "" && clientOrderID == prot.SLClientAlgoID))
-		isTrackedTP := hasProt && prot != nil && ((exchangeOrderID != 0 && exchangeOrderID == prot.TPOrderID) || (clientOrderID != "" && clientOrderID == prot.TPClientAlgoID))
-		if !isTrackedSL && rec != nil && !rec.IsEntry && rec.SLPrice.GreaterThan(decimal.Zero) &&
-			(strings.HasPrefix(rec.ClientOrderID, "ALGO_SL_") || strings.HasPrefix(rec.ClientOrderID, "ALGOSL_") || strings.HasPrefix(rec.ClientOrderID, "live_sl")) {
-			isTrackedSL = true
+	applyPartialExitStateLocked := func(remQty decimal.Decimal) {
+		if evt.RealizedProfit.GreaterThan(decimal.Zero) || evt.RealizedProfit.IsNegative() {
+			if b.ExitRealizedProfits == nil {
+				b.ExitRealizedProfits = make(map[string]decimal.Decimal)
+			}
+			b.ExitRealizedProfits[symbol] = b.ExitRealizedProfits[symbol].Add(evt.RealizedProfit)
 		}
-		if !isTrackedTP && rec != nil && !rec.IsEntry && rec.TPPrice.GreaterThan(decimal.Zero) &&
-			(strings.HasPrefix(rec.ClientOrderID, "ALGO_TP_") || strings.HasPrefix(rec.ClientOrderID, "ALGOTP_")) {
-			isTrackedTP = true
-		}
-		isSystemClose := isTrackedSL || isTrackedTP || b.ClosingInFlight[symbol] || strings.HasPrefix(clientOrderID, "live_emg_")
-		prevPosQty, hadPos := b.ActivePositions[symbol]
-
-		// Tangani ketiga kasus pengurutan event apabila penutupan ini hanya parsial (masih ada sisa posisi aktif),
-		// baik untuk close eksternal/manual maupun system exit (misal SL lama qty lebih kecil saat limit masih mengisi, atau partial emergency close):
-		// 1) ACCOUNT_UPDATE tiba lebih dulu dengan pengurangan sementara posisi tersisa > 0,
-		// 2) ORDER_TRADE_UPDATE tiba lebih dulu sehingga prevPosQty > deltaSub,
-		// 3) Ambigu (prevPosQty < deltaSub tanpa jejak LastAccountPosPrevQty) -> konfirmasi REST PositionRisk dulu sebelum membatalkan SL/TP.
-		if hadPos && cumFilledQty.GreaterThan(decimal.Zero) {
-			deltaSub := deltaFilled
-			if deltaSub.LessThanOrEqual(decimal.Zero) {
-				deltaSub = cumFilledQty
+		if evt.HasFillMeta && deltaSub.GreaterThan(decimal.Zero) {
+			if b.ExitFeesUSDT == nil {
+				b.ExitFeesUSDT = make(map[string]decimal.Decimal)
 			}
-			applyPartialExitStateLocked := func(remQty decimal.Decimal) {
-				if realizedProfit.GreaterThan(decimal.Zero) || realizedProfit.IsNegative() {
-					if b.ExitRealizedProfits == nil {
-						b.ExitRealizedProfits = make(map[string]decimal.Decimal)
-					}
-					b.ExitRealizedProfits[symbol] = b.ExitRealizedProfits[symbol].Add(realizedProfit)
-				}
-				if evt.HasFillMeta && deltaSub.GreaterThan(decimal.Zero) {
-					if b.ExitFeesUSDT == nil {
-						b.ExitFeesUSDT = make(map[string]decimal.Decimal)
-					}
-					if evt.Commission.GreaterThan(decimal.Zero) && isUSDCommissionAsset(evt.CommissionAsset) {
-						b.ExitFeesUSDT[symbol] = b.ExitFeesUSDT[symbol].Add(evt.Commission)
-					} else if avgPrice.GreaterThan(decimal.Zero) {
-						rate := b.effectiveFeeRate(evt.IsMaker)
-						b.ExitFeesUSDT[symbol] = b.ExitFeesUSDT[symbol].Add(deltaSub.Mul(avgPrice).Mul(decimal.NewFromFloat(rate)))
-					}
-				}
-				if isSystemClose {
-					delete(b.ClosingInFlight, symbol)
-					delete(b.ClosingReason, symbol)
-				}
-				if hasProt && prot != nil {
-					prot.ProtectedQty = remQty
-					if isTrackedSL && ((exchangeOrderID != 0 && exchangeOrderID == prot.SLOrderID) || (clientOrderID != "" && clientOrderID == prot.SLClientAlgoID)) {
-						prot.SLOrderID = 0
-						prot.SLClientAlgoID = ""
-						prot.SLStatus = model.ProtectionFailed
-						prot.SLRetryCount = 0
-						prot.LastError = "partial SL filled while position remains open; re-arming SL for remaining qty"
-					}
-					if isTrackedTP && ((exchangeOrderID != 0 && exchangeOrderID == prot.TPOrderID) || (clientOrderID != "" && clientOrderID == prot.TPClientAlgoID)) {
-						hadTPTarget := prot.TPPrice.GreaterThan(decimal.Zero)
-						prot.TPOrderID = 0
-						prot.TPClientAlgoID = ""
-						if hadTPTarget {
-							prot.TPStatus = model.ProtectionFailed
-						}
-					}
-				}
-				delete(b.OrdersByClient, rec.ClientOrderID)
-				if exchangeOrderID != 0 {
-					delete(b.OrdersByExchangeID, exchangeOrderID)
-				}
-				b.notifyPositionSavedLocked(symbol)
-			}
-
-			lastPrev := b.LastAccountPosPrevQty[symbol]
-			if prevPosQty.GreaterThan(decimal.Zero) && lastPrev.GreaterThan(prevPosQty) && lastPrev.Sub(prevPosQty).GreaterThanOrEqual(deltaSub) {
-				newPrev := lastPrev.Sub(deltaSub)
-				if newPrev.GreaterThan(prevPosQty) {
-					b.LastAccountPosPrevQty[symbol] = newPrev
-				} else {
-					delete(b.LastAccountPosPrevQty, symbol)
-				}
-				applyPartialExitStateLocked(prevPosQty)
-				b.Mu.Unlock()
-				return
-			}
-			if prevPosQty.GreaterThan(deltaSub) {
-				remAfter := prevPosQty.Sub(deltaSub)
-				if remAfter.GreaterThan(decimal.Zero) {
-					b.ActivePositions[symbol] = remAfter
-					applyPartialExitStateLocked(remAfter)
-					b.Mu.Unlock()
-					return
-				}
-			}
-			if prevPosQty.GreaterThan(decimal.Zero) && prevPosQty.LessThan(deltaSub) && b.ConfirmPositionZeroFn != nil {
-				confirmFn := b.ConfirmPositionZeroFn
-				fetchFn := b.FetchAccountFn
-				recClientID := rec.ClientOrderID
-				b.Mu.Unlock()
-
-				cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				isZero, cErr := confirmFn(cCtx, symbol)
-				cCancel()
-				if cErr != nil || !isZero {
-					slog.Warn("live: exit fill exceeded local qty; REST confirmation shows open/unknown position so retaining SL/TP",
-						"symbol", symbol, "prevPosQty", prevPosQty, "cumFilledQty", cumFilledQty, "isSystemClose", isSystemClose, "isZero", isZero, "err", cErr)
-					b.Mu.Lock()
-					prot, hasProt = b.Protections[symbol]
-					if pQty, okPos := b.ActivePositions[symbol]; okPos && pQty.GreaterThan(decimal.Zero) && hasProt && prot != nil {
-						if isTrackedSL && ((exchangeOrderID != 0 && exchangeOrderID == prot.SLOrderID) || (recClientID != "" && recClientID == prot.SLClientAlgoID)) {
-							prot.SLOrderID = 0
-							prot.SLClientAlgoID = ""
-							prot.SLStatus = model.ProtectionFailed
-							prot.SLRetryCount = 0
-						}
-					}
-					delete(b.OrdersByClient, recClientID)
-					if exchangeOrderID != 0 {
-						delete(b.OrdersByExchangeID, exchangeOrderID)
-					}
-					b.notifyPositionSavedLocked(symbol)
-					b.Mu.Unlock()
-					if fetchFn != nil {
-						b.goAsync(func() {
-							rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
-							defer rCancel()
-							_ = b.RefreshAccount(rCtx)
-						})
-					}
-					return
-				}
-
-				b.Mu.Lock()
-				prot, hasProt = b.Protections[symbol]
-				_, hadPos = b.ActivePositions[symbol]
-				if !hadPos && !hasProt {
-					b.Mu.Unlock()
-					return
-				}
+			if evt.Commission.GreaterThan(decimal.Zero) && isUSDCommissionAsset(evt.CommissionAsset) {
+				b.ExitFeesUSDT[symbol] = b.ExitFeesUSDT[symbol].Add(evt.Commission)
+			} else if evt.AvgPrice.GreaterThan(decimal.Zero) {
+				rate := b.effectiveFeeRate(evt.IsMaker)
+				b.ExitFeesUSDT[symbol] = b.ExitFeesUSDT[symbol].Add(deltaSub.Mul(evt.AvgPrice).Mul(decimal.NewFromFloat(rate)))
 			}
 		}
-
-		closedSide := b.PositionSides[symbol]
-		closedEntry := b.PositionEntryPrices[symbol]
-		delete(b.ActivePositions, symbol)
-		delete(b.PositionSides, symbol)
-		openTime := b.PositionOpenTimes[symbol]
-		delete(b.PositionOpenTimes, symbol)
-		cancelSymbol = symbol
+		if isSystemClose {
+			delete(b.ClosingInFlight, symbol)
+			delete(b.ClosingReason, symbol)
+		}
 		if hasProt && prot != nil {
-			if prot.TP1OrderID != 0 {
-				tp1OrderToCancel = prot.TP1OrderID
-				tp1ClientOrderToCancel = prot.TP1ClientOrderID
+			prot.ProtectedQty = remQty
+			if isTrackedSL && ((evt.ExchangeOrderID != 0 && evt.ExchangeOrderID == prot.SLOrderID) || (evt.ClientOrderID != "" && evt.ClientOrderID == prot.SLClientAlgoID)) {
+				prot.SLOrderID = 0
+				prot.SLClientAlgoID = ""
+				prot.SLStatus = model.ProtectionFailed
+				prot.SLRetryCount = 0
+				prot.LastError = "partial SL filled while position remains open; re-arming SL for remaining qty"
 			}
-			var exitReason string
-			currentTier := b.ProtectionTiers[symbol]
-			if isTrackedSL && prot.SLOrderID != 0 && exchangeOrderID != 0 && exchangeOrderID != prot.SLOrderID {
-				// SL lama terisi dalam race sebelum pembatalan SL pengganti selesai: batalkan SL baru agar tidak jadi orphan.
-				algoOrdersToCancel = append(algoOrdersToCancel, prot.SLOrderID)
-			}
-			if isTrackedSL && prot.TPOrderID != 0 {
-				algoOrdersToCancel = append(algoOrdersToCancel, prot.TPOrderID)
-				switch currentTier {
-				case 3:
-					if prot.SLPrice.IsZero() || isSLAtOrBeyondBreakEven(closedSide, closedEntry, prot.SLPrice) {
-						exitReason = "TRAILING_STOP"
-					} else {
-						exitReason = "STOP_LOSS"
-					}
-				case 2:
-					exitReason = "PROFIT_LOCK"
-				case 1:
-					exitReason = "BREAK_EVEN"
-				default:
-					exitReason = "STOP_LOSS"
+			if isTrackedTP && ((evt.ExchangeOrderID != 0 && evt.ExchangeOrderID == prot.TPOrderID) || (evt.ClientOrderID != "" && evt.ClientOrderID == prot.TPClientAlgoID)) {
+				hadTPTarget := prot.TPPrice.GreaterThan(decimal.Zero)
+				prot.TPOrderID = 0
+				prot.TPClientAlgoID = ""
+				if hadTPTarget {
+					prot.TPStatus = model.ProtectionFailed
 				}
-			} else if isTrackedTP && prot.SLOrderID != 0 {
-				algoOrdersToCancel = append(algoOrdersToCancel, prot.SLOrderID)
-				exitReason = "TAKE_PROFIT"
-			} else if isTrackedSL {
-				switch currentTier {
-				case 3:
-					if prot.SLPrice.IsZero() || isSLAtOrBeyondBreakEven(closedSide, closedEntry, prot.SLPrice) {
-						exitReason = "TRAILING_STOP"
-					} else {
-						exitReason = "STOP_LOSS"
-					}
-				case 2:
-					exitReason = "PROFIT_LOCK"
-				case 1:
-					exitReason = "BREAK_EVEN"
-				default:
-					exitReason = "STOP_LOSS"
-				}
-			} else if isTrackedTP {
-				exitReason = "TAKE_PROFIT"
-			} else {
-				// Exit bukan dari SL algo dan bukan dari TP algo (misal Time-Stop, Emergency Close, atau Manual Close di Binance)
-				if reason, exists := b.ClosingReason[symbol]; exists && reason != "" {
-					exitReason = reason
-				} else if strings.HasPrefix(clientOrderID, "live_emg_") {
-					exitReason = "TIME_STOP_MAX_HOLDING"
-				} else {
-					exitReason = "MANUAL_CLOSE"
-				}
-				if prot.SLOrderID != 0 {
-					algoOrdersToCancel = append(algoOrdersToCancel, prot.SLOrderID)
-				}
-				if prot.TPOrderID != 0 {
-					algoOrdersToCancel = append(algoOrdersToCancel, prot.TPOrderID)
-				}
-			}
-
-			entryPrice := b.PositionEntryPrices[symbol]
-			exitPrice := avgPrice
-			if exitPrice.LessThanOrEqual(decimal.Zero) {
-				switch exitReason {
-				case "STOP_LOSS", "BREAK_EVEN", "PROFIT_LOCK", "TRAILING_STOP":
-					exitPrice = prot.SLPrice
-				case "TAKE_PROFIT":
-					exitPrice = prot.TPPrice
-				default:
-					exitPrice = entryPrice
-				}
-			}
-
-			closedQty := cumFilledQty
-			if closedQty.LessThanOrEqual(decimal.Zero) {
-				closedQty = rec.TargetQty
-			}
-
-			grossRP := b.ExitRealizedProfits[symbol].Add(realizedProfit)
-			if grossRP.IsZero() && entryPrice.GreaterThan(decimal.Zero) && exitPrice.GreaterThan(decimal.Zero) {
-				if prot.Side == model.SideLong {
-					grossRP = exitPrice.Sub(entryPrice).Mul(closedQty)
-				} else {
-					grossRP = entryPrice.Sub(exitPrice).Mul(closedQty)
-				}
-			}
-
-			initQty := b.InitialQtys[symbol]
-			if initQty.LessThanOrEqual(decimal.Zero) {
-				initQty = closedQty
-			}
-			var entryFeePortion, exitFee decimal.Decimal
-			if totalEntryFee := b.EntryFeesUSDT[symbol]; totalEntryFee.GreaterThan(decimal.Zero) && initQty.GreaterThan(decimal.Zero) {
-				ratio := closedQty.Div(initQty)
-				if ratio.GreaterThan(decimal.NewFromInt(1)) {
-					ratio = decimal.NewFromInt(1)
-				}
-				entryFeePortion = totalEntryFee.Mul(ratio)
-			} else if evt.HasFillMeta && entryPrice.GreaterThan(decimal.Zero) {
-				wasMaker := b.EntryWasMaker[symbol]
-				entryFeePortion = entryPrice.Mul(closedQty).Mul(decimal.NewFromFloat(b.effectiveFeeRate(wasMaker)))
-			}
-
-			exitComm := b.ExitFeesUSDT[symbol]
-			if deltaFilled.GreaterThan(decimal.Zero) {
-				if evt.Commission.GreaterThan(decimal.Zero) && isUSDCommissionAsset(evt.CommissionAsset) {
-					exitComm = exitComm.Add(evt.Commission)
-				} else if exitComm.GreaterThan(decimal.Zero) && exitPrice.GreaterThan(decimal.Zero) {
-					// Chunk sebelumnya terestimasi tetapi chunk terakhir memakai aset non-USD (misal BNB): lengkapi estimasi delta terakhir.
-					exitComm = exitComm.Add(exitPrice.Mul(deltaFilled).Mul(decimal.NewFromFloat(b.effectiveFeeRate(evt.IsMaker))))
-				}
-			}
-			if exitComm.GreaterThan(decimal.Zero) {
-				exitFee = exitComm
-			} else if evt.HasFillMeta && exitPrice.GreaterThan(decimal.Zero) {
-				exitFee = exitPrice.Mul(closedQty).Mul(decimal.NewFromFloat(b.effectiveFeeRate(evt.IsMaker)))
-			}
-
-			netPnL := grossRP.Sub(entryFeePortion).Sub(exitFee)
-
-			slToLog := b.InitialSLPrices[symbol]
-			if slToLog.IsZero() {
-				slToLog = prot.SLPrice
-			}
-
-			clientOrderIDForRec := rec.ClientOrderID
-			if clientOrderIDForRec == "" || strings.HasPrefix(clientOrderIDForRec, "live_emg_") {
-				if baseID, exists := b.PositionClientOrderIDs[symbol]; exists && baseID != "" {
-					clientOrderIDForRec = baseID
-				}
-			}
-			if clientOrderIDForRec == "" {
-				clientOrderIDForRec = rec.ClientOrderID
-			}
-
-			stratID := normalizeBrokerStrategyID(b.PositionStrategyIDs[symbol])
-			if avgPrice.GreaterThan(decimal.Zero) {
-				var slipKind, slipOrderType, slipRefSource string
-				var slipRefPrice decimal.Decimal
-				switch exitReason {
-				case "STOP_LOSS", "BREAK_EVEN", "PROFIT_LOCK", "TRAILING_STOP":
-					if exitReason == "STOP_LOSS" {
-						slipKind = "EXIT_SL"
-					} else {
-						slipKind = "EXIT_TRAILING"
-					}
-					slipOrderType = "STOP_MARKET"
-					slipRefSource = "STOP_TRIGGER"
-					slipRefPrice = prot.SLPrice
-					if slipRefPrice.LessThanOrEqual(decimal.Zero) {
-						slipRefPrice = b.LastSentSLPrices[symbol]
-					}
-				case "TAKE_PROFIT":
-					slipKind = "EXIT_TP"
-					slipOrderType = "TAKE_PROFIT_MARKET"
-					slipRefSource = "TP_TRIGGER"
-					slipRefPrice = prot.TPPrice
-				default:
-					slipKind = "EXIT_MARKET"
-					slipOrderType = "MARKET"
-					slipRefSource = "MARK"
-					slipRefPrice = b.LastMarkPrices[symbol]
-				}
-				execSide := model.ExecSideForExit(prot.Side)
-				if bps, ok := model.ComputeSlippageBps(execSide, slipRefPrice, avgPrice); ok {
-					posSide := "LONG"
-					if prot.Side == model.SideShort {
-						posSide = "SHORT"
-					}
-					exitSlipRec = &model.ExecutionSlippageRecord{
-						Mode:            "LIVE",
-						ClientOrderID:   clientOrderIDForRec,
-						ExchangeOrderID: exchangeOrderID,
-						Symbol:          symbol,
-						StrategyID:      stratID,
-						Sleeve:          model.SleeveFromStrategyID(stratID),
-						PositionSide:    posSide,
-						ExecSide:        execSide,
-						Kind:            slipKind,
-						ExitReason:      exitReason,
-						OrderType:       slipOrderType,
-						RefSource:       slipRefSource,
-						RefPrice:        slipRefPrice,
-						FillPrice:       avgPrice,
-						Qty:             closedQty,
-						NotionalUSDT:    avgPrice.Mul(closedQty),
-						SlippageBps:     bps,
-						ExecutedAt:      time.Now().UTC(),
-					}
-				}
-			}
-
-			tradeRec = &TradeClosedRecord{
-				ClientOrderID: clientOrderIDForRec,
-				Symbol:        symbol,
-				Side:          string(prot.Side),
-				StrategyID:    stratID,
-				Qty:           closedQty,
-				EntryPrice:    entryPrice,
-				ExitPrice:     exitPrice,
-				SLPrice:       slToLog,
-				TPPrice:       prot.TPPrice,
-				NetPnL:        netPnL,
-				MAE:           b.ActiveMAE[symbol],
-				MFE:           b.ActiveMFE[symbol],
-				ExitReason:    exitReason,
-				OpenedAt:      openTime,
-				ClosedAt:      time.Now().UTC(),
-				SignalAuditID: prot.SignalAuditID,
 			}
 		}
-		if tradeRec == nil {
-			fallbackClosedSymbol = symbol
-			fallbackClosedStrat = normalizeBrokerStrategyID(b.PositionStrategyIDs[symbol])
-			fallbackClosedReason = strings.TrimSpace(b.ClosingReason[symbol])
-			if fallbackClosedReason == "" {
-				fallbackClosedReason = "EXCHANGE_CLOSED"
-			}
-		}
-		entryOrdersToCancel = b.cleanupClosedPositionLocked(symbol)
 		delete(b.OrdersByClient, rec.ClientOrderID)
+		if evt.ExchangeOrderID != 0 {
+			delete(b.OrdersByExchangeID, evt.ExchangeOrderID)
+		}
+		b.notifyPositionSavedLocked(symbol)
+	}
+
+	lastPrev := b.LastAccountPosPrevQty[symbol]
+	if prevPosQty.GreaterThan(decimal.Zero) && lastPrev.GreaterThan(prevPosQty) && lastPrev.Sub(prevPosQty).GreaterThanOrEqual(deltaSub) {
+		newPrev := lastPrev.Sub(deltaSub)
+		if newPrev.GreaterThan(prevPosQty) {
+			b.LastAccountPosPrevQty[symbol] = newPrev
+		} else {
+			delete(b.LastAccountPosPrevQty, symbol)
+		}
+		applyPartialExitStateLocked(prevPosQty)
+		return partialExitConsumed, prevPosQty
+	}
+	if prevPosQty.GreaterThan(deltaSub) {
+		remAfter := prevPosQty.Sub(deltaSub)
+		if remAfter.GreaterThan(decimal.Zero) {
+			b.ActivePositions[symbol] = remAfter
+			applyPartialExitStateLocked(remAfter)
+			return partialExitConsumed, prevPosQty
+		}
+	}
+	if prevPosQty.GreaterThan(decimal.Zero) && prevPosQty.LessThan(deltaSub) && b.ConfirmPositionZeroFn != nil {
+		return partialExitNeedsZeroConfirm, prevPosQty
+	}
+	return partialExitNone, prevPosQty
+}
+
+func (b *BinanceLiveBroker) retainOpenPositionAfterUnconfirmedExitLocked(symbol string, exchangeOrderID int64, recClientID string, isTrackedSL bool) {
+	prot, hasProt := b.Protections[symbol]
+	if pQty, okPos := b.ActivePositions[symbol]; okPos && pQty.GreaterThan(decimal.Zero) && hasProt && prot != nil {
+		if isTrackedSL && ((exchangeOrderID != 0 && exchangeOrderID == prot.SLOrderID) || (recClientID != "" && recClientID == prot.SLClientAlgoID)) {
+			prot.SLOrderID = 0
+			prot.SLClientAlgoID = ""
+			prot.SLStatus = model.ProtectionFailed
+			prot.SLRetryCount = 0
+		}
+	}
+	delete(b.OrdersByClient, recClientID)
+	if exchangeOrderID != 0 {
 		delete(b.OrdersByExchangeID, exchangeOrderID)
 	}
-	b.Mu.Unlock()
+	b.notifyPositionSavedLocked(symbol)
+}
 
-	if exitSlipRec != nil {
-		b.emitSlippageRecord(*exitSlipRec)
+func slExitReasonForTier(currentTier int, closedSide model.Side, closedEntry, slPrice decimal.Decimal) string {
+	switch currentTier {
+	case 3:
+		if slPrice.IsZero() || isSLAtOrBeyondBreakEven(closedSide, closedEntry, slPrice) {
+			return "TRAILING_STOP"
+		}
+		return "STOP_LOSS"
+	case 2:
+		return "PROFIT_LOCK"
+	case 1:
+		return "BREAK_EVEN"
+	default:
+		return "STOP_LOSS"
 	}
-	if tradeRec != nil {
-		b.notifyPositionDeleted(tradeRec.Symbol)
+}
+
+func (b *BinanceLiveBroker) resolveExitReasonAndSiblingCancelsLocked(
+	evt model.OrderTradeUpdateEvent,
+	prot *model.LivePositionProtection,
+	closedSide model.Side,
+	closedEntry decimal.Decimal,
+	isTrackedSL, isTrackedTP bool,
+) (string, []int64) {
+	symbol := evt.Symbol
+	currentTier := b.ProtectionTiers[symbol]
+	var algoOrdersToCancel []int64
+	if isTrackedSL && prot.SLOrderID != 0 && evt.ExchangeOrderID != 0 && evt.ExchangeOrderID != prot.SLOrderID {
+		// SL lama terisi dalam race sebelum pembatalan SL pengganti selesai: batalkan SL baru agar tidak jadi orphan.
+		algoOrdersToCancel = append(algoOrdersToCancel, prot.SLOrderID)
+	}
+	if isTrackedSL && prot.TPOrderID != 0 {
+		algoOrdersToCancel = append(algoOrdersToCancel, prot.TPOrderID)
+		return slExitReasonForTier(currentTier, closedSide, closedEntry, prot.SLPrice), algoOrdersToCancel
+	}
+	if isTrackedTP && prot.SLOrderID != 0 {
+		algoOrdersToCancel = append(algoOrdersToCancel, prot.SLOrderID)
+		return "TAKE_PROFIT", algoOrdersToCancel
+	}
+	if isTrackedSL {
+		return slExitReasonForTier(currentTier, closedSide, closedEntry, prot.SLPrice), algoOrdersToCancel
+	}
+	if isTrackedTP {
+		return "TAKE_PROFIT", algoOrdersToCancel
+	}
+	// Exit bukan dari SL algo dan bukan dari TP algo (misal Time-Stop, Emergency Close, atau Manual Close di Binance)
+	var exitReason string
+	if reason, exists := b.ClosingReason[symbol]; exists && reason != "" {
+		exitReason = reason
+	} else if strings.HasPrefix(evt.ClientOrderID, "live_emg_") {
+		exitReason = "TIME_STOP_MAX_HOLDING"
+	} else {
+		exitReason = "MANUAL_CLOSE"
+	}
+	if prot.SLOrderID != 0 {
+		algoOrdersToCancel = append(algoOrdersToCancel, prot.SLOrderID)
+	}
+	if prot.TPOrderID != 0 {
+		algoOrdersToCancel = append(algoOrdersToCancel, prot.TPOrderID)
+	}
+	return exitReason, algoOrdersToCancel
+}
+
+func (b *BinanceLiveBroker) buildExitSlippageRecordLocked(
+	evt model.OrderTradeUpdateEvent,
+	prot *model.LivePositionProtection,
+	clientOrderIDForRec, stratID, exitReason string,
+	closedQty decimal.Decimal,
+) *model.ExecutionSlippageRecord {
+	if evt.AvgPrice.LessThanOrEqual(decimal.Zero) {
+		return nil
+	}
+	symbol := evt.Symbol
+	var slipKind, slipOrderType, slipRefSource string
+	var slipRefPrice decimal.Decimal
+	switch exitReason {
+	case "STOP_LOSS", "BREAK_EVEN", "PROFIT_LOCK", "TRAILING_STOP":
+		if exitReason == "STOP_LOSS" {
+			slipKind = "EXIT_SL"
+		} else {
+			slipKind = "EXIT_TRAILING"
+		}
+		slipOrderType = "STOP_MARKET"
+		slipRefSource = "STOP_TRIGGER"
+		slipRefPrice = prot.SLPrice
+		if slipRefPrice.LessThanOrEqual(decimal.Zero) {
+			slipRefPrice = b.LastSentSLPrices[symbol]
+		}
+	case "TAKE_PROFIT":
+		slipKind = "EXIT_TP"
+		slipOrderType = "TAKE_PROFIT_MARKET"
+		slipRefSource = "TP_TRIGGER"
+		slipRefPrice = prot.TPPrice
+	default:
+		slipKind = "EXIT_MARKET"
+		slipOrderType = "MARKET"
+		slipRefSource = "MARK"
+		slipRefPrice = b.LastMarkPrices[symbol]
+	}
+	execSide := model.ExecSideForExit(prot.Side)
+	bps, ok := model.ComputeSlippageBps(execSide, slipRefPrice, evt.AvgPrice)
+	if !ok {
+		return nil
+	}
+	posSide := "LONG"
+	if prot.Side == model.SideShort {
+		posSide = "SHORT"
+	}
+	return &model.ExecutionSlippageRecord{
+		Mode:            "LIVE",
+		ClientOrderID:   clientOrderIDForRec,
+		ExchangeOrderID: evt.ExchangeOrderID,
+		Symbol:          symbol,
+		StrategyID:      stratID,
+		Sleeve:          model.SleeveFromStrategyID(stratID),
+		PositionSide:    posSide,
+		ExecSide:        execSide,
+		Kind:            slipKind,
+		ExitReason:      exitReason,
+		OrderType:       slipOrderType,
+		RefSource:       slipRefSource,
+		RefPrice:        slipRefPrice,
+		FillPrice:       evt.AvgPrice,
+		Qty:             closedQty,
+		NotionalUSDT:    evt.AvgPrice.Mul(closedQty),
+		SlippageBps:     bps,
+		ExecutedAt:      time.Now().UTC(),
+	}
+}
+
+func (b *BinanceLiveBroker) finalizeFullExitLocked(
+	evt model.OrderTradeUpdateEvent,
+	rec *model.LiveOrderRecord,
+	deltaFilled decimal.Decimal,
+	prot *model.LivePositionProtection,
+	hasProt, isTrackedSL, isTrackedTP bool,
+) exitCloseSideEffects {
+	symbol := evt.Symbol
+	closedSide := b.PositionSides[symbol]
+	closedEntry := b.PositionEntryPrices[symbol]
+	delete(b.ActivePositions, symbol)
+	delete(b.PositionSides, symbol)
+	openTime := b.PositionOpenTimes[symbol]
+	delete(b.PositionOpenTimes, symbol)
+
+	eff := exitCloseSideEffects{cancelSymbol: symbol}
+	if hasProt && prot != nil {
+		if prot.TP1OrderID != 0 {
+			eff.tp1OrderToCancel = prot.TP1OrderID
+			eff.tp1ClientOrder = prot.TP1ClientOrderID
+		}
+		var exitReason string
+		exitReason, eff.algoOrdersToCancel = b.resolveExitReasonAndSiblingCancelsLocked(evt, prot, closedSide, closedEntry, isTrackedSL, isTrackedTP)
+
+		entryPrice := b.PositionEntryPrices[symbol]
+		exitPrice := evt.AvgPrice
+		if exitPrice.LessThanOrEqual(decimal.Zero) {
+			switch exitReason {
+			case "STOP_LOSS", "BREAK_EVEN", "PROFIT_LOCK", "TRAILING_STOP":
+				exitPrice = prot.SLPrice
+			case "TAKE_PROFIT":
+				exitPrice = prot.TPPrice
+			default:
+				exitPrice = entryPrice
+			}
+		}
+
+		closedQty := evt.CumFilledQty
+		if closedQty.LessThanOrEqual(decimal.Zero) {
+			closedQty = rec.TargetQty
+		}
+
+		grossRP := b.ExitRealizedProfits[symbol].Add(evt.RealizedProfit)
+		if grossRP.IsZero() && entryPrice.GreaterThan(decimal.Zero) && exitPrice.GreaterThan(decimal.Zero) {
+			if prot.Side == model.SideLong {
+				grossRP = exitPrice.Sub(entryPrice).Mul(closedQty)
+			} else {
+				grossRP = entryPrice.Sub(exitPrice).Mul(closedQty)
+			}
+		}
+
+		initQty := b.InitialQtys[symbol]
+		if initQty.LessThanOrEqual(decimal.Zero) {
+			initQty = closedQty
+		}
+		var entryFeePortion, exitFee decimal.Decimal
+		if totalEntryFee := b.EntryFeesUSDT[symbol]; totalEntryFee.GreaterThan(decimal.Zero) && initQty.GreaterThan(decimal.Zero) {
+			ratio := closedQty.Div(initQty)
+			if ratio.GreaterThan(decimal.NewFromInt(1)) {
+				ratio = decimal.NewFromInt(1)
+			}
+			entryFeePortion = totalEntryFee.Mul(ratio)
+		} else if evt.HasFillMeta && entryPrice.GreaterThan(decimal.Zero) {
+			wasMaker := b.EntryWasMaker[symbol]
+			entryFeePortion = entryPrice.Mul(closedQty).Mul(decimal.NewFromFloat(b.effectiveFeeRate(wasMaker)))
+		}
+
+		exitComm := b.ExitFeesUSDT[symbol]
+		if deltaFilled.GreaterThan(decimal.Zero) {
+			if evt.Commission.GreaterThan(decimal.Zero) && isUSDCommissionAsset(evt.CommissionAsset) {
+				exitComm = exitComm.Add(evt.Commission)
+			} else if exitComm.GreaterThan(decimal.Zero) && exitPrice.GreaterThan(decimal.Zero) {
+				// Chunk sebelumnya terestimasi tetapi chunk terakhir memakai aset non-USD (misal BNB): lengkapi estimasi delta terakhir.
+				exitComm = exitComm.Add(exitPrice.Mul(deltaFilled).Mul(decimal.NewFromFloat(b.effectiveFeeRate(evt.IsMaker))))
+			}
+		}
+		if exitComm.GreaterThan(decimal.Zero) {
+			exitFee = exitComm
+		} else if evt.HasFillMeta && exitPrice.GreaterThan(decimal.Zero) {
+			exitFee = exitPrice.Mul(closedQty).Mul(decimal.NewFromFloat(b.effectiveFeeRate(evt.IsMaker)))
+		}
+
+		netPnL := grossRP.Sub(entryFeePortion).Sub(exitFee)
+
+		slToLog := b.InitialSLPrices[symbol]
+		if slToLog.IsZero() {
+			slToLog = prot.SLPrice
+		}
+
+		clientOrderIDForRec := rec.ClientOrderID
+		if clientOrderIDForRec == "" || strings.HasPrefix(clientOrderIDForRec, "live_emg_") {
+			if baseID, exists := b.PositionClientOrderIDs[symbol]; exists && baseID != "" {
+				clientOrderIDForRec = baseID
+			}
+		}
+		if clientOrderIDForRec == "" {
+			clientOrderIDForRec = rec.ClientOrderID
+		}
+
+		stratID := normalizeBrokerStrategyID(b.PositionStrategyIDs[symbol])
+		eff.exitSlipRec = b.buildExitSlippageRecordLocked(evt, prot, clientOrderIDForRec, stratID, exitReason, closedQty)
+
+		eff.tradeRec = &TradeClosedRecord{
+			ClientOrderID: clientOrderIDForRec,
+			Symbol:        symbol,
+			Side:          string(prot.Side),
+			StrategyID:    stratID,
+			Qty:           closedQty,
+			EntryPrice:    entryPrice,
+			ExitPrice:     exitPrice,
+			SLPrice:       slToLog,
+			TPPrice:       prot.TPPrice,
+			NetPnL:        netPnL,
+			MAE:           b.ActiveMAE[symbol],
+			MFE:           b.ActiveMFE[symbol],
+			ExitReason:    exitReason,
+			OpenedAt:      openTime,
+			ClosedAt:      time.Now().UTC(),
+			SignalAuditID: prot.SignalAuditID,
+		}
+	}
+	if eff.tradeRec == nil {
+		eff.fallbackClosedSymbol = symbol
+		eff.fallbackClosedStrat = normalizeBrokerStrategyID(b.PositionStrategyIDs[symbol])
+		eff.fallbackClosedReason = strings.TrimSpace(b.ClosingReason[symbol])
+		if eff.fallbackClosedReason == "" {
+			eff.fallbackClosedReason = "EXCHANGE_CLOSED"
+		}
+	}
+	eff.entryOrdersToCancel = b.cleanupClosedPositionLocked(symbol)
+	delete(b.OrdersByClient, rec.ClientOrderID)
+	delete(b.OrdersByExchangeID, evt.ExchangeOrderID)
+	return eff
+}
+
+func (b *BinanceLiveBroker) dispatchExitCloseSideEffects(eff exitCloseSideEffects) {
+	if eff.exitSlipRec != nil {
+		b.emitSlippageRecord(*eff.exitSlipRec)
+	}
+	if eff.tradeRec != nil {
+		b.notifyPositionDeleted(eff.tradeRec.Symbol)
 		if b.OnStrategyCooldownRecordedFn != nil {
-			b.OnStrategyCooldownRecordedFn(tradeRec.Symbol, tradeRec.StrategyID, tradeRec.ClosedAt, tradeRec.ExitReason)
+			b.OnStrategyCooldownRecordedFn(eff.tradeRec.Symbol, eff.tradeRec.StrategyID, eff.tradeRec.ClosedAt, eff.tradeRec.ExitReason)
 		}
 		if b.OnCooldownRecordedFn != nil {
-			b.OnCooldownRecordedFn(tradeRec.Symbol, tradeRec.ClosedAt, tradeRec.ExitReason)
+			b.OnCooldownRecordedFn(eff.tradeRec.Symbol, eff.tradeRec.ClosedAt, eff.tradeRec.ExitReason)
 		}
 		if b.OnTradeClosedFn != nil {
-			recCopy := *tradeRec
+			recCopy := *eff.tradeRec
 			cb := b.OnTradeClosedFn
 			b.goAsync(func() { cb(recCopy) })
 		}
-	} else if fallbackClosedSymbol != "" {
-		b.notifyPositionDeleted(fallbackClosedSymbol)
+	} else if eff.fallbackClosedSymbol != "" {
+		b.notifyPositionDeleted(eff.fallbackClosedSymbol)
 		closedAt := time.Now().UTC()
 		if b.OnStrategyCooldownRecordedFn != nil {
-			b.OnStrategyCooldownRecordedFn(fallbackClosedSymbol, fallbackClosedStrat, closedAt, fallbackClosedReason)
+			b.OnStrategyCooldownRecordedFn(eff.fallbackClosedSymbol, eff.fallbackClosedStrat, closedAt, eff.fallbackClosedReason)
 		}
 		if b.OnCooldownRecordedFn != nil {
-			b.OnCooldownRecordedFn(fallbackClosedSymbol, closedAt, fallbackClosedReason)
+			b.OnCooldownRecordedFn(eff.fallbackClosedSymbol, closedAt, eff.fallbackClosedReason)
 		}
 	}
 
-	for _, cancelID := range algoOrdersToCancel {
+	for _, cancelID := range eff.algoOrdersToCancel {
 		if cancelID != 0 && b.CancelAlgoOrderFn != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = b.CancelAlgoOrderFn(ctx, cancelSymbol, cancelID)
+			_ = b.CancelAlgoOrderFn(ctx, eff.cancelSymbol, cancelID)
 			cancel()
 		}
 	}
 
-	if tp1OrderToCancel != 0 && b.CancelOrderFn != nil {
+	if eff.tp1OrderToCancel != 0 && b.CancelOrderFn != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = b.CancelOrderFn(ctx, cancelSymbol, tp1OrderToCancel, tp1ClientOrderToCancel)
+		_ = b.CancelOrderFn(ctx, eff.cancelSymbol, eff.tp1OrderToCancel, eff.tp1ClientOrder)
 		cancel()
 	}
 
-	if len(entryOrdersToCancel) > 0 && b.CancelOrderFn != nil {
-		for _, ord := range entryOrdersToCancel {
+	if len(eff.entryOrdersToCancel) > 0 && b.CancelOrderFn != nil {
+		for _, ord := range eff.entryOrdersToCancel {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = b.CancelOrderFn(ctx, ord.Symbol, ord.ExchangeOrderID, ord.ClientOrderID)
 			cancel()
