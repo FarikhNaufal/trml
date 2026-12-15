@@ -11838,10 +11838,20 @@ func TestLiveBroker_PartialExitAccountUpdateOverlap(t *testing.T) {
 				}, nil
 			}
 			var refreshes atomic.Int32
+			var fetchMu sync.Mutex
+			fetchQty := decimal.NewFromFloat(0.5)
+			setFetchQty := func(q float64) {
+				fetchMu.Lock()
+				fetchQty = decimal.NewFromFloat(q)
+				fetchMu.Unlock()
+			}
 			b.FetchAccountFn = func(ctx context.Context) (decimal.Decimal, decimal.Decimal, decimal.Decimal, map[string]model.LivePosition, error) {
 				refreshes.Add(1)
+				fetchMu.Lock()
+				q := fetchQty
+				fetchMu.Unlock()
 				return decimal.NewFromInt(200), decimal.Zero, decimal.NewFromInt(190), map[string]model.LivePosition{
-					"SOLUSDT": {Symbol: "SOLUSDT", Side: model.SideLong, EntryPrice: decimal.NewFromInt(100), Qty: decimal.NewFromFloat(0.5)},
+					"SOLUSDT": {Symbol: "SOLUSDT", Side: model.SideLong, EntryPrice: decimal.NewFromInt(100), Qty: q},
 				}, nil
 			}
 
@@ -11873,6 +11883,7 @@ func TestLiveBroker_PartialExitAccountUpdateOverlap(t *testing.T) {
 				b.HandleUserDataOrderUpdateDetailed(part)
 				b.HandleUserDataOrderUpdateDetailed(part)
 			case "partial_chunk_overlap_triggers_reconcile":
+				setFetchQty(0.8)
 				b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
 					EventTime:     time.Now().UTC(),
 					WalletBalance: decimal.NewFromInt(200),
@@ -11880,16 +11891,24 @@ func TestLiveBroker_PartialExitAccountUpdateOverlap(t *testing.T) {
 						"SOLUSDT": {Symbol: "SOLUSDT", Side: model.SideLong, EntryPrice: decimal.NewFromInt(100), Qty: decimal.NewFromFloat(0.8)},
 					},
 				})
+				waitLiveBrokerAsync(b)
+				refreshes.Store(0)
+				setFetchQty(0.6)
 				part := finalEvt
 				part.Status = model.StatusPartiallyFilled
 				part.CumFilledQty = decimal.NewFromFloat(0.4)
 				b.HandleUserDataOrderUpdateDetailed(part)
+				waitLiveBrokerAsync(b)
 				b.Mu.Lock()
 				midQty := b.ActivePositions["SOLUSDT"]
 				b.Mu.Unlock()
 				if !midQty.Equal(decimal.NewFromFloat(0.6)) {
 					t.Fatalf("partial overlap after 0.8 snapshot and 0.4 cumFill: want 0.6, got %s", midQty)
 				}
+				if refreshes.Load() == 0 {
+					t.Fatalf("expected PARTIALLY_FILLED overlap to trigger async RefreshAccount reconcile")
+				}
+				setFetchQty(0.5)
 			}
 
 			b.HandleUserDataOrderUpdateDetailed(finalEvt)
