@@ -333,10 +333,11 @@ func (s *SimBroker) ProcessCandle(c data.HistoricalCandle, barIndex int64) {
 						fillPrice = q
 					}
 				}
+				sizingEq := s.calculateEffectiveEquityLocked()
 				takerFee := fillPrice.Mul(pending.Intent.Qty).Mul(s.Cfg.TakerFeeRate)
 				s.RealizedEquityUSDT = s.RealizedEquityUSDT.Sub(takerFee)
 
-				pos := s.newSimPositionLocked(c, pending, fillPrice, takerFee, false, barIndex)
+				pos := s.newSimPositionLocked(c, pending, fillPrice, takerFee, false, barIndex, sizingEq)
 				s.OpenPositions[c.Symbol] = pos
 				delete(s.PendingOrders, c.Symbol)
 				s.Stats.Filled++
@@ -435,11 +436,12 @@ func (s *SimBroker) ProcessCandle(c data.HistoricalCandle, barIndex int64) {
 					}
 
 					if filled {
+						sizingEq := s.calculateEffectiveEquityLocked()
 						fillPrice := limitP
 						makerFee := fillPrice.Mul(pending.Intent.Qty).Mul(s.Cfg.MakerFeeRate)
 						s.RealizedEquityUSDT = s.RealizedEquityUSDT.Sub(makerFee)
 
-						pos := s.newSimPositionLocked(c, pending, fillPrice, makerFee, true, barIndex)
+						pos := s.newSimPositionLocked(c, pending, fillPrice, makerFee, true, barIndex, sizingEq)
 						s.OpenPositions[c.Symbol] = pos
 						delete(s.PendingOrders, c.Symbol)
 						s.Stats.Filled++
@@ -886,8 +888,9 @@ func (s *SimBroker) recordClosedTradeLocked(
 		MFE:              pos.MaxMFE,
 		HoldingBars:      holdingBars,
 		SignalAuditID:    pos.SignalAuditID,
-		ATRAtEntry:       pos.ATRAtEntry,
-		RepegCount:       pos.RepegCount,
+		ATRAtEntry:            pos.ATRAtEntry,
+		RepegCount:            pos.RepegCount,
+		EntrySizingEquityUSDT: pos.EntrySizingEquityUSDT,
 		EntryWasMaker:    pos.EntryWasMaker,
 		EntryMode:        entryMode,
 		SubReason:        pos.SubReason,
@@ -1155,6 +1158,7 @@ func (s *SimBroker) newSimPositionLocked(
 	fillPrice, entryFee decimal.Decimal,
 	wasMaker bool,
 	barIndex int64,
+	sizingEquityUSDT decimal.Decimal,
 ) *SimPosition {
 	stratID := strings.TrimSpace(pending.Intent.StrategyID)
 	if stratID == "" {
@@ -1186,9 +1190,10 @@ func (s *SimBroker) newSimPositionLocked(
 		OpenBarIndex:     barIndex,
 		SignalAuditID:    pending.Intent.SignalAuditID,
 		LastClosePrice:   decimal.NewFromFloat(c.Close),
-		RepegCount:       pending.RepegAttempts,
-		SubReason:        pending.Intent.SubReason,
-		EntryFundingRate: pending.Intent.EntryFundingRate,
+		RepegCount:            pending.RepegAttempts,
+		SubReason:             pending.Intent.SubReason,
+		EntryFundingRate:      pending.Intent.EntryFundingRate,
+		EntrySizingEquityUSDT: sizingEquityUSDT,
 	}
 }
 

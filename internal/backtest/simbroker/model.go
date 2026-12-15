@@ -102,9 +102,10 @@ type SimTradeRecord struct {
 	ATRAtEntry       decimal.Decimal `json:"atr_at_entry"`
 	RepegCount       int             `json:"repeg_count"`
 	EntryWasMaker    bool            `json:"entry_was_maker"`
-	EntryMode        string          `json:"entry_mode,omitempty"`
-	SubReason        string          `json:"sub_reason,omitempty"`
-	EntryFundingRate float64         `json:"entry_funding_rate,omitempty"`
+	EntryMode             string          `json:"entry_mode,omitempty"`
+	SubReason             string          `json:"sub_reason,omitempty"`
+	EntryFundingRate      float64         `json:"entry_funding_rate,omitempty"`
+	EntrySizingEquityUSDT decimal.Decimal `json:"entry_sizing_equity_usdt,omitempty"`
 }
 
 type SimPendingOrder struct {
@@ -146,6 +147,7 @@ type SimPosition struct {
 	LastWorstPrice      decimal.Decimal
 	LastWorstBarIdx     int64
 	RepegCount          int
-	SubReason           string
-	EntryFundingRate    float64
+	SubReason             string
+	EntryFundingRate      float64
+	EntrySizingEquityUSDT decimal.Decimal
 }

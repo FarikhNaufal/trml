@@ -10,8 +10,10 @@ import (
 
 	"github.com/shopspring/decimal"
 	"trml/internal/analytics"
+	"trml/internal/backtest/data"
 	"trml/internal/backtest/metrics"
 	"trml/internal/backtest/simbroker"
+	"trml/internal/model"
 	"trml/internal/strategy"
 )
 
@@ -284,4 +286,168 @@ func TestApplyFrozenVariant_EnforcesAllSleevesAndClearsDDThrottle(t *testing.T) 
 	if err := applyFrozenVariant(&cfg, bad); err == nil {
 		t.Fatalf("expected invalid SLV3LimitTTL to return error")
 	}
+}
+
+func TestValidateSandboxDataDir_RejectsHardlinkToSourceDB(t *testing.T) {
+	base := t.TempDir()
+	t.Chdir(base)
+
+	// (a) Source repo data/backtest/backtest.db hardlinked into sandbox/backtest.db.
+	srcDir := filepath.Join(base, "data", "backtest")
+	if err := os.MkdirAll(filepath.Join(srcDir, "cache"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srcDB := filepath.Join(srcDir, "backtest.db")
+	if err := os.WriteFile(srcDB, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sandboxA := filepath.Join(base, "sandboxA")
+	if err := os.MkdirAll(filepath.Join(sandboxA, "cache"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(srcDB, filepath.Join(sandboxA, "backtest.db")); err != nil {
+		t.Skipf("hardlinks unsupported: %v", err)
+	}
+	if _, err := validateSandboxDataDir(sandboxA); err == nil {
+		t.Fatalf("expected hardlink to data/backtest/backtest.db rejected")
+	}
+	if info, err := os.Stat(srcDB); err != nil || info.Size() != 0 {
+		t.Fatalf("expected source DB untouched (size=0), got size=%d err=%v", info.Size(), err)
+	}
+
+	// (b) Arbitrary external hardlink rejected via link count > 1, while independent copy passes.
+	origDB := filepath.Join(base, "outside", "orig.db")
+	if err := os.MkdirAll(filepath.Dir(origDB), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(origDB, []byte("sqlite-placeholder"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sandboxB := filepath.Join(base, "sandboxB")
+	if err := os.MkdirAll(filepath.Join(sandboxB, "cache"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(origDB, filepath.Join(sandboxB, "backtest.db")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := validateSandboxDataDir(sandboxB); err == nil || !strings.Contains(err.Error(), "hardlinked") {
+		t.Fatalf("expected arbitrary hardlinked backtest.db rejected via nlink > 1, got %v", err)
+	}
+
+	sandboxCopy := filepath.Join(base, "sandboxCopy")
+	if err := os.MkdirAll(filepath.Join(sandboxCopy, "cache"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sandboxCopy, "backtest.db"), []byte("independent"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := validateSandboxDataDir(sandboxCopy); err != nil {
+		t.Fatalf("expected independent CoW/file copy accepted, got %v", err)
+	}
+}
+
+func TestComputePostFillSLRiskAudit_UsesFillTimeSizingEquityWithFloatingLoss(t *testing.T) {
+	t0 := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
+
+	// (a) Direct unit check: $200 initial equity with -$20 floating loss -> EntrySizingEquityUSDT=$180; $2 risk -> 1.111111%.
+	sl := []simbroker.SimTradeRecord{{
+		Symbol: "ETHUSDT", StrategyID: strategy.StrategyIDSLV2CTA4hLong,
+		EntryTime: t0, ExitTime: t0.Add(time.Hour),
+		EntryPrice: decimal.NewFromFloat(100), SLPrice: decimal.NewFromFloat(90),
+		InitialQty: decimal.NewFromFloat(0.2), NetPnL: decimal.NewFromFloat(-2.0),
+		EntrySizingEquityUSDT: decimal.NewFromFloat(180.0),
+	}}
+	rows := ComputePostFillSLRiskAudit([][]simbroker.SimTradeRecord{sl}, 200.0, 0, 0)
+	for _, r := range rows {
+		if r.Sleeve == "SLV2" {
+			want := (2.0 / 180.0) * 100.0
+			if math.Abs(r.AvgActualRiskPctEq-want) > 1e-4 {
+				t.Fatalf("expected fill-time sizing equity risk=%.6f%%, got %.6f%%", want, r.AvgActualRiskPctEq)
+			}
+		}
+	}
+
+	// (b) End-to-end SimBroker check: open BTCUSDT with -$20 unrealized loss, then fill ETHUSDT.
+	sb := simbroker.NewSimBroker(simbroker.SimBrokerConfig{
+		InitialEquityUSDT:     decimal.NewFromFloat(200),
+		AccountLeverage:       5.0,
+		MaxSlots:              3,
+		MaxDailyDrawdownPct:   -0.50,
+		EquityModeCompounding: true,
+	})
+	sb.SetExchangeFilter("BTCUSDT", model.ExchangeFilter{TickSize: decimal.NewFromFloat(0.1), StepSize: decimal.NewFromFloat(0.1)})
+	sb.SetExchangeFilter("ETHUSDT", model.ExchangeFilter{TickSize: decimal.NewFromFloat(0.1), StepSize: decimal.NewFromFloat(0.1)})
+
+	ok, err := sb.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID:  "BTC_POS1",
+		Symbol:         "BTCUSDT",
+		Side:           model.SideLong,
+		StrategyID:     strategy.StrategyIDSLV6H8TrendLong,
+		EntryOrderType: "MARKET",
+		Qty:            decimal.NewFromFloat(1.0),
+		SLPrice:        decimal.NewFromFloat(75.0),
+		CreatedAt:      t0,
+	})
+	if !ok || err != nil {
+		t.Fatalf("SubmitLimitEntry BTCUSDT failed: ok=%v err=%v", ok, err)
+	}
+	sb.ProcessCandle(data.HistoricalCandle{
+		OpenTime: t0, CloseTime: t0.Add(15*time.Minute - time.Millisecond),
+		Symbol: "BTCUSDT", Open: 100, High: 100, Low: 79, Close: 80, // filled at 100, close at 80 -> -$20 floating loss
+	}, 1)
+
+	t1 := t0.Add(15 * time.Minute)
+	ok, err = sb.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID:  "ETH_POS2",
+		Symbol:         "ETHUSDT",
+		Side:           model.SideLong,
+		StrategyID:     strategy.StrategyIDSLV2CTA4hLong,
+		EntryOrderType: "MARKET",
+		Qty:            decimal.NewFromFloat(0.2),
+		SLPrice:        decimal.NewFromFloat(90.0),
+		CreatedAt:      t1,
+	})
+	if !ok || err != nil {
+		t.Fatalf("SubmitLimitEntry ETHUSDT failed: ok=%v err=%v", ok, err)
+	}
+	sb.ProcessCandle(data.HistoricalCandle{
+		OpenTime: t1, CloseTime: t1.Add(15*time.Minute - time.Millisecond),
+		Symbol: "ETHUSDT", Open: 100, High: 101, Low: 99, Close: 100, // filled at 100 while BTC has -$20 floating loss
+	}, 2)
+
+	t2 := t1.Add(15 * time.Minute)
+	sb.ProcessCandle(data.HistoricalCandle{
+		OpenTime: t2, CloseTime: t2.Add(15*time.Minute - time.Millisecond),
+		Symbol: "ETHUSDT", Open: 99, High: 99, Low: 89, Close: 89,
+	}, 3)
+	sb.ProcessCandle(data.HistoricalCandle{
+		OpenTime: t2, CloseTime: t2.Add(15*time.Minute - time.Millisecond),
+		Symbol: "BTCUSDT", Open: 80, High: 80, Low: 74, Close: 74,
+	}, 3)
+
+	var ethRec *simbroker.SimTradeRecord
+	for i := range sb.ClosedTrades {
+		if sb.ClosedTrades[i].Symbol == "ETHUSDT" {
+			ethRec = &sb.ClosedTrades[i]
+			break
+		}
+	}
+	if ethRec == nil {
+		t.Fatalf("expected ETHUSDT closed trade in SimBroker history, got %+v", sb.ClosedTrades)
+	}
+	sizingEqF, _ := ethRec.EntrySizingEquityUSDT.Float64()
+	if sizingEqF >= 185.0 || sizingEqF <= 175.0 {
+		t.Fatalf("expected fill-time sizing equity near 180 (including -$20 floating loss), got %.5f", sizingEqF)
+	}
+	rows2 := ComputePostFillSLRiskAudit([][]simbroker.SimTradeRecord{sb.ClosedTrades}, 200.0, 0, 0)
+	for _, r := range rows2 {
+		if r.Sleeve == "SLV2" {
+			want := (r.AvgActualRiskUSDT / sizingEqF) * 100.0
+			if math.Abs(r.AvgActualRiskPctEq-want) > 1e-4 {
+				t.Fatalf("expected integrated SLV2 risk=%.6f%% (vs fill-time sizing equity %.5f), got %.6f%%", want, sizingEqF, r.AvgActualRiskPctEq)
+			}
+			return
+		}
+	}
+	t.Fatalf("missing SLV2 row in integrated audit output")
 }

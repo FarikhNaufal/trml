@@ -410,8 +410,12 @@ func ComputePostFillSLRiskAudit(slices [][]simbroker.SimTradeRecord, initEq floa
 					entryRate = makerFeeRate
 				}
 				riskUSDT = math.Abs(entryF-slF)*qtyF + entryF*qtyF*entryRate + slF*qtyF*takerFeeRate
-				if eq > 0 {
-					riskPctEq = (riskUSDT / eq) * 100.0
+				eqDenom := eq
+				if sizingEqF, _ := tr.EntrySizingEquityUSDT.Float64(); sizingEqF > 0 {
+					eqDenom = sizingEqF
+				}
+				if eqDenom > 0 {
+					riskPctEq = (riskUSDT / eqDenom) * 100.0
 				}
 			}
 

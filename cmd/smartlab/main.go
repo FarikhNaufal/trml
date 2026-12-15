@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/shopspring/decimal"
@@ -124,12 +125,48 @@ func resolveCanonicalSandboxPath(p string) (string, error) {
 	}
 }
 
+func sourceBacktestRoots() []string {
+	var roots []string
+	seen := make(map[string]struct{})
+	addRoot := func(cand string) {
+		abs, err := filepath.Abs(cand)
+		if err != nil {
+			return
+		}
+		if _, exists := seen[abs]; exists {
+			return
+		}
+		seen[abs] = struct{}{}
+		roots = append(roots, abs)
+	}
+	addRoot(filepath.Join("data", "backtest"))
+	if wd, err := os.Getwd(); err == nil {
+		cur := wd
+		for {
+			if _, statErr := os.Stat(filepath.Join(cur, "go.mod")); statErr == nil {
+				addRoot(filepath.Join(cur, "data", "backtest"))
+				break
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+	}
+	return roots
+}
+
 func validateSandboxDataDir(dataDir string) (string, error) {
 	clean := filepath.Clean(dataDir)
 	if strings.Contains(clean, filepath.Join("data", "backtest")) {
 		return "", fmt.Errorf("refusing repo data/backtest path (%s); pass isolated CoW sandbox (e.g. /tmp/trml-smartlab-data)", clean)
 	}
-	repoBacktest, _ := resolveCanonicalSandboxPath(filepath.Join("data", "backtest"))
+	srcRoots := sourceBacktestRoots()
+	repoBacktest := ""
+	if len(srcRoots) > 0 {
+		repoBacktest, _ = resolveCanonicalSandboxPath(srcRoots[0])
+	}
 	checkInsideRepoBacktest := func(target string) error {
 		canon, err := resolveCanonicalSandboxPath(target)
 		if err != nil {
@@ -154,8 +191,17 @@ func validateSandboxDataDir(dataDir string) (string, error) {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return "", fmt.Errorf("refusing symlinked backtest.db at %s; sandbox must hold an independent CoW copy", dbPath)
 		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && uint64(st.Nlink) > 1 {
+			return "", fmt.Errorf("refusing hardlinked backtest.db at %s (link count=%d); sandbox must hold an independent CoW copy", dbPath, st.Nlink)
+		}
 		if err := checkInsideRepoBacktest(dbPath); err != nil {
 			return "", err
+		}
+		for _, root := range srcRoots {
+			srcDB := filepath.Join(root, "backtest.db")
+			if srcInfo, statErr := os.Stat(srcDB); statErr == nil && os.SameFile(info, srcInfo) {
+				return "", fmt.Errorf("refusing hardlinked/same-file backtest.db at %s matching source %s", dbPath, srcDB)
+			}
 		}
 	}
 	cacheDir := filepath.Join(clean, "cache")
@@ -168,6 +214,12 @@ func validateSandboxDataDir(dataDir string) (string, error) {
 	}
 	if err := checkInsideRepoBacktest(cacheDir); err != nil {
 		return "", err
+	}
+	for _, root := range srcRoots {
+		srcCache := filepath.Join(root, "cache")
+		if srcInfo, statErr := os.Stat(srcCache); statErr == nil && os.SameFile(info, srcInfo) {
+			return "", fmt.Errorf("refusing cache directory %s matching source %s", cacheDir, srcCache)
+		}
 	}
 	return cacheDir, nil
 }
