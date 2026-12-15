@@ -11782,3 +11782,128 @@ func TestLiveBroker_PendingStrategyExitRetry_GuardsExposureIncreaseAndAllowsPart
 		}
 	})
 }
+
+func TestLiveBroker_PartialExitAccountUpdateOverlap(t *testing.T) {
+	cases := []string{
+		"duplicate_final_after_partial_position_exit",
+		"snapshot_reduced_before_missing_chunk",
+		"duplicate_partial_before_full",
+		"partial_chunk_overlap_triggers_reconcile",
+	}
+	for _, tc := range cases {
+		t.Run(tc, func(t *testing.T) {
+			b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5})
+			defer b.Close()
+
+			b.Mu.Lock()
+			b.PositionSides["SOLUSDT"] = model.SideLong
+			b.PositionEntryPrices["SOLUSDT"] = decimal.NewFromInt(100)
+			b.ActivePositions["SOLUSDT"] = decimal.NewFromInt(1)
+			b.InitialQtys["SOLUSDT"] = decimal.NewFromInt(1)
+			b.Protections["SOLUSDT"] = &model.LivePositionProtection{
+				Symbol:         "SOLUSDT",
+				Side:           model.SideLong,
+				SLOrderID:      101,
+				SLClientAlgoID: "ALGO_SL_OLD",
+				SLPrice:        decimal.NewFromInt(95),
+				SLStatus:       model.ProtectionAcked,
+				ProtectedQty:   decimal.NewFromInt(1),
+			}
+			b.OrdersByClient["ALGO_SL_OLD"] = &model.LiveOrderRecord{
+				ClientOrderID:   "ALGO_SL_OLD",
+				ExchangeOrderID: 101,
+				Symbol:          "SOLUSDT",
+				Side:            model.SideShort,
+				IsEntry:         false,
+				IsAlgo:          true,
+				SLPrice:         decimal.NewFromInt(95),
+				Status:          model.StatusNew,
+				TargetQty:       decimal.NewFromFloat(0.5),
+				PositionSide:    model.SideLong,
+			}
+			b.OrdersByExchangeID[101] = b.OrdersByClient["ALGO_SL_OLD"]
+			b.Mu.Unlock()
+
+			b.QueryOrderFn = func(ctx context.Context, s, c string) (*model.LiveOrderRecord, error) {
+				return &model.LiveOrderRecord{
+					ClientOrderID:       c,
+					ExchangeOrderID:     101,
+					Symbol:              s,
+					Side:                model.SideShort,
+					IsEntry:             false,
+					Status:              model.StatusFilled,
+					TargetQty:           decimal.NewFromFloat(0.5),
+					CumulativeFilledQty: decimal.NewFromFloat(0.5),
+					AvgPrice:            decimal.NewFromInt(99),
+				}, nil
+			}
+			var refreshes atomic.Int32
+			b.FetchAccountFn = func(ctx context.Context) (decimal.Decimal, decimal.Decimal, decimal.Decimal, map[string]model.LivePosition, error) {
+				refreshes.Add(1)
+				return decimal.NewFromInt(200), decimal.Zero, decimal.NewFromInt(190), map[string]model.LivePosition{
+					"SOLUSDT": {Symbol: "SOLUSDT", Side: model.SideLong, EntryPrice: decimal.NewFromInt(100), Qty: decimal.NewFromFloat(0.5)},
+				}, nil
+			}
+
+			finalEvt := model.OrderTradeUpdateEvent{
+				ClientOrderID:   "ALGO_SL_OLD",
+				ExchangeOrderID: 101,
+				Symbol:          "SOLUSDT",
+				OrderSide:       model.SideShort,
+				Status:          model.StatusFilled,
+				CumFilledQty:    decimal.NewFromFloat(0.5),
+				AvgPrice:        decimal.NewFromInt(99),
+			}
+
+			switch tc {
+			case "duplicate_final_after_partial_position_exit":
+				b.HandleUserDataOrderUpdateDetailed(finalEvt)
+			case "snapshot_reduced_before_missing_chunk":
+				b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
+					EventTime:     time.Now().UTC(),
+					WalletBalance: decimal.NewFromInt(200),
+					Positions: map[string]model.LivePosition{
+						"SOLUSDT": {Symbol: "SOLUSDT", Side: model.SideLong, EntryPrice: decimal.NewFromInt(100), Qty: decimal.NewFromFloat(0.7)},
+					},
+				})
+			case "duplicate_partial_before_full":
+				part := finalEvt
+				part.Status = model.StatusPartiallyFilled
+				part.CumFilledQty = decimal.NewFromFloat(0.3)
+				b.HandleUserDataOrderUpdateDetailed(part)
+				b.HandleUserDataOrderUpdateDetailed(part)
+			case "partial_chunk_overlap_triggers_reconcile":
+				b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
+					EventTime:     time.Now().UTC(),
+					WalletBalance: decimal.NewFromInt(200),
+					Positions: map[string]model.LivePosition{
+						"SOLUSDT": {Symbol: "SOLUSDT", Side: model.SideLong, EntryPrice: decimal.NewFromInt(100), Qty: decimal.NewFromFloat(0.8)},
+					},
+				})
+				part := finalEvt
+				part.Status = model.StatusPartiallyFilled
+				part.CumFilledQty = decimal.NewFromFloat(0.4)
+				b.HandleUserDataOrderUpdateDetailed(part)
+				b.Mu.Lock()
+				midQty := b.ActivePositions["SOLUSDT"]
+				b.Mu.Unlock()
+				if !midQty.Equal(decimal.NewFromFloat(0.6)) {
+					t.Fatalf("partial overlap after 0.8 snapshot and 0.4 cumFill: want 0.6, got %s", midQty)
+				}
+			}
+
+			b.HandleUserDataOrderUpdateDetailed(finalEvt)
+			waitLiveBrokerAsync(b)
+
+			b.Mu.Lock()
+			defer b.Mu.Unlock()
+			if !b.ActivePositions["SOLUSDT"].Equal(decimal.NewFromFloat(0.5)) || b.Protections["SOLUSDT"] == nil {
+				t.Fatalf("%s: expected qty=0.5 & protection kept, got qty=%s prot=%v",
+					tc, b.ActivePositions["SOLUSDT"], b.Protections["SOLUSDT"])
+			}
+			if (tc == "snapshot_reduced_before_missing_chunk" || tc == "partial_chunk_overlap_triggers_reconcile") && refreshes.Load() == 0 {
+				t.Fatalf("%s: expected partial overlap to trigger async RefreshAccount reconcile", tc)
+			}
+		})
+	}
+}

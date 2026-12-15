@@ -372,16 +372,32 @@ func (b *BinanceLiveBroker) HandleUserDataOrderUpdateDetailed(evt model.OrderTra
 
 	// SKENARIO 2: Update Order Exit
 	if evt.Status == model.StatusPartiallyFilled && deltaFilled.GreaterThan(decimal.Zero) {
-		b.recordPartialExitChunkLocked(rec, evt, deltaFilled)
+		partialOverlap := b.recordPartialExitChunkLocked(rec, evt, deltaFilled)
+		fetchFn := b.FetchAccountFn
 		b.Mu.Unlock()
+		if partialOverlap && fetchFn != nil {
+			b.goAsync(func() {
+				rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer rCancel()
+				_ = b.RefreshAccount(rCtx)
+			})
+		}
 		return
 	}
 
 	if evt.Status == model.StatusFilled {
 		prot, hasProt, isTrackedSL, isTrackedTP, isSystemClose := b.classifyExitOrderLocked(evt, rec)
-		outcome, prevPosQty := b.handlePartialExitLocked(evt, rec, deltaFilled, prot, hasProt, isTrackedSL, isTrackedTP, isSystemClose, untrackedSynthetic)
+		outcome, prevPosQty, partialOverlap := b.handlePartialExitLocked(evt, rec, deltaFilled, prot, hasProt, isTrackedSL, isTrackedTP, isSystemClose, untrackedSynthetic)
 		if outcome == partialExitConsumed {
+			fetchFn := b.FetchAccountFn
 			b.Mu.Unlock()
+			if partialOverlap && fetchFn != nil {
+				b.goAsync(func() {
+					rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer rCancel()
+					_ = b.RefreshAccount(rCtx)
+				})
+			}
 			return
 		}
 		if outcome == partialExitNeedsZeroConfirm {
@@ -979,7 +995,30 @@ func (b *BinanceLiveBroker) dispatchEntryOrderSideEffects(entrySlipRec *model.Ex
 	}
 }
 
-func (b *BinanceLiveBroker) recordPartialExitChunkLocked(rec *model.LiveOrderRecord, evt model.OrderTradeUpdateEvent, deltaFilled decimal.Decimal) {
+// consumeAccountUpdateOverlapLocked reconciles an earlier ACCOUNT_UPDATE quantity reduction
+// with a cumulative exit fill so neither misses intermediate chunks nor double-deducts already-reflected chunks.
+func (b *BinanceLiveBroker) consumeAccountUpdateOverlapLocked(symbol string, curPos, deltaSub decimal.Decimal) (netDeduct decimal.Decimal, partialOverlap bool) {
+	if curPos.GreaterThan(decimal.Zero) {
+		lastPrev := b.LastAccountPosPrevQty[symbol]
+		if lastPrev.GreaterThan(curPos) {
+			absorbed := lastPrev.Sub(curPos)
+			if absorbed.GreaterThanOrEqual(deltaSub) {
+				newPrev := lastPrev.Sub(deltaSub)
+				if newPrev.GreaterThan(curPos) {
+					b.LastAccountPosPrevQty[symbol] = newPrev
+				} else {
+					delete(b.LastAccountPosPrevQty, symbol)
+				}
+				return decimal.Zero, false
+			}
+			delete(b.LastAccountPosPrevQty, symbol)
+			return deltaSub.Sub(absorbed), true
+		}
+	}
+	return deltaSub, false
+}
+
+func (b *BinanceLiveBroker) recordPartialExitChunkLocked(rec *model.LiveOrderRecord, evt model.OrderTradeUpdateEvent, deltaFilled decimal.Decimal) bool {
 	symbol := evt.Symbol
 	if b.ExitRealizedProfits == nil {
 		b.ExitRealizedProfits = make(map[string]decimal.Decimal)
@@ -998,24 +1037,20 @@ func (b *BinanceLiveBroker) recordPartialExitChunkLocked(rec *model.LiveOrderRec
 		rate := b.effectiveFeeRate(evt.IsMaker)
 		b.ExitFeesUSDT[symbol] = b.ExitFeesUSDT[symbol].Add(chunkQty.Mul(evt.AvgPrice).Mul(decimal.NewFromFloat(rate)))
 	}
+	partialOverlap := false
 	if rec != nil {
 		unapplied := evt.CumFilledQty.Sub(rec.AppliedExitQty)
 		if unapplied.GreaterThan(decimal.Zero) {
-			lastPrev := b.LastAccountPosPrevQty[symbol]
 			curPos := b.ActivePositions[symbol]
-			if curPos.GreaterThan(decimal.Zero) && lastPrev.GreaterThan(curPos) && lastPrev.Sub(curPos).GreaterThanOrEqual(unapplied) {
-				newPrev := lastPrev.Sub(unapplied)
-				if newPrev.GreaterThan(curPos) {
-					b.LastAccountPosPrevQty[symbol] = newPrev
-				} else {
-					delete(b.LastAccountPosPrevQty, symbol)
-				}
+			netDeduct, overlap := b.consumeAccountUpdateOverlapLocked(symbol, curPos, unapplied)
+			partialOverlap = overlap
+			if netDeduct.IsZero() {
 				rec.AppliedExitQty = evt.CumFilledQty
 				if prot := b.Protections[symbol]; prot != nil {
 					prot.ProtectedQty = curPos
 				}
-			} else if curPos.GreaterThan(unapplied) {
-				rem := curPos.Sub(unapplied)
+			} else if curPos.GreaterThan(netDeduct) {
+				rem := curPos.Sub(netDeduct)
 				b.ActivePositions[symbol] = rem
 				rec.AppliedExitQty = evt.CumFilledQty
 				if prot := b.Protections[symbol]; prot != nil {
@@ -1024,6 +1059,7 @@ func (b *BinanceLiveBroker) recordPartialExitChunkLocked(rec *model.LiveOrderRec
 			}
 		}
 	}
+	return partialOverlap
 }
 
 func (b *BinanceLiveBroker) classifyExitOrderLocked(evt model.OrderTradeUpdateEvent, rec *model.LiveOrderRecord) (*model.LivePositionProtection, bool, bool, bool, bool) {
@@ -1049,11 +1085,11 @@ func (b *BinanceLiveBroker) handlePartialExitLocked(
 	deltaFilled decimal.Decimal,
 	prot *model.LivePositionProtection,
 	hasProt, isTrackedSL, isTrackedTP, isSystemClose, untrackedSynthetic bool,
-) (orderPartialExitOutcome, decimal.Decimal) {
+) (orderPartialExitOutcome, decimal.Decimal, bool) {
 	symbol := evt.Symbol
 	prevPosQty, hadPos := b.ActivePositions[symbol]
 	if !hadPos || !evt.CumFilledQty.GreaterThan(decimal.Zero) {
-		return partialExitNone, prevPosQty
+		return partialExitNone, prevPosQty, false
 	}
 
 	// Tangani ketiga kasus pengurutan event apabila penutupan ini hanya parsial (masih ada sisa posisi aktif),
@@ -1065,7 +1101,7 @@ func (b *BinanceLiveBroker) handlePartialExitLocked(
 	if rec != nil {
 		deltaSub = evt.CumFilledQty.Sub(rec.AppliedExitQty)
 		if deltaSub.LessThanOrEqual(decimal.Zero) {
-			return partialExitConsumed, prevPosQty
+			return partialExitConsumed, prevPosQty, false
 		}
 	} else if deltaSub.LessThanOrEqual(decimal.Zero) {
 		deltaSub = evt.CumFilledQty
@@ -1131,34 +1167,28 @@ func (b *BinanceLiveBroker) handlePartialExitLocked(
 		b.notifyPositionSavedLocked(symbol)
 	}
 
-	lastPrev := b.LastAccountPosPrevQty[symbol]
-	if prevPosQty.GreaterThan(decimal.Zero) && lastPrev.GreaterThan(prevPosQty) && lastPrev.Sub(prevPosQty).GreaterThanOrEqual(deltaSub) {
-		newPrev := lastPrev.Sub(deltaSub)
-		if newPrev.GreaterThan(prevPosQty) {
-			b.LastAccountPosPrevQty[symbol] = newPrev
-		} else {
-			delete(b.LastAccountPosPrevQty, symbol)
-		}
+	netDeduct, partialOverlap := b.consumeAccountUpdateOverlapLocked(symbol, prevPosQty, deltaSub)
+	if netDeduct.IsZero() {
 		applyPartialExitStateLocked(prevPosQty)
-		return partialExitConsumed, prevPosQty
+		return partialExitConsumed, prevPosQty, false
 	}
-	if prevPosQty.GreaterThan(deltaSub) {
-		remAfter := prevPosQty.Sub(deltaSub)
+	if prevPosQty.GreaterThan(netDeduct) {
+		remAfter := prevPosQty.Sub(netDeduct)
 		if remAfter.GreaterThan(decimal.Zero) {
 			b.ActivePositions[symbol] = remAfter
 			applyPartialExitStateLocked(remAfter)
-			return partialExitConsumed, prevPosQty
+			return partialExitConsumed, prevPosQty, partialOverlap
 		}
 	}
-	if prevPosQty.GreaterThan(decimal.Zero) && prevPosQty.LessThan(deltaSub) && b.ConfirmPositionZeroFn != nil {
-		return partialExitNeedsZeroConfirm, prevPosQty
+	if prevPosQty.GreaterThan(decimal.Zero) && prevPosQty.LessThan(netDeduct) && b.ConfirmPositionZeroFn != nil {
+		return partialExitNeedsZeroConfirm, prevPosQty, false
 	}
 	if untrackedSynthetic && hasProt && prot != nil && (prot.SLOrderID != 0 || prot.TPOrderID != 0) &&
 		evt.ExchangeOrderID != prot.SLOrderID && evt.ExchangeOrderID != prot.TPOrderID &&
 		b.ConfirmPositionZeroFn != nil {
-		return partialExitNeedsZeroConfirm, prevPosQty
+		return partialExitNeedsZeroConfirm, prevPosQty, false
 	}
-	return partialExitNone, prevPosQty
+	return partialExitNone, prevPosQty, false
 }
 
 func (b *BinanceLiveBroker) retainOpenPositionAfterUnconfirmedExitLocked(symbol string, exchangeOrderID int64, recClientID string, isTrackedSL bool, genBefore uint64, sideBefore model.Side) {

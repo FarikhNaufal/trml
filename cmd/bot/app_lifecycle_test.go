@@ -1194,3 +1194,56 @@ func TestReconcileLivePositionsAtBoot_IdentityMismatchInvalidatesStaleMetadataAn
 		})
 	}
 }
+
+func TestReconcileLivePositionsAtBoot_SecondGetPositionRiskFailureHaltsEntriesFailClosed(t *testing.T) {
+	db, err := storage.OpenDB(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	repo := storage.NewRepository(db)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	var posRiskCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/fapi/v2/account":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"totalWalletBalance":    "200",
+				"availableBalance":      "200",
+				"totalUnrealizedProfit": "0",
+				"positions":             []any{},
+			})
+		case "/fapi/v2/positionRisk":
+			n := posRiskCalls.Add(1)
+			if n > 1 {
+				http.Error(w, "post-open-order refresh error", http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte("[]"))
+		case "/fapi/v1/openOrders", "/fapi/v1/openAlgoOrders":
+			_, _ = w.Write([]byte("[]"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	eng := newLiveTestBotEngine(t, repo, srv.URL)
+	defer eng.liveBroker.Close()
+
+	eng.reconcileLivePositionsAtBoot(ctx, repo)
+
+	if posRiskCalls.Load() < 3 {
+		t.Fatalf("expected initial GetPositionRisk + 2 retry calls on second refresh, got %d", posRiskCalls.Load())
+	}
+	if !eng.liveBroker.IsRiskStateRecoveryFailed() || !eng.liveBroker.IsCircuitBreakerTripped() {
+		t.Fatalf("expected second GetPositionRisk failure to latch fail-closed recovery halt")
+	}
+	ok, resErr := eng.liveBroker.ReserveEntryIntent(testOrderIntent("ETHUSDT", now))
+	if ok || resErr == nil {
+		t.Fatalf("expected ReserveEntryIntent rejected after second GetPositionRisk failure, ok=%v err=%v", ok, resErr)
+	}
+}

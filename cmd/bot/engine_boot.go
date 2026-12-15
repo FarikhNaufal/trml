@@ -305,11 +305,25 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 		}
 	}
 
-	ctxPos, cancelPos := context.WithTimeout(ctx, 10*time.Second)
-	if freshPositions, errFresh := e.client.GetPositionRisk(ctxPos, ""); errFresh == nil {
-		exchangePositions = freshPositions
+	var freshPositions []exchange.PositionRiskResponse
+	var errFresh error
+	for attempt := 1; attempt <= 2; attempt++ {
+		ctxPos, cancelPos := context.WithTimeout(ctx, 10*time.Second)
+		freshPositions, errFresh = e.client.GetPositionRisk(ctxPos, "")
+		cancelPos()
+		if errFresh == nil {
+			exchangePositions = freshPositions
+			break
+		}
+		if attempt < 2 {
+			time.Sleep(200 * time.Millisecond)
+		}
 	}
-	cancelPos()
+	if errFresh != nil {
+		slog.Error("reconcile: failed to refresh GetPositionRisk after open-order cleanup; holding new entries fail-closed while reconciling cached inventory",
+			"err", errFresh)
+		e.latchRiskStateRecoveryFailure("live_boot_position_risk_refresh", errFresh)
+	}
 
 	activeOnExchange := make(map[string]exchange.PositionRiskResponse)
 	for _, ep := range exchangePositions {
