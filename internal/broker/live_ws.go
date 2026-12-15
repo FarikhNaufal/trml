@@ -362,10 +362,10 @@ func (b *BinanceLiveBroker) HandleUserDataOrderUpdateDetailed(evt model.OrderTra
 
 	// SKENARIO 1: Update Order Entry
 	if rec.IsEntry {
-		entrySlipRec, plan, needPlanExecution, ignored := b.processEntryOrderUpdateLocked(evt, rec)
+		entrySlipRec, lifeRec, plan, needPlanExecution, ignored := b.processEntryOrderUpdateLocked(evt, rec)
 		b.Mu.Unlock()
 		if !ignored {
-			b.dispatchEntryOrderSideEffects(entrySlipRec, plan, needPlanExecution)
+			b.dispatchEntryOrderSideEffects(entrySlipRec, lifeRec, plan, needPlanExecution)
 		}
 		return
 	}
@@ -928,17 +928,19 @@ func (b *BinanceLiveBroker) buildEntrySlippageRecordLocked(rec *model.LiveOrderR
 	}
 }
 
-func (b *BinanceLiveBroker) processEntryOrderUpdateLocked(evt model.OrderTradeUpdateEvent, rec *model.LiveOrderRecord) (*model.ExecutionSlippageRecord, model.ProtectionPlanAction, bool, bool) {
+func (b *BinanceLiveBroker) processEntryOrderUpdateLocked(evt model.OrderTradeUpdateEvent, rec *model.LiveOrderRecord) (*model.ExecutionSlippageRecord, *model.ExecutionOrderLifecycle, model.ProtectionPlanAction, bool, bool) {
 	symbol := evt.Symbol
 	// Jika posisi sudah mencapai TP1 milestone, tolak penambahan fill ke runner
 	if b.IsTP1Hits[symbol] {
 		slog.Warn("live: received entry fill after TP1 milestone reached; ignoring to protect runner state", "symbol", symbol, "orderID", evt.ExchangeOrderID)
-		return nil, model.ProtectionPlanAction{}, false, true
+		return nil, nil, model.ProtectionPlanAction{}, false, true
 	}
 
 	var entrySlipRec *model.ExecutionSlippageRecord
+	var lifeRec *model.ExecutionOrderLifecycle
 	var plan model.ProtectionPlanAction
 	var needPlanExecution bool
+	now := time.Now().UTC()
 
 	switch evt.Status {
 	case model.StatusPartiallyFilled, model.StatusFilled:
@@ -947,6 +949,8 @@ func (b *BinanceLiveBroker) processEntryOrderUpdateLocked(evt model.OrderTradeUp
 			if evt.Status == model.StatusFilled {
 				delete(b.ReservedEntryMargins, rec.ClientOrderID)
 				entrySlipRec = b.buildEntrySlippageRecordLocked(rec, evt)
+				lRec := b.buildEntryLifecycleFromRecord(rec, "FILLED", "FILLED", now)
+				lifeRec = &lRec
 			} else {
 				lev := b.Cfg.AccountLeverage
 				if lev <= 0 {
@@ -963,8 +967,10 @@ func (b *BinanceLiveBroker) processEntryOrderUpdateLocked(evt model.OrderTradeUp
 				} else {
 					delete(b.ReservedEntryMargins, rec.ClientOrderID)
 				}
+				lRec := b.buildEntryLifecycleFromRecord(rec, "PARTIALLY_FILLED", "", now)
+				lifeRec = &lRec
 			}
-			plan, needPlanExecution = b.applyEntryFillLocked(rec, rec.CumulativeFilledQty, evt.AvgPrice, time.Now().UTC())
+			plan, needPlanExecution = b.applyEntryFillLocked(rec, rec.CumulativeFilledQty, evt.AvgPrice, now)
 		}
 	case model.StatusCanceled, model.StatusExpired:
 		delete(b.ReservedEntryMargins, rec.ClientOrderID)
@@ -972,22 +978,41 @@ func (b *BinanceLiveBroker) processEntryOrderUpdateLocked(evt model.OrderTradeUp
 			b.recordEntryFeeLocked(rec, evt)
 			b.InitialQtys[symbol] = evt.CumFilledQty
 			entrySlipRec = b.buildEntrySlippageRecordLocked(rec, evt)
-			plan, needPlanExecution = b.applyEntryFillLocked(rec, evt.CumFilledQty, evt.AvgPrice, time.Now().UTC())
+			termReason := string(evt.Status)
+			if evt.Status == model.StatusExpired {
+				termReason = "PARTIAL_TIMEOUT"
+			}
+			lRec := b.buildEntryLifecycleFromRecord(rec, "FILLED", termReason, now)
+			lifeRec = &lRec
+			plan, needPlanExecution = b.applyEntryFillLocked(rec, evt.CumFilledQty, evt.AvgPrice, now)
 		} else {
+			status := "CANCELED"
+			termReason := "CANCELED"
+			if evt.Status == model.StatusExpired {
+				status = "EXPIRED"
+				termReason = "TIMEOUT"
+			}
+			lRec := b.buildEntryLifecycleFromRecord(rec, status, termReason, now)
+			lifeRec = &lRec
 			delete(b.OrdersByExchangeID, evt.ExchangeOrderID)
 			b.rollbackReservedEntryLocked(symbol, rec.ClientOrderID)
 		}
 	case model.StatusRejected:
+		lRec := b.buildEntryLifecycleFromRecord(rec, "REJECTED", "EXCHANGE_REJECTED", now)
+		lifeRec = &lRec
 		delete(b.ReservedEntryMargins, rec.ClientOrderID)
 		delete(b.OrdersByExchangeID, evt.ExchangeOrderID)
 		b.rollbackReservedEntryLocked(symbol, rec.ClientOrderID)
 	}
-	return entrySlipRec, plan, needPlanExecution, false
+	return entrySlipRec, lifeRec, plan, needPlanExecution, false
 }
 
-func (b *BinanceLiveBroker) dispatchEntryOrderSideEffects(entrySlipRec *model.ExecutionSlippageRecord, plan model.ProtectionPlanAction, needPlanExecution bool) {
+func (b *BinanceLiveBroker) dispatchEntryOrderSideEffects(entrySlipRec *model.ExecutionSlippageRecord, lifeRec *model.ExecutionOrderLifecycle, plan model.ProtectionPlanAction, needPlanExecution bool) {
 	if entrySlipRec != nil {
 		b.emitSlippageRecord(*entrySlipRec)
+	}
+	if lifeRec != nil {
+		b.emitOrderLifecycle(*lifeRec)
 	}
 	if needPlanExecution {
 		p := plan

@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -139,6 +140,57 @@ func ComputeSlippageBps(execSide string, refPrice, fillPrice decimal.Decimal) (f
 		return 0, false
 	}
 	bps, _ := diff.Div(refPrice).Mul(decimal.NewFromInt(10000)).Float64()
+	return bps, true
+}
+
+// ExecutionOrderLifecycle records the end-to-end entry order fate (filled, partial, expired,
+// canceled, or rejected) plus passive post-signal markouts for forward execution audits.
+type ExecutionOrderLifecycle struct {
+	ClientOrderID    string
+	Mode             string
+	Symbol           string
+	Side             string
+	StrategyID       string
+	Sleeve           string
+	OrderType        string
+	SignalPrice      decimal.Decimal
+	LimitPrice       decimal.Decimal
+	SLPrice          decimal.Decimal
+	TargetQty        decimal.Decimal
+	FilledQty        decimal.Decimal
+	AvgFillPrice     decimal.Decimal
+	RepegCount       int
+	Status           string
+	TerminalReason   string
+	SignalAuditID    int64
+	SubmittedAt      time.Time
+	FirstFillAt      time.Time
+	TerminalAt       time.Time
+	Markout1hBps     *float64
+	Markout4hBps     *float64
+	Markout24hBps    *float64
+	MarkoutUpdatedAt time.Time
+}
+
+// ComputeDirectionalMarkoutBps computes signed return in bps from refPrice to futurePrice along side.
+// Positive means price moved in the signal's intended direction (profit opportunity / favorable trend).
+func ComputeDirectionalMarkoutBps(side string, refPrice, futurePrice decimal.Decimal) (float64, bool) {
+	if refPrice.LessThanOrEqual(decimal.Zero) || futurePrice.LessThanOrEqual(decimal.Zero) {
+		return 0, false
+	}
+	var diff decimal.Decimal
+	switch strings.ToUpper(strings.TrimSpace(side)) {
+	case string(SideLong), "BUY":
+		diff = futurePrice.Sub(refPrice)
+	case string(SideShort), "SELL":
+		diff = refPrice.Sub(futurePrice)
+	default:
+		return 0, false
+	}
+	bps, _ := diff.Div(refPrice).Mul(decimal.NewFromInt(10000)).Float64()
+	if math.IsNaN(bps) || math.IsInf(bps, 0) {
+		return 0, false
+	}
 	return bps, true
 }
 

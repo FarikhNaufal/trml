@@ -831,6 +831,122 @@ func TestStorage_ExecutionSlippageLogRoundTrip(t *testing.T) {
 	}
 }
 
+func TestStorage_ExecutionOrderLifecycleRoundTripAndMarkouts(t *testing.T) {
+	db, err := OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	repo := NewRepository(db)
+	ctx := context.Background()
+	subAt := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	// 1. Insert SUBMITTED resting LIMIT order
+	if err := repo.UpsertExecutionOrderLifecycle(ctx, model.ExecutionOrderLifecycle{
+		ClientOrderID: "DRY_SLV2_ETH_1",
+		Mode:          "DRY_RUN",
+		Symbol:        "ETHUSDT",
+		Side:          "LONG",
+		StrategyID:    "SLV2_CTA4H_L_100M",
+		OrderType:     "LIMIT",
+		SignalPrice:   decimal.NewFromFloat(3000.0),
+		LimitPrice:    decimal.NewFromFloat(2995.0),
+		SLPrice:       decimal.NewFromFloat(2850.0),
+		TargetQty:     decimal.NewFromFloat(0.1),
+		FilledQty:     decimal.Zero,
+		Status:        "SUBMITTED",
+		SignalAuditID: 42,
+		SubmittedAt:   subAt,
+	}); err != nil {
+		t.Fatalf("initial upsert failed: %v", err)
+	}
+
+	// 2. Partial fill sets FirstFillAt
+	firstFillAt := subAt.Add(20 * time.Minute)
+	if err := repo.UpsertExecutionOrderLifecycle(ctx, model.ExecutionOrderLifecycle{
+		ClientOrderID: "DRY_SLV2_ETH_1",
+		Mode:          "DRY_RUN",
+		Symbol:        "ETHUSDT",
+		Side:          "LONG",
+		StrategyID:    "SLV2_CTA4H_L_100M",
+		OrderType:     "LIMIT",
+		SignalPrice:   decimal.NewFromFloat(3000.0),
+		LimitPrice:    decimal.NewFromFloat(2995.0),
+		TargetQty:     decimal.NewFromFloat(0.1),
+		FilledQty:     decimal.NewFromFloat(0.05),
+		AvgFillPrice:  decimal.NewFromFloat(2995.0),
+		Status:        "PARTIALLY_FILLED",
+		SubmittedAt:   subAt,
+		FirstFillAt:   firstFillAt,
+	}); err != nil {
+		t.Fatalf("partial upsert failed: %v", err)
+	}
+
+	// 3. Subsequent FILLED preserves earliest FirstFillAt
+	termAt := subAt.Add(35 * time.Minute)
+	if err := repo.UpsertExecutionOrderLifecycle(ctx, model.ExecutionOrderLifecycle{
+		ClientOrderID:  "DRY_SLV2_ETH_1",
+		Mode:           "DRY_RUN",
+		Symbol:         "ETHUSDT",
+		Side:           "LONG",
+		StrategyID:     "SLV2_CTA4H_L_100M",
+		OrderType:      "LIMIT",
+		SignalPrice:    decimal.NewFromFloat(3000.0),
+		LimitPrice:     decimal.NewFromFloat(2995.0),
+		TargetQty:      decimal.NewFromFloat(0.1),
+		FilledQty:      decimal.NewFromFloat(0.1),
+		AvgFillPrice:   decimal.NewFromFloat(2995.0),
+		Status:         "FILLED",
+		TerminalReason: "FILLED",
+		SubmittedAt:    subAt,
+		FirstFillAt:    termAt,
+		TerminalAt:     termAt,
+	}); err != nil {
+		t.Fatalf("final upsert failed: %v", err)
+	}
+
+	// Verify ListPendingMarkoutOrders ignores orders < 1h old and returns once >= 1h old
+	tooYoung, err := repo.ListPendingMarkoutOrders(ctx, "DRY_RUN", subAt.Add(59*time.Minute), 10)
+	if err != nil || len(tooYoung) != 0 {
+		t.Fatalf("expected 0 pending orders before 1h, got %d err=%v", len(tooYoung), err)
+	}
+	ready, err := repo.ListPendingMarkoutOrders(ctx, "DRY_RUN", subAt.Add(65*time.Minute), 10)
+	if err != nil || len(ready) != 1 {
+		t.Fatalf("expected 1 pending order after 1h, got %d err=%v", len(ready), err)
+	}
+
+	// Update 1h markout only, preserving NULL 4h and 24h
+	m1 := 25.5
+	if err := repo.UpdateExecutionOrderMarkouts(ctx, "DRY_SLV2_ETH_1", &m1, nil, nil, subAt.Add(65*time.Minute)); err != nil {
+		t.Fatalf("UpdateExecutionOrderMarkouts 1h failed: %v", err)
+	}
+	// Resolve 4h & 24h while passing a new m1 value — existing non-null m1 must be preserved via COALESCE
+	m1Alt := 999.0
+	m4 := 80.0
+	m24 := 140.0
+	if err := repo.UpdateExecutionOrderMarkouts(ctx, "DRY_SLV2_ETH_1", &m1Alt, &m4, &m24, subAt.Add(25*time.Hour)); err != nil {
+		t.Fatalf("UpdateExecutionOrderMarkouts 4h/24h failed: %v", err)
+	}
+
+	rem, err := repo.ListPendingMarkoutOrders(ctx, "DRY_RUN", subAt.Add(26*time.Hour), 10)
+	if err != nil || len(rem) != 0 {
+		t.Fatalf("expected 0 pending orders once all horizons resolved, got %d err=%v", len(rem), err)
+	}
+
+	gotAll, err := repo.GetExecutionOrderLifecycles(ctx, "DRY_RUN", subAt.Add(-time.Hour), subAt.Add(time.Hour))
+	if err != nil || len(gotAll) != 1 {
+		t.Fatalf("GetExecutionOrderLifecycles failed: got=%d err=%v", len(gotAll), err)
+	}
+	row := gotAll[0]
+	if row.Sleeve != "SLV2" || row.Status != "FILLED" || !row.FirstFillAt.Equal(firstFillAt) || row.SignalAuditID != 42 {
+		t.Fatalf("unexpected row fields: %+v", row)
+	}
+	if row.Markout1hBps == nil || *row.Markout1hBps != 25.5 || row.Markout4hBps == nil || *row.Markout4hBps != 80.0 || row.Markout24hBps == nil || *row.Markout24hBps != 140.0 {
+		t.Fatalf("unexpected markouts: 1h=%v 4h=%v 24h=%v", row.Markout1hBps, row.Markout4hBps, row.Markout24hBps)
+	}
+}
+
 func TestStorage_PeakStateRoundTrip(t *testing.T) {
 	db, err := OpenDB(":memory:")
 	if err != nil {

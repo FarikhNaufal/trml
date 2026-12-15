@@ -114,6 +114,10 @@ type Repository interface {
 	GetRecentStopLossTimesForMode(ctx context.Context, mode string, since time.Time) ([]time.Time, error)
 	LogExecutionSlippage(ctx context.Context, rec model.ExecutionSlippageRecord) error
 	GetExecutionSlippageLogs(ctx context.Context, mode string, limit int) ([]model.ExecutionSlippageRecord, error)
+	UpsertExecutionOrderLifecycle(ctx context.Context, rec model.ExecutionOrderLifecycle) error
+	UpdateExecutionOrderMarkouts(ctx context.Context, clientOrderID string, m1h, m4h, m24h *float64, updatedAt time.Time) error
+	ListPendingMarkoutOrders(ctx context.Context, mode string, now time.Time, limit int) ([]model.ExecutionOrderLifecycle, error)
+	GetExecutionOrderLifecycles(ctx context.Context, mode string, from, to time.Time) ([]model.ExecutionOrderLifecycle, error)
 }
 
 const sqliteTimeFormat = "2006-01-02T15:04:05.000000000Z"
@@ -1575,4 +1579,250 @@ func (r *SQLiteRepository) GetExecutionSlippageLogs(ctx context.Context, mode st
 		return nil, fmt.Errorf("storage: error iterating execution slippage rows: %w", err)
 	}
 	return out, nil
+}
+
+func formatOptionalSQLiteTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return formatSQLiteTime(t)
+}
+
+func parseOptionalSQLiteTime(s string) time.Time {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+		return t.UTC()
+	}
+	if t, err := time.Parse(time.RFC3339, trimmed); err == nil {
+		return t.UTC()
+	}
+	return time.Time{}
+}
+
+func nullableFloatArg(v *float64) any {
+	if v == nil {
+		return nil
+	}
+	return *v
+}
+
+func toFloatPtr(ns sql.NullFloat64) *float64 {
+	if !ns.Valid {
+		return nil
+	}
+	val := ns.Float64
+	return &val
+}
+
+// UpsertExecutionOrderLifecycle inserts or updates an entry order lifecycle row idempotently by client_order_id.
+func (r *SQLiteRepository) UpsertExecutionOrderLifecycle(ctx context.Context, rec model.ExecutionOrderLifecycle) error {
+	cid := strings.TrimSpace(rec.ClientOrderID)
+	if cid == "" {
+		return fmt.Errorf("storage: execution order lifecycle requires client_order_id")
+	}
+	mode := normalizeDailyStateMode(rec.Mode)
+	strategyID := strings.TrimSpace(rec.StrategyID)
+	if strategyID == "" {
+		strategyID = "UNKNOWN"
+	}
+	sleeve := strings.TrimSpace(rec.Sleeve)
+	if sleeve == "" {
+		sleeve = model.SleeveFromStrategyID(strategyID)
+	}
+	submittedAt := rec.SubmittedAt
+	if submittedAt.IsZero() {
+		submittedAt = time.Now().UTC()
+	}
+	query := `
+	INSERT INTO execution_order_lifecycle (
+		client_order_id, mode, symbol, side, strategy_id, sleeve, order_type,
+		signal_price, limit_price, sl_price, target_qty, filled_qty, avg_fill_price,
+		repeg_count, status, terminal_reason, signal_audit_id,
+		submitted_at_utc, first_fill_at_utc, terminal_at_utc,
+		markout_1h_bps, markout_4h_bps, markout_24h_bps, markout_updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(client_order_id) DO UPDATE SET
+		mode = excluded.mode,
+		symbol = excluded.symbol,
+		side = excluded.side,
+		strategy_id = CASE WHEN excluded.strategy_id != 'UNKNOWN' THEN excluded.strategy_id ELSE execution_order_lifecycle.strategy_id END,
+		sleeve = CASE WHEN excluded.sleeve != 'UNKNOWN' THEN excluded.sleeve ELSE execution_order_lifecycle.sleeve END,
+		order_type = CASE WHEN excluded.order_type != '' THEN excluded.order_type ELSE execution_order_lifecycle.order_type END,
+		signal_price = CASE WHEN execution_order_lifecycle.signal_price IN ('', '0') THEN excluded.signal_price ELSE execution_order_lifecycle.signal_price END,
+		limit_price = excluded.limit_price,
+		sl_price = CASE WHEN excluded.sl_price != '' THEN excluded.sl_price ELSE execution_order_lifecycle.sl_price END,
+		target_qty = excluded.target_qty,
+		filled_qty = CASE WHEN excluded.status IN ('FILLED', 'EXPIRED', 'CANCELED', 'PARTIALLY_FILLED') OR execution_order_lifecycle.filled_qty IN ('', '0') THEN excluded.filled_qty ELSE execution_order_lifecycle.filled_qty END,
+		avg_fill_price = CASE WHEN excluded.avg_fill_price NOT IN ('', '0') THEN excluded.avg_fill_price ELSE execution_order_lifecycle.avg_fill_price END,
+		repeg_count = MAX(execution_order_lifecycle.repeg_count, excluded.repeg_count),
+		status = CASE
+			WHEN execution_order_lifecycle.status IN ('FILLED', 'EXPIRED', 'CANCELED', 'REJECTED') AND excluded.status IN ('SUBMITTED', 'PARTIALLY_FILLED') THEN execution_order_lifecycle.status
+			WHEN execution_order_lifecycle.status = 'PARTIALLY_FILLED' AND excluded.status = 'SUBMITTED' THEN execution_order_lifecycle.status
+			ELSE excluded.status
+		END,
+		terminal_reason = CASE WHEN excluded.terminal_reason != '' THEN excluded.terminal_reason ELSE execution_order_lifecycle.terminal_reason END,
+		signal_audit_id = CASE WHEN excluded.signal_audit_id > 0 THEN excluded.signal_audit_id ELSE execution_order_lifecycle.signal_audit_id END,
+		first_fill_at_utc = CASE WHEN execution_order_lifecycle.first_fill_at_utc != '' THEN execution_order_lifecycle.first_fill_at_utc ELSE excluded.first_fill_at_utc END,
+		terminal_at_utc = CASE WHEN excluded.terminal_at_utc != '' THEN excluded.terminal_at_utc ELSE execution_order_lifecycle.terminal_at_utc END,
+		markout_1h_bps = COALESCE(execution_order_lifecycle.markout_1h_bps, excluded.markout_1h_bps),
+		markout_4h_bps = COALESCE(execution_order_lifecycle.markout_4h_bps, excluded.markout_4h_bps),
+		markout_24h_bps = COALESCE(execution_order_lifecycle.markout_24h_bps, excluded.markout_24h_bps),
+		markout_updated_at = CASE WHEN excluded.markout_updated_at != '' THEN excluded.markout_updated_at ELSE execution_order_lifecycle.markout_updated_at END;
+	`
+	_, err := r.db.conn.ExecContext(
+		ctx, query,
+		cid, mode, rec.Symbol, rec.Side, strategyID, sleeve, rec.OrderType,
+		rec.SignalPrice.String(), rec.LimitPrice.String(), rec.SLPrice.String(),
+		rec.TargetQty.String(), rec.FilledQty.String(), rec.AvgFillPrice.String(),
+		rec.RepegCount, rec.Status, rec.TerminalReason, rec.SignalAuditID,
+		formatSQLiteTime(submittedAt), formatOptionalSQLiteTime(rec.FirstFillAt), formatOptionalSQLiteTime(rec.TerminalAt),
+		nullableFloatArg(rec.Markout1hBps), nullableFloatArg(rec.Markout4hBps), nullableFloatArg(rec.Markout24hBps),
+		formatOptionalSQLiteTime(rec.MarkoutUpdatedAt),
+	)
+	if err != nil {
+		return fmt.Errorf("storage: failed to upsert execution order lifecycle: %w", err)
+	}
+	return nil
+}
+
+// UpdateExecutionOrderMarkouts fills any resolved markout horizons while preserving existing non-null horizons.
+func (r *SQLiteRepository) UpdateExecutionOrderMarkouts(ctx context.Context, clientOrderID string, m1h, m4h, m24h *float64, updatedAt time.Time) error {
+	cid := strings.TrimSpace(clientOrderID)
+	if cid == "" {
+		return fmt.Errorf("storage: UpdateExecutionOrderMarkouts requires client_order_id")
+	}
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+	query := `
+	UPDATE execution_order_lifecycle
+	SET markout_1h_bps = COALESCE(markout_1h_bps, ?),
+	    markout_4h_bps = COALESCE(markout_4h_bps, ?),
+	    markout_24h_bps = COALESCE(markout_24h_bps, ?),
+	    markout_updated_at = ?
+	WHERE client_order_id = ?;
+	`
+	_, err := r.db.conn.ExecContext(
+		ctx, query,
+		nullableFloatArg(m1h), nullableFloatArg(m4h), nullableFloatArg(m24h),
+		formatSQLiteTime(updatedAt), cid,
+	)
+	if err != nil {
+		return fmt.Errorf("storage: failed to update execution order markouts: %w", err)
+	}
+	return nil
+}
+
+func scanExecutionOrderLifecycleRows(rows *sql.Rows) ([]model.ExecutionOrderLifecycle, error) {
+	var out []model.ExecutionOrderLifecycle
+	for rows.Next() {
+		var rec model.ExecutionOrderLifecycle
+		var sigStr, limStr, slStr, tgtStr, fillStr, avgStr string
+		var subStr, firstStr, termStr, updStr string
+		var m1h, m4h, m24h sql.NullFloat64
+		if err := rows.Scan(
+			&rec.ClientOrderID, &rec.Mode, &rec.Symbol, &rec.Side, &rec.StrategyID, &rec.Sleeve, &rec.OrderType,
+			&sigStr, &limStr, &slStr, &tgtStr, &fillStr, &avgStr,
+			&rec.RepegCount, &rec.Status, &rec.TerminalReason, &rec.SignalAuditID,
+			&subStr, &firstStr, &termStr, &m1h, &m4h, &m24h, &updStr,
+		); err != nil {
+			return nil, fmt.Errorf("storage: failed to scan execution order lifecycle row: %w", err)
+		}
+		var parseErr error
+		if rec.SignalPrice, parseErr = parseDecimalOptional(sigStr, decimal.Zero, "SignalPrice", rec.Symbol); parseErr != nil {
+			return nil, parseErr
+		}
+		if rec.LimitPrice, parseErr = parseDecimalOptional(limStr, decimal.Zero, "LimitPrice", rec.Symbol); parseErr != nil {
+			return nil, parseErr
+		}
+		if rec.SLPrice, parseErr = parseDecimalOptional(slStr, decimal.Zero, "SLPrice", rec.Symbol); parseErr != nil {
+			return nil, parseErr
+		}
+		if rec.TargetQty, parseErr = parseDecimalOptional(tgtStr, decimal.Zero, "TargetQty", rec.Symbol); parseErr != nil {
+			return nil, parseErr
+		}
+		if rec.FilledQty, parseErr = parseDecimalOptional(fillStr, decimal.Zero, "FilledQty", rec.Symbol); parseErr != nil {
+			return nil, parseErr
+		}
+		if rec.AvgFillPrice, parseErr = parseDecimalOptional(avgStr, decimal.Zero, "AvgFillPrice", rec.Symbol); parseErr != nil {
+			return nil, parseErr
+		}
+		rec.SubmittedAt = parseOptionalSQLiteTime(subStr)
+		rec.FirstFillAt = parseOptionalSQLiteTime(firstStr)
+		rec.TerminalAt = parseOptionalSQLiteTime(termStr)
+		rec.Markout1hBps = toFloatPtr(m1h)
+		rec.Markout4hBps = toFloatPtr(m4h)
+		rec.Markout24hBps = toFloatPtr(m24h)
+		rec.MarkoutUpdatedAt = parseOptionalSQLiteTime(updStr)
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: error iterating execution order lifecycle rows: %w", err)
+	}
+	return out, nil
+}
+
+// ListPendingMarkoutOrders returns recent orders (up to 30d old, at least 1h old) with at least one unresolved markout horizon.
+func (r *SQLiteRepository) ListPendingMarkoutOrders(ctx context.Context, mode string, now time.Time, limit int) ([]model.ExecutionOrderLifecycle, error) {
+	normMode := normalizeDailyStateMode(mode)
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	cutoff1h := formatSQLiteTime(now.UTC().Add(-1 * time.Hour))
+	minAge := formatSQLiteTime(now.UTC().Add(-30 * 24 * time.Hour))
+	query := `
+	SELECT client_order_id, mode, symbol, side, strategy_id, sleeve, order_type,
+	       signal_price, limit_price, sl_price, target_qty, filled_qty, avg_fill_price,
+	       repeg_count, status, terminal_reason, signal_audit_id,
+	       submitted_at_utc, first_fill_at_utc, terminal_at_utc,
+	       markout_1h_bps, markout_4h_bps, markout_24h_bps, markout_updated_at
+	FROM execution_order_lifecycle
+	WHERE mode = ?
+	  AND submitted_at_utc >= ?
+	  AND submitted_at_utc <= ?
+	  AND (markout_1h_bps IS NULL OR markout_4h_bps IS NULL OR markout_24h_bps IS NULL)
+	ORDER BY submitted_at_utc ASC
+	LIMIT ?;
+	`
+	rows, err := r.db.conn.QueryContext(ctx, query, normMode, minAge, cutoff1h, limit)
+	if err != nil {
+		return nil, fmt.Errorf("storage: failed to list pending markout orders: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	return scanExecutionOrderLifecycleRows(rows)
+}
+
+// GetExecutionOrderLifecycles queries execution order lifecycle rows scoped by mode and optional submitted_at range.
+func (r *SQLiteRepository) GetExecutionOrderLifecycles(ctx context.Context, mode string, from, to time.Time) ([]model.ExecutionOrderLifecycle, error) {
+	normMode := normalizeDailyStateMode(mode)
+	query := `
+	SELECT client_order_id, mode, symbol, side, strategy_id, sleeve, order_type,
+	       signal_price, limit_price, sl_price, target_qty, filled_qty, avg_fill_price,
+	       repeg_count, status, terminal_reason, signal_audit_id,
+	       submitted_at_utc, first_fill_at_utc, terminal_at_utc,
+	       markout_1h_bps, markout_4h_bps, markout_24h_bps, markout_updated_at
+	FROM execution_order_lifecycle
+	WHERE mode = ?`
+	args := []any{normMode}
+	if !from.IsZero() {
+		query += ` AND submitted_at_utc >= ?`
+		args = append(args, formatSQLiteTime(from))
+	}
+	if !to.IsZero() {
+		query += ` AND submitted_at_utc <= ?`
+		args = append(args, formatSQLiteTime(to))
+	}
+	query += ` ORDER BY submitted_at_utc ASC;`
+	rows, err := r.db.conn.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("storage: failed to query execution order lifecycles: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	return scanExecutionOrderLifecycleRows(rows)
 }

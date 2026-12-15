@@ -436,9 +436,31 @@ func (b *BinanceLiveBroker) submitReservedEntryWithParams(intent model.OrderInte
 		b.Mu.Lock()
 		b.rollbackReservedEntryLocked(currIntent.Symbol, currIntent.ClientOrderID)
 		b.Mu.Unlock()
+		rejAt := currIntent.CreatedAt
+		if rejAt.IsZero() {
+			rejAt = time.Now().UTC()
+		}
+		b.emitOrderLifecycle(model.ExecutionOrderLifecycle{
+			ClientOrderID:  currIntent.ClientOrderID,
+			Mode:           "LIVE",
+			Symbol:         currIntent.Symbol,
+			Side:           string(currIntent.Side),
+			StrategyID:     normalizeBrokerStrategyID(currIntent.StrategyID),
+			OrderType:      effOrderType,
+			SignalPrice:    origLimit,
+			LimitPrice:     currIntent.LimitPrice,
+			SLPrice:        currIntent.SLPrice,
+			TargetQty:      currIntent.Qty,
+			Status:         "REJECTED",
+			TerminalReason: err.Error(),
+			SignalAuditID:  currIntent.SignalAuditID,
+			SubmittedAt:    rejAt,
+			TerminalAt:     time.Now().UTC(),
+		})
 		return false, fmt.Errorf("entry placement rejected/failed: %w", err)
 	}
 
+	var submitLife *model.ExecutionOrderLifecycle
 	b.Mu.Lock()
 	if rec, exists := b.OrdersByClient[currIntent.ClientOrderID]; exists {
 		if rec.Status == model.StatusPendingNew {
@@ -460,10 +482,19 @@ func (b *BinanceLiveBroker) submitReservedEntryWithParams(intent model.OrderInte
 		} else {
 			delete(b.ReservedEntryMargins, currIntent.ClientOrderID)
 		}
+		if isLimit || marketExecQty.LessThanOrEqual(decimal.Zero) {
+			lRec := b.buildEntryLifecycleFromRecord(rec, "SUBMITTED", "", time.Now().UTC())
+			lRec.SignalPrice = origLimit
+			lRec.SignalAuditID = currIntent.SignalAuditID
+			submitLife = &lRec
+		}
 	} else {
 		delete(b.ReservedEntryMargins, currIntent.ClientOrderID)
 	}
 	b.Mu.Unlock()
+	if submitLife != nil {
+		b.emitOrderLifecycle(*submitLife)
+	}
 
 	// Untuk MARKET entry dengan respons RESULT langsung dari Binance, proses fill & pasang SL/TP
 	// secara sinkron tanpa menunggu User Data WS agar posisi tidak pernah terbuka tanpa proteksi.
@@ -646,6 +677,7 @@ func (b *BinanceLiveBroker) CheckPendingEntryTimeouts(now time.Time) {
 				}
 			}
 
+			var timeoutLife *model.ExecutionOrderLifecycle
 			var plan model.ProtectionPlanAction
 			var needPlanExec bool
 			b.Mu.Lock()
@@ -670,6 +702,8 @@ func (b *BinanceLiveBroker) CheckPendingEntryTimeouts(now time.Time) {
 				}
 
 				if effectiveFilled.LessThanOrEqual(decimal.Zero) {
+					lRec := b.buildEntryLifecycleFromRecord(rec, "EXPIRED", "TIMEOUT", now)
+					timeoutLife = &lRec
 					delete(b.OrdersByExchangeID, rec.ExchangeOrderID)
 					b.rollbackReservedEntryLocked(ord.Symbol, ord.ClientOrderID)
 				} else {
@@ -678,6 +712,8 @@ func (b *BinanceLiveBroker) CheckPendingEntryTimeouts(now time.Time) {
 					if effectiveAvg.GreaterThan(decimal.Zero) {
 						rec.AvgPrice = effectiveAvg
 					}
+					lRec := b.buildEntryLifecycleFromRecord(rec, "FILLED", "PARTIAL_TIMEOUT", now)
+					timeoutLife = &lRec
 					b.InitialQtys[ord.Symbol] = effectiveFilled
 					prot := b.Protections[ord.Symbol]
 					needArm := prot == nil || prot.SLStatus == model.ProtectionFailed || prot.ProtectedQty.LessThan(effectiveFilled)
@@ -695,6 +731,9 @@ func (b *BinanceLiveBroker) CheckPendingEntryTimeouts(now time.Time) {
 				delete(b.OrdersByExchangeID, ord.ExchangeOrderID)
 			}
 			b.Mu.Unlock()
+			if timeoutLife != nil {
+				b.emitOrderLifecycle(*timeoutLife)
+			}
 			if needPlanExec {
 				slog.Warn("live: timeout cancel discovered missed partial fill; arming SL/TP protections",
 					"symbol", ord.Symbol, "clientOrderID", ord.ClientOrderID, "filledQty", plan.TargetQty)
@@ -738,10 +777,13 @@ func (b *BinanceLiveBroker) CheckPendingEntryTimeouts(now time.Time) {
 				}
 			}
 
+			var timeout2011Life *model.ExecutionOrderLifecycle
 			b.Mu.Lock()
 			if rec, exists := b.OrdersByClient[ord.ClientOrderID]; exists {
 				rec.Status = model.StatusExpired
 				if rec.CumulativeFilledQty.GreaterThan(decimal.Zero) {
+					lRec := b.buildEntryLifecycleFromRecord(rec, "FILLED", "PARTIAL_TIMEOUT", now)
+					timeout2011Life = &lRec
 					b.InitialQtys[ord.Symbol] = rec.CumulativeFilledQty
 					delete(b.OrdersByClient, ord.ClientOrderID)
 					delete(b.ReservedEntryMargins, ord.ClientOrderID)
@@ -749,6 +791,8 @@ func (b *BinanceLiveBroker) CheckPendingEntryTimeouts(now time.Time) {
 						delete(b.OrdersByExchangeID, rec.ExchangeOrderID)
 					}
 				} else {
+					lRec := b.buildEntryLifecycleFromRecord(rec, "EXPIRED", "TIMEOUT", now)
+					timeout2011Life = &lRec
 					if rec.ExchangeOrderID != 0 {
 						delete(b.OrdersByExchangeID, rec.ExchangeOrderID)
 					}
@@ -759,6 +803,9 @@ func (b *BinanceLiveBroker) CheckPendingEntryTimeouts(now time.Time) {
 				delete(b.OrdersByExchangeID, ord.ExchangeOrderID)
 			}
 			b.Mu.Unlock()
+			if timeout2011Life != nil {
+				b.emitOrderLifecycle(*timeout2011Life)
+			}
 		}
 	}
 }

@@ -11926,3 +11926,122 @@ func TestLiveBroker_PartialExitAccountUpdateOverlap(t *testing.T) {
 		})
 	}
 }
+
+func TestDryRunBroker_SlippageAndOrderLifecycleTelemetry(t *testing.T) {
+	b := NewDryRunBroker(decimal.NewFromFloat(200), DryRunConfig{
+		MaxSlots:        6,
+		AccountLeverage: 5,
+		MakerFeeRate:    0.0002,
+		TakerFeeRate:    0.0005,
+		SlippageRate:    0.0002,
+		EntryOrderType:  "LIMIT",
+		TrailingEnabled: false,
+	})
+	defer b.Close()
+
+	var mu sync.Mutex
+	var slipLogs []model.ExecutionSlippageRecord
+	lifeByID := make(map[string][]model.ExecutionOrderLifecycle)
+	b.OnSlippageRecordedFn = func(rec model.ExecutionSlippageRecord) {
+		mu.Lock()
+		slipLogs = append(slipLogs, rec)
+		mu.Unlock()
+	}
+	b.OnOrderLifecycleFn = func(rec model.ExecutionOrderLifecycle) {
+		mu.Lock()
+		lifeByID[rec.ClientOrderID] = append(lifeByID[rec.ClientOrderID], rec)
+		mu.Unlock()
+	}
+
+	t0 := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+
+	// 1. SLV2 LIMIT filled -> closed by STOP_LOSS (logs ENTRY_LIMIT + EXIT_SL + SUBMITTED -> FILLED)
+	ok, err := b.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID:  "DRY_SLV2_FILL",
+		Symbol:         "ETHUSDT",
+		Side:           model.SideLong,
+		StrategyID:     "SLV2_CTA4H_L_100M",
+		EntryOrderType: "LIMIT",
+		LimitPrice:     decimal.NewFromFloat(100.0),
+		SLPrice:        decimal.NewFromFloat(95.0),
+		Qty:            decimal.NewFromFloat(0.2),
+		LimitTTL:       4 * time.Hour,
+		CreatedAt:      t0,
+	})
+	if !ok || err != nil {
+		t.Fatalf("SubmitLimitEntry fill case failed: ok=%v err=%v", ok, err)
+	}
+	b.OnRealtimeTick("ETHUSDT", 99.8, 100.2, 100.0, 99.9, 1.0, true, t0.Add(5*time.Minute))
+	b.OnRealtimeTick("ETHUSDT", 94.8, 95.0, 94.9, 94.9, 1.0, true, t0.Add(15*time.Minute))
+
+	// 2. SLV2 LIMIT expired unfiltered (timeout) -> logs SUBMITTED -> EXPIRED (TIMEOUT)
+	ok, err = b.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID:  "DRY_SLV2_EXP",
+		Symbol:         "SOLUSDT",
+		Side:           model.SideLong,
+		StrategyID:     "SLV2_CTA4H_L_100M",
+		EntryOrderType: "LIMIT",
+		LimitPrice:     decimal.NewFromFloat(50.0),
+		SLPrice:        decimal.NewFromFloat(47.0),
+		Qty:            decimal.NewFromFloat(0.5),
+		LimitTTL:       4 * time.Hour,
+		CreatedAt:      t0.Add(20 * time.Minute),
+	})
+	if !ok || err != nil {
+		t.Fatalf("SubmitLimitEntry expired case failed: ok=%v err=%v", ok, err)
+	}
+	b.CheckTimeouts(t0.Add(5 * time.Hour))
+
+	// 3. SLV6 MARKET entry -> logs ENTRY_MARKET + FILLED
+	ok, err = b.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID:  "DRY_SLV6_MKT",
+		Symbol:         "XRPUSDT",
+		Side:           model.SideLong,
+		StrategyID:     "SLV6_H8TREND_L",
+		EntryOrderType: "MARKET",
+		LimitPrice:     decimal.NewFromFloat(2.0),
+		SLPrice:        decimal.NewFromFloat(1.85),
+		Qty:            decimal.NewFromFloat(10.0),
+		CreatedAt:      t0.Add(6 * time.Hour),
+	})
+	if !ok || err != nil {
+		t.Fatalf("SubmitLimitEntry market case failed: ok=%v err=%v", ok, err)
+	}
+
+	b.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if len(slipLogs) != 3 {
+		t.Fatalf("expected 3 slippage records (ENTRY_LIMIT, EXIT_SL, ENTRY_MARKET), got %d: %+v", len(slipLogs), slipLogs)
+	}
+	kinds := map[string]model.ExecutionSlippageRecord{}
+	for _, s := range slipLogs {
+		if s.Mode != "DRY_RUN" {
+			t.Fatalf("expected DRY_RUN mode on slippage record, got %+v", s)
+		}
+		kinds[s.Kind] = s
+	}
+	for _, reqKind := range []string{"ENTRY_LIMIT", "EXIT_SL", "ENTRY_MARKET"} {
+		if _, exists := kinds[reqKind]; !exists {
+			t.Fatalf("missing slippage kind %s in %+v", reqKind, slipLogs)
+		}
+	}
+	if kinds["ENTRY_MARKET"].Sleeve != "SLV6" || kinds["ENTRY_MARKET"].SlippageBps <= 0 {
+		t.Fatalf("expected positive ENTRY_MARKET slippage for SLV6, got %+v", kinds["ENTRY_MARKET"])
+	}
+
+	fillEvents := lifeByID["DRY_SLV2_FILL"]
+	if len(fillEvents) != 2 || fillEvents[0].Status != "SUBMITTED" || fillEvents[1].Status != "FILLED" {
+		t.Fatalf("expected SUBMITTED -> FILLED for DRY_SLV2_FILL, got %+v", fillEvents)
+	}
+	expEvents := lifeByID["DRY_SLV2_EXP"]
+	if len(expEvents) != 2 || expEvents[0].Status != "SUBMITTED" || expEvents[1].Status != "EXPIRED" || expEvents[1].TerminalReason != "TIMEOUT" {
+		t.Fatalf("expected SUBMITTED -> EXPIRED(TIMEOUT) for DRY_SLV2_EXP, got %+v", expEvents)
+	}
+	mktEvents := lifeByID["DRY_SLV6_MKT"]
+	if len(mktEvents) != 1 || mktEvents[0].Status != "FILLED" || mktEvents[0].OrderType != "MARKET" {
+		t.Fatalf("expected single FILLED lifecycle for MARKET order, got %+v", mktEvents)
+	}
+}

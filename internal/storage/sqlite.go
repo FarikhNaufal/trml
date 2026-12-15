@@ -191,6 +191,36 @@ CREATE TABLE IF NOT EXISTS execution_slippage_log (
 
 CREATE INDEX IF NOT EXISTS idx_execution_slippage_mode_kind_sleeve ON execution_slippage_log (mode, kind, sleeve);
 CREATE INDEX IF NOT EXISTS idx_execution_slippage_executed_at ON execution_slippage_log (executed_at_utc);
+
+CREATE TABLE IF NOT EXISTS execution_order_lifecycle (
+    client_order_id      TEXT PRIMARY KEY,
+    mode                 TEXT NOT NULL DEFAULT 'DRY_RUN',
+    symbol               TEXT NOT NULL,
+    side                 TEXT NOT NULL,
+    strategy_id          TEXT NOT NULL DEFAULT 'UNKNOWN',
+    sleeve               TEXT NOT NULL DEFAULT 'UNKNOWN',
+    order_type           TEXT NOT NULL DEFAULT '',
+    signal_price         TEXT NOT NULL,
+    limit_price          TEXT NOT NULL,
+    sl_price             TEXT NOT NULL DEFAULT '',
+    target_qty           TEXT NOT NULL,
+    filled_qty           TEXT NOT NULL DEFAULT '0',
+    avg_fill_price       TEXT NOT NULL DEFAULT '0',
+    repeg_count          INTEGER NOT NULL DEFAULT 0,
+    status               TEXT NOT NULL,
+    terminal_reason      TEXT NOT NULL DEFAULT '',
+    signal_audit_id      INTEGER NOT NULL DEFAULT 0,
+    submitted_at_utc     TEXT NOT NULL,
+    first_fill_at_utc    TEXT NOT NULL DEFAULT '',
+    terminal_at_utc      TEXT NOT NULL DEFAULT '',
+    markout_1h_bps       REAL,
+    markout_4h_bps       REAL,
+    markout_24h_bps      REAL,
+    markout_updated_at   TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_exec_lifecycle_mode_sleeve_status ON execution_order_lifecycle (mode, sleeve, status);
+CREATE INDEX IF NOT EXISTS idx_exec_lifecycle_submitted_at ON execution_order_lifecycle (submitted_at_utc);
 `
 
 func OpenDB(dbPath string) (*DB, error) {

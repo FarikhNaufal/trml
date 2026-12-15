@@ -221,6 +221,7 @@ type BinanceLiveBroker struct {
 	GetBestQuoteFn               func(symbol string) (bestBid, bestAsk float64, ok bool)
 	OnTradeClosedFn              func(rec TradeClosedRecord)
 	OnSlippageRecordedFn         func(rec model.ExecutionSlippageRecord)
+	OnOrderLifecycleFn           func(rec model.ExecutionOrderLifecycle)
 	OnPeakStateChangedFn         func(peakEquity decimal.Decimal, breakerTripped bool)
 	OnCooldownRecordedFn         func(symbol string, closedAt time.Time, exitReason string)
 	OnStrategyCooldownRecordedFn func(symbol, strategyID string, closedAt time.Time, exitReason string)
@@ -269,6 +270,66 @@ func (b *BinanceLiveBroker) emitSlippageRecord(rec model.ExecutionSlippageRecord
 	if cb := b.OnSlippageRecordedFn; cb != nil {
 		recCopy := rec
 		b.goAsync(func() { cb(recCopy) })
+	}
+}
+
+func (b *BinanceLiveBroker) emitOrderLifecycle(rec model.ExecutionOrderLifecycle) {
+	if b == nil || b.OnOrderLifecycleFn == nil || strings.TrimSpace(rec.ClientOrderID) == "" {
+		return
+	}
+	if rec.Mode == "" {
+		rec.Mode = "LIVE"
+	}
+	rec.StrategyID = normalizeBrokerStrategyID(rec.StrategyID)
+	if rec.Sleeve == "" {
+		rec.Sleeve = model.SleeveFromStrategyID(rec.StrategyID)
+	}
+	if rec.SubmittedAt.IsZero() {
+		rec.SubmittedAt = time.Now().UTC()
+	}
+	cb := b.OnOrderLifecycleFn
+	recCopy := rec
+	b.goAsync(func() { cb(recCopy) })
+}
+
+func (b *BinanceLiveBroker) buildEntryLifecycleFromRecord(rec *model.LiveOrderRecord, status, termReason string, now time.Time) model.ExecutionOrderLifecycle {
+	if rec == nil {
+		return model.ExecutionOrderLifecycle{}
+	}
+	sigPrice := rec.RefPrice
+	if sigPrice.LessThanOrEqual(decimal.Zero) {
+		sigPrice = rec.LimitPrice
+	}
+	subAt := rec.CreatedAt
+	if subAt.IsZero() {
+		subAt = now
+	}
+	var firstFillAt, termAt time.Time
+	if rec.CumulativeFilledQty.GreaterThan(decimal.Zero) {
+		firstFillAt = now
+	}
+	switch status {
+	case "FILLED", "EXPIRED", "CANCELED", "REJECTED":
+		termAt = now
+	}
+	return model.ExecutionOrderLifecycle{
+		ClientOrderID:  rec.ClientOrderID,
+		Mode:           "LIVE",
+		Symbol:         rec.Symbol,
+		Side:           string(rec.Side),
+		StrategyID:     normalizeBrokerStrategyID(rec.StrategyID),
+		OrderType:      effectiveEntryOrderType(rec.EntryOrderType, b.Cfg.EntryOrderType),
+		SignalPrice:    sigPrice,
+		LimitPrice:     rec.LimitPrice,
+		SLPrice:        rec.SLPrice,
+		TargetQty:      rec.TargetQty,
+		FilledQty:      rec.CumulativeFilledQty,
+		AvgFillPrice:   rec.AvgPrice,
+		Status:         status,
+		TerminalReason: termReason,
+		SubmittedAt:    subAt,
+		FirstFillAt:    firstFillAt,
+		TerminalAt:     termAt,
 	}
 }
 

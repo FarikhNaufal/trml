@@ -272,6 +272,18 @@ func (e *BotEngine) initDryRunBroker(ctx context.Context, allExitProfiles map[st
 			slog.Warn("failed to delete DRY_RUN open position", "target", clientOrderIDOrSymbol, "err", err)
 		}
 	}
+	e.dryRunBroker.OnSlippageRecordedFn = func(rec model.ExecutionSlippageRecord) {
+		rec.Mode = "DRY_RUN"
+		if err := repo.LogExecutionSlippage(context.Background(), rec); err != nil {
+			slog.Warn("failed to persist DRY_RUN execution slippage log", "symbol", rec.Symbol, "kind", rec.Kind, "err", err)
+		}
+	}
+	e.dryRunBroker.OnOrderLifecycleFn = func(rec model.ExecutionOrderLifecycle) {
+		rec.Mode = "DRY_RUN"
+		if err := repo.UpsertExecutionOrderLifecycle(context.Background(), rec); err != nil {
+			slog.Warn("failed to persist DRY_RUN order lifecycle", "symbol", rec.Symbol, "clientOrderID", rec.ClientOrderID, "err", err)
+		}
+	}
 	e.dryRunBroker.GetExchangeFilterFn = func(symbol string) (model.ExchangeFilter, bool) {
 		e.filtersMu.RLock()
 		defer e.filtersMu.RUnlock()
@@ -529,6 +541,12 @@ func (e *BotEngine) initLiveBroker(allExitProfiles map[string]protection.Strateg
 		rec.Mode = stateMode
 		if err := repo.LogExecutionSlippage(context.Background(), rec); err != nil {
 			slog.Warn("failed to persist LIVE execution slippage log", "symbol", rec.Symbol, "kind", rec.Kind, "err", err)
+		}
+	}
+	e.liveBroker.OnOrderLifecycleFn = func(rec model.ExecutionOrderLifecycle) {
+		rec.Mode = stateMode
+		if err := repo.UpsertExecutionOrderLifecycle(context.Background(), rec); err != nil {
+			slog.Warn("failed to persist LIVE order lifecycle", "symbol", rec.Symbol, "clientOrderID", rec.ClientOrderID, "err", err)
 		}
 	}
 	e.liveBroker.OnPeakStateChangedFn = func(peakEquity decimal.Decimal, breakerTripped bool) {
@@ -849,6 +867,39 @@ func (e *BotEngine) startBackgroundWorkers(
 					slog.Info("daily signal audit log maintenance completed", "prunedRejectedSignals", pruned)
 				}
 				timer.Reset(24 * time.Hour)
+			}
+		}
+	}()
+
+	// Worker 5B: Passive Entry Order Markout Resolver (1h / 4h / 24h)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		initTimer := time.NewTimer(30 * time.Second)
+		defer initTimer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-initTimer.C:
+			if e.client != nil {
+				rCtx, rCancel := context.WithTimeout(ctx, 10*time.Second)
+				resolvePendingOrderMarkouts(rCtx, e.repo, e.client.FetchKlines, e.storageMode(), e.exchangeNow(), 100)
+				rCancel()
+			}
+		}
+
+		ticker := time.NewTicker(15 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if e.client != nil {
+					rCtx, rCancel := context.WithTimeout(ctx, 10*time.Second)
+					resolvePendingOrderMarkouts(rCtx, e.repo, e.client.FetchKlines, e.storageMode(), e.exchangeNow(), 100)
+					rCancel()
+				}
 			}
 		}
 	}()

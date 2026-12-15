@@ -22,6 +22,8 @@ type VirtualPendingOrder struct {
 	FilledQty      decimal.Decimal
 	RepegAttempts  int
 	GTXValidated   bool
+	FirstFillAt    time.Time
+	SlippageLogged bool
 }
 
 type VirtualOpenPosition struct {
@@ -143,6 +145,8 @@ type DryRunBroker struct {
 	PendingOrders                map[string]*VirtualPendingOrder
 	OpenPositions                map[string]*VirtualOpenPosition
 	OnTradeClosedFn              func(rec TradeClosedRecord)
+	OnSlippageRecordedFn         func(rec model.ExecutionSlippageRecord)
+	OnOrderLifecycleFn           func(rec model.ExecutionOrderLifecycle)
 	OnCooldownRecordedFn         func(symbol string, closedAt time.Time, exitReason string)
 	OnStrategyCooldownRecordedFn func(symbol, strategyID string, closedAt time.Time, exitReason string)
 	OnPositionSavedFn            func(pos VirtualOpenPosition)
@@ -177,6 +181,178 @@ func (d *DryRunBroker) goAsync(fn func()) {
 		defer d.asyncWg.Done()
 		fn()
 	}()
+}
+
+func (d *DryRunBroker) emitSlippage(rec model.ExecutionSlippageRecord) {
+	if d == nil || d.OnSlippageRecordedFn == nil {
+		return
+	}
+	if rec.Mode == "" {
+		rec.Mode = "DRY_RUN"
+	}
+	rec.StrategyID = normalizeBrokerStrategyID(rec.StrategyID)
+	if rec.Sleeve == "" {
+		rec.Sleeve = model.SleeveFromStrategyID(rec.StrategyID)
+	}
+	if rec.ExecutedAt.IsZero() {
+		rec.ExecutedAt = time.Now().UTC()
+	}
+	if rec.NotionalUSDT.IsZero() && rec.FillPrice.GreaterThan(decimal.Zero) && rec.Qty.GreaterThan(decimal.Zero) {
+		rec.NotionalUSDT = rec.FillPrice.Mul(rec.Qty)
+	}
+	cb := d.OnSlippageRecordedFn
+	d.goAsync(func() { cb(rec) })
+}
+
+func (d *DryRunBroker) emitOrderLifecycle(rec model.ExecutionOrderLifecycle) {
+	if d == nil || d.OnOrderLifecycleFn == nil || strings.TrimSpace(rec.ClientOrderID) == "" {
+		return
+	}
+	if rec.Mode == "" {
+		rec.Mode = "DRY_RUN"
+	}
+	rec.StrategyID = normalizeBrokerStrategyID(rec.StrategyID)
+	if rec.Sleeve == "" {
+		rec.Sleeve = model.SleeveFromStrategyID(rec.StrategyID)
+	}
+	if rec.SubmittedAt.IsZero() {
+		rec.SubmittedAt = time.Now().UTC()
+	}
+	cb := d.OnOrderLifecycleFn
+	d.goAsync(func() { cb(rec) })
+}
+
+func (d *DryRunBroker) buildPendingLifecycleRecord(ord *VirtualPendingOrder, status, termReason string, ts time.Time) model.ExecutionOrderLifecycle {
+	sigPrice := ord.OrigLimitPrice
+	if sigPrice.LessThanOrEqual(decimal.Zero) {
+		sigPrice = ord.Intent.LimitPrice
+	}
+	subAt := ord.Intent.CreatedAt
+	if subAt.IsZero() {
+		subAt = ts
+	}
+	avgFill := decimal.Zero
+	if ord.FilledQty.GreaterThan(decimal.Zero) {
+		avgFill = ord.Intent.LimitPrice
+	}
+	var termAt time.Time
+	switch status {
+	case "FILLED", "EXPIRED", "CANCELED", "REJECTED":
+		termAt = ts
+		if termAt.IsZero() {
+			termAt = time.Now().UTC()
+		}
+	}
+	return model.ExecutionOrderLifecycle{
+		ClientOrderID:  ord.Intent.ClientOrderID,
+		Mode:           "DRY_RUN",
+		Symbol:         ord.Intent.Symbol,
+		Side:           string(ord.Intent.Side),
+		StrategyID:     normalizeBrokerStrategyID(ord.Intent.StrategyID),
+		OrderType:      effectiveEntryOrderType(ord.Intent.EntryOrderType, d.Cfg.EntryOrderType),
+		SignalPrice:    sigPrice,
+		LimitPrice:     ord.Intent.LimitPrice,
+		SLPrice:        ord.Intent.SLPrice,
+		TargetQty:      ord.Intent.Qty,
+		FilledQty:      ord.FilledQty,
+		AvgFillPrice:   avgFill,
+		RepegCount:     ord.RepegAttempts,
+		Status:         status,
+		TerminalReason: termReason,
+		SignalAuditID:  ord.Intent.SignalAuditID,
+		SubmittedAt:    subAt,
+		FirstFillAt:    ord.FirstFillAt,
+		TerminalAt:     termAt,
+	}
+}
+
+func (d *DryRunBroker) emitPendingOrderTerminalLocked(ord *VirtualPendingOrder, status, termReason string, ts time.Time) {
+	if ord == nil {
+		return
+	}
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	if ord.FilledQty.GreaterThan(decimal.Zero) && !ord.SlippageLogged {
+		ord.SlippageLogged = true
+		sigPrice := ord.OrigLimitPrice
+		if sigPrice.LessThanOrEqual(decimal.Zero) {
+			sigPrice = ord.Intent.LimitPrice
+		}
+		execSide := model.ExecSideForEntry(ord.Intent.Side)
+		if bps, ok := model.ComputeSlippageBps(execSide, sigPrice, ord.Intent.LimitPrice); ok {
+			d.emitSlippage(model.ExecutionSlippageRecord{
+				Mode:          "DRY_RUN",
+				ClientOrderID: ord.Intent.ClientOrderID,
+				Symbol:        ord.Intent.Symbol,
+				StrategyID:    normalizeBrokerStrategyID(ord.Intent.StrategyID),
+				PositionSide:  string(ord.Intent.Side),
+				ExecSide:      execSide,
+				Kind:          "ENTRY_LIMIT",
+				OrderType:     "LIMIT",
+				RefSource:     "SIGNAL_PRICE",
+				RefPrice:      sigPrice,
+				FillPrice:     ord.Intent.LimitPrice,
+				Qty:           ord.FilledQty,
+				SlippageBps:   bps,
+				ExecutedAt:    ts,
+			})
+		}
+	}
+	d.emitOrderLifecycle(d.buildPendingLifecycleRecord(ord, status, termReason, ts))
+}
+
+func (d *DryRunBroker) emitExitSlippageLocked(pos *VirtualOpenPosition, exitPrice decimal.Decimal, reason, clientOrderID string, closedAt time.Time) {
+	if pos == nil || d.OnSlippageRecordedFn == nil {
+		return
+	}
+	kind := "EXIT_MARKET"
+	orderType := "MARKET"
+	refSource := "MARK"
+	refPrice := pos.LastMarkPrice
+	switch reason {
+	case "STOP_LOSS", "TRAILING_STOP", "PROFIT_LOCK", "BREAK_EVEN":
+		kind = "EXIT_SL"
+		orderType = "STOP_MARKET"
+		refSource = "STOP_TRIGGER"
+		if pos.CurrentSLPrice.GreaterThan(decimal.Zero) {
+			refPrice = pos.CurrentSLPrice
+		}
+	case "TAKE_PROFIT":
+		kind = "EXIT_TP"
+		orderType = "TAKE_PROFIT_MARKET"
+		refSource = "TP_PRICE"
+		if pos.TPPrice.GreaterThan(decimal.Zero) {
+			refPrice = pos.TPPrice
+		}
+	default:
+		if strings.HasPrefix(reason, "TIME_STOP_") {
+			kind = "EXIT_TIME_STOP"
+		}
+	}
+	if refPrice.LessThanOrEqual(decimal.Zero) {
+		refPrice = exitPrice
+	}
+	execSide := model.ExecSideForExit(pos.Side)
+	if bps, ok := model.ComputeSlippageBps(execSide, refPrice, exitPrice); ok {
+		d.emitSlippage(model.ExecutionSlippageRecord{
+			Mode:          "DRY_RUN",
+			ClientOrderID: clientOrderID,
+			Symbol:        pos.Symbol,
+			StrategyID:    normalizeBrokerStrategyID(pos.StrategyID),
+			PositionSide:  string(pos.Side),
+			ExecSide:      execSide,
+			Kind:          kind,
+			ExitReason:    reason,
+			OrderType:     orderType,
+			RefSource:     refSource,
+			RefPrice:      refPrice,
+			FillPrice:     exitPrice,
+			Qty:           pos.Qty,
+			SlippageBps:   bps,
+			ExecutedAt:    closedAt,
+		})
+	}
 }
 
 func (d *DryRunBroker) fundingEpochIntervalSec(symbol string) int64 {
@@ -357,6 +533,27 @@ func (d *DryRunBroker) SubmitLimitEntry(intent model.OrderIntent) (bool, error) 
 			if wouldCrossMakerBook(intent.Side, intent.LimitPrice, bid, ask) {
 				maxRepegs, maxDrift := resolveEntryRepegSettings(d.Cfg.MaxEntryRepegAttempts, d.Cfg.MaxEntryRepegDriftPct)
 				if maxRepegs <= 0 {
+					rejAt := intent.CreatedAt
+					if rejAt.IsZero() {
+						rejAt = time.Now().UTC()
+					}
+					d.emitOrderLifecycle(model.ExecutionOrderLifecycle{
+						ClientOrderID:  intent.ClientOrderID,
+						Mode:           "DRY_RUN",
+						Symbol:         intent.Symbol,
+						Side:           string(intent.Side),
+						StrategyID:     normalizeBrokerStrategyID(intent.StrategyID),
+						OrderType:      "LIMIT",
+						SignalPrice:    origLimit,
+						LimitPrice:     intent.LimitPrice,
+						SLPrice:        intent.SLPrice,
+						TargetQty:      intent.Qty,
+						Status:         "REJECTED",
+						TerminalReason: "GTX_CROSS_REJECTED",
+						SignalAuditID:  intent.SignalAuditID,
+						SubmittedAt:    rejAt,
+						TerminalAt:     rejAt,
+					})
 					return false, fmt.Errorf("dryrun: limit entry crossed spread at submit (bid=%v ask=%v limit=%s)", bid, ask, intent.LimitPrice)
 				}
 				var ef model.ExchangeFilter
@@ -368,6 +565,27 @@ func (d *DryRunBroker) SubmitLimitEntry(intent model.OrderIntent) (bool, error) 
 					slog.Warn("dryrun: limit entry REJECTED at submit (cross spread & repeg rejected)",
 						"symbol", intent.Symbol, "clientOrderID", intent.ClientOrderID,
 						"origLimit", origLimit, "bid", bid, "ask", ask, "reason", reason)
+					rejAt := intent.CreatedAt
+					if rejAt.IsZero() {
+						rejAt = time.Now().UTC()
+					}
+					d.emitOrderLifecycle(model.ExecutionOrderLifecycle{
+						ClientOrderID:  intent.ClientOrderID,
+						Mode:           "DRY_RUN",
+						Symbol:         intent.Symbol,
+						Side:           string(intent.Side),
+						StrategyID:     normalizeBrokerStrategyID(intent.StrategyID),
+						OrderType:      "LIMIT",
+						SignalPrice:    origLimit,
+						LimitPrice:     intent.LimitPrice,
+						SLPrice:        intent.SLPrice,
+						TargetQty:      intent.Qty,
+						Status:         "REJECTED",
+						TerminalReason: reason,
+						SignalAuditID:  intent.SignalAuditID,
+						SubmittedAt:    rejAt,
+						TerminalAt:     rejAt,
+					})
 					return false, fmt.Errorf("dryrun: limit entry repeg rejected (%s)", reason)
 				}
 				slog.Info("dryrun: limit entry PRE-REPEGGED at submit (prevented GTX cross)",
@@ -474,16 +692,61 @@ func (d *DryRunBroker) SubmitLimitEntry(intent model.OrderIntent) (bool, error) 
 			"fee", entryFee,
 			"signalAuditID", intent.SignalAuditID,
 		)
+		d.emitOrderLifecycle(model.ExecutionOrderLifecycle{
+			ClientOrderID:  intent.ClientOrderID,
+			Mode:           "DRY_RUN",
+			Symbol:         intent.Symbol,
+			Side:           string(intent.Side),
+			StrategyID:     normalizeBrokerStrategyID(intent.StrategyID),
+			OrderType:      "MARKET",
+			SignalPrice:    origLimit,
+			LimitPrice:     intent.LimitPrice,
+			SLPrice:        intent.SLPrice,
+			TargetQty:      intent.Qty,
+			FilledQty:      intent.Qty,
+			AvgFillPrice:   fillPrice,
+			Status:         "FILLED",
+			TerminalReason: "FILLED",
+			SignalAuditID:  intent.SignalAuditID,
+			SubmittedAt:    now,
+			FirstFillAt:    now,
+			TerminalAt:     now,
+		})
+		execSide := model.ExecSideForEntry(intent.Side)
+		if bps, ok := model.ComputeSlippageBps(execSide, origLimit, fillPrice); ok {
+			d.emitSlippage(model.ExecutionSlippageRecord{
+				Mode:          "DRY_RUN",
+				ClientOrderID: intent.ClientOrderID,
+				Symbol:        intent.Symbol,
+				StrategyID:    normalizeBrokerStrategyID(intent.StrategyID),
+				PositionSide:  string(intent.Side),
+				ExecSide:      execSide,
+				Kind:          "ENTRY_MARKET",
+				OrderType:     "MARKET",
+				RefSource:     "SIGNAL_PRICE",
+				RefPrice:      origLimit,
+				FillPrice:     fillPrice,
+				Qty:           intent.Qty,
+				SlippageBps:   bps,
+				ExecutedAt:    now,
+			})
+		}
 		return true, nil
 	}
 
-	d.PendingOrders[intent.Symbol] = &VirtualPendingOrder{
+	pendingOrd := &VirtualPendingOrder{
 		Intent:         intent,
 		OrigLimitPrice: origLimit,
 		FilledQty:      decimal.Zero,
 		RepegAttempts:  repegAttempts,
 		GTXValidated:   gtxValidated,
 	}
+	d.PendingOrders[intent.Symbol] = pendingOrd
+	subAt := intent.CreatedAt
+	if subAt.IsZero() {
+		subAt = time.Now().UTC()
+	}
+	d.emitOrderLifecycle(d.buildPendingLifecycleRecord(pendingOrd, "SUBMITTED", "", subAt))
 	return true, nil
 }
 
@@ -518,6 +781,7 @@ func (d *DryRunBroker) isWeeklyDrawdownBreachedLocked() bool {
 }
 
 func (d *DryRunBroker) cancelAllPendingOrdersLocked(reason string) {
+	now := time.Now().UTC()
 	for sym, ord := range d.PendingOrders {
 		slog.Warn("dryrun: canceling pending limit order",
 			"symbol", sym, "clientOrderID", ord.Intent.ClientOrderID,
@@ -531,6 +795,11 @@ func (d *DryRunBroker) cancelAllPendingOrdersLocked(reason string) {
 				})
 			}
 		}
+		status := "CANCELED"
+		if ord.FilledQty.GreaterThan(decimal.Zero) {
+			status = "FILLED"
+		}
+		d.emitPendingOrderTerminalLocked(ord, status, reason, now)
 		delete(d.PendingOrders, sym)
 	}
 }
@@ -648,6 +917,7 @@ func (d *DryRunBroker) OnRealtimeTick(
 						slog.Warn("dryrun: limit entry CANCELED (GTX post-only cross spread)",
 							"symbol", symbol, "clientOrderID", ord.Intent.ClientOrderID,
 							"limitPrice", ord.Intent.LimitPrice, "bestBid", bestBid, "bestAsk", bestAsk, "repegFailReason", reason)
+						d.emitPendingOrderTerminalLocked(ord, "CANCELED", reason, now)
 						delete(d.PendingOrders, symbol)
 						return
 					}
@@ -655,6 +925,7 @@ func (d *DryRunBroker) OnRealtimeTick(
 					slog.Warn("dryrun: limit entry CANCELED (GTX post-only cross spread)",
 						"symbol", symbol, "clientOrderID", ord.Intent.ClientOrderID,
 						"limitPrice", ord.Intent.LimitPrice, "bestBid", bestBid, "bestAsk", bestAsk, "repegFailReason", "max_attempts_reached")
+					d.emitPendingOrderTerminalLocked(ord, "CANCELED", "max_attempts_reached", now)
 					delete(d.PendingOrders, symbol)
 					return
 				}
@@ -670,7 +941,11 @@ func (d *DryRunBroker) OnRealtimeTick(
 				"symbol", symbol, "clientOrderID", ord.Intent.ClientOrderID,
 				"limitPrice", ord.Intent.LimitPrice, "timeout", d.Cfg.LimitOrderTimeout,
 				"filledQty", ord.FilledQty, "targetQty", ord.Intent.Qty)
+			termStatus := "EXPIRED"
+			termReason := "TIMEOUT"
 			if ord.FilledQty.GreaterThan(decimal.Zero) {
+				termStatus = "FILLED"
+				termReason = "PARTIAL_TIMEOUT"
 				if pos, exists := d.OpenPositions[symbol]; exists {
 					pos.InitialQty = ord.FilledQty
 					d.enqueuePositionEvent(PositionEvent{
@@ -679,6 +954,7 @@ func (d *DryRunBroker) OnRealtimeTick(
 					})
 				}
 			}
+			d.emitPendingOrderTerminalLocked(ord, termStatus, termReason, now)
 			delete(d.PendingOrders, symbol)
 		} else if tradePrice > 0 && tradeQty > 0 {
 			// Aggressor-Side Matching:
@@ -698,6 +974,9 @@ func (d *DryRunBroker) OnRealtimeTick(
 				remainingQty := ord.Intent.Qty.Sub(ord.FilledQty)
 				fillChunk := decimal.Min(remainingQty, tqDec)
 				if fillChunk.GreaterThan(decimal.Zero) {
+					if ord.FirstFillAt.IsZero() {
+						ord.FirstFillAt = now
+					}
 					ord.FilledQty = ord.FilledQty.Add(fillChunk)
 					entryFee := ord.Intent.LimitPrice.Mul(fillChunk).Mul(decimal.NewFromFloat(d.Cfg.MakerFeeRate))
 					d.RealizedEquityUSDT = d.RealizedEquityUSDT.Sub(entryFee)
@@ -712,7 +991,10 @@ func (d *DryRunBroker) OnRealtimeTick(
 						"price", ord.Intent.LimitPrice)
 
 					if ord.FilledQty.GreaterThanOrEqual(ord.Intent.Qty) {
+						d.emitPendingOrderTerminalLocked(ord, "FILLED", "FILLED", now)
 						delete(d.PendingOrders, symbol)
+					} else {
+						d.emitOrderLifecycle(d.buildPendingLifecycleRecord(ord, "PARTIALLY_FILLED", "", now))
 					}
 				}
 			}
@@ -1280,6 +1562,12 @@ func (d *DryRunBroker) closePositionAtLocked(pos *VirtualOpenPosition, exitPrice
 		SignalAuditID: pos.SignalAuditID,
 	}
 
+	d.emitExitSlippageLocked(pos, exitPrice, reason, clientOrderID, closedAt)
+	if ord, hasPend := d.PendingOrders[pos.Symbol]; hasPend && ord != nil {
+		d.emitPendingOrderTerminalLocked(ord, "CANCELED", "POSITION_CLOSED", closedAt)
+		delete(d.PendingOrders, pos.Symbol)
+	}
+
 	delete(d.OpenPositions, pos.Symbol)
 	delete(d.appliedFundingEpochs, pos.Symbol)
 	d.PeakEffectiveEquityUSDT, _ = protection.UpdatePeakAndDrawdownPct(d.PeakEffectiveEquityUSDT, d.calculateEffectiveEquityLocked())
@@ -1562,7 +1850,11 @@ func (d *DryRunBroker) CheckTimeouts(now time.Time) {
 			slog.Warn("dryrun: pending limit order timed out via CheckTimeouts",
 				"symbol", sym, "clientOrderID", ord.Intent.ClientOrderID,
 				"limitPrice", ord.Intent.LimitPrice, "timeout", limitTimeout)
+			termStatus := "EXPIRED"
+			termReason := "TIMEOUT"
 			if ord.FilledQty.GreaterThan(decimal.Zero) {
+				termStatus = "FILLED"
+				termReason = "PARTIAL_TIMEOUT"
 				if pos, exists := d.OpenPositions[sym]; exists {
 					pos.InitialQty = ord.FilledQty
 					d.enqueuePositionEvent(PositionEvent{
@@ -1571,6 +1863,7 @@ func (d *DryRunBroker) CheckTimeouts(now time.Time) {
 					})
 				}
 			}
+			d.emitPendingOrderTerminalLocked(ord, termStatus, termReason, now)
 			delete(d.PendingOrders, sym)
 		}
 	}
