@@ -14,54 +14,63 @@ FRESH_DB=0
 NO_PULL=0
 PREP_ONLY=0
 
-PRESERVED_KEYS=(
-  BINANCE_API_KEY
-  BINANCE_SECRET_KEY
-  DASHBOARD_PIN
-  GEMINI_API_KEY
-  BINANCE_ENV
-  DRY_RUN_MODE
-  HTTP_PORT
-  GEMINI_MODEL
-  GEMINI_TIMEOUT_SEC
-  AI_RATE_LIMIT_RPM
-  INITIAL_EQUITY
-  RISK_PER_TRADE_PCT
-  MAX_EFFECTIVE_RISK_PER_TRADE_PCT
-  MAX_SLOTS
-  MAX_DIRECTIONAL_SLOTS
-  MAX_ENTRIES_PER_CYCLE
-  MAX_DAILY_DRAWDOWN_PCT
-  MAX_WEEKLY_DRAWDOWN_PCT
-  MAX_PEAK_DRAWDOWN_PCT
-  DD_THROTTLE_THRESHOLD_PCT
-  DD_THROTTLE_RISK_MULT
-  DD_THROTTLE_TIER2_THRESHOLD_PCT
-  DD_THROTTLE_TIER2_RISK_MULT
-  WEB_BIND_HOST
-  SLV2_ENABLED
-  SLV2_ENTRY_ORDER_TYPE
-  SLV2_LIMIT_TTL
-  SLV2_MAX_SL_DISTANCE_PCT
-  SLV3_ENABLED
-  SLV3_ENTRY_ORDER_TYPE
-  SLV3_LIMIT_TTL
-  SLV3_MAX_SL_DISTANCE_PCT
-  SLV4_ENABLED
-  SLV4_RISK_SCALE
-  SLV4_MAX_SL_DISTANCE_PCT
-  SLV5_ENABLED
-  SLV5_RISK_SCALE
-  SLV5_STANDBY_MAX_OWN_SLOTS
-  SLV5_MAX_SL_DISTANCE_PCT
-  SLV6_ENABLED
-  SLV6_ENTRY_ORDER_TYPE
-  SLV6_RISK_SCALE
-  SLV6_MAX_OWN_SLOTS
-  SLV6_RESERVE_CORE_SLOTS
-  SLV6_MIN_SL_DISTANCE_PCT
-  SLV6_MAX_SL_DISTANCE_PCT
-)
+legacy_alias_for_key() {
+  case "$1" in
+    MAX_SLOTS) printf '%s' "MAX_CONCURRENT_SLOTS" ;;
+    MAX_MARGIN_AVAILABLE_FRACTION) printf '%s' "MAX_MARGIN_AVAIL_FRAC" ;;
+    SL_GAP_FILL_ENABLED) printf '%s' "FLAG_SL_GAP_FILL" ;;
+    DEDUCT_PENDING_MARGIN) printf '%s' "FLAG_DEDUCT_PENDING_MARGIN" ;;
+    *) return 1 ;;
+  esac
+}
+
+canonical_key_for_alias() {
+  case "$1" in
+    MAX_CONCURRENT_SLOTS) printf '%s' "MAX_SLOTS" ;;
+    MAX_MARGIN_AVAIL_FRAC) printf '%s' "MAX_MARGIN_AVAILABLE_FRACTION" ;;
+    FLAG_SL_GAP_FILL) printf '%s' "SL_GAP_FILL_ENABLED" ;;
+    FLAG_DEDUCT_PENDING_MARGIN) printf '%s' "DEDUCT_PENDING_MARGIN" ;;
+    *) return 1 ;;
+  esac
+}
+
+is_known_preservable_trml_key() {
+  case "$1" in
+    ACCOUNT_LEVERAGE|AI_RATE_LIMIT_RPM|BINANCE_API_KEY|BINANCE_ENV|BINANCE_SECRET_KEY|\
+    CHANDELIER_TRAILING|DASHBOARD_PIN|DD_THROTTLE_RISK_MULT|DD_THROTTLE_THRESHOLD_PCT|\
+    DD_THROTTLE_TIER2_RISK_MULT|DD_THROTTLE_TIER2_THRESHOLD_PCT|DEDUCT_PENDING_MARGIN|\
+    DRY_RUN_MODE|ENTRY_ORDER_TYPE|ENTRY_REPEG_MAX_ATTEMPTS|ENTRY_REPEG_MAX_DRIFT_PCT|\
+    EQUITY_MODE_COMPOUNDING|GEMINI_API_KEY|GEMINI_MODEL|GEMINI_TIMEOUT_SEC|HTTP_PORT|\
+    INITIAL_EQUITY|LIMIT_ORDER_TIMEOUT|LOG_LEVEL|MAKER_FEE_RATE|MAX_ACCOUNT_STALENESS|\
+    MAX_BOOK_STALENESS|MAX_DAILY_DRAWDOWN_PCT|MAX_DATA_STALENESS|MAX_DIRECTIONAL_SLOTS|\
+    MAX_EFFECTIVE_RISK_PER_TRADE_PCT|MAX_ENTRIES_PER_CYCLE|MAX_HOLDING_DURATION|\
+    MAX_MARGIN_AVAILABLE_FRACTION|MAX_MARK_STALENESS|MAX_PEAK_DRAWDOWN_PCT|MAX_SLOTS|MAX_SLOT_MARGIN_FRACTION|\
+    MAX_SL_DISTANCE_PCT|MAX_SPREAD_PCT|MAX_WEEKLY_DRAWDOWN_PCT|MIN_LISTING_AGE_DAYS|\
+    MIN_SL_DISTANCE_PCT|MIN_VOLUME_24H_USDT|ORPHAN_POSITION_POLICY|RECV_WINDOW_MS|\
+    RISK_PER_TRADE_PCT|SCANNER_INTERVAL|SLIPPAGE_RATE|SL_ATR_MULTIPLIER|\
+    SL_GAP_FILL_ENABLED|SQLITE_DB_PATH|STALE_LOSS_EXIT_DURATION|STOPLOSS_GUARD_LOOKBACK|\
+    STOPLOSS_GUARD_STOP_DURATION|STOPLOSS_GUARD_TRADE_LIMIT|TAKER_FEE_RATE|TIMEFRAME|\
+    TP_ATR_MULTIPLIER|TRAILING_ACTIVATE_ATR|TRAILING_DISTANCE_ATR|TRAILING_ENABLED|\
+    TRUST_PROXY_HEADERS|WEB_BIND_HOST)
+      return 0
+      ;;
+    SLV[23456]_*)
+      local suffix="${1#SLV?_}"
+      case "$suffix" in
+        BLOCK_BTC_4H_BEAR|CHANDELIER_TRAILING|COOLDOWN_MINUTES|EMA_FAST|EMA_SLOW|EMA_TREND|\
+        ENABLED|ENTRY_ORDER_TYPE|EXIT_LOOKBACK|HIGH_LOOKBACK|LIMIT_TTL|LONG_MAX_FUNDING_RATE|\
+        MAX_HOLDING_DURATION|MAX_MIN_NOTIONAL_USDT|MAX_OWN_SLOTS|MAX_SL_DISTANCE_PCT|\
+        MIN_ER20|MIN_RVOL20|MIN_SL_DISTANCE_PCT|MIN_VOLUME_24H_USDT|REENTRY_EXTREME_BARS|\
+        RESERVE_CORE_SLOTS|RISK_SCALE|SHORT_MIN_FUNDING_RATE|SL_ATR_MULTIPLIER|\
+        STANDBY_MAX_BASE_SLOTS|STANDBY_MAX_OWN_SLOTS|STANDBY_MIN_IDLE|TOP_N|\
+        TRAILING_ACTIVATE_ATR|TRAILING_DISTANCE_ATR|TRAILING_ENABLED)
+          return 0
+          ;;
+      esac
+      ;;
+  esac
+  return 1
+}
 
 usage() {
   cat <<'EOF'
@@ -207,47 +216,157 @@ sync_env_file() {
         printf '%s=%s\n' "$clean_key" "$val" >> "$tmp_file"
         preserved_count=$((preserved_count + 1))
       else
-        case "$clean_key" in
-          SLV*_ENABLED)
-            local tmpl_val
-            tmpl_val="$(printf '%s' "${line#*=}" | tr '[:upper:]' '[:lower:]')"
-            if [ "$tmpl_val" = "true" ]; then
-              printf '%s=false\n' "$clean_key" >> "$tmp_file"
-              echo "⚠️  New sleeve ${clean_key} defaulted to false during existing .env migration (was unset in backup)."
-            else
+        local alias_key=""
+        if alias_key="$(legacy_alias_for_key "$clean_key")" && val="$(get_env_val "$backup_file" "$alias_key")"; then
+          printf '%s=%s\n' "$clean_key" "$val" >> "$tmp_file"
+          preserved_count=$((preserved_count + 1))
+          echo "ℹ️  Migrated legacy alias ${alias_key} -> ${clean_key}"
+        else
+          case "$clean_key" in
+            SLV*_ENABLED)
+              local tmpl_val
+              tmpl_val="$(printf '%s' "${line#*=}" | tr '[:upper:]' '[:lower:]')"
+              if [ "$tmpl_val" = "true" ]; then
+                printf '%s=false\n' "$clean_key" >> "$tmp_file"
+                echo "⚠️  New sleeve ${clean_key} defaulted to false during existing .env migration (was unset in backup)."
+              else
+                printf '%s\n' "$line" >> "$tmp_file"
+              fi
+              ;;
+            *)
               printf '%s\n' "$line" >> "$tmp_file"
-            fi
-            ;;
-          *)
-            printf '%s\n' "$line" >> "$tmp_file"
-            ;;
-        esac
+              ;;
+          esac
+        fi
       fi
     done < .env.example
 
-    # Preserve custom TRML keys present in backup even if absent from .env.example.
-    local extra_key appended_header=0
-    for extra_key in "${PRESERVED_KEYS[@]}"; do
-      case "$emitted_keys" in
-        *" ${extra_key} "*)
+    # Preserve every remaining valid TRML override from backup (e.g. SLV2_RISK_SCALE) even if omitted from .env.example,
+    # while skipping foreign keys and one-shot RESET_PEAK_EQUITY_ON_BOOT.
+    local appended_header=0 raw_backup_line trimmed_bk bk_key
+    while IFS= read -r raw_backup_line || [ -n "$raw_backup_line" ]; do
+      raw_backup_line="${raw_backup_line%$'\r'}"
+      trimmed_bk="${raw_backup_line#"${raw_backup_line%%[![:space:]]*}"}"
+      case "$trimmed_bk" in
+        ""|\#*|*=*)
+          ;;
+        *)
           continue
           ;;
       esac
-      if val="$(get_env_val "$backup_file" "$extra_key")"; then
+      case "$trimmed_bk" in
+        ""|\#*)
+          continue
+          ;;
+      esac
+      bk_key="${trimmed_bk%%=*}"
+      bk_key="${bk_key#"${bk_key%%[![:space:]]*}"}"
+      bk_key="${bk_key%"${bk_key##*[![:space:]]}"}"
+      if [ -z "$bk_key" ]; then
+        continue
+      fi
+      if [ "$bk_key" = "RESET_PEAK_EQUITY_ON_BOOT" ]; then
+        case "$emitted_keys" in
+          *" RESET_PEAK_EQUITY_ON_BOOT "*)
+            ;;
+          *)
+            emitted_keys="${emitted_keys}RESET_PEAK_EQUITY_ON_BOOT "
+            echo "ℹ️  Skipped one-shot RESET_PEAK_EQUITY_ON_BOOT during .env migration."
+            ;;
+        esac
+        continue
+      fi
+      local target_key="$bk_key"
+      if canon="$(canonical_key_for_alias "$bk_key")"; then
+        target_key="$canon"
+      fi
+      case "$emitted_keys" in
+        *" ${target_key} "*)
+          continue
+          ;;
+      esac
+      if is_known_preservable_trml_key "$target_key" && val="$(get_env_val "$backup_file" "$bk_key")"; then
         if [ "$appended_header" -eq 0 ]; then
           printf '\n# Preserved Custom Overrides\n' >> "$tmp_file"
           appended_header=1
         fi
-        printf '%s=%s\n' "$extra_key" "$val" >> "$tmp_file"
+        printf '%s=%s\n' "$target_key" "$val" >> "$tmp_file"
+        emitted_keys="${emitted_keys}${target_key} "
         preserved_count=$((preserved_count + 1))
+        if [ "$target_key" != "$bk_key" ]; then
+          echo "ℹ️  Migrated legacy alias ${bk_key} -> ${target_key}"
+        fi
       fi
-    done
+    done < "$backup_file"
+
+    # Fail-closed verification: refuse to overwrite .env if any known/aliased risk or operational setting changed unexpectedly.
+    if ! awk -F= '
+      function canon(k) {
+        if (k == "MAX_CONCURRENT_SLOTS") return "MAX_SLOTS"
+        if (k == "MAX_MARGIN_AVAIL_FRAC") return "MAX_MARGIN_AVAILABLE_FRACTION"
+        if (k == "FLAG_SL_GAP_FILL") return "SL_GAP_FILL_ENABLED"
+        if (k == "FLAG_DEDUCT_PENDING_MARGIN") return "DEDUCT_PENDING_MARGIN"
+        return k
+      }
+      function is_known(k) {
+        if (k ~ /^(ACCOUNT_LEVERAGE|AI_RATE_LIMIT_RPM|BINANCE_API_KEY|BINANCE_ENV|BINANCE_SECRET_KEY|CHANDELIER_TRAILING|DASHBOARD_PIN|DD_THROTTLE_RISK_MULT|DD_THROTTLE_THRESHOLD_PCT|DD_THROTTLE_TIER2_RISK_MULT|DD_THROTTLE_TIER2_THRESHOLD_PCT|DEDUCT_PENDING_MARGIN|DRY_RUN_MODE|ENTRY_ORDER_TYPE|ENTRY_REPEG_MAX_ATTEMPTS|ENTRY_REPEG_MAX_DRIFT_PCT|EQUITY_MODE_COMPOUNDING|GEMINI_API_KEY|GEMINI_MODEL|GEMINI_TIMEOUT_SEC|HTTP_PORT|INITIAL_EQUITY|LIMIT_ORDER_TIMEOUT|LOG_LEVEL|MAKER_FEE_RATE|MAX_ACCOUNT_STALENESS|MAX_BOOK_STALENESS|MAX_DAILY_DRAWDOWN_PCT|MAX_DATA_STALENESS|MAX_DIRECTIONAL_SLOTS|MAX_EFFECTIVE_RISK_PER_TRADE_PCT|MAX_ENTRIES_PER_CYCLE|MAX_HOLDING_DURATION|MAX_MARGIN_AVAILABLE_FRACTION|MAX_MARK_STALENESS|MAX_PEAK_DRAWDOWN_PCT|MAX_SLOTS|MAX_SLOT_MARGIN_FRACTION|MAX_SL_DISTANCE_PCT|MAX_SPREAD_PCT|MAX_WEEKLY_DRAWDOWN_PCT|MIN_LISTING_AGE_DAYS|MIN_SL_DISTANCE_PCT|MIN_VOLUME_24H_USDT|ORPHAN_POSITION_POLICY|RECV_WINDOW_MS|RISK_PER_TRADE_PCT|SCANNER_INTERVAL|SLIPPAGE_RATE|SL_ATR_MULTIPLIER|SL_GAP_FILL_ENABLED|SQLITE_DB_PATH|STALE_LOSS_EXIT_DURATION|STOPLOSS_GUARD_LOOKBACK|STOPLOSS_GUARD_STOP_DURATION|STOPLOSS_GUARD_TRADE_LIMIT|TAKER_FEE_RATE|TIMEFRAME|TP_ATR_MULTIPLIER|TRAILING_ACTIVATE_ATR|TRAILING_DISTANCE_ATR|TRAILING_ENABLED|TRUST_PROXY_HEADERS|WEB_BIND_HOST)$/) return 1
+        if (k ~ /^SLV[23456]_(BLOCK_BTC_4H_BEAR|CHANDELIER_TRAILING|COOLDOWN_MINUTES|EMA_FAST|EMA_SLOW|EMA_TREND|ENABLED|ENTRY_ORDER_TYPE|EXIT_LOOKBACK|HIGH_LOOKBACK|LIMIT_TTL|LONG_MAX_FUNDING_RATE|MAX_HOLDING_DURATION|MAX_MIN_NOTIONAL_USDT|MAX_OWN_SLOTS|MAX_SL_DISTANCE_PCT|MIN_ER20|MIN_RVOL20|MIN_SL_DISTANCE_PCT|MIN_VOLUME_24H_USDT|REENTRY_EXTREME_BARS|RESERVE_CORE_SLOTS|RISK_SCALE|SHORT_MIN_FUNDING_RATE|SL_ATR_MULTIPLIER|STANDBY_MAX_BASE_SLOTS|STANDBY_MAX_OWN_SLOTS|STANDBY_MIN_IDLE|TOP_N|TRAILING_ACTIVATE_ATR|TRAILING_DISTANCE_ATR|TRAILING_ENABLED)$/) return 1
+        return 0
+      }
+      FNR == NR {
+        gsub(/\r$/, "")
+        if ($0 ~ /^[[:space:]]*#/ || $0 !~ /=/) next
+        rawk = $1; gsub(/^[[:space:]]+|[[:space:]]+$/, "", rawk)
+        v = substr($0, length($1) + 2)
+        ck = canon(rawk)
+        if (ck == "RESET_PEAK_EQUITY_ON_BOOT") next
+        if (!is_known(ck)) next
+        if (rawk == ck) {
+          direct[ck] = v
+        } else if (!(ck in direct)) {
+          aliasv[ck] = v
+        }
+        next
+      }
+      {
+        gsub(/\r$/, "")
+        if ($0 ~ /^[[:space:]]*#/ || $0 !~ /=/) next
+        k = $1; gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+        v = substr($0, length($1) + 2)
+        newv[k] = v
+      }
+      END {
+        for (k in direct) {
+          if (!(k in newv) || newv[k] != direct[k]) {
+            print "❌ sync-env verification failed: preserved key mismatch for " k > "/dev/stderr"
+            exit 1
+          }
+        }
+        for (k in aliasv) {
+          if (!(k in direct)) {
+            if (!(k in newv) || newv[k] != aliasv[k]) {
+              print "❌ sync-env verification failed: migrated alias mismatch for " k > "/dev/stderr"
+              exit 1
+            }
+          }
+        }
+        for (k in newv) {
+          if (k ~ /^SLV[0-9]+_ENABLED$/ && !(k in direct) && !(k in aliasv) && tolower(newv[k]) == "true") {
+            print "❌ sync-env verification failed: newly added sleeve enabled without approval: " k > "/dev/stderr"
+            exit 1
+          }
+        }
+      }
+    ' "$backup_file" "$tmp_file"; then
+      echo "❌ Aborting --sync-env without modifying .env (original .env remains intact; backup at ${backup_file})." >&2
+      exit 1
+    fi
 
     # Default-deny redaction: only explicitly allowlisted non-secret operational keys print values.
     local diff_summary
     diff_summary="$(awk -F= '
       function is_safe_display_key(k) {
-        return (k ~ /^(DRY_RUN_MODE|BINANCE_ENV|HTTP_PORT|WEB_BIND_HOST|INITIAL_EQUITY|ACCOUNT_LEVERAGE|RISK_PER_TRADE_PCT|MAX_EFFECTIVE_RISK_PER_TRADE_PCT|MAX_SLOTS|MAX_DIRECTIONAL_SLOTS|MAX_ENTRIES_PER_CYCLE|MAX_DAILY_DRAWDOWN_PCT|MAX_WEEKLY_DRAWDOWN_PCT|MAX_PEAK_DRAWDOWN_PCT|MAX_MARGIN_AVAILABLE_FRACTION|MAX_SLOT_MARGIN_FRACTION|MAX_HOLDING_DURATION|MAX_SL_DISTANCE_PCT|MIN_SL_DISTANCE_PCT|MIN_LISTING_AGE_DAYS|MAX_SPREAD_PCT|MAX_DATA_STALENESS|MAX_ACCOUNT_STALENESS|MAX_BOOK_STALENESS|MAX_MARK_STALENESS|DD_THROTTLE_THRESHOLD_PCT|DD_THROTTLE_RISK_MULT|DD_THROTTLE_TIER2_THRESHOLD_PCT|DD_THROTTLE_TIER2_RISK_MULT|STOPLOSS_GUARD_TRADE_LIMIT|STOPLOSS_GUARD_LOOKBACK|STOPLOSS_GUARD_STOP_DURATION|ORPHAN_POSITION_POLICY|TRUST_PROXY_HEADERS|RESET_PEAK_EQUITY_ON_BOOT|TIMEFRAME|SCANNER_INTERVAL|ENTRY_ORDER_TYPE|LIMIT_ORDER_TIMEOUT|ENTRY_REPEG_MAX_ATTEMPTS|ENTRY_REPEG_MAX_DRIFT_PCT|LOG_LEVEL|EQUITY_MODE_COMPOUNDING|TRAILING_ENABLED|TRAILING_ACTIVATE_ATR|TRAILING_DISTANCE_ATR|CHANDELIER_TRAILING|SL_ATR_MULTIPLIER|SL_GAP_FILL_ENABLED|TP_ATR_MULTIPLIER|MAKER_FEE_RATE|TAKER_FEE_RATE|SLIPPAGE_RATE|DEDUCT_PENDING_MARGIN|STALE_LOSS_EXIT_DURATION|RECV_WINDOW_MS|SQLITE_DB_PATH|AI_RATE_LIMIT_RPM|GEMINI_MODEL|GEMINI_TIMEOUT_SEC|SLV[0-9]+_[A-Z0-9_]+)$/)
+        return (k ~ /^(DRY_RUN_MODE|BINANCE_ENV|HTTP_PORT|WEB_BIND_HOST|INITIAL_EQUITY|ACCOUNT_LEVERAGE|RISK_PER_TRADE_PCT|MAX_EFFECTIVE_RISK_PER_TRADE_PCT|MAX_SLOTS|MAX_CONCURRENT_SLOTS|MAX_DIRECTIONAL_SLOTS|MAX_ENTRIES_PER_CYCLE|MAX_DAILY_DRAWDOWN_PCT|MAX_WEEKLY_DRAWDOWN_PCT|MAX_PEAK_DRAWDOWN_PCT|MAX_MARGIN_AVAILABLE_FRACTION|MAX_MARGIN_AVAIL_FRAC|MAX_SLOT_MARGIN_FRACTION|MAX_HOLDING_DURATION|MAX_SL_DISTANCE_PCT|MIN_SL_DISTANCE_PCT|MIN_LISTING_AGE_DAYS|MIN_VOLUME_24H_USDT|MAX_SPREAD_PCT|MAX_DATA_STALENESS|MAX_ACCOUNT_STALENESS|MAX_BOOK_STALENESS|MAX_MARK_STALENESS|DD_THROTTLE_THRESHOLD_PCT|DD_THROTTLE_RISK_MULT|DD_THROTTLE_TIER2_THRESHOLD_PCT|DD_THROTTLE_TIER2_RISK_MULT|STOPLOSS_GUARD_TRADE_LIMIT|STOPLOSS_GUARD_LOOKBACK|STOPLOSS_GUARD_STOP_DURATION|ORPHAN_POSITION_POLICY|TRUST_PROXY_HEADERS|RESET_PEAK_EQUITY_ON_BOOT|TIMEFRAME|SCANNER_INTERVAL|ENTRY_ORDER_TYPE|LIMIT_ORDER_TIMEOUT|ENTRY_REPEG_MAX_ATTEMPTS|ENTRY_REPEG_MAX_DRIFT_PCT|LOG_LEVEL|EQUITY_MODE_COMPOUNDING|TRAILING_ENABLED|TRAILING_ACTIVATE_ATR|TRAILING_DISTANCE_ATR|CHANDELIER_TRAILING|SL_ATR_MULTIPLIER|SL_GAP_FILL_ENABLED|FLAG_SL_GAP_FILL|TP_ATR_MULTIPLIER|MAKER_FEE_RATE|TAKER_FEE_RATE|SLIPPAGE_RATE|DEDUCT_PENDING_MARGIN|FLAG_DEDUCT_PENDING_MARGIN|STALE_LOSS_EXIT_DURATION|RECV_WINDOW_MS|SQLITE_DB_PATH|AI_RATE_LIMIT_RPM|GEMINI_MODEL|GEMINI_TIMEOUT_SEC|SLV[0-9]+_[A-Z0-9_]+)$/)
       }
       function fmt_val(k, v) {
         return (is_safe_display_key(k) ? v : "<REDACTED>")

@@ -466,3 +466,187 @@ func TestDockerDeploySyncEnv_PreservesRiskAndHostOverrides(t *testing.T) {
 		t.Fatalf("expected newly introduced SLV6_ENABLED to default false when migrating existing .env without SLV6_ENABLED")
 	}
 }
+
+func TestDockerDeploySyncEnv_PreservesAllValidOverridesAndMigratesAliases(t *testing.T) {
+	savedEnv := os.Environ()
+	t.Cleanup(func() {
+		os.Clearenv()
+		for _, kv := range savedEnv {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				_ = os.Setenv(k, v)
+			}
+		}
+	})
+
+	tmpDir := t.TempDir()
+	exampleSrc, err := os.ReadFile(filepath.Join("..", "..", ".env.example"))
+	if err != nil {
+		t.Fatalf("ReadFile(.env.example): %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, ".env.example"), exampleSrc, 0600); err != nil {
+		t.Fatalf("WriteFile(.env.example): %v", err)
+	}
+	scriptAbs, err := filepath.Abs(filepath.Join("..", "..", "docker-deploy.sh"))
+	if err != nil {
+		t.Fatalf("Abs(docker-deploy.sh): %v", err)
+	}
+
+	envPath := filepath.Join(tmpDir, ".env")
+	raw := strings.Join([]string{
+		"DRY_RUN_MODE=true",
+		"SLV2_ENABLED=true",
+		"SLV3_ENABLED=true",
+		"SLV2_RISK_SCALE=0.5",
+		"SLV3_RISK_SCALE=0.6",
+		"MAX_MARGIN_AVAIL_FRAC=0.50",
+		"MAX_CONCURRENT_SLOTS=4",
+		"MAX_DIRECTIONAL_SLOTS=3",
+		"FLAG_SL_GAP_FILL=false",
+		"FLAG_DEDUCT_PENDING_MARGIN=false",
+		"RESET_PEAK_EQUITY_ON_BOOT=true",
+	}, "\n") + "\n"
+	if err := os.WriteFile(envPath, []byte(raw), 0600); err != nil {
+		t.Fatalf("WriteFile(.env): %v", err)
+	}
+
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Fatalf("LookPath(bash): %v", err)
+	}
+
+	os.Clearenv()
+	before, err := LoadConfigFile(envPath)
+	if err != nil {
+		t.Fatalf("before LoadConfigFile: %v", err)
+	}
+
+	rawWithForeign := raw + "db_password=CANARY_1\nTRML_WEBHOOK_URL=CANARY_2\n"
+	if err := os.WriteFile(envPath, []byte(rawWithForeign), 0600); err != nil {
+		t.Fatalf("WriteFile(.env with foreign keys): %v", err)
+	}
+
+	cmd := exec.Command(bashPath, scriptAbs, "--no-pull", "--sync-env", "--prep-only")
+	cmd.Dir = tmpDir
+	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("sync failed: %v\n%s", err, out)
+	}
+	outStr := string(out)
+	for _, secret := range []string{"CANARY_1", "CANARY_2"} {
+		if strings.Contains(outStr, secret) {
+			t.Fatalf("expected foreign secret %q redacted, got:\n%s", secret, outStr)
+		}
+	}
+
+	info, err := os.Stat(envPath)
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("expected mode 0600, got %v err=%v", info.Mode().Perm(), err)
+	}
+
+	os.Clearenv()
+	after, err := LoadConfigFile(envPath)
+	if err != nil {
+		t.Fatalf("after LoadConfigFile: %v", err)
+	}
+
+	if after.Duo.SLV2.RiskScale != before.Duo.SLV2.RiskScale ||
+		after.Duo.SLV3.RiskScale != before.Duo.SLV3.RiskScale ||
+		after.MaxSlots != before.MaxSlots ||
+		after.MaxDirectionalSlots != before.MaxDirectionalSlots ||
+		!after.MaxMarginAvailFrac.Equal(before.MaxMarginAvailFrac) ||
+		after.SLGapFillEnabled != before.SLGapFillEnabled ||
+		after.DeductPendingMargin != before.DeductPendingMargin {
+		t.Fatalf("risk/slot/flag mismatch after sync: before=%+v after=%+v", before, after)
+	}
+	if after.ResetPeakEquityOnBoot {
+		t.Fatalf("expected one-shot RESET_PEAK_EQUITY_ON_BOOT reset to false after sync")
+	}
+
+	syncedBytes, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("ReadFile(synced .env): %v", err)
+	}
+	synced := string(syncedBytes)
+	for _, forbidden := range []string{"MAX_CONCURRENT_SLOTS=", "MAX_MARGIN_AVAIL_FRAC=", "FLAG_SL_GAP_FILL=", "FLAG_DEDUCT_PENDING_MARGIN=", "db_password=", "TRML_WEBHOOK_URL=", "RESET_PEAK_EQUITY_ON_BOOT=true"} {
+		if strings.Contains(synced, forbidden) {
+			t.Fatalf("unexpected key %q remained in synced .env", forbidden)
+		}
+	}
+}
+
+func TestDockerDeploySyncEnv_SchemaMatchesConfigGo(t *testing.T) {
+	tmpDir := t.TempDir()
+	exampleSrc, err := os.ReadFile(filepath.Join("..", "..", ".env.example"))
+	if err != nil {
+		t.Fatalf("ReadFile(.env.example): %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, ".env.example"), exampleSrc, 0600); err != nil {
+		t.Fatalf("WriteFile(.env.example): %v", err)
+	}
+	scriptAbs, err := filepath.Abs(filepath.Join("..", "..", "docker-deploy.sh"))
+	if err != nil {
+		t.Fatalf("Abs(docker-deploy.sh): %v", err)
+	}
+
+	legacyOrOneShot := map[string]bool{
+		"MAX_CONCURRENT_SLOTS":       true,
+		"MAX_MARGIN_AVAIL_FRAC":      true,
+		"FLAG_SL_GAP_FILL":           true,
+		"FLAG_DEDUCT_PENDING_MARGIN": true,
+		"RESET_PEAK_EQUITY_ON_BOOT":  true,
+	}
+
+	expected := make(map[string]string)
+	var lines []string
+	i := 0
+	for k := range knownDirectEnvKeys {
+		if legacyOrOneShot[k] {
+			continue
+		}
+		i++
+		val := strings.Join([]string{"VAL", strings.ToLower(k)}, "_")
+		expected[k] = val
+		lines = append(lines, k+"="+val)
+	}
+	for _, p := range []string{"SLV2_", "SLV3_", "SLV4_", "SLV5_", "SLV6_"} {
+		for sfx := range knownSleeveEnvSuffixes {
+			k := p + sfx
+			val := "SVAL_" + k
+			expected[k] = val
+			lines = append(lines, k+"="+val)
+		}
+	}
+
+	envPath := filepath.Join(tmpDir, ".env")
+	if err := os.WriteFile(envPath, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+		t.Fatalf("WriteFile(.env): %v", err)
+	}
+
+	cmd := exec.Command("bash", scriptAbs, "--no-pull", "--sync-env", "--prep-only")
+	cmd.Dir = tmpDir
+	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("sync failed: %v\n%s", err, out)
+	}
+
+	syncedBytes, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("ReadFile(synced .env): %v", err)
+	}
+	got := make(map[string]string)
+	for _, line := range strings.Split(string(syncedBytes), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if k, v, ok := strings.Cut(line, "="); ok {
+			got[strings.TrimSpace(k)] = v
+		}
+	}
+	for k, want := range expected {
+		if got[k] != want {
+			t.Fatalf("schema parity mismatch for key %s: want %q, got %q", k, want, got[k])
+		}
+	}
+}
