@@ -320,6 +320,8 @@ func (b *BinanceLiveBroker) HandleUserDataOrderUpdateDetailed(evt model.OrderTra
 	var untrackedSynthetic bool
 	rec, exists := b.findTrackedOrderLocked(evt.ClientOrderID, evt.ExchangeOrderID)
 	if !exists {
+		genBefore := b.currentPositionGenerationLocked(evt.Symbol)
+		sideBefore := b.PositionSides[evt.Symbol]
 		b.Mu.Unlock()
 		queriedRec := b.queryMissingOrderForUpdate(evt.Symbol, evt.ClientOrderID)
 		b.Mu.Lock()
@@ -329,7 +331,7 @@ func (b *BinanceLiveBroker) HandleUserDataOrderUpdateDetailed(evt model.OrderTra
 		}
 		rec, exists = b.findTrackedOrderLocked(evt.ClientOrderID, evt.ExchangeOrderID)
 		if !exists {
-			rec, untrackedSynthetic, exists = b.resolveMissingOrderLocked(evt, queriedRec)
+			rec, untrackedSynthetic, exists = b.resolveMissingOrderLocked(evt, queriedRec, genBefore, sideBefore)
 		}
 		if !exists {
 			b.Mu.Unlock()
@@ -485,8 +487,9 @@ func (b *BinanceLiveBroker) handleTP1OrderUpdate(evt model.OrderTradeUpdateEvent
 	// Guard Kritis MISS #1: Order Partial TP1 ("ALGO_TP1_..." atau Limit Maker TP1)
 	// Order penutupan TP1 reduceOnly tidak boleh masuk ke Skenario 2 (penutupan posisi penuh),
 	// karena akan menghapus sisa lot runner dan proteksinya dari memori.
+	now := time.Now().UTC()
 	b.Mu.Lock()
-	if b.isStaleOrderEventLocked(evt, time.Now().UTC()) {
+	if b.isStaleOrderEventLocked(evt, now) {
 		b.Mu.Unlock()
 		return true
 	}
@@ -496,10 +499,37 @@ func (b *BinanceLiveBroker) handleTP1OrderUpdate(evt model.OrderTradeUpdateEvent
 			isTP1Order = true
 		}
 	}
-	b.Mu.Unlock()
 	if !isTP1Order {
+		b.Mu.Unlock()
 		return false
 	}
+	if rec, exists := b.findTrackedOrderLocked(clientOrderID, exchangeOrderID); exists && b.isStaleExitOrderLocked(evt, rec) {
+		slog.Warn("live: ignoring stale TP1 order update from superseded position generation or side",
+			"symbol", symbol, "clientOrderID", clientOrderID, "exchangeOrderID", exchangeOrderID)
+		b.markStaleExitOrderLocked(clientOrderID, exchangeOrderID, now)
+		b.Mu.Unlock()
+		return true
+	}
+	if curSide := b.PositionSides[symbol]; curSide != "" && evt.OrderSide != "" && evt.OrderSide == curSide {
+		slog.Warn("live: ignoring TP1 order update whose OrderSide matches current open position side",
+			"symbol", symbol, "clientOrderID", clientOrderID, "orderSide", evt.OrderSide, "curSide", curSide)
+		b.markStaleExitOrderLocked(clientOrderID, exchangeOrderID, now)
+		b.Mu.Unlock()
+		return true
+	}
+	if prot, ok := b.Protections[symbol]; ok && prot != nil && (prot.TP1OrderID != 0 || prot.TP1ClientOrderID != "") {
+		matchesTP1 := (exchangeOrderID != 0 && exchangeOrderID == prot.TP1OrderID) ||
+			(clientOrderID != "" && clientOrderID == prot.TP1ClientOrderID)
+		if !matchesTP1 {
+			slog.Warn("live: ignoring untracked TP1 order update mismatched with active protection TP1 IDs",
+				"symbol", symbol, "clientOrderID", clientOrderID, "exchangeOrderID", exchangeOrderID,
+				"activeTP1ID", prot.TP1OrderID, "activeTP1ClientID", prot.TP1ClientOrderID)
+			b.markStaleExitOrderLocked(clientOrderID, exchangeOrderID, now)
+			b.Mu.Unlock()
+			return true
+		}
+	}
+	b.Mu.Unlock()
 
 	tp1IsMaker := true
 	if evt.HasFillMeta {
@@ -572,6 +602,11 @@ func (b *BinanceLiveBroker) handleTP1OrderUpdate(evt model.OrderTradeUpdateEvent
 			b.goAsync(func() { cb(recCopy) })
 		}
 	}
+	if status == model.StatusFilled || status == model.StatusCanceled || status == model.StatusExpired || status == model.StatusRejected {
+		b.Mu.Lock()
+		b.markStaleExitOrderLocked(clientOrderID, exchangeOrderID, time.Now().UTC())
+		b.Mu.Unlock()
+	}
 	return true
 }
 
@@ -596,24 +631,81 @@ func (b *BinanceLiveBroker) queryMissingOrderForUpdate(symbol, clientOrderID str
 	return nil
 }
 
-func (b *BinanceLiveBroker) resolveMissingOrderLocked(evt model.OrderTradeUpdateEvent, queriedRec *model.LiveOrderRecord) (*model.LiveOrderRecord, bool, bool) {
+func isTaggedAlgoExitClientID(cid string) bool {
+	return strings.HasPrefix(cid, "ALGO_SL_") ||
+		strings.HasPrefix(cid, "ALGOSL_") ||
+		strings.HasPrefix(cid, "live_sl") ||
+		strings.HasPrefix(cid, "ALGO_TP_") ||
+		strings.HasPrefix(cid, "ALGOTP_")
+}
+
+func matchesActiveProtectionExit(prot *model.LivePositionProtection, clientOrderID string, exchangeOrderID int64) bool {
+	if prot == nil {
+		return false
+	}
+	if exchangeOrderID != 0 && (exchangeOrderID == prot.SLOrderID || exchangeOrderID == prot.TPOrderID) {
+		return true
+	}
+	if clientOrderID != "" && (clientOrderID == prot.SLClientAlgoID || clientOrderID == prot.TPClientAlgoID) {
+		return true
+	}
+	return false
+}
+
+func (b *BinanceLiveBroker) resolveMissingOrderLocked(evt model.OrderTradeUpdateEvent, queriedRec *model.LiveOrderRecord, genBefore uint64, sideBefore model.Side) (*model.LiveOrderRecord, bool, bool) {
 	symbol := evt.Symbol
 	curGen := b.currentPositionGenerationLocked(symbol)
 	curSide := b.PositionSides[symbol]
+	prot, hasProt := b.Protections[symbol]
 	if queriedRec != nil {
-		if !queriedRec.IsEntry && curSide != "" &&
-			((queriedRec.Side != "" && queriedRec.Side == curSide) || (evt.OrderSide != "" && evt.OrderSide == curSide)) {
-			slog.Warn("live: rejecting missing exit order recovered from REST due to position side mismatch",
-				"symbol", symbol, "clientOrderID", evt.ClientOrderID, "orderSide", queriedRec.Side, "curSide", curSide)
-			b.markStaleExitOrderLocked(evt.ClientOrderID, evt.ExchangeOrderID, time.Now().UTC())
-			return nil, false, false
+		if !queriedRec.IsEntry {
+			if curGen != genBefore || (sideBefore != "" && curSide != sideBefore) {
+				slog.Warn("live: rejecting missing exit order recovered from REST after position generation or side change",
+					"symbol", symbol, "clientOrderID", evt.ClientOrderID, "genBefore", genBefore, "curGen", curGen,
+					"sideBefore", sideBefore, "curSide", curSide)
+				b.markStaleExitOrderLocked(evt.ClientOrderID, evt.ExchangeOrderID, time.Now().UTC())
+				return nil, false, false
+			}
+			if curSide != "" && ((queriedRec.Side != "" && queriedRec.Side == curSide) || (evt.OrderSide != "" && evt.OrderSide == curSide)) {
+				slog.Warn("live: rejecting missing exit order recovered from REST due to position side mismatch",
+					"symbol", symbol, "clientOrderID", evt.ClientOrderID, "orderSide", queriedRec.Side, "curSide", curSide)
+				b.markStaleExitOrderLocked(evt.ClientOrderID, evt.ExchangeOrderID, time.Now().UTC())
+				return nil, false, false
+			}
+			if openTime := b.PositionOpenTimes[symbol]; !openTime.IsZero() && !queriedRec.CreatedAt.IsZero() && queriedRec.CreatedAt.Before(openTime.Add(-2*time.Second)) {
+				slog.Warn("live: rejecting historical REST exit order predating current position open time",
+					"symbol", symbol, "clientOrderID", evt.ClientOrderID, "orderCreatedAt", queriedRec.CreatedAt, "posOpenTime", openTime)
+				b.markStaleExitOrderLocked(evt.ClientOrderID, evt.ExchangeOrderID, time.Now().UTC())
+				return nil, false, false
+			}
+			matchesActiveProt := hasProt && prot != nil && (matchesActiveProtectionExit(prot, evt.ClientOrderID, evt.ExchangeOrderID) ||
+				matchesActiveProtectionExit(prot, queriedRec.ClientOrderID, queriedRec.ExchangeOrderID))
+			if (isTaggedAlgoExitClientID(evt.ClientOrderID) || isTaggedAlgoExitClientID(queriedRec.ClientOrderID)) &&
+				hasProt && prot != nil && (prot.SLOrderID != 0 || prot.TPOrderID != 0) && !matchesActiveProt {
+				slog.Warn("live: ignoring REST algo exit order mismatched with active protection order IDs",
+					"symbol", symbol, "clientOrderID", evt.ClientOrderID, "exchangeOrderID", evt.ExchangeOrderID,
+					"activeSLID", prot.SLOrderID, "activeTPID", prot.TPOrderID)
+				b.markStaleExitOrderLocked(evt.ClientOrderID, evt.ExchangeOrderID, time.Now().UTC())
+				return nil, false, false
+			}
+			// Nolkan CumulativeFilledQty sebelum assignment agar deltaFilled == cumFilledQty event ini.
+			queriedRec.CumulativeFilledQty = decimal.Zero
+			queriedRec.PositionGeneration = curGen
+			queriedRec.PositionSide = curSide
+			keyCID := queriedRec.ClientOrderID
+			if keyCID == "" {
+				keyCID = evt.ClientOrderID
+			}
+			if keyCID != "" {
+				b.OrdersByClient[keyCID] = queriedRec
+			}
+			if queriedRec.ExchangeOrderID != 0 {
+				b.OrdersByExchangeID[queriedRec.ExchangeOrderID] = queriedRec
+			}
+			return queriedRec, !matchesActiveProt, true
 		}
 		// Nolkan CumulativeFilledQty sebelum assignment agar deltaFilled == cumFilledQty event ini.
 		queriedRec.CumulativeFilledQty = decimal.Zero
-		if !queriedRec.IsEntry {
-			queriedRec.PositionGeneration = curGen
-			queriedRec.PositionSide = curSide
-		}
 		if queriedRec.IsEntry {
 			if queriedRec.SLPrice.IsZero() {
 				if !b.InitialSLPrices[symbol].IsZero() {
@@ -644,7 +736,13 @@ func (b *BinanceLiveBroker) resolveMissingOrderLocked(evt model.OrderTradeUpdate
 				queriedRec.StrategyID = b.PositionStrategyIDs[symbol]
 			}
 		}
-		b.OrdersByClient[queriedRec.ClientOrderID] = queriedRec
+		keyCID := queriedRec.ClientOrderID
+		if keyCID == "" {
+			keyCID = evt.ClientOrderID
+		}
+		if keyCID != "" {
+			b.OrdersByClient[keyCID] = queriedRec
+		}
 		if queriedRec.ExchangeOrderID != 0 {
 			b.OrdersByExchangeID[queriedRec.ExchangeOrderID] = queriedRec
 		}
@@ -652,29 +750,27 @@ func (b *BinanceLiveBroker) resolveMissingOrderLocked(evt model.OrderTradeUpdate
 	}
 
 	_, hasPos := b.ActivePositions[symbol]
-	prot, hasProt := b.Protections[symbol]
 	if (hasPos || hasProt) && (evt.Status == model.StatusFilled || evt.Status == model.StatusPartiallyFilled) {
+		if curGen != genBefore || (sideBefore != "" && curSide != sideBefore) {
+			slog.Warn("live: rejecting untracked WS exit event after position generation or side change",
+				"symbol", symbol, "clientOrderID", evt.ClientOrderID, "genBefore", genBefore, "curGen", curGen,
+				"sideBefore", sideBefore, "curSide", curSide)
+			b.markStaleExitOrderLocked(evt.ClientOrderID, evt.ExchangeOrderID, time.Now().UTC())
+			return nil, false, false
+		}
 		if curSide != "" && evt.OrderSide != "" && evt.OrderSide == curSide {
 			slog.Warn("live: rejecting untracked WS exit event whose OrderSide matches current open side",
 				"symbol", symbol, "clientOrderID", evt.ClientOrderID, "orderSide", evt.OrderSide, "curSide", curSide)
 			b.markStaleExitOrderLocked(evt.ClientOrderID, evt.ExchangeOrderID, time.Now().UTC())
 			return nil, false, false
 		}
-		isTaggedAlgoExit := strings.HasPrefix(evt.ClientOrderID, "ALGO_SL_") ||
-			strings.HasPrefix(evt.ClientOrderID, "ALGOSL_") ||
-			strings.HasPrefix(evt.ClientOrderID, "live_sl") ||
-			strings.HasPrefix(evt.ClientOrderID, "ALGO_TP_") ||
-			strings.HasPrefix(evt.ClientOrderID, "ALGOTP_")
-		if isTaggedAlgoExit && hasProt && prot != nil && (prot.SLOrderID != 0 || prot.TPOrderID != 0) {
-			matchesActiveProt := (evt.ExchangeOrderID != 0 && (evt.ExchangeOrderID == prot.SLOrderID || evt.ExchangeOrderID == prot.TPOrderID)) ||
-				(evt.ClientOrderID != "" && (evt.ClientOrderID == prot.SLClientAlgoID || evt.ClientOrderID == prot.TPClientAlgoID))
-			if !matchesActiveProt {
-				slog.Warn("live: ignoring untracked algo exit event mismatched with active protection order IDs",
-					"symbol", symbol, "clientOrderID", evt.ClientOrderID, "exchangeOrderID", evt.ExchangeOrderID,
-					"activeSLID", prot.SLOrderID, "activeTPID", prot.TPOrderID)
-				b.markStaleExitOrderLocked(evt.ClientOrderID, evt.ExchangeOrderID, time.Now().UTC())
-				return nil, false, false
-			}
+		if isTaggedAlgoExitClientID(evt.ClientOrderID) && hasProt && prot != nil && (prot.SLOrderID != 0 || prot.TPOrderID != 0) &&
+			!matchesActiveProtectionExit(prot, evt.ClientOrderID, evt.ExchangeOrderID) {
+			slog.Warn("live: ignoring untracked algo exit event mismatched with active protection order IDs",
+				"symbol", symbol, "clientOrderID", evt.ClientOrderID, "exchangeOrderID", evt.ExchangeOrderID,
+				"activeSLID", prot.SLOrderID, "activeTPID", prot.TPOrderID)
+			b.markStaleExitOrderLocked(evt.ClientOrderID, evt.ExchangeOrderID, time.Now().UTC())
+			return nil, false, false
 		}
 		if strings.HasPrefix(evt.ClientOrderID, "live_emg_") && curGen > 0 && !b.ClosingInFlight[symbol] && b.ClosingReason[symbol] == "" {
 			slog.Warn("live: ignoring untracked live_emg exit event after position generation change",
@@ -1017,9 +1113,20 @@ func (b *BinanceLiveBroker) handlePartialExitLocked(
 		if rec != nil && evt.CumFilledQty.GreaterThan(rec.AppliedExitQty) {
 			rec.AppliedExitQty = evt.CumFilledQty
 		}
-		delete(b.OrdersByClient, rec.ClientOrderID)
+		nowMark := time.Now().UTC()
+		if rec != nil {
+			delete(b.OrdersByClient, rec.ClientOrderID)
+			b.markStaleExitOrderLocked(rec.ClientOrderID, evt.ExchangeOrderID, nowMark)
+		}
+		if evt.ClientOrderID != "" && (rec == nil || evt.ClientOrderID != rec.ClientOrderID) {
+			delete(b.OrdersByClient, evt.ClientOrderID)
+			b.markStaleExitOrderLocked(evt.ClientOrderID, evt.ExchangeOrderID, nowMark)
+		}
 		if evt.ExchangeOrderID != 0 {
 			delete(b.OrdersByExchangeID, evt.ExchangeOrderID)
+			if rec == nil && evt.ClientOrderID == "" {
+				b.markStaleExitOrderLocked("", evt.ExchangeOrderID, nowMark)
+			}
 		}
 		b.notifyPositionSavedLocked(symbol)
 	}
@@ -1336,8 +1443,13 @@ func (b *BinanceLiveBroker) finalizeFullExitLocked(
 		}
 	}
 	eff.entryOrdersToCancel = b.cleanupClosedPositionLocked(symbol)
+	nowMark := time.Now().UTC()
 	delete(b.OrdersByClient, rec.ClientOrderID)
 	delete(b.OrdersByExchangeID, evt.ExchangeOrderID)
+	b.markStaleExitOrderLocked(rec.ClientOrderID, evt.ExchangeOrderID, nowMark)
+	if evt.ClientOrderID != "" && evt.ClientOrderID != rec.ClientOrderID {
+		b.markStaleExitOrderLocked(evt.ClientOrderID, 0, nowMark)
+	}
 	return eff
 }
 

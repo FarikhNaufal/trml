@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/shopspring/decimal"
 	"trml/internal/broker/protection"
+	"trml/internal/exchange"
 	"trml/internal/model"
 	"trml/internal/strategy"
 )
@@ -11465,4 +11468,246 @@ func TestLiveBroker_WSExitPartialCumulativeAccounting(t *testing.T) {
 			t.Fatalf("expected ETHUSDT flat after FILLED 1.0, got stillOpen=%v qty=%s", stillOpen, finalQty)
 		}
 	})
+}
+
+func TestLiveBroker_UntrackedOldEmergencyHTTP_DoesNotCloseNewPositionOrCancelSL(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	sym := "SOLUSDT"
+	oldTime := now.Add(-time.Minute)
+	cid := model.FormatClientID("live_emg", sym, oldTime)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/fapi/v1/order" || r.URL.Query().Get("origClientOrderId") != cid {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprintf(w, `{"symbol":"SOLUSDT","orderId":399,"clientOrderId":"%s","side":"SELL","reduceOnly":true,"status":"FILLED","origQty":"1","executedQty":"1","price":"0","avgPrice":"92","time":%d,"updateTime":%d}`, cid, oldTime.UnixMilli(), oldTime.UnixMilli())
+	}))
+	defer srv.Close()
+
+	b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 6, AccountLeverage: 5})
+	defer b.Close()
+
+	b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
+		EventTime:        now,
+		WalletBalance:    decimal.NewFromInt(200),
+		AvailableBalance: decimal.NewFromInt(180),
+		Positions: map[string]model.LivePosition{
+			sym: {Symbol: sym, Side: model.SideLong, Qty: decimal.NewFromInt(1), EntryPrice: decimal.NewFromInt(120)},
+		},
+	})
+	b.RestoreOpenPosition(&LiveOpenPosition{
+		Symbol:         sym,
+		Side:           model.SideLong,
+		Qty:            decimal.NewFromInt(1),
+		InitialQty:     decimal.NewFromInt(1),
+		EntryPrice:     decimal.NewFromInt(120),
+		SLOrderID:      500,
+		SLClientAlgoID: "ALGO_SL_FRESH",
+		SLPrice:        decimal.NewFromInt(110),
+		OpenTime:       now,
+		StrategyID:     strategy.StrategyIDSLV6H8TrendLong,
+	})
+
+	client := exchange.NewClient(srv.URL, "synthetic", "fake")
+	b.QueryOrderFn = client.QueryOrder
+	var cancelID int64
+	b.CancelAlgoOrderFn = func(ctx context.Context, s string, id int64) error {
+		cancelID = id
+		return nil
+	}
+
+	b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
+		ClientOrderID:   cid,
+		ExchangeOrderID: 399,
+		Symbol:          sym,
+		OrderSide:       model.SideShort,
+		Status:          model.StatusFilled,
+		CumFilledQty:    decimal.NewFromInt(1),
+		AvgPrice:        decimal.NewFromInt(92),
+	})
+
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	if b.Protections[sym] == nil || cancelID != 0 || !b.ActivePositions[sym].Equal(decimal.NewFromInt(1)) {
+		t.Fatalf("stale historical live_emg must not close new LONG or cancel SL: qty=%s prot=%v cancel=%d",
+			b.ActivePositions[sym], b.Protections[sym], cancelID)
+	}
+}
+
+func TestLiveBroker_DuplicatePartialPositionExitHTTP_IsIdempotent(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	sym := "SOLUSDT"
+	emgTime := now.Add(time.Second)
+	cid := model.FormatClientID("live_emg", sym, emgTime)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/fapi/v1/order" || r.URL.Query().Get("origClientOrderId") != cid {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprintf(w, `{"symbol":"SOLUSDT","orderId":399,"clientOrderId":"%s","side":"SELL","reduceOnly":true,"status":"FILLED","origQty":"0.5","executedQty":"0.5","price":"0","avgPrice":"92","time":%d,"updateTime":%d}`, cid, emgTime.UnixMilli(), emgTime.UnixMilli())
+	}))
+	defer srv.Close()
+
+	b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 6, AccountLeverage: 5})
+	defer b.Close()
+
+	b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
+		EventTime:        now,
+		WalletBalance:    decimal.NewFromInt(200),
+		AvailableBalance: decimal.NewFromInt(180),
+		Positions: map[string]model.LivePosition{
+			sym: {Symbol: sym, Side: model.SideLong, Qty: decimal.NewFromInt(1), EntryPrice: decimal.NewFromInt(120)},
+		},
+	})
+	b.RestoreOpenPosition(&LiveOpenPosition{
+		Symbol:         sym,
+		Side:           model.SideLong,
+		Qty:            decimal.NewFromInt(1),
+		InitialQty:     decimal.NewFromInt(1),
+		EntryPrice:     decimal.NewFromInt(120),
+		SLOrderID:      500,
+		SLClientAlgoID: "ALGO_SL_FRESH",
+		SLPrice:        decimal.NewFromInt(110),
+		OpenTime:       now,
+		StrategyID:     strategy.StrategyIDSLV6H8TrendLong,
+	})
+
+	client := exchange.NewClient(srv.URL, "synthetic", "fake")
+	b.QueryOrderFn = client.QueryOrder
+	var cancelID int64
+	b.CancelAlgoOrderFn = func(ctx context.Context, s string, id int64) error {
+		cancelID = id
+		return nil
+	}
+	b.ConfirmPositionZeroFn = func(context.Context, string) (bool, error) { return false, nil }
+
+	evt := model.OrderTradeUpdateEvent{
+		ClientOrderID:   cid,
+		ExchangeOrderID: 399,
+		Symbol:          sym,
+		OrderSide:       model.SideShort,
+		Status:          model.StatusFilled,
+		CumFilledQty:    decimal.NewFromFloat(0.5),
+		AvgPrice:        decimal.NewFromInt(92),
+	}
+	b.HandleUserDataOrderUpdateDetailed(evt)
+	b.Mu.Lock()
+	firstRem := b.ActivePositions[sym]
+	b.Mu.Unlock()
+	if !firstRem.Equal(decimal.NewFromFloat(0.5)) {
+		t.Fatalf("expected 0.5 remaining after first partial exit fill, got %s", firstRem)
+	}
+
+	b.HandleUserDataOrderUpdateDetailed(evt)
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	if b.Protections[sym] == nil || cancelID != 0 || !b.ActivePositions[sym].Equal(decimal.NewFromFloat(0.5)) {
+		t.Fatalf("duplicate 0.5 exit fill must be idempotent: qty=%s prot=%v cancel=%d",
+			b.ActivePositions[sym], b.Protections[sym], cancelID)
+	}
+}
+
+func TestLiveBroker_StaleSameSideReopenedDuringQueryOrder_AndTP1WrongSide(t *testing.T) {
+	cases := []string{
+		"missing_old_emergency_rest_success",
+		"missing_old_emergency_rest_failed",
+		"reopened_during_query",
+		"tp1_wrong_side",
+		"tp1_mismatched_active_id",
+	}
+	for _, tc := range cases {
+		t.Run(tc, func(t *testing.T) {
+			b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 6, AccountLeverage: 5})
+			defer b.Close()
+			now := time.Now().UTC()
+			seed := func() {
+				b.Mu.Lock()
+				defer b.Mu.Unlock()
+				b.bumpPositionGenerationLocked("SOLUSDT")
+				b.PositionOpenTimes["SOLUSDT"] = now
+				b.PositionSides["SOLUSDT"] = model.SideLong
+				b.ActivePositions["SOLUSDT"] = decimal.NewFromInt(1)
+				b.PositionEntryPrices["SOLUSDT"] = decimal.NewFromInt(120)
+				b.InitialQtys["SOLUSDT"] = decimal.NewFromInt(1)
+				b.Protections["SOLUSDT"] = &model.LivePositionProtection{
+					Symbol:           "SOLUSDT",
+					Side:             model.SideLong,
+					SLOrderID:        500,
+					SLClientAlgoID:   "ALGOSL_FRESH",
+					SLPrice:          decimal.NewFromInt(110),
+					SLStatus:         model.ProtectionAcked,
+					ProtectedQty:     decimal.NewFromInt(1),
+					TP1OrderID:       888,
+					TP1ClientOrderID: "ALGO_TP1_ACTIVE",
+				}
+			}
+			seed()
+
+			var cancelID int64
+			b.CancelAlgoOrderFn = func(ctx context.Context, s string, id int64) error {
+				cancelID = id
+				return nil
+			}
+			evt := model.OrderTradeUpdateEvent{
+				ClientOrderID:   "live_emg_old123",
+				ExchangeOrderID: 399,
+				Symbol:          "SOLUSDT",
+				OrderSide:       model.SideShort,
+				Status:          model.StatusFilled,
+				CumFilledQty:    decimal.NewFromInt(1),
+				AvgPrice:        decimal.NewFromInt(92),
+			}
+			if tc == "tp1_wrong_side" {
+				evt.ClientOrderID = "ALGO_TP1_OLD"
+				evt.OrderSide = model.SideLong
+			} else if tc == "tp1_mismatched_active_id" {
+				evt.ClientOrderID = "ALGO_TP1_OLD"
+				evt.OrderSide = model.SideShort
+				evt.ExchangeOrderID = 777
+			}
+			b.QueryOrderFn = func(ctx context.Context, s, c string) (*model.LiveOrderRecord, error) {
+				if tc == "missing_old_emergency_rest_failed" {
+					return nil, context.DeadlineExceeded
+				}
+				if tc == "reopened_during_query" {
+					b.ClearSymbolState("SOLUSDT")
+					seed()
+					return &model.LiveOrderRecord{
+						ClientOrderID:       c,
+						ExchangeOrderID:     399,
+						Symbol:              s,
+						Side:                model.SideShort,
+						IsEntry:             false,
+						Status:              model.StatusFilled,
+						CumulativeFilledQty: decimal.NewFromInt(1),
+						TargetQty:           decimal.NewFromInt(1),
+						AvgPrice:            decimal.NewFromInt(92),
+						CreatedAt:           now.Add(time.Second),
+					}, nil
+				}
+				return &model.LiveOrderRecord{
+					ClientOrderID:       c,
+					ExchangeOrderID:     399,
+					Symbol:              s,
+					Side:                model.SideShort,
+					IsEntry:             false,
+					Status:              model.StatusFilled,
+					CumulativeFilledQty: decimal.NewFromInt(1),
+					TargetQty:           decimal.NewFromInt(1),
+					AvgPrice:            decimal.NewFromInt(92),
+					CreatedAt:           now.Add(-time.Minute),
+				}, nil
+			}
+
+			b.HandleUserDataOrderUpdateDetailed(evt)
+			b.Mu.Lock()
+			defer b.Mu.Unlock()
+			if b.Protections["SOLUSDT"] == nil || cancelID != 0 || !b.ActivePositions["SOLUSDT"].Equal(decimal.NewFromInt(1)) {
+				t.Fatalf("%s: expected position 1@120 & SL 500 preserved, got qty=%s prot=%v cancel=%d",
+					tc, b.ActivePositions["SOLUSDT"], b.Protections["SOLUSDT"], cancelID)
+			}
+		})
+	}
 }
