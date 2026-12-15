@@ -290,7 +290,14 @@ func TestApplyFrozenVariant_EnforcesAllSleevesAndClearsDDThrottle(t *testing.T) 
 
 func TestValidateSandboxDataDir_RejectsHardlinkToSourceDB(t *testing.T) {
 	base := t.TempDir()
-	t.Chdir(base)
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(base); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
 
 	// (a) Source repo data/backtest/backtest.db hardlinked into sandbox/backtest.db.
 	srcDir := filepath.Join(base, "data", "backtest")
