@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -356,5 +357,90 @@ func TestSLV6CompanionConfigDefaultsOverridesAndValidation(t *testing.T) {
 
 	if d, err := ParseTimeframeToDuration("8h"); err != nil || d != 8*time.Hour {
 		t.Fatalf("expected 8h timeframe to parse as 8h, got d=%v err=%v", d, err)
+	}
+}
+
+func TestDockerDeploySyncEnv_PreservesRiskAndHostOverrides(t *testing.T) {
+	savedEnv := os.Environ()
+	t.Cleanup(func() {
+		os.Clearenv()
+		for _, kv := range savedEnv {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				_ = os.Setenv(k, v)
+			}
+		}
+	})
+
+	tmpDir := t.TempDir()
+	exampleSrc, err := os.ReadFile(filepath.Join("..", "..", ".env.example"))
+	if err != nil {
+		t.Fatalf("ReadFile(.env.example): %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, ".env.example"), exampleSrc, 0644); err != nil {
+		t.Fatalf("WriteFile(.env.example): %v", err)
+	}
+	scriptAbs, err := filepath.Abs(filepath.Join("..", "..", "docker-deploy.sh"))
+	if err != nil {
+		t.Fatalf("Abs(docker-deploy.sh): %v", err)
+	}
+
+	existingEnv := strings.Join([]string{
+		"DRY_RUN_MODE=false",
+		"BINANCE_ENV=mainnet",
+		"BINANCE_API_KEY=super_secret_test_key",
+		"BINANCE_SECRET_KEY=super_secret_val",
+		"DASHBOARD_PIN=test_pin_1234",
+		"RISK_PER_TRADE_PCT=0.005",
+		"MAX_DAILY_DRAWDOWN_PCT=-0.02",
+		"MAX_PEAK_DRAWDOWN_PCT=-0.22",
+		"DD_THROTTLE_THRESHOLD_PCT=0.10",
+		"DD_THROTTLE_RISK_MULT=0.75",
+		"WEB_BIND_HOST=127.0.0.1",
+		"SLV2_ENABLED=true",
+		"SLV3_ENABLED=true",
+		// Omit SLV6_ENABLED deliberately to verify migration defaults new sleeve to false.
+	}, "\n") + "\n"
+	envPath := filepath.Join(tmpDir, ".env")
+	if err := os.WriteFile(envPath, []byte(existingEnv), 0600); err != nil {
+		t.Fatalf("WriteFile(.env): %v", err)
+	}
+
+	cmd := exec.Command("bash", scriptAbs, "--no-pull", "--sync-env", "--prep-only")
+	cmd.Dir = tmpDir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("docker-deploy.sh --sync-env failed: %v\noutput:\n%s", err, string(out))
+	}
+	outStr := string(out)
+	if strings.Contains(outStr, "super_secret_test_key") || strings.Contains(outStr, "super_secret_val") || strings.Contains(outStr, "test_pin_1234") {
+		t.Fatalf("expected secrets redacted in sync output, got:\n%s", outStr)
+	}
+
+	os.Clearenv()
+	cfg, err := LoadConfigFile(envPath)
+	if err != nil {
+		t.Fatalf("synced .env failed LoadConfigFile validation: %v", err)
+	}
+	if cfg.DryRun {
+		t.Fatalf("expected DRY_RUN_MODE=false preserved")
+	}
+	if cfg.RiskPerTradePct.String() != "0.005" {
+		t.Fatalf("expected RISK_PER_TRADE_PCT=0.005 preserved, got %s", cfg.RiskPerTradePct.String())
+	}
+	if cfg.MaxDailyDrawdown != -0.02 || cfg.MaxPeakDrawdownPct != -0.22 {
+		t.Fatalf("expected drawdown limits (-0.02/-0.22) preserved, got daily=%v peak=%v", cfg.MaxDailyDrawdown, cfg.MaxPeakDrawdownPct)
+	}
+	if cfg.DDThrottleThresholdPct != 0.10 || cfg.DDThrottleRiskMult != 0.75 {
+		t.Fatalf("expected DD throttle (0.10/0.75) preserved, got %v/%v", cfg.DDThrottleThresholdPct, cfg.DDThrottleRiskMult)
+	}
+	syncedRaw, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("ReadFile(synced .env): %v", err)
+	}
+	if !strings.Contains(string(syncedRaw), "WEB_BIND_HOST=127.0.0.1") {
+		t.Fatalf("expected WEB_BIND_HOST=127.0.0.1 preserved in synced .env")
+	}
+	if cfg.Duo.SLV6.Enabled {
+		t.Fatalf("expected newly introduced SLV6_ENABLED to default false when migrating existing .env without SLV6_ENABLED")
 	}
 }

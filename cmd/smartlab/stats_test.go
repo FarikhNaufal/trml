@@ -2,11 +2,17 @@ package main
 
 import (
 	"math"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/shopspring/decimal"
+	"trml/internal/analytics"
+	"trml/internal/backtest/metrics"
 	"trml/internal/backtest/simbroker"
+	"trml/internal/strategy"
 )
 
 func TestComputeSliceNormalizedDD95_NormalizesResettingSlices(t *testing.T) {
@@ -111,5 +117,171 @@ func TestComputePostFillSLRiskAudit(t *testing.T) {
 	}
 	if r2 := bySlv["SLV2"]; r2.SLAbove8Pct != 0 || math.Abs(r2.MaxSLDistPct-5.0) > 1e-6 {
 		t.Fatalf("unexpected SLV2 SL risk audit row: %+v", r2)
+	}
+}
+
+func TestComputePostFillSLRiskAudit_CausalEntryTimeEquity(t *testing.T) {
+	t0 := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
+	// Audit 4.1 exact repro:
+	// Pos A opens at t0 with eq=$200 and risk=$2.00 (1.0000%) -> closes AFTER Pos B at t3.
+	// Pos B opens at t1 and closes BEFORE Pos A at t2 with +$20 profit.
+	// Pos A riskPctEq MUST be 1.0000% (2/200), never 0.90909% (2/220).
+	sl := []simbroker.SimTradeRecord{
+		{
+			Symbol: "BTCUSDT", StrategyID: "SLV2_CTA4H_L_100M",
+			EntryTime: t0, ExitTime: t0.Add(3 * time.Hour),
+			EntryPrice: decimal.NewFromFloat(100), SLPrice: decimal.NewFromFloat(90),
+			InitialQty: decimal.NewFromFloat(0.2), NetPnL: decimal.NewFromFloat(5.0),
+		},
+		{
+			Symbol: "ETHUSDT", StrategyID: "SLV3_TREND2H_S_V1",
+			EntryTime: t0.Add(time.Hour), ExitTime: t0.Add(2 * time.Hour),
+			EntryPrice: decimal.NewFromFloat(100), SLPrice: decimal.NewFromFloat(110),
+			InitialQty: decimal.NewFromFloat(0.2), NetPnL: decimal.NewFromFloat(20.0),
+		},
+	}
+	rows := ComputePostFillSLRiskAudit([][]simbroker.SimTradeRecord{sl}, 200.0, 0, 0)
+	for _, r := range rows {
+		if r.Sleeve == "SLV2" {
+			if math.Abs(r.AvgActualRiskPctEq-1.0) > 1e-6 {
+				t.Fatalf("expected causal entry-time SLV2 risk=1.0000%%, got %.5f%%", r.AvgActualRiskPctEq)
+			}
+			return
+		}
+	}
+	t.Fatalf("missing SLV2 row")
+}
+
+func TestMergeReports_WeightsMarkoutsByValidCounts(t *testing.T) {
+	// Audit 4.2 repro: Group A has 100 fills (only 1 valid markout=+100bps);
+	// Group B has 1 fill (1 valid markout=-100bps). Weighted avg must be 0.00 bps.
+	o1 := sliceOutcome{
+		Report: analytics.Report{
+			MarkoutSummary: []analytics.TradeMarkoutSummary{{
+				StrategyID: "SLV2", Count: 100,
+				Markout24hCount: 1, AvgMarkout24hBps: 100.0,
+				SlippageCount: 1, AvgSlippageVsSignalBps: 10.0,
+			}},
+		},
+	}
+	o2 := sliceOutcome{
+		Report: analytics.Report{
+			MarkoutSummary: []analytics.TradeMarkoutSummary{{
+				StrategyID: "SLV2", Count: 1,
+				Markout24hCount: 1, AvgMarkout24hBps: -100.0,
+				SlippageCount: 1, AvgSlippageVsSignalBps: -10.0,
+			}},
+		},
+	}
+	merged := mergeReports([]sliceOutcome{o1, o2})
+	if len(merged.MarkoutSummary) != 1 {
+		t.Fatalf("expected 1 merged summary row, got %d", len(merged.MarkoutSummary))
+	}
+	got := merged.MarkoutSummary[0]
+	if got.Markout24hCount != 2 || math.Abs(got.AvgMarkout24hBps) > 1e-9 {
+		t.Fatalf("expected Markout24hCount=2 and AvgMarkout24hBps=0.0, got count=%d avg=%.4f", got.Markout24hCount, got.AvgMarkout24hBps)
+	}
+	if got.SlippageCount != 2 || math.Abs(got.AvgSlippageVsSignalBps) > 1e-9 {
+		t.Fatalf("expected SlippageCount=2 and AvgSlippageVsSignalBps=0.0, got count=%d avg=%.4f", got.SlippageCount, got.AvgSlippageVsSignalBps)
+	}
+}
+
+func TestPoolOutcomes_ContinuousCalendarYears(t *testing.T) {
+	// Single continuous slice spanning 2022-2026: 4 positive years, 1 negative year, best year 2025 (+145).
+	o := sliceOutcome{
+		VariantID: "S5A",
+		Year:      2022,
+		Stress:    1.75,
+		Trades: []metrics.AggregatedTrade{
+			{Sleeve: "SLV2", ExitTime: time.Date(2022, 6, 1, 0, 0, 0, 0, time.UTC), NetPnL: 60},
+			{Sleeve: "SLV3", ExitTime: time.Date(2023, 6, 1, 0, 0, 0, 0, time.UTC), NetPnL: -40},
+			{Sleeve: "SLV2", ExitTime: time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC), NetPnL: 130},
+			{Sleeve: "SLV6", ExitTime: time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC), NetPnL: 145},
+			{Sleeve: "SLV3", ExitTime: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), NetPnL: 55},
+		},
+		Summary: metrics.BacktestSummary{TotalNetPnL: 350},
+		DayReturns: map[string]float64{
+			"2022-06-01": 0.05,
+			"2023-06-01": -0.05,
+			"2024-06-01": 0.10,
+			"2025-06-01": 0.12,
+			"2026-06-01": 0.04,
+		},
+	}
+	ps := poolOutcomes("S5A", 1.75, []sliceOutcome{o}, 200.0, 449)
+	if ps.TotalYears != 5 || ps.PositiveYears != 4 {
+		t.Fatalf("expected 4/5 positive calendar years in continuous mode, got %d/%d", ps.PositiveYears, ps.TotalYears)
+	}
+	if math.Abs(ps.ExBestYearNet-205.0) > 1e-6 {
+		t.Fatalf("expected ExBestYearNet=205.0 (350-145), got %.4f", ps.ExBestYearNet)
+	}
+}
+
+func TestValidateSandboxDataDir_RejectsParentAndLeafSymlinks(t *testing.T) {
+	base := t.TempDir()
+	realCache := filepath.Join(base, "real_sandbox", "cache")
+	if err := os.MkdirAll(realCache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := validateSandboxDataDir(filepath.Join(base, "real_sandbox")); err != nil || got != realCache {
+		t.Fatalf("expected clean sandbox allowed, got cache=%q err=%v", got, err)
+	}
+
+	// Symlinked parent directory resolving inside a data/backtest tree.
+	targetBacktest := filepath.Join(base, "repo", "data", "backtest")
+	if err := os.MkdirAll(filepath.Join(targetBacktest, "cache"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkParent := filepath.Join(base, "aliased_sandbox")
+	if err := os.Symlink(targetBacktest, linkParent); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+	if _, err := validateSandboxDataDir(linkParent); err == nil || !strings.Contains(err.Error(), "data/backtest") {
+		t.Fatalf("expected parent symlink pointing into data/backtest rejected, got %v", err)
+	}
+
+	// Symlinked cache directory leaf.
+	leafDir := filepath.Join(base, "leaf_sandbox")
+	if err := os.MkdirAll(leafDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realCache, filepath.Join(leafDir, "cache")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := validateSandboxDataDir(leafDir); err == nil || !strings.Contains(err.Error(), "symlinked cache") {
+		t.Fatalf("expected symlinked cache dir rejected, got %v", err)
+	}
+}
+
+func TestApplyFrozenVariant_EnforcesAllSleevesAndClearsDDThrottle(t *testing.T) {
+	cfg := strategy.EvaluatorConfig{
+		DDThrottleThresholdPct:      0.10,
+		DDThrottleRiskMult:          0.75,
+		DDThrottleTier2ThresholdPct: 0.18,
+		DDThrottleTier2RiskMult:     0.55,
+	}
+	cfg.SLV4.Enabled = true
+	cfg.SLV5.Enabled = true
+
+	ctrl := frozenVariants()[0] // CORE_SLV6 has zero DD throttle
+	if err := applyFrozenVariant(&cfg, ctrl); err != nil {
+		t.Fatalf("applyFrozenVariant(CORE_SLV6): %v", err)
+	}
+	if !cfg.SLV2.Enabled || !cfg.SLV3.Enabled || cfg.SLV4.Enabled || cfg.SLV5.Enabled || !cfg.SLV6.Enabled {
+		t.Fatalf("unexpected sleeve enable states: 2=%v 3=%v 4=%v 5=%v 6=%v",
+			cfg.SLV2.Enabled, cfg.SLV3.Enabled, cfg.SLV4.Enabled, cfg.SLV5.Enabled, cfg.SLV6.Enabled)
+	}
+	if cfg.SLV2.EntryOrderType != "MARKET" || cfg.SLV3.EntryOrderType != "LIMIT" || cfg.SLV3.LimitTTL != 4*time.Hour || cfg.SLV6.EntryOrderType != "MARKET" {
+		t.Fatalf("unexpected order types/TTLs: slv2=%s/%v slv3=%s/%v slv6=%s",
+			cfg.SLV2.EntryOrderType, cfg.SLV2.LimitTTL, cfg.SLV3.EntryOrderType, cfg.SLV3.LimitTTL, cfg.SLV6.EntryOrderType)
+	}
+	if cfg.DDThrottleThresholdPct != 0 || cfg.DDThrottleRiskMult != 0 || cfg.DDThrottleTier2ThresholdPct != 0 || cfg.DDThrottleTier2RiskMult != 0 {
+		t.Fatalf("expected CORE_SLV6 to zero out inherited DD throttle fields, got %+v", cfg)
+	}
+
+	bad := ctrl
+	bad.SLV3LimitTTL = "not-a-duration"
+	if err := applyFrozenVariant(&cfg, bad); err == nil {
+		t.Fatalf("expected invalid SLV3LimitTTL to return error")
 	}
 }

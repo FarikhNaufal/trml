@@ -671,3 +671,61 @@ func TestAppLifecycle_HydrateInitAndShutdownGracefully(t *testing.T) {
 			eng.shuttingDown.Load(), canceled)
 	}
 }
+
+func TestReconcileLivePositionsAtBoot_GetOpenOrdersFailureHaltsEntriesFailClosed(t *testing.T) {
+	now := time.Now().UTC()
+	todayEpoch := now.Unix() / 86400
+	weekEpoch := strategy.UTCWeekStartEpochDay(now)
+
+	db, err := storage.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	repo := storage.NewRepository(db)
+	if err := repo.SaveDailyStateForMode(context.Background(), "LIVE_TESTNET", todayEpoch, decimal.NewFromFloat(200), decimal.NewFromFloat(200), false); err != nil {
+		t.Fatalf("SaveDailyStateForMode: %v", err)
+	}
+	if err := repo.SaveWeeklyStateForMode(context.Background(), "LIVE_TESTNET", weekEpoch, decimal.NewFromFloat(200), decimal.NewFromFloat(200), false); err != nil {
+		t.Fatalf("SaveWeeklyStateForMode: %v", err)
+	}
+	if err := repo.SavePeakStateForMode(context.Background(), "LIVE_TESTNET", decimal.NewFromFloat(200), false); err != nil {
+		t.Fatalf("SavePeakStateForMode: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/fapi/v2/account":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"totalWalletBalance":    "200",
+				"availableBalance":      "200",
+				"totalUnrealizedProfit": "0",
+				"positions":             []map[string]any{},
+			})
+		case "/fapi/v2/positionRisk":
+			_, _ = w.Write([]byte("[]"))
+		case "/fapi/v1/openAlgoOrders":
+			_, _ = w.Write([]byte("[]"))
+		case "/fapi/v1/openOrders":
+			http.Error(w, `{"code":-1001,"msg":"internal error"}`, http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	eng := newLiveTestBotEngine(t, repo, srv.URL)
+	defer eng.liveBroker.Close()
+
+	eng.recoverSessionDrawdownStates(context.Background())
+	eng.reconcileLivePositionsAtBoot(context.Background(), repo)
+
+	if !eng.liveBroker.IsRiskStateRecoveryFailed() || !eng.liveBroker.IsCircuitBreakerTripped() {
+		t.Fatalf("expected GetOpenOrders HTTP 500 at boot to latch fail-closed recovery halt")
+	}
+	ok, resErr := eng.liveBroker.ReserveEntryIntent(testOrderIntent("ETHUSDT", now))
+	if ok || resErr == nil {
+		t.Fatalf("expected ReserveEntryIntent rejected after GetOpenOrders boot failure, ok=%v err=%v", ok, resErr)
+	}
+}

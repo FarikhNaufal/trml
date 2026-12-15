@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -10098,5 +10099,311 @@ func TestDryRunBroker_ClosePositionByStrategyPrefersFreshReferencePrice(t *testi
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for OnTradeClosedFn")
+	}
+}
+
+func TestLiveBroker_PendingStrategyExitDoesNotCloseFlippedOrReplacedPosition(t *testing.T) {
+	now := time.Now().UTC()
+
+	t.Run("side_flip_clears_stale_pending_exit", func(t *testing.T) {
+		b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5.0})
+		defer b.Close()
+
+		var closeSides []model.Side
+		var mu sync.Mutex
+		b.EmergencyMarketCloseFn = func(ctx context.Context, symbol string, side model.Side, qty decimal.Decimal, reason string) error {
+			mu.Lock()
+			closeSides = append(closeSides, side)
+			mu.Unlock()
+			return errors.New("network timeout")
+		}
+		flipped := false
+		b.FetchAccountFn = func(ctx context.Context) (decimal.Decimal, decimal.Decimal, decimal.Decimal, map[string]model.LivePosition, error) {
+			eq := decimal.NewFromFloat(200)
+			if !flipped {
+				return eq, decimal.Zero, eq, map[string]model.LivePosition{
+					"SOLUSDT": {Symbol: "SOLUSDT", Side: model.SideLong, Qty: decimal.NewFromFloat(2.0), EntryPrice: decimal.NewFromFloat(100)},
+				}, nil
+			}
+			// Flipped directly to SHORT without a flat snapshot.
+			return eq, decimal.Zero, eq, map[string]model.LivePosition{
+				"SOLUSDT": {Symbol: "SOLUSDT", Side: model.SideShort, Qty: decimal.NewFromFloat(2.0), EntryPrice: decimal.NewFromFloat(105)},
+			}, nil
+		}
+
+		b.Mu.Lock()
+		b.ActivePositions["SOLUSDT"] = decimal.NewFromFloat(2.0)
+		b.PositionSides["SOLUSDT"] = model.SideLong
+		b.PositionEntryPrices["SOLUSDT"] = decimal.NewFromFloat(100.0)
+		b.PositionStrategyIDs["SOLUSDT"] = strategy.StrategyIDSLV6H8TrendLong
+		b.PositionClientOrderIDs["SOLUSDT"] = "SLV6_LONG_CID"
+		b.PositionOpenTimes["SOLUSDT"] = now.Add(-16 * time.Hour)
+		b.Mu.Unlock()
+
+		if !b.ClosePositionByStrategy("SOLUSDT", strategy.StrategyIDSLV6H8TrendLong, "H8_EMA50_EXIT", decimal.NewFromFloat(100), now) {
+			t.Fatalf("expected initial ClosePositionByStrategy dispatch")
+		}
+		waitLiveBrokerAsync(b)
+		mu.Lock()
+		initialCount := len(closeSides)
+		mu.Unlock()
+		if initialCount == 0 {
+			t.Fatalf("expected at least one initial LONG close attempt")
+		}
+
+		// Flip account position to SHORT before retry runs.
+		flipped = true
+		b.ProcessPendingStrategyExits(now.Add(25 * time.Second))
+		waitLiveBrokerAsync(b)
+
+		mu.Lock()
+		sides := append([]model.Side(nil), closeSides...)
+		mu.Unlock()
+		if len(sides) != initialCount {
+			t.Fatalf("expected NO retry close after position flipped to SHORT (initial=%d, got total=%d sides=%v)", initialCount, len(sides), sides)
+		}
+		for _, s := range sides {
+			if s != model.SideLong {
+				t.Fatalf("stale LONG exit sent unexpected close for side=%s (all=%v)", s, sides)
+			}
+		}
+		b.Mu.Lock()
+		_, stillPending := b.ops.pendingStrategyExits["SOLUSDT"]
+		b.Mu.Unlock()
+		if stillPending {
+			t.Fatalf("expected stale pending exit deleted after position flipped to SHORT")
+		}
+	})
+
+	t.Run("refresh_account_error_delays_retry_without_mutation", func(t *testing.T) {
+		b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5.0})
+		defer b.Close()
+
+		var closeCalls atomic.Int32
+		b.EmergencyMarketCloseFn = func(ctx context.Context, symbol string, side model.Side, qty decimal.Decimal, reason string) error {
+			closeCalls.Add(1)
+			return errors.New("timeout")
+		}
+		b.FetchAccountFn = func(ctx context.Context) (decimal.Decimal, decimal.Decimal, decimal.Decimal, map[string]model.LivePosition, error) {
+			return decimal.Zero, decimal.Zero, decimal.Zero, nil, errors.New("503 service unavailable")
+		}
+
+		b.Mu.Lock()
+		b.ActivePositions["SOLUSDT"] = decimal.NewFromFloat(2.0)
+		b.PositionSides["SOLUSDT"] = model.SideLong
+		b.PositionStrategyIDs["SOLUSDT"] = strategy.StrategyIDSLV6H8TrendLong
+		b.Mu.Unlock()
+
+		if !b.ClosePositionByStrategy("SOLUSDT", strategy.StrategyIDSLV6H8TrendLong, "H8_DONCH10_EXIT", decimal.NewFromFloat(98), now) {
+			t.Fatalf("expected ClosePositionByStrategy dispatch")
+		}
+		waitLiveBrokerAsync(b)
+		beforeRetry := closeCalls.Load()
+		if beforeRetry == 0 {
+			t.Fatalf("expected initial close attempt before retry")
+		}
+
+		b.ProcessPendingStrategyExits(now.Add(25 * time.Second))
+		waitLiveBrokerAsync(b)
+		if closeCalls.Load() != beforeRetry {
+			t.Fatalf("expected RefreshAccount error to abort retry instead of guessing side, before=%d after=%d", beforeRetry, closeCalls.Load())
+		}
+		b.Mu.Lock()
+		_, stillPending := b.ops.pendingStrategyExits["SOLUSDT"]
+		b.Mu.Unlock()
+		if !stillPending {
+			t.Fatalf("expected pending strategy exit preserved while RefreshAccount fails")
+		}
+	})
+}
+
+func TestLiveBroker_PendingLimitOrderRetainedOnActiveQueryAndAmbiguousHTTP400(t *testing.T) {
+	now := time.Now().UTC()
+
+	t.Run("cancel_2011_with_NEW_query_retains_tracking", func(t *testing.T) {
+		b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5.0, EntryOrderType: "LIMIT", LimitOrderTimeout: time.Hour})
+		defer b.Close()
+
+		b.CancelOrderFn = func(ctx context.Context, symbol string, exchangeOrderID int64, clientOrderID string) error {
+			return fmt.Errorf("API error -2011: Unknown order sent")
+		}
+		b.QueryOrderFn = func(ctx context.Context, symbol, clientOrderID string) (*model.LiveOrderRecord, error) {
+			return &model.LiveOrderRecord{
+				ClientOrderID:   clientOrderID,
+				ExchangeOrderID: 9001,
+				Symbol:          symbol,
+				Status:          model.StatusNew,
+			}, nil
+		}
+
+		cid := "TRML_SLV2_NEW_RETAIN"
+		b.Mu.Lock()
+		b.OrdersByClient[cid] = &model.LiveOrderRecord{
+			ClientOrderID:   cid,
+			ExchangeOrderID: 9001,
+			Symbol:          "ETHUSDT",
+			Side:            model.SideLong,
+			StrategyID:      strategy.StrategyIDSLV2CTA4hLong,
+			IsEntry:         true,
+			Status:          model.StatusNew,
+			LimitPrice:      decimal.NewFromFloat(2000),
+			TargetQty:       decimal.NewFromFloat(0.1),
+			CreatedAt:       now.Add(-2 * time.Hour),
+			LimitTTL:        time.Hour,
+		}
+		b.OrdersByExchangeID[9001] = b.OrdersByClient[cid]
+		b.Mu.Unlock()
+
+		b.CheckPendingEntryTimeouts(now)
+		b.Mu.Lock()
+		rec, exists := b.OrdersByClient[cid]
+		b.Mu.Unlock()
+		if !exists || rec.Status != model.StatusNew {
+			t.Fatalf("expected active NEW order retained after -2011 cancel, exists=%v rec=%+v", exists, rec)
+		}
+	})
+
+	t.Run("ambiguous_placement_and_HTTP400_query_retain_until_definitive_2013", func(t *testing.T) {
+		b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5.0, EntryOrderType: "LIMIT", LimitOrderTimeout: 4 * time.Hour, MaxAccountStaleness: time.Minute})
+		defer b.Close()
+
+		b.Mu.Lock()
+		b.WalletBalanceUSDT = decimal.NewFromFloat(200)
+		b.AvailableBalanceUSDT = decimal.NewFromFloat(200)
+		b.LastAccountUpdateTime = now
+		b.Mu.Unlock()
+
+		b.PlaceEntryFn = func(ctx context.Context, intent model.OrderIntent) (int64, error) {
+			return 0, context.DeadlineExceeded
+		}
+		b.QueryOrderFn = func(ctx context.Context, symbol, clientOrderID string) (*model.LiveOrderRecord, error) {
+			return nil, fmt.Errorf("API returned HTTP 400 (code=-1021): Timestamp for this request is outside of the recvWindow")
+		}
+
+		intent := model.OrderIntent{
+			ClientOrderID:  "TRML_SLV2_AMBIG_400",
+			Symbol:         "ETHUSDT",
+			Side:           model.SideLong,
+			StrategyID:     strategy.StrategyIDSLV2CTA4hLong,
+			EntryOrderType: "LIMIT",
+			LimitTTL:       4 * time.Hour,
+			Qty:            decimal.NewFromFloat(0.1),
+			LimitPrice:     decimal.NewFromFloat(2000),
+			SLPrice:        decimal.NewFromFloat(1900),
+			CreatedAt:      now,
+		}
+		if ok, err := b.ReserveEntryIntent(intent); !ok {
+			t.Fatalf("ReserveEntryIntent failed: %v", err)
+		}
+		if _, err := b.SubmitReservedEntry(intent); err == nil {
+			t.Fatalf("expected placement timeout error")
+		}
+
+		b.Mu.Lock()
+		_, retained := b.OrdersByClient[intent.ClientOrderID]
+		b.Mu.Unlock()
+		if !retained {
+			t.Fatalf("expected ambiguous HTTP 400 -1021 query error to retain OrdersByClient metadata")
+		}
+
+		// Now test definitive -2013 ("Order does not exist") releases tracking cleanly.
+		b2 := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5.0, EntryOrderType: "LIMIT", LimitOrderTimeout: 4 * time.Hour})
+		defer b2.Close()
+		b2.Mu.Lock()
+		b2.WalletBalanceUSDT = decimal.NewFromFloat(200)
+		b2.AvailableBalanceUSDT = decimal.NewFromFloat(200)
+		b2.LastAccountUpdateTime = now
+		b2.Mu.Unlock()
+		b2.PlaceEntryFn = func(ctx context.Context, intent model.OrderIntent) (int64, error) {
+			return 0, context.DeadlineExceeded
+		}
+		b2.QueryOrderFn = func(ctx context.Context, symbol, clientOrderID string) (*model.LiveOrderRecord, error) {
+			return nil, fmt.Errorf("API returned HTTP 400 (code=-2013): Order does not exist")
+		}
+		intent2 := intent
+		intent2.ClientOrderID = "TRML_SLV2_NOT_EXIST_2013"
+		if ok, err := b2.ReserveEntryIntent(intent2); !ok {
+			t.Fatalf("ReserveEntryIntent failed: %v", err)
+		}
+		if _, err := b2.SubmitReservedEntry(intent2); err == nil {
+			t.Fatalf("expected placement timeout error")
+		}
+		b2.Mu.Lock()
+		_, exists2 := b2.OrdersByClient[intent2.ClientOrderID]
+		b2.Mu.Unlock()
+		if exists2 {
+			t.Fatalf("expected definitive -2013 response to clear OrdersByClient")
+		}
+	})
+}
+
+func TestLiveBroker_PendingStrategyExitPersistAndRestore(t *testing.T) {
+	now := time.Now().UTC()
+	b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5.0})
+	defer b.Close()
+
+	savedCh := make(chan LiveOpenPosition, 8)
+	b.OnPositionSavedFn = func(pos LiveOpenPosition) {
+		savedCh <- pos
+	}
+	b.EmergencyMarketCloseFn = func(ctx context.Context, symbol string, side model.Side, qty decimal.Decimal, reason string) error {
+		return errors.New("timeout")
+	}
+
+	b.Mu.Lock()
+	b.ActivePositions["SOLUSDT"] = decimal.NewFromFloat(2.0)
+	b.PositionSides["SOLUSDT"] = model.SideLong
+	b.PositionEntryPrices["SOLUSDT"] = decimal.NewFromFloat(100)
+	b.PositionStrategyIDs["SOLUSDT"] = strategy.StrategyIDSLV6H8TrendLong
+	b.PositionClientOrderIDs["SOLUSDT"] = "SLV6_PERSIST_CID"
+	b.PositionOpenTimes["SOLUSDT"] = now.Add(-12 * time.Hour)
+	b.Protections["SOLUSDT"] = &model.LivePositionProtection{
+		Symbol:       "SOLUSDT",
+		Side:         model.SideLong,
+		SLOrderID:    111,
+		SLPrice:      decimal.NewFromFloat(90),
+		SLStatus:     model.ProtectionAcked,
+		ProtectedQty: decimal.NewFromFloat(2.0),
+	}
+	b.Mu.Unlock()
+
+	if !b.ClosePositionByStrategy("SOLUSDT", strategy.StrategyIDSLV6H8TrendLong, "H8_EMA50_EXIT", decimal.NewFromFloat(99), now) {
+		t.Fatalf("expected ClosePositionByStrategy dispatch")
+	}
+	var savedPos LiveOpenPosition
+	select {
+	case savedPos = <-savedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for OnPositionSavedFn")
+	}
+	if savedPos.PendingExitReason != "H8_EMA50_EXIT" || savedPos.PendingExitSide != model.SideLong ||
+		savedPos.PendingExitStrategyID != strategy.StrategyIDSLV6H8TrendLong || savedPos.PendingExitClientOrderID != "SLV6_PERSIST_CID" {
+		t.Fatalf("unexpected persisted PendingExit metadata: %+v", savedPos)
+	}
+	waitLiveBrokerAsync(b)
+
+	// Matching side restores pendingStrategyExit.
+	bMatch := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5.0})
+	defer bMatch.Close()
+	bMatch.RestoreOpenPosition(&savedPos)
+	bMatch.Mu.Lock()
+	restored, ok := bMatch.ops.pendingStrategyExits["SOLUSDT"]
+	bMatch.Mu.Unlock()
+	if !ok || restored.reason != "H8_EMA50_EXIT" || restored.side != model.SideLong || restored.clientOrderID != "SLV6_PERSIST_CID" {
+		t.Fatalf("expected matching-side pending exit restored, ok=%v restored=%+v", ok, restored)
+	}
+
+	// Mismatched side discards stale pending exit instead of arming wrong-direction close.
+	mismatch := savedPos
+	mismatch.Side = model.SideShort
+	mismatch.PendingExitSide = model.SideLong
+	bMismatch := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5.0})
+	defer bMismatch.Close()
+	bMismatch.RestoreOpenPosition(&mismatch)
+	bMismatch.Mu.Lock()
+	_, okMismatch := bMismatch.ops.pendingStrategyExits["SOLUSDT"]
+	bMismatch.Mu.Unlock()
+	if okMismatch {
+		t.Fatalf("expected mismatched PendingExitSide discarded on RestoreLivePosition")
 	}
 }

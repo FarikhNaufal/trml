@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -2139,12 +2140,9 @@ func TestEvaluateDuoBar_SLV6EntryTrailingAndDisabledPositionManagement(t *testin
 		evaluatorCfg:    evalCfg,
 		universeCfg:     scanner.FromAppConfig(cfg),
 	}
-	var closedMu sync.Mutex
-	var closedRecs []broker.TradeClosedRecord
+	closedCh := make(chan broker.TradeClosedRecord, 4)
 	dry.OnTradeClosedFn = func(rec broker.TradeClosedRecord) {
-		closedMu.Lock()
-		closedRecs = append(closedRecs, rec)
-		closedMu.Unlock()
+		closedCh <- rec
 	}
 	dry.OnStrategyCooldownRecordedFn = func(sym, stratID string, closedAt time.Time, exitReason string) {
 		eng.recordSymbolExitForStrategy(sym, stratID, closedAt, exitReason)
@@ -2299,10 +2297,13 @@ func TestEvaluateDuoBar_SLV6EntryTrailingAndDisabledPositionManagement(t *testin
 	if dry.HasActiveOrderOrPosition("XRPUSDT") {
 		t.Fatalf("expected XRPUSDT SLV6 position to exit with H8_DONCH10_EXIT even when SLV6_ENABLED=false")
 	}
-	closedMu.Lock()
-	defer closedMu.Unlock()
-	if len(closedRecs) == 0 || closedRecs[len(closedRecs)-1].ExitReason != "H8_DONCH10_EXIT" {
-		t.Fatalf("expected OnTradeClosedFn ExitReason=H8_DONCH10_EXIT, got %+v", closedRecs)
+	select {
+	case rec := <-closedCh:
+		if rec.ExitReason != "H8_DONCH10_EXIT" {
+			t.Fatalf("expected OnTradeClosedFn ExitReason=H8_DONCH10_EXIT, got %+v", rec)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for OnTradeClosedFn H8_DONCH10_EXIT callback")
 	}
 }
 
@@ -2408,12 +2409,9 @@ func TestBotEngine_OpenSLV6PositionPrioritizedAndCatchesUpAfterFetchFailure(t *t
 		OpenTime:       t0800.Add(-16 * time.Hour),
 	})
 
-	var closedMu sync.Mutex
-	var closed []broker.TradeClosedRecord
+	closedCh := make(chan broker.TradeClosedRecord, 4)
 	dry.OnTradeClosedFn = func(rec broker.TradeClosedRecord) {
-		closedMu.Lock()
-		closed = append(closed, rec)
-		closedMu.Unlock()
+		closedCh <- rec
 	}
 
 	eng := &BotEngine{
@@ -2510,10 +2508,13 @@ func TestBotEngine_OpenSLV6PositionPrioritizedAndCatchesUpAfterFetchFailure(t *t
 	if dry.HasActiveOrderOrPosition("XRPUSDT") {
 		t.Fatalf("expected XRPUSDT SLV6 position closed via 10:00 UTC catch-up after 08:00 fetch failure")
 	}
-	closedMu.Lock()
-	defer closedMu.Unlock()
-	if len(closed) != 1 || closed[0].ExitReason != "H8_DONCH10_EXIT" {
-		t.Fatalf("expected H8_DONCH10_EXIT on catch-up close, got %+v", closed)
+	select {
+	case rec := <-closedCh:
+		if rec.ExitReason != "H8_DONCH10_EXIT" {
+			t.Fatalf("expected H8_DONCH10_EXIT on catch-up close, got %+v", rec)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for OnTradeClosedFn H8_DONCH10_EXIT catch-up callback")
 	}
 }
 
@@ -2567,4 +2568,123 @@ func TestBotEngine_GetTelemetry_S5AActivePodsMeta(t *testing.T) {
 	if p6.ID != "SLV6" || p6.EntryOrderType != "MARKET" || p6.LimitTTL != "" || p6.RiskPct != 0.5 || p6.MaxSlots != 2 {
 		t.Fatalf("unexpected SLV6 pod meta: %+v", p6)
 	}
+}
+
+func TestBotEngine_GetTelemetry_RiskParityWithSizing(t *testing.T) {
+	makeCfg := func(baseRisk, maxEff, t1Pct, t1Mult, t2Pct, t2Mult float64) *config.Config {
+		return &config.Config{
+			DryRun:                      true,
+			Timeframe:                   "15m",
+			ScannerInterval:             15 * time.Minute,
+			EntryOrderType:              "MARKET",
+			RiskPerTradePct:             decimal.NewFromFloat(baseRisk),
+			MaxEffectiveRiskPerTradePct: maxEff,
+			Leverage:                    5.0,
+			MaxSlots:                    6,
+			DDThrottleThresholdPct:      t1Pct,
+			DDThrottleRiskMult:          t1Mult,
+			DDThrottleTier2ThresholdPct: t2Pct,
+			DDThrottleTier2RiskMult:     t2Mult,
+			Duo: config.DuoStrategyConfig{
+				SLV2: config.DuoSleeveConfig{
+					Enabled:          true,
+					EntryOrderType:   "MARKET",
+					RiskScale:        1.0,
+					SLATRMultiplier:  2.0,
+					MinSLDistancePct: decimal.NewFromFloat(0.01),
+					MaxSLDistancePct: 0.10,
+				},
+				SLV6: config.DuoSleeveConfig{
+					Enabled:          true,
+					EntryOrderType:   "MARKET",
+					RiskScale:        0.50,
+					SLATRMultiplier:  2.0,
+					MinSLDistancePct: decimal.NewFromFloat(0.01),
+					MaxSLDistancePct: 0.10,
+					MaxOwnSlots:      2,
+				},
+			},
+		}
+	}
+
+	assertPodMatchesSizing := func(t *testing.T, cfg *config.Config, ddPct float64, stratID, podID string, wantEffPct, wantNomPct float64) {
+		t.Helper()
+		var dry *broker.DryRunBroker
+		if ddPct > 0 {
+			peakEq := decimal.NewFromFloat(200.0)
+			curEq := peakEq.Mul(decimal.NewFromFloat(1.0 - ddPct))
+			dry = broker.NewDryRunBroker(curEq, broker.DryRunConfig{MaxSlots: 6, AccountLeverage: 5.0})
+			defer dry.Close()
+			dry.Mu.Lock()
+			dry.PeakEffectiveEquityUSDT = peakEq
+			dry.Mu.Unlock()
+		}
+		eng := &BotEngine{cfg: cfg, evaluatorCfg: strategy.FromAppConfig(*cfg)}
+		if dry != nil {
+			eng.broker = dry
+			eng.dryRunBroker = dry
+		}
+		telem := eng.getTelemetry()
+
+		var found bool
+		for _, pod := range telem.ActivePods {
+			if pod.ID != podID {
+				continue
+			}
+			found = true
+			if math.Abs(pod.RiskPct-wantEffPct) > 1e-6 || math.Abs(pod.NominalRiskPct-wantNomPct) > 1e-6 {
+				t.Fatalf("%s dd=%.2f: got RiskPct=%.4f NominalRiskPct=%.4f, want eff=%.4f nom=%.4f",
+					podID, ddPct, pod.RiskPct, pod.NominalRiskPct, wantEffPct, wantNomPct)
+			}
+
+			// Cross-check directly against BuildDuoOrderIntentDetailed (zero fees/slippage so sizing reflects pure equity risk).
+			evalCfg := strategy.FromAppConfig(*cfg)
+			evalCfg.Sizing.MaxSlotMarginFraction = decimal.NewFromFloat(1.0)
+			evalCfg.Sizing.AvailableBalanceBufferFraction = decimal.Zero
+			evalCfg.Sizing.MakerFeeRate = decimal.Zero
+			evalCfg.Sizing.TakerFeeRate = decimal.Zero
+			evalCfg.Sizing.SlippageRate = decimal.Zero
+			eq := decimal.NewFromFloat(1000.0)
+			snap := model.MarketSnapshot{
+				Symbol:               "SOLUSDT",
+				BestBid:              100.0,
+				BestAsk:              100.0,
+				MarkPrice:            100.0,
+				PortfolioDrawdownPct: ddPct,
+				Filter: model.ExchangeFilter{
+					TickSize: decimal.NewFromFloat(0.01),
+					StepSize: decimal.NewFromFloat(0.0001),
+					MinQty:   decimal.NewFromFloat(0.0001),
+				},
+			}
+			cand := strategy.DuoCandidate{
+				Approved:   true,
+				StrategyID: stratID,
+				Side:       model.SideLong,
+				Close:      100.0,
+				ATR14:      2.5, // SL = 100 - 2*2.5 = 95 (dist = 5)
+			}
+			intent, ok, reason, sub := strategy.BuildDuoOrderIntentDetailed(cand, snap, eq, eq, evalCfg)
+			if !ok {
+				t.Fatalf("BuildDuoOrderIntentDetailed failed: %s/%s", reason, sub)
+			}
+			actualRiskUSDT := intent.Qty.Mul(decimal.NewFromFloat(5.0))
+			actualRiskPct := math.Round(actualRiskUSDT.Div(eq).InexactFloat64()*10000) / 100
+			if math.Abs(actualRiskPct-pod.RiskPct) > 1e-6 {
+				t.Fatalf("%s telemetry RiskPct=%.4f diverges from sizing engine RiskPct=%.4f", podID, pod.RiskPct, actualRiskPct)
+			}
+		}
+		if !found {
+			t.Fatalf("pod %s not found in ActivePods", podID)
+		}
+	}
+
+	// Case 1 & 2: Base 1.5%, MaxEffective 1.0% -> SLV2 capped at 1.0%; SLV6 RiskScale=0.5 -> 0.5%.
+	cfgCap := makeCfg(0.015, 0.010, 0, 0, 0, 0)
+	assertPodMatchesSizing(t, cfgCap, 0.0, strategy.StrategyIDSLV2CTA4hLong, "SLV2", 1.0, 0.0)
+	assertPodMatchesSizing(t, cfgCap, 0.0, strategy.StrategyIDSLV6H8TrendLong, "SLV6", 0.5, 0.0)
+
+	// Case 3: Base 1.0%, 20% DD with Tier-2 mult 0.55 -> SLV2 effective 0.55%, nominal 1.00%.
+	cfgDD := makeCfg(0.010, 0.010, 0.10, 0.75, 0.18, 0.55)
+	assertPodMatchesSizing(t, cfgDD, 0.20, strategy.StrategyIDSLV2CTA4hLong, "SLV2", 0.55, 1.00)
 }
