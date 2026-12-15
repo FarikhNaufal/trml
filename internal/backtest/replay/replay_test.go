@@ -1040,3 +1040,193 @@ func TestReplayEngine_OnCandidateEventPreservesSLV5SLATRMultiplierOverride(t *te
 		t.Fatalf("expected SLV5 SLATRMultiplierOverride > 1.3 in CandidateEvent, got %+v", slv5Events[0].Candidate)
 	}
 }
+
+func TestReplay_CrossSymbolOpenSnapshotNoLookAhead(t *testing.T) {
+	d := decimal.NewFromInt
+	for _, existingClose := range []float64{100, 98, 93} {
+		for _, incoming := range []string{"ADAUSDT", "ETHUSDT"} {
+			t0 := time.Date(2025, 1, 1, 10, 0, 0, 0, time.UTC)
+			t1 := t0.Add(15 * time.Minute)
+			sb := simbroker.NewSimBroker(simbroker.SimBrokerConfig{
+				InitialEquityUSDT:     d(200),
+				MaxSlots:              3,
+				AccountLeverage:       5,
+				MaxDailyDrawdownPct:   -0.03,
+				TakerFeeSet:           true,
+				SlippageSet:           true,
+				EquityModeCompounding: true,
+			})
+			mkCandle := func(sym string, start time.Time, closePx float64) data.HistoricalCandle {
+				return data.HistoricalCandle{
+					Symbol:    sym,
+					OpenTime:  start,
+					CloseTime: start.Add(15*time.Minute - time.Millisecond),
+					Open:      100,
+					High:      100,
+					Low:       closePx,
+					Close:     closePx,
+				}
+			}
+			submit := func(sym string, when time.Time) {
+				ok, err := sb.SubmitLimitEntry(model.OrderIntent{
+					ClientOrderID:  sym,
+					Symbol:         sym,
+					Side:           model.SideLong,
+					StrategyID:     strategy.StrategyIDSLV2CTA4hLong,
+					EntryOrderType: "MARKET",
+					Qty:            decimal.NewFromFloat(0.2),
+					SLPrice:        d(92),
+					CreatedAt:      when,
+				})
+				if !ok || err != nil {
+					t.Fatalf("SubmitLimitEntry(%s): ok=%v err=%v", sym, ok, err)
+				}
+			}
+
+			submit("DOGEUSDT", t0)
+			sb.ProcessCandle(mkCandle("DOGEUSDT", t0, 100), 0)
+			sb.RealizedEquityUSDT = d(195) // already down $5 (-2.5%) since UTC day open
+			submit(incoming, t1)
+
+			candles := map[string][]data.HistoricalCandle{
+				"DOGEUSDT": {mkCandle("DOGEUSDT", t1, existingClose)},
+				incoming:   {mkCandle(incoming, t1, 100)},
+			}
+			eng := NewReplayEngine(ReplayConfig{SettleOpenPositionsAtEnd: true}, strategy.EvaluatorConfig{}, sb, candles, nil)
+			if err := eng.Run(context.Background()); err != nil {
+				t.Fatalf("eng.Run: %v", err)
+			}
+
+			var eq decimal.Decimal
+			for _, tr := range sb.ClosedTrades {
+				if tr.Symbol == incoming {
+					eq = tr.EntrySizingEquityUSDT
+					if !tr.EntryTime.Equal(t1) {
+						t.Fatalf("unexpected entry time %v", tr.EntryTime)
+					}
+				}
+			}
+			if !eq.Equal(d(195)) {
+				t.Fatalf("existingClose=%.0f incoming=%s: want bar-open EntrySizingEquityUSDT=195, got %s (breaker=%v)",
+					existingClose, incoming, eq, sb.CircuitBreakerTripped)
+			}
+		}
+	}
+}
+
+func TestReplay_SymbolRenamingInvariance(t *testing.T) {
+	type runSummary struct {
+		mktSizingEq decimal.Decimal
+		limSizingEq decimal.Decimal
+		finalRealEq decimal.Decimal
+		breaker     bool
+		totalNet    decimal.Decimal
+		tradeCount  int
+	}
+
+	runWithNames := func(openSym, mktSym, limSym string) runSummary {
+		t0 := time.Date(2025, 2, 1, 7, 45, 0, 0, time.UTC)
+		t1 := time.Date(2025, 2, 1, 8, 0, 0, 0, time.UTC) // 08:00 UTC triggers funding settlement
+		sb := simbroker.NewSimBroker(simbroker.SimBrokerConfig{
+			InitialEquityUSDT:     decimal.NewFromInt(200),
+			MaxSlots:              6,
+			AccountLeverage:       5,
+			MaxDailyDrawdownPct:   -0.03,
+			MakerFeeRate:          decimal.NewFromFloat(0.0002),
+			TakerFeeRate:          decimal.NewFromFloat(0.0005),
+			SlippageRate:          decimal.Zero,
+			MakerFeeSet:           true,
+			TakerFeeSet:           true,
+			SlippageSet:           true,
+			EquityModeCompounding: true,
+			CandleDuration:        15 * time.Minute,
+		})
+
+		openInitCandle := data.HistoricalCandle{
+			Symbol: openSym, OpenTime: t0, CloseTime: t0.Add(15*time.Minute - time.Millisecond),
+			Open: 100, High: 100, Low: 100, Close: 100, QuoteVolume: 1_000_000,
+		}
+		if ok, err := sb.SubmitLimitEntry(model.OrderIntent{
+			ClientOrderID: "OPEN_1", Symbol: openSym, Side: model.SideLong,
+			StrategyID: strategy.StrategyIDSLV2CTA4hLong, EntryOrderType: "MARKET",
+			Qty: decimal.NewFromFloat(0.25), SLPrice: decimal.NewFromInt(92), CreatedAt: t0,
+		}); !ok || err != nil {
+			t.Fatalf("submit open: ok=%v err=%v", ok, err)
+		}
+		sb.ProcessCandle(openInitCandle, 0)
+		sb.RealizedEquityUSDT = decimal.NewFromInt(195)
+
+		if ok, err := sb.SubmitLimitEntry(model.OrderIntent{
+			ClientOrderID: "MKT_1", Symbol: mktSym, Side: model.SideLong,
+			StrategyID: strategy.StrategyIDSLV6H8TrendLong, EntryOrderType: "MARKET",
+			Qty: decimal.NewFromFloat(0.2), SLPrice: decimal.NewFromInt(92), CreatedAt: t1,
+		}); !ok || err != nil {
+			t.Fatalf("submit mkt: ok=%v err=%v", ok, err)
+		}
+		if ok, err := sb.SubmitLimitEntry(model.OrderIntent{
+			ClientOrderID: "LIM_1", Symbol: limSym, Side: model.SideLong,
+			StrategyID: strategy.StrategyIDSLV2CTA4hLong, EntryOrderType: "LIMIT",
+			LimitPrice: decimal.NewFromInt(99), LimitTTL: time.Hour,
+			Qty: decimal.NewFromFloat(0.2), SLPrice: decimal.NewFromInt(92), CreatedAt: t1,
+		}); !ok || err != nil {
+			t.Fatalf("submit lim: ok=%v err=%v", ok, err)
+		}
+
+		fm := data.NewFundingManager("")
+		fm.SetRatesForTesting(openSym, []data.HistoricalFundingRate{{
+			FundingTime: t1, FundingRate: 0.001, IntervalHours: 8,
+		}})
+
+		candles := map[string][]data.HistoricalCandle{
+			openSym: {{
+				Symbol: openSym, OpenTime: t1, CloseTime: t1.Add(15*time.Minute - time.Millisecond),
+				Open: 100, High: 100, Low: 91, Close: 92, QuoteVolume: 1_000_000,
+			}},
+			mktSym: {{
+				Symbol: mktSym, OpenTime: t1, CloseTime: t1.Add(15*time.Minute - time.Millisecond),
+				Open: 100, High: 101, Low: 99, Close: 100.5, QuoteVolume: 1_000_000,
+			}},
+			limSym: {{
+				Symbol: limSym, OpenTime: t1, CloseTime: t1.Add(15*time.Minute - time.Millisecond),
+				Open: 100, High: 100.5, Low: 98, Close: 100, QuoteVolume: 5_000_000,
+			}},
+		}
+		eng := NewReplayEngine(ReplayConfig{
+			FundingMgr:               fm,
+			SettleOpenPositionsAtEnd: true,
+		}, strategy.EvaluatorConfig{CandleDuration: 15 * time.Minute}, sb, candles, nil)
+		if err := eng.Run(context.Background()); err != nil {
+			t.Fatalf("eng.Run: %v", err)
+		}
+
+		out := runSummary{
+			finalRealEq: sb.RealizedEquityUSDT,
+			breaker:     sb.CircuitBreakerTripped,
+			tradeCount:  len(sb.ClosedTrades),
+		}
+		for _, tr := range sb.ClosedTrades {
+			out.totalNet = out.totalNet.Add(tr.NetPnL)
+			if tr.Symbol == mktSym {
+				out.mktSizingEq = tr.EntrySizingEquityUSDT
+			} else if tr.Symbol == limSym {
+				out.limSizingEq = tr.EntrySizingEquityUSDT
+			}
+		}
+		return out
+	}
+
+	r1 := runWithNames("AAAUSDT", "MMMUSDT", "ZZZUSDT")
+	r2 := runWithNames("ZZZUSDT", "MMMUSDT", "AAAUSDT")
+
+	if !r1.mktSizingEq.Equal(r2.mktSizingEq) ||
+		!r1.limSizingEq.Equal(r2.limSizingEq) ||
+		!r1.finalRealEq.Equal(r2.finalRealEq) ||
+		!r1.totalNet.Equal(r2.totalNet) ||
+		r1.breaker != r2.breaker ||
+		r1.tradeCount != r2.tradeCount {
+		t.Fatalf("replay must be invariant under symbol renaming:\nr1=%+v\nr2=%+v", r1, r2)
+	}
+	if r1.mktSizingEq.IsZero() || r1.limSizingEq.IsZero() {
+		t.Fatalf("expected both MARKET and LIMIT fills to execute at bar-open equity, got r1=%+v", r1)
+	}
+}

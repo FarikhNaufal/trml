@@ -582,6 +582,7 @@ func exportModeArtifacts(
 					net, _ := tr.NetPnL.Float64()
 					fee, _ := tr.FeeTotal.Float64()
 					fund, _ := tr.FundingTotal.Float64()
+					sizingEq, _ := tr.EntrySizingEquityUSDT.Float64()
 					tradeRows = append(tradeRows, []string{
 						v.ID, tr.Symbol, string(tr.Side), tr.StrategyID, metrics.SleeveShortTag(tr.StrategyID),
 						tr.SignalTime.UTC().Format(time.RFC3339),
@@ -590,6 +591,7 @@ func exportModeArtifacts(
 						fmt.Sprintf("%.6f", ep), fmt.Sprintf("%.6f", xp), fmt.Sprintf("%.6f", slp),
 						fmt.Sprintf("%.6f", qty), fmt.Sprintf("%.4f", net), fmt.Sprintf("%.4f", fee),
 						fmt.Sprintf("%.4f", fund), strconv.FormatBool(tr.EntryWasMaker), tr.ExitReason,
+						fmt.Sprintf("%.4f", sizingEq),
 					})
 				}
 			}
@@ -692,7 +694,7 @@ func exportModeArtifacts(
 		return res, err
 	}
 	if err := writeCSV(filepath.Join(outDir, modePrefix+"_trades_175x.csv"),
-		[]string{"variant", "symbol", "side", "strategy_id", "sleeve", "signal_time", "entry_time", "exit_time", "entry_price", "exit_price", "sl_price", "initial_qty", "net_pnl", "fee_total", "funding_total", "entry_was_maker", "exit_reason"},
+		[]string{"variant", "symbol", "side", "strategy_id", "sleeve", "signal_time", "entry_time", "exit_time", "entry_price", "exit_price", "sl_price", "initial_qty", "net_pnl", "fee_total", "funding_total", "entry_was_maker", "exit_reason", "entry_sizing_equity_usdt"},
 		tradeRows); err != nil {
 		return res, err
 	}

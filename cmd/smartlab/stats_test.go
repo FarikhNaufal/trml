@@ -458,3 +458,47 @@ func TestComputePostFillSLRiskAudit_UsesFillTimeSizingEquityWithFloatingLoss(t *
 	}
 	t.Fatalf("missing SLV2 row in integrated audit output")
 }
+
+func TestExportModeArtifacts_IncludesEntrySizingEquityColumn(t *testing.T) {
+	outDir := t.TempDir()
+	now := time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC)
+	variants := []variantSpec{{ID: "S5A_TEST"}}
+	outcomes := []sliceOutcome{{
+		Label:     "2025",
+		Year:      2025,
+		VariantID: "S5A_TEST",
+		Stress:    1.75,
+		Summary:   metrics.BacktestSummary{TotalNetPnL: 10.0},
+		RawTrades: []simbroker.SimTradeRecord{{
+			Symbol:                "SOLUSDT",
+			Side:                  model.SideLong,
+			StrategyID:            strategy.StrategyIDSLV2CTA4hLong,
+			SignalTime:            now,
+			EntryTime:             now,
+			ExitTime:              now.Add(4 * time.Hour),
+			EntryPrice:            decimal.NewFromInt(100),
+			ExitPrice:             decimal.NewFromInt(105),
+			SLPrice:               decimal.NewFromInt(95),
+			InitialQty:            decimal.NewFromFloat(0.4),
+			NetPnL:                decimal.NewFromFloat(1.95),
+			FeeTotal:              decimal.NewFromFloat(0.05),
+			FundingTotal:          decimal.Zero,
+			EntryWasMaker:         true,
+			ExitReason:            "TRAILING_STOP",
+			EntrySizingEquityUSDT: decimal.NewFromFloat(187.65),
+		}},
+		DayReturns: map[string]float64{"2025-03-01": 0.01},
+	}}
+
+	if _, err := exportModeArtifacts(outDir, "annual", variants, outcomes, []float64{1.75}, 200.0, 449, 0.0002, 0.0005); err != nil {
+		t.Fatalf("exportModeArtifacts: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(outDir, "annual_trades_175x.csv"))
+	if err != nil {
+		t.Fatalf("ReadFile(annual_trades_175x.csv): %v", err)
+	}
+	csvText := string(raw)
+	if !strings.Contains(csvText, ",entry_sizing_equity_usdt\n") || !strings.Contains(csvText, ",187.6500\n") {
+		t.Fatalf("expected entry_sizing_equity_usdt header and 187.6500 row in trades CSV, got:\n%s", csvText)
+	}
+}
