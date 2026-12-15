@@ -1022,3 +1022,175 @@ func TestReconcileLivePositionsAtBoot_GetPositionRiskFailureHaltsEntriesFailClos
 		t.Fatalf("expected existing SOLUSDT SL protection preserved even on GetPositionRisk failure, got %+v", prot)
 	}
 }
+
+func TestReconcileLivePositionsAtBoot_IdentityMismatchInvalidatesStaleMetadataAndSL(t *testing.T) {
+	cases := []string{"flip", "long_replacement", "all_risk_fail_uses_fresher_account", "retry_exposure_change", "retry_partial_reduction"}
+	for _, tc := range cases {
+		t.Run(tc, func(t *testing.T) {
+			db, err := storage.OpenDB(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			repo := storage.NewRepository(db)
+			ctx := context.Background()
+			now := time.Now().UTC()
+			if err := repo.SaveLivePosition(ctx, storage.StoredLivePosition{
+				Symbol:                   "SOLUSDT",
+				Side:                     "LONG",
+				StrategyID:               strategy.StrategyIDSLV6H8TrendLong,
+				Qty:                      decimal.NewFromInt(1),
+				InitialQty:               decimal.NewFromInt(1),
+				EntryPrice:               decimal.NewFromInt(100),
+				SLOrderID:                9401,
+				SLClientAlgoID:           "ALGO_SL_9401",
+				SLPrice:                  decimal.NewFromInt(94),
+				InitialSLPrice:           decimal.NewFromInt(94),
+				OpenedAt:                 now.Add(-time.Hour),
+				UpdatedAt:                now.Add(-time.Minute),
+				PendingExitReason:        "H8_EMA50_EXIT",
+				PendingExitSide:          "LONG",
+				PendingExitStrategyID:    strategy.StrategyIDSLV6H8TrendLong,
+				PendingExitClientOrderID: "OLD_ENTRY",
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			amt, px := "-2", "130"
+			if tc == "long_replacement" {
+				amt = "2"
+			} else if tc == "retry_exposure_change" || tc == "retry_partial_reduction" {
+				amt, px = "1", "100"
+			}
+			rows := []map[string]any{{
+				"symbol":           "SOLUSDT",
+				"positionAmt":      amt,
+				"entryPrice":       px,
+				"unRealizedProfit": "0",
+				"unrealizedProfit": "0",
+			}}
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/fapi/v2/account":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"totalWalletBalance":    "200",
+						"availableBalance":      "180",
+						"totalUnrealizedProfit": "0",
+						"positions":             rows,
+					})
+				case "/fapi/v2/positionRisk":
+					if tc == "all_risk_fail_uses_fresher_account" {
+						http.Error(w, "server error", http.StatusInternalServerError)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(rows)
+				case "/fapi/v1/openOrders", "/fapi/v1/openAlgoOrders":
+					_, _ = w.Write([]byte("[]"))
+				case "/fapi/v1/algoOrder", "/fapi/v1/order":
+					_, _ = w.Write([]byte(`{"code":200,"msg":"success"}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			eng := newLiveTestBotEngine(t, repo, srv.URL)
+			b := eng.liveBroker
+			defer b.Close()
+
+			type observed struct {
+				side   model.Side
+				qty    decimal.Decimal
+				sl     decimal.Decimal
+				reason string
+			}
+			stops := make(chan observed, 4)
+			closes := make(chan observed, 4)
+			b.PlaceAlgoOrderFn = func(ctx context.Context, sym string, side model.Side, ot string, qty, sl decimal.Decimal, cid string) (int64, error) {
+				stops <- observed{side: side, qty: qty, sl: sl, reason: ot}
+				if (tc == "flip" || tc == "all_risk_fail_uses_fresher_account") && side == model.SideLong && sl.LessThan(decimal.NewFromInt(130)) {
+					return 0, errors.New("-2021 Order would immediately trigger")
+				}
+				return 444, nil
+			}
+			b.EmergencyMarketCloseFn = func(ctx context.Context, sym string, side model.Side, qty decimal.Decimal, reason string) error {
+				closes <- observed{side: side, qty: qty, reason: reason}
+				return nil
+			}
+
+			eng.reconcileLivePositionsAtBoot(ctx, repo)
+
+			if tc == "retry_exposure_change" {
+				b.FetchAccountFn = func(ctx context.Context) (decimal.Decimal, decimal.Decimal, decimal.Decimal, map[string]model.LivePosition, error) {
+					return decimal.NewFromInt(200), decimal.Zero, decimal.NewFromInt(100), map[string]model.LivePosition{
+						"SOLUSDT": {Symbol: "SOLUSDT", Side: model.SideLong, Qty: decimal.NewFromInt(2), EntryPrice: decimal.NewFromInt(130)},
+					}, nil
+				}
+				b.ProcessPendingStrategyExits(now.Add(time.Minute))
+				select {
+				case c := <-closes:
+					t.Fatalf("stale pending exit dispatched after exposure change: %+v", c)
+				case <-time.After(150 * time.Millisecond):
+				}
+				return
+			}
+			if tc == "retry_partial_reduction" {
+				b.FetchAccountFn = func(ctx context.Context) (decimal.Decimal, decimal.Decimal, decimal.Decimal, map[string]model.LivePosition, error) {
+					return decimal.NewFromInt(200), decimal.Zero, decimal.NewFromInt(150), map[string]model.LivePosition{
+						"SOLUSDT": {Symbol: "SOLUSDT", Side: model.SideLong, Qty: decimal.NewFromFloat(0.5), EntryPrice: decimal.NewFromInt(100)},
+					}, nil
+				}
+				b.ProcessPendingStrategyExits(now.Add(time.Minute))
+				select {
+				case c := <-closes:
+					if c.side != model.SideLong || !c.qty.Equal(decimal.NewFromFloat(0.5)) || c.reason != "H8_EMA50_EXIT" {
+						t.Fatalf("expected valid partial pending exit retry for qty=0.5 H8_EMA50_EXIT, got %+v", c)
+					}
+				case <-time.After(300 * time.Millisecond):
+					t.Fatalf("expected valid partial pending exit retry to dispatch close")
+				}
+				return
+			}
+
+			b.Mu.Lock()
+			restoredStrat := b.PositionStrategyIDs["SOLUSDT"]
+			restoredSide := b.PositionSides["SOLUSDT"]
+			restoredProt := b.Protections["SOLUSDT"]
+			b.Mu.Unlock()
+			if restoredStrat != "UNKNOWN" {
+				t.Fatalf("%s: expected strategy reset to UNKNOWN on mismatched exposure, got %s", tc, restoredStrat)
+			}
+			if tc == "flip" || tc == "all_risk_fail_uses_fresher_account" {
+				if restoredSide != model.SideShort {
+					t.Fatalf("%s: expected SHORT side preserved, got %s", tc, restoredSide)
+				}
+			}
+			if restoredProt != nil && restoredProt.SLPrice.Equal(decimal.NewFromInt(94)) {
+				t.Fatalf("%s: old SL 94 leaked onto replacement exposure", tc)
+			}
+
+			b.RepairFailedProtections(now.Add(time.Minute))
+			select {
+			case s := <-stops:
+				if s.sl.Equal(decimal.NewFromInt(94)) {
+					t.Fatalf("%s: SL repair reused stale SL 94", tc)
+				}
+				if (tc == "flip" || tc == "all_risk_fail_uses_fresher_account") && !s.sl.GreaterThan(decimal.NewFromInt(130)) {
+					t.Fatalf("%s: expected BUY STOP > 130 for SHORT@130, got %s", tc, s.sl)
+				}
+				if tc == "long_replacement" && (!s.sl.GreaterThan(decimal.NewFromInt(125)) || !s.sl.LessThan(decimal.NewFromInt(130))) {
+					t.Fatalf("%s: expected SELL STOP near 128.05 for LONG@130, got %s", tc, s.sl)
+				}
+			case <-time.After(300 * time.Millisecond):
+				t.Fatalf("%s: timed out waiting for SL repair order", tc)
+			}
+			select {
+			case c := <-closes:
+				t.Fatalf("%s: unexpected emergency close %+v", tc, c)
+			case <-time.After(100 * time.Millisecond):
+			}
+		})
+	}
+}

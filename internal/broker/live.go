@@ -101,6 +101,8 @@ type pendingStrategyExit struct {
 	strategyID    string
 	clientOrderID string
 	openTime      time.Time
+	qty           decimal.Decimal
+	entryPrice    decimal.Decimal
 	generation    uint64
 	side          model.Side
 	reason        string

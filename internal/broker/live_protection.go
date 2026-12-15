@@ -983,6 +983,8 @@ func (b *BinanceLiveBroker) latchPendingStrategyExitLocked(symbol, strategyID, r
 		strategyID:    normalizeBrokerStrategyID(strategyID),
 		clientOrderID: b.PositionClientOrderIDs[symbol],
 		openTime:      b.PositionOpenTimes[symbol],
+		qty:           b.ActivePositions[symbol],
+		entryPrice:    b.PositionEntryPrices[symbol],
 		generation:    b.currentPositionGenerationLocked(symbol),
 		side:          side,
 		reason:        strings.TrimSpace(reason),
@@ -1014,6 +1016,22 @@ func (b *BinanceLiveBroker) pendingExitMatchesPositionLocked(sym string, pend *p
 	}
 	if !pend.openTime.IsZero() && !b.PositionOpenTimes[sym].Equal(pend.openTime) {
 		return decimal.Zero, false
+	}
+	if pend.qty.GreaterThan(decimal.Zero) && qty.GreaterThan(pend.qty) {
+		return decimal.Zero, false
+	}
+	if pend.entryPrice.GreaterThan(decimal.Zero) {
+		curEntry := b.PositionEntryPrices[sym]
+		if curEntry.LessThanOrEqual(decimal.Zero) {
+			return decimal.Zero, false
+		}
+		relDelta, _ := curEntry.Sub(pend.entryPrice).Abs().Div(pend.entryPrice).Float64()
+		if relDelta > 0.001 {
+			return decimal.Zero, false
+		}
+	}
+	if pend.qty.GreaterThan(decimal.Zero) && qty.LessThan(pend.qty) {
+		pend.qty = qty
 	}
 	return qty, true
 }
@@ -1434,6 +1452,7 @@ func (b *BinanceLiveBroker) ProcessPendingStrategyExits(now time.Time) {
 		qty, match := b.pendingExitMatchesPositionLocked(sym, pend)
 		if !match || !qty.GreaterThan(decimal.Zero) {
 			delete(b.ops.pendingStrategyExits, sym)
+			b.notifyPositionSavedLocked(sym)
 			continue
 		}
 		backoffUntil := b.ops.emergencyFailBackoff[sym]
@@ -1470,6 +1489,7 @@ func (b *BinanceLiveBroker) ProcessPendingStrategyExits(now time.Time) {
 		qty, match := b.pendingExitMatchesPositionLocked(sym, pend)
 		if !match || !qty.GreaterThan(decimal.Zero) {
 			delete(b.ops.pendingStrategyExits, sym)
+			b.notifyPositionSavedLocked(sym)
 			continue
 		}
 		backoffUntil := b.ops.emergencyFailBackoff[sym]

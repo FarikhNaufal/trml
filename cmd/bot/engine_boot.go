@@ -17,23 +17,33 @@ import (
 	"trml/internal/strategy"
 )
 
+func storedPositionMatchesExchange(sp storage.StoredLivePosition, actualSide model.Side, exQty, exEntry decimal.Decimal) (bool, string) {
+	if sp.Side != "" && model.Side(sp.Side) != actualSide {
+		return false, fmt.Sprintf("side mismatch (stored=%s exchange=%s)", sp.Side, actualSide)
+	}
+	if sp.Qty.LessThanOrEqual(decimal.Zero) || exQty.LessThanOrEqual(decimal.Zero) {
+		return false, fmt.Sprintf("invalid quantity (stored=%s exchange=%s)", sp.Qty, exQty)
+	}
+	if sp.EntryPrice.LessThanOrEqual(decimal.Zero) || exEntry.LessThanOrEqual(decimal.Zero) {
+		return false, fmt.Sprintf("missing entry price (stored=%s exchange=%s)", sp.EntryPrice, exEntry)
+	}
+	relDelta, _ := exEntry.Sub(sp.EntryPrice).Abs().Div(sp.EntryPrice).Float64()
+	if relDelta > 0.001 {
+		return false, fmt.Sprintf("entry price changed (stored=%s exchange=%s)", sp.EntryPrice, exEntry)
+	}
+	return true, ""
+}
+
 func pendingExitMatchesExchangePosition(sp storage.StoredLivePosition, ep exchange.PositionRiskResponse, actualSide model.Side) (bool, string) {
 	if strings.TrimSpace(sp.PendingExitReason) == "" {
 		return false, ""
 	}
-	if sp.Side != "" && model.Side(sp.Side) != actualSide {
-		return false, fmt.Sprintf("side mismatch (stored=%s exchange=%s)", sp.Side, actualSide)
-	}
 	exQty := ep.PositionAmt.Abs()
-	if sp.Qty.LessThanOrEqual(decimal.Zero) || exQty.GreaterThan(sp.Qty) {
+	if matchOK, reason := storedPositionMatchesExchange(sp, actualSide, exQty, ep.EntryPrice); !matchOK {
+		return false, reason
+	}
+	if exQty.GreaterThan(sp.Qty) {
 		return false, fmt.Sprintf("quantity increased or invalid (stored=%s exchange=%s)", sp.Qty, exQty)
-	}
-	if sp.EntryPrice.LessThanOrEqual(decimal.Zero) || ep.EntryPrice.LessThanOrEqual(decimal.Zero) {
-		return false, fmt.Sprintf("missing entry price (stored=%s exchange=%s)", sp.EntryPrice, ep.EntryPrice)
-	}
-	relDelta, _ := ep.EntryPrice.Sub(sp.EntryPrice).Abs().Div(sp.EntryPrice).Float64()
-	if relDelta > 0.001 {
-		return false, fmt.Sprintf("entry price changed (stored=%s exchange=%s)", sp.EntryPrice, ep.EntryPrice)
 	}
 	return true, ""
 }
@@ -117,33 +127,73 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 		storedSymSet := make(map[string]bool, len(storedLivePositions))
 		for _, sp := range storedLivePositions {
 			storedSymSet[sp.Symbol] = true
+			e.liveBroker.Mu.Lock()
+			liveQty := e.liveBroker.ActivePositions[sp.Symbol]
+			liveSide := e.liveBroker.PositionSides[sp.Symbol]
+			liveEntry := e.liveBroker.PositionEntryPrices[sp.Symbol]
+			e.liveBroker.Mu.Unlock()
+			if liveQty.GreaterThan(decimal.Zero) {
+				if matchOK, mismatchReason := storedPositionMatchesExchange(sp, liveSide, liveQty, liveEntry); !matchOK {
+					slog.Warn("reconcile: skipping stale DB position during GetPositionRisk fallback because fresher exchange account snapshot disagrees",
+						"symbol", sp.Symbol, "storedSide", sp.Side, "exchangeSide", liveSide,
+						"storedQty", sp.Qty, "exchangeQty", liveQty, "storedEntry", sp.EntryPrice, "exchangeEntry", liveEntry,
+						"mismatch", mismatchReason)
+					continue
+				}
+				if sp.PendingExitReason != "" {
+					signedLive := liveQty
+					if liveSide == model.SideShort {
+						signedLive = liveQty.Neg()
+					}
+					if okPend, pendReason := pendingExitMatchesExchangePosition(sp, exchange.PositionRiskResponse{PositionAmt: signedLive, EntryPrice: liveEntry}, liveSide); !okPend {
+						slog.Warn("reconcile: discarding stale pending exit during GetPositionRisk fallback",
+							"symbol", sp.Symbol, "reason", sp.PendingExitReason, "mismatch", pendReason)
+						sp.PendingExitReason = ""
+						sp.PendingExitStrategyID = ""
+						sp.PendingExitSide = ""
+						sp.PendingExitClientOrderID = ""
+					}
+				}
+			}
+			restoreQty := sp.Qty
+			restoreEntry := sp.EntryPrice
+			if liveQty.GreaterThan(decimal.Zero) {
+				restoreQty = liveQty
+				if liveEntry.GreaterThan(decimal.Zero) {
+					restoreEntry = liveEntry
+				}
+			}
 			e.liveBroker.RestoreOpenPosition(&broker.LiveOpenPosition{
-				Symbol:           sp.Symbol,
-				Side:             model.Side(sp.Side),
-				StrategyID:       sp.StrategyID,
-				Qty:              sp.Qty,
-				InitialQty:       sp.InitialQty,
-				ProtectedQty:     sp.Qty,
-				EntryPrice:       sp.EntryPrice,
-				SLOrderID:        sp.SLOrderID,
-				SLClientAlgoID:   sp.SLClientAlgoID,
-				SLPrice:          sp.SLPrice,
-				InitialSLPrice:   sp.InitialSLPrice,
-				TPOrderID:        sp.TPOrderID,
-				TPClientAlgoID:   sp.TPClientAlgoID,
-				TPPrice:          sp.TPPrice,
-				TP1Price:         sp.TP1Price,
-				TP1OrderID:       sp.TP1OrderID,
-				TP1ClientOrderID: sp.TP1ClientOrderID,
-				IsTP1Hit:         sp.IsTP1Hit,
-				ATRAtEntry:       sp.ATRAtEntry,
-				ProtectionTier:   sp.ProtectionTier,
-				SignalAuditID:    sp.SignalAuditID,
-				OpenTime:         sp.OpenedAt,
-				MaxMAE:           sp.MaxMAE,
-				MaxMFE:           sp.MaxMFE,
-				PeakPrice:        sp.PeakPrice,
-				UpdatedAt:        sp.UpdatedAt,
+				Symbol:                   sp.Symbol,
+				Side:                     model.Side(sp.Side),
+				StrategyID:               sp.StrategyID,
+				Qty:                      restoreQty,
+				InitialQty:               sp.InitialQty,
+				ProtectedQty:             sp.Qty,
+				EntryPrice:               restoreEntry,
+				SLOrderID:                sp.SLOrderID,
+				SLClientAlgoID:           sp.SLClientAlgoID,
+				SLPrice:                  sp.SLPrice,
+				InitialSLPrice:           sp.InitialSLPrice,
+				TPOrderID:                sp.TPOrderID,
+				TPClientAlgoID:           sp.TPClientAlgoID,
+				TPPrice:                  sp.TPPrice,
+				TP1Price:                 sp.TP1Price,
+				TP1OrderID:               sp.TP1OrderID,
+				TP1ClientOrderID:         sp.TP1ClientOrderID,
+				IsTP1Hit:                 sp.IsTP1Hit,
+				ATRAtEntry:               sp.ATRAtEntry,
+				ProtectionTier:           sp.ProtectionTier,
+				SignalAuditID:            sp.SignalAuditID,
+				OpenTime:                 sp.OpenedAt,
+				MaxMAE:                   sp.MaxMAE,
+				MaxMFE:                   sp.MaxMFE,
+				PeakPrice:                sp.PeakPrice,
+				UpdatedAt:                sp.UpdatedAt,
+				PendingExitReason:        sp.PendingExitReason,
+				PendingExitStrategyID:    sp.PendingExitStrategyID,
+				PendingExitSide:          model.Side(sp.PendingExitSide),
+				PendingExitClientOrderID: sp.PendingExitClientOrderID,
 			})
 		}
 		e.liveBroker.Mu.Lock()
@@ -274,18 +324,32 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 			if ep.PositionAmt.IsNegative() {
 				actualSide = model.SideShort
 			}
-			if sp.Side != "" && model.Side(sp.Side) != actualSide {
-				slog.Warn("reconcile: stored position side disagrees with Binance PositionAmt; resetting stale protections",
-					"symbol", sym, "storedSide", sp.Side, "exchangeSide", actualSide)
-				sp.SLOrderID = 0
-				sp.SLClientAlgoID = ""
-				sp.TPOrderID = 0
-				sp.TPClientAlgoID = ""
-				sp.PendingExitReason = ""
-				sp.PendingExitStrategyID = ""
-				sp.PendingExitSide = ""
-				sp.PendingExitClientOrderID = ""
-			} else if sp.PendingExitReason != "" {
+			exQty := ep.PositionAmt.Abs()
+			if matchOK, mismatchReason := storedPositionMatchesExchange(sp, actualSide, exQty, ep.EntryPrice); !matchOK {
+				slog.Warn("reconcile: stored position identity mismatches live exchange position; detaching stale metadata and reconciling via orphan policy",
+					"symbol", sym, "storedSide", sp.Side, "exchangeSide", actualSide,
+					"storedQty", sp.Qty, "exchangeQty", exQty, "storedEntry", sp.EntryPrice, "exchangeEntry", ep.EntryPrice,
+					"mismatch", mismatchReason)
+				for _, algoID := range []int64{sp.SLOrderID, sp.TPOrderID} {
+					if algoID != 0 {
+						ctxC, cancelC := context.WithTimeout(ctx, 5*time.Second)
+						_ = e.client.CancelAlgoOrder(ctxC, sym, algoID)
+						cancelC()
+					}
+				}
+				if sp.TP1OrderID != 0 {
+					ctxC, cancelC := context.WithTimeout(ctx, 5*time.Second)
+					_ = e.client.CancelOrder(ctxC, sym, sp.TP1OrderID, sp.TP1ClientOrderID)
+					cancelC()
+				}
+				e.liveBroker.ClearSymbolState(sym)
+				delete(storedMap, sym)
+				if delErr := repo.DeleteLivePosition(ctx, sym); delErr != nil {
+					slog.Error("reconcile: failed to delete mismatched stale live position from database", "symbol", sym, "err", delErr)
+				}
+				continue
+			}
+			if sp.PendingExitReason != "" {
 				if matchOK, mismatchReason := pendingExitMatchesExchangePosition(sp, ep, actualSide); !matchOK {
 					slog.Warn("reconcile: discarding persisted pending strategy exit because exchange position identity changed",
 						"symbol", sym, "reason", sp.PendingExitReason, "mismatch", mismatchReason)
@@ -299,7 +363,7 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 				Symbol:                   sp.Symbol,
 				Side:                     actualSide,
 				StrategyID:               sp.StrategyID,
-				Qty:                      ep.PositionAmt.Abs(),
+				Qty:                      exQty,
 				InitialQty:               sp.InitialQty,
 				ProtectedQty:             sp.Qty,
 				EntryPrice:               ep.EntryPrice,

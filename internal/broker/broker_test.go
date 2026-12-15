@@ -11711,3 +11711,74 @@ func TestLiveBroker_StaleSameSideReopenedDuringQueryOrder_AndTP1WrongSide(t *tes
 		})
 	}
 }
+
+func TestLiveBroker_PendingStrategyExitRetry_GuardsExposureIncreaseAndAllowsPartialClose(t *testing.T) {
+	now := time.Now().UTC()
+	seed := func(b *BinanceLiveBroker) {
+		b.Mu.Lock()
+		b.ActivePositions["SOLUSDT"] = decimal.NewFromInt(1)
+		b.PositionSides["SOLUSDT"] = model.SideLong
+		b.PositionEntryPrices["SOLUSDT"] = decimal.NewFromInt(100)
+		b.PositionStrategyIDs["SOLUSDT"] = strategy.StrategyIDSLV6H8TrendLong
+		b.PositionClientOrderIDs["SOLUSDT"] = "CID_1"
+		b.PositionOpenTimes["SOLUSDT"] = now.Add(-time.Hour)
+		b.Protections["SOLUSDT"] = &model.LivePositionProtection{
+			Symbol:       "SOLUSDT",
+			Side:         model.SideLong,
+			SLOrderID:    500,
+			SLPrice:      decimal.NewFromInt(94),
+			SLStatus:     model.ProtectionAcked,
+			ProtectedQty: decimal.NewFromInt(1),
+		}
+		b.latchPendingStrategyExitLocked("SOLUSDT", strategy.StrategyIDSLV6H8TrendLong, "H8_EMA50_EXIT", model.SideLong, now.Add(-time.Minute))
+		b.Mu.Unlock()
+	}
+
+	t.Run("rejects_when_refresh_increases_qty_or_changes_entry", func(t *testing.T) {
+		b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 6, AccountLeverage: 5})
+		defer b.Close()
+		seed(b)
+		var closes atomic.Int32
+		b.EmergencyMarketCloseFn = func(ctx context.Context, sym string, side model.Side, qty decimal.Decimal, reason string) error {
+			closes.Add(1)
+			return nil
+		}
+		b.FetchAccountFn = func(ctx context.Context) (decimal.Decimal, decimal.Decimal, decimal.Decimal, map[string]model.LivePosition, error) {
+			return decimal.NewFromInt(200), decimal.Zero, decimal.NewFromInt(100), map[string]model.LivePosition{
+				"SOLUSDT": {Symbol: "SOLUSDT", Side: model.SideLong, Qty: decimal.NewFromInt(2), EntryPrice: decimal.NewFromInt(130)},
+			}, nil
+		}
+		b.ProcessPendingStrategyExits(now)
+		waitLiveBrokerAsync(b)
+		if closes.Load() != 0 {
+			t.Fatalf("expected stale pending exit NOT dispatched after exposure change, got %d", closes.Load())
+		}
+	})
+
+	t.Run("allows_verified_partial_reduction_same_entry", func(t *testing.T) {
+		b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 6, AccountLeverage: 5})
+		defer b.Close()
+		seed(b)
+		var closedQty decimal.Decimal
+		var mu sync.Mutex
+		b.EmergencyMarketCloseFn = func(ctx context.Context, sym string, side model.Side, qty decimal.Decimal, reason string) error {
+			mu.Lock()
+			closedQty = qty
+			mu.Unlock()
+			return nil
+		}
+		b.FetchAccountFn = func(ctx context.Context) (decimal.Decimal, decimal.Decimal, decimal.Decimal, map[string]model.LivePosition, error) {
+			return decimal.NewFromInt(200), decimal.Zero, decimal.NewFromInt(150), map[string]model.LivePosition{
+				"SOLUSDT": {Symbol: "SOLUSDT", Side: model.SideLong, Qty: decimal.NewFromFloat(0.4), EntryPrice: decimal.NewFromInt(100)},
+			}, nil
+		}
+		b.ProcessPendingStrategyExits(now)
+		waitLiveBrokerAsync(b)
+		mu.Lock()
+		got := closedQty
+		mu.Unlock()
+		if !got.Equal(decimal.NewFromFloat(0.4)) {
+			t.Fatalf("expected partial close retry for remaining 0.4, got %s", got)
+		}
+	})
+}

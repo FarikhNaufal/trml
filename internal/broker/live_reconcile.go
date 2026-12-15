@@ -120,6 +120,9 @@ func (b *BinanceLiveBroker) RestoreOpenPosition(pos *LiveOpenPosition) {
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
 
+	if prevSide := b.PositionSides[pos.Symbol]; (prevSide != "" && prevSide != pos.Side) || b.ActivePositions[pos.Symbol].LessThanOrEqual(decimal.Zero) {
+		b.bumpPositionGenerationLocked(pos.Symbol)
+	}
 	b.ActivePositions[pos.Symbol] = pos.Qty
 	b.PositionSides[pos.Symbol] = pos.Side
 	normStrat := normalizeBrokerStrategyID(pos.StrategyID)
@@ -131,11 +134,15 @@ func (b *BinanceLiveBroker) RestoreOpenPosition(pos *LiveOpenPosition) {
 	b.ActiveMFE[pos.Symbol] = pos.MaxMFE
 	if pos.ProtectionTier > 0 {
 		b.ProtectionTiers[pos.Symbol] = pos.ProtectionTier
+	} else {
+		delete(b.ProtectionTiers, pos.Symbol)
 	}
 	if pos.PeakPrice.GreaterThan(decimal.Zero) {
 		b.PeakPrices[pos.Symbol] = pos.PeakPrice
 	} else if pos.EntryPrice.GreaterThan(decimal.Zero) {
 		b.PeakPrices[pos.Symbol] = pos.EntryPrice
+	} else {
+		delete(b.PeakPrices, pos.Symbol)
 	}
 	if pos.InitialQty.GreaterThan(decimal.Zero) {
 		b.InitialQtys[pos.Symbol] = pos.InitialQty
@@ -146,13 +153,19 @@ func (b *BinanceLiveBroker) RestoreOpenPosition(pos *LiveOpenPosition) {
 		b.InitialSLPrices[pos.Symbol] = pos.InitialSLPrice
 	} else if pos.SLPrice.GreaterThan(decimal.Zero) {
 		b.InitialSLPrices[pos.Symbol] = pos.SLPrice
+	} else {
+		delete(b.InitialSLPrices, pos.Symbol)
 	}
 	if pos.TP1Price.GreaterThan(decimal.Zero) {
 		b.TP1Prices[pos.Symbol] = pos.TP1Price
+	} else {
+		delete(b.TP1Prices, pos.Symbol)
 	}
 	b.IsTP1Hits[pos.Symbol] = pos.IsTP1Hit
 	if pos.ATRAtEntry.GreaterThan(decimal.Zero) {
 		b.ATRAtEntry[pos.Symbol] = pos.ATRAtEntry
+	} else {
+		delete(b.ATRAtEntry, pos.Symbol)
 	}
 
 	b.Protections[pos.Symbol] = &model.LivePositionProtection{
@@ -203,11 +216,15 @@ func (b *BinanceLiveBroker) RestoreOpenPosition(pos *LiveOpenPosition) {
 			strategyID:    pendStrat,
 			clientOrderID: pendCID,
 			openTime:      pos.OpenTime,
+			qty:           pos.Qty,
+			entryPrice:    pos.EntryPrice,
 			generation:    b.currentPositionGenerationLocked(pos.Symbol),
 			side:          pendSide,
 			reason:        pendReason,
 			requestedAt:   pos.UpdatedAt,
 		}
+	} else {
+		delete(b.ops.pendingStrategyExits, pos.Symbol)
 	}
 
 	posGen := b.currentPositionGenerationLocked(pos.Symbol)
