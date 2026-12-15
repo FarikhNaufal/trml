@@ -80,6 +80,7 @@ type LiveOrderRecord struct {
 	Status              OrderLifecycleStatus
 	TargetQty           decimal.Decimal
 	CumulativeFilledQty decimal.Decimal
+	AppliedExitQty      decimal.Decimal
 	CumulativeFeeQty    decimal.Decimal
 	LimitPrice          decimal.Decimal
 	RefPrice            decimal.Decimal

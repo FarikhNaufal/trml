@@ -343,7 +343,10 @@ func (b *BinanceLiveBroker) HandleUserDataOrderUpdateDetailed(evt model.OrderTra
 			"orderPosGen", rec.PositionGeneration, "curPosGen", b.currentPositionGenerationLocked(evt.Symbol),
 			"orderPosSide", rec.PositionSide, "curPosSide", b.PositionSides[evt.Symbol])
 		if rec.ClientOrderID != "" && b.OrdersByClient[rec.ClientOrderID] == rec {
-			delete(b.OrdersByClient, rec.ClientOrderID)
+			if rec != nil && evt.CumFilledQty.GreaterThan(rec.AppliedExitQty) {
+			rec.AppliedExitQty = evt.CumFilledQty
+		}
+		delete(b.OrdersByClient, rec.ClientOrderID)
 		}
 		if rec.ExchangeOrderID != 0 && b.OrdersByExchangeID[rec.ExchangeOrderID] == rec {
 			delete(b.OrdersByExchangeID, rec.ExchangeOrderID)
@@ -367,7 +370,7 @@ func (b *BinanceLiveBroker) HandleUserDataOrderUpdateDetailed(evt model.OrderTra
 
 	// SKENARIO 2: Update Order Exit
 	if evt.Status == model.StatusPartiallyFilled && deltaFilled.GreaterThan(decimal.Zero) {
-		b.recordPartialExitChunkLocked(evt, deltaFilled)
+		b.recordPartialExitChunkLocked(rec, evt, deltaFilled)
 		b.Mu.Unlock()
 		return
 	}
@@ -705,13 +708,14 @@ func (b *BinanceLiveBroker) resolveMissingOrderLocked(evt model.OrderTradeUpdate
 func (b *BinanceLiveBroker) applyOrderUpdateMetaLocked(rec *model.LiveOrderRecord, evt model.OrderTradeUpdateEvent) decimal.Decimal {
 	prevCumFilled := rec.CumulativeFilledQty
 	deltaFilled := evt.CumFilledQty.Sub(prevCumFilled)
+	if deltaFilled.IsNegative() {
+		deltaFilled = decimal.Zero
+	}
 
 	rec.ExchangeOrderID = evt.ExchangeOrderID
 	rec.Status = evt.Status
-	// Jangan turunkan CumulativeFilledQty bila WS PARTIALLY_FILLED datang setelah REST RESULT MARKET fill penuh.
+	// Pastikan CumulativeFilledQty monotonic agar event out-of-order atau duplikat tidak pernah mengurangi posisi/fee dua kali.
 	if evt.CumFilledQty.GreaterThan(prevCumFilled) {
-		rec.CumulativeFilledQty = evt.CumFilledQty
-	} else if !rec.IsEntry {
 		rec.CumulativeFilledQty = evt.CumFilledQty
 	}
 	if evt.AvgPrice.GreaterThan(decimal.Zero) {
@@ -879,7 +883,7 @@ func (b *BinanceLiveBroker) dispatchEntryOrderSideEffects(entrySlipRec *model.Ex
 	}
 }
 
-func (b *BinanceLiveBroker) recordPartialExitChunkLocked(evt model.OrderTradeUpdateEvent, deltaFilled decimal.Decimal) {
+func (b *BinanceLiveBroker) recordPartialExitChunkLocked(rec *model.LiveOrderRecord, evt model.OrderTradeUpdateEvent, deltaFilled decimal.Decimal) {
 	symbol := evt.Symbol
 	if b.ExitRealizedProfits == nil {
 		b.ExitRealizedProfits = make(map[string]decimal.Decimal)
@@ -897,6 +901,32 @@ func (b *BinanceLiveBroker) recordPartialExitChunkLocked(evt model.OrderTradeUpd
 		}
 		rate := b.effectiveFeeRate(evt.IsMaker)
 		b.ExitFeesUSDT[symbol] = b.ExitFeesUSDT[symbol].Add(chunkQty.Mul(evt.AvgPrice).Mul(decimal.NewFromFloat(rate)))
+	}
+	if rec != nil {
+		unapplied := evt.CumFilledQty.Sub(rec.AppliedExitQty)
+		if unapplied.GreaterThan(decimal.Zero) {
+			lastPrev := b.LastAccountPosPrevQty[symbol]
+			curPos := b.ActivePositions[symbol]
+			if curPos.GreaterThan(decimal.Zero) && lastPrev.GreaterThan(curPos) && lastPrev.Sub(curPos).GreaterThanOrEqual(unapplied) {
+				newPrev := lastPrev.Sub(unapplied)
+				if newPrev.GreaterThan(curPos) {
+					b.LastAccountPosPrevQty[symbol] = newPrev
+				} else {
+					delete(b.LastAccountPosPrevQty, symbol)
+				}
+				rec.AppliedExitQty = evt.CumFilledQty
+				if prot := b.Protections[symbol]; prot != nil {
+					prot.ProtectedQty = curPos
+				}
+			} else if curPos.GreaterThan(unapplied) {
+				rem := curPos.Sub(unapplied)
+				b.ActivePositions[symbol] = rem
+				rec.AppliedExitQty = evt.CumFilledQty
+				if prot := b.Protections[symbol]; prot != nil {
+					prot.ProtectedQty = rem
+				}
+			}
+		}
 	}
 }
 
@@ -936,7 +966,12 @@ func (b *BinanceLiveBroker) handlePartialExitLocked(
 	// 2) ORDER_TRADE_UPDATE tiba lebih dulu sehingga prevPosQty > deltaSub,
 	// 3) Ambigu (prevPosQty < deltaSub tanpa jejak LastAccountPosPrevQty) -> konfirmasi REST PositionRisk dulu sebelum membatalkan SL/TP.
 	deltaSub := deltaFilled
-	if deltaSub.LessThanOrEqual(decimal.Zero) {
+	if rec != nil {
+		deltaSub = evt.CumFilledQty.Sub(rec.AppliedExitQty)
+		if deltaSub.LessThanOrEqual(decimal.Zero) {
+			return partialExitConsumed, prevPosQty
+		}
+	} else if deltaSub.LessThanOrEqual(decimal.Zero) {
 		deltaSub = evt.CumFilledQty
 	}
 	applyPartialExitStateLocked := func(remQty decimal.Decimal) {
@@ -978,6 +1013,9 @@ func (b *BinanceLiveBroker) handlePartialExitLocked(
 					prot.TPStatus = model.ProtectionFailed
 				}
 			}
+		}
+		if rec != nil && evt.CumFilledQty.GreaterThan(rec.AppliedExitQty) {
+			rec.AppliedExitQty = evt.CumFilledQty
 		}
 		delete(b.OrdersByClient, rec.ClientOrderID)
 		if evt.ExchangeOrderID != 0 {

@@ -112,7 +112,8 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 		}
 	}
 	if err != nil {
-		slog.Error("failed to fetch position risk from Binance at boot reconciliation after retries", "err", err)
+		slog.Error("failed to fetch position risk from Binance at boot reconciliation after retries; holding new entries fail-closed while keeping protections active", "err", err)
+		e.latchRiskStateRecoveryFailure("live_boot_position_risk", err)
 		storedSymSet := make(map[string]bool, len(storedLivePositions))
 		for _, sp := range storedLivePositions {
 			storedSymSet[sp.Symbol] = true
@@ -120,33 +121,29 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 				Symbol:           sp.Symbol,
 				Side:             model.Side(sp.Side),
 				StrategyID:       sp.StrategyID,
-				Qty:                      sp.Qty,
-				InitialQty:               sp.InitialQty,
-				ProtectedQty:             sp.Qty,
-				EntryPrice:               sp.EntryPrice,
-				SLOrderID:                sp.SLOrderID,
-				SLClientAlgoID:           sp.SLClientAlgoID,
-				SLPrice:                  sp.SLPrice,
-				InitialSLPrice:           sp.InitialSLPrice,
-				TPOrderID:                sp.TPOrderID,
-				TPClientAlgoID:           sp.TPClientAlgoID,
-				TPPrice:                  sp.TPPrice,
-				TP1Price:                 sp.TP1Price,
-				TP1OrderID:               sp.TP1OrderID,
-				TP1ClientOrderID:         sp.TP1ClientOrderID,
-				IsTP1Hit:                 sp.IsTP1Hit,
-				ATRAtEntry:               sp.ATRAtEntry,
-				ProtectionTier:           sp.ProtectionTier,
-				SignalAuditID:            sp.SignalAuditID,
-				OpenTime:                 sp.OpenedAt,
-				MaxMAE:                   sp.MaxMAE,
-				MaxMFE:                   sp.MaxMFE,
-				PeakPrice:                sp.PeakPrice,
-				UpdatedAt:                sp.UpdatedAt,
-				PendingExitReason:        sp.PendingExitReason,
-				PendingExitStrategyID:    sp.PendingExitStrategyID,
-				PendingExitSide:          model.Side(sp.PendingExitSide),
-				PendingExitClientOrderID: sp.PendingExitClientOrderID,
+				Qty:              sp.Qty,
+				InitialQty:       sp.InitialQty,
+				ProtectedQty:     sp.Qty,
+				EntryPrice:       sp.EntryPrice,
+				SLOrderID:        sp.SLOrderID,
+				SLClientAlgoID:   sp.SLClientAlgoID,
+				SLPrice:          sp.SLPrice,
+				InitialSLPrice:   sp.InitialSLPrice,
+				TPOrderID:        sp.TPOrderID,
+				TPClientAlgoID:   sp.TPClientAlgoID,
+				TPPrice:          sp.TPPrice,
+				TP1Price:         sp.TP1Price,
+				TP1OrderID:       sp.TP1OrderID,
+				TP1ClientOrderID: sp.TP1ClientOrderID,
+				IsTP1Hit:         sp.IsTP1Hit,
+				ATRAtEntry:       sp.ATRAtEntry,
+				ProtectionTier:   sp.ProtectionTier,
+				SignalAuditID:    sp.SignalAuditID,
+				OpenTime:         sp.OpenedAt,
+				MaxMAE:           sp.MaxMAE,
+				MaxMFE:           sp.MaxMFE,
+				PeakPrice:        sp.PeakPrice,
+				UpdatedAt:        sp.UpdatedAt,
 			})
 		}
 		e.liveBroker.Mu.Lock()
@@ -164,6 +161,7 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 			}
 		}
 		e.liveBroker.Mu.Unlock()
+		e.liveBroker.SetSuppressPositionPersistence(false)
 		return
 	}
 

@@ -10785,7 +10785,7 @@ func TestLiveBroker_HandleOrderUpdate_ExitPartialZeroConfirmAndTiers(t *testing.
 		prot := b.Protections["SOLUSDT"]
 		rp := b.ExitRealizedProfits["SOLUSDT"]
 		b.Mu.Unlock()
-		if !rem.Equal(decimal.NewFromFloat(0.8)) || prot.TPStatus != model.ProtectionFailed || prot.TPOrderID != 0 || !rp.Equal(decimal.NewFromFloat(10.0)) {
+		if !rem.Equal(decimal.NewFromFloat(0.5)) || prot.TPStatus != model.ProtectionFailed || prot.TPOrderID != 0 || !rp.Equal(decimal.NewFromFloat(10.0)) {
 			t.Fatalf("unexpected partial TP reset state: rem=%s tpStatus=%s tpID=%d rp=%s", rem, prot.TPStatus, prot.TPOrderID, rp)
 		}
 	})
@@ -11269,6 +11269,200 @@ func TestLiveBroker_WSOldExitAfterFlipDoesNotDeleteNewPositionOrCancelNewSL(t *t
 		mu.Unlock()
 		if !qty.Equal(decimal.NewFromFloat(1.0)) || side != model.SideShort || prot == nil || prot.SLOrderID != 500 || len(canceled) != 0 {
 			t.Fatalf("new SHORT position/protection clobbered during REST confirm: qty=%s side=%s prot=%+v canceled=%v", qty, side, prot, canceled)
+		}
+	})
+}
+
+func TestLiveBroker_WSExitPartialCumulativeAccounting(t *testing.T) {
+	t.Run("partial_0_3_then_filled_1_0_closes_to_zero_without_account_update", func(t *testing.T) {
+		b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5.0})
+		defer b.Close()
+
+		closedCh := make(chan TradeClosedRecord, 2)
+		b.OnTradeClosedFn = func(rec TradeClosedRecord) { closedCh <- rec }
+
+		b.Mu.Lock()
+		b.ActivePositions["SOLUSDT"] = decimal.NewFromFloat(1.0)
+		b.InitialQtys["SOLUSDT"] = decimal.NewFromFloat(1.0)
+		b.PositionSides["SOLUSDT"] = model.SideLong
+		b.PositionEntryPrices["SOLUSDT"] = decimal.NewFromFloat(100.0)
+		b.Protections["SOLUSDT"] = &model.LivePositionProtection{
+			Symbol:         "SOLUSDT",
+			Side:           model.SideLong,
+			SLOrderID:      901,
+			SLClientAlgoID: "ALGO_SL_901",
+			SLPrice:        decimal.NewFromFloat(95.0),
+			SLStatus:       model.ProtectionAcked,
+			ProtectedQty:   decimal.NewFromFloat(1.0),
+		}
+		b.OrdersByClient["ALGO_SL_901"] = &model.LiveOrderRecord{
+			ClientOrderID:   "ALGO_SL_901",
+			ExchangeOrderID: 901,
+			Symbol:          "SOLUSDT",
+			Side:            model.SideShort,
+			IsEntry:         false,
+			SLPrice:         decimal.NewFromFloat(95.0),
+			TargetQty:       decimal.NewFromFloat(1.0),
+			Status:          model.StatusNew,
+			PositionSide:    model.SideLong,
+		}
+		b.OrdersByExchangeID[901] = b.OrdersByClient["ALGO_SL_901"]
+		b.Mu.Unlock()
+
+		b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
+			ClientOrderID:   "ALGO_SL_901",
+			ExchangeOrderID: 901,
+			Symbol:          "SOLUSDT",
+			Status:          model.StatusPartiallyFilled,
+			CumFilledQty:    decimal.NewFromFloat(0.3),
+			LastFilledQty:   decimal.NewFromFloat(0.3),
+			AvgPrice:        decimal.NewFromFloat(95.0),
+			RealizedProfit:  decimal.NewFromFloat(-1.5),
+		})
+		b.Mu.Lock()
+		midQty := b.ActivePositions["SOLUSDT"]
+		b.Mu.Unlock()
+		if !midQty.Equal(decimal.NewFromFloat(0.7)) {
+			t.Fatalf("expected active qty=0.7 after PARTIALLY_FILLED 0.3, got %s", midQty)
+		}
+
+		// Duplicate 0.3 and out-of-order 0.2 must NOT double-deduct position or realized PnL.
+		b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
+			ClientOrderID:   "ALGO_SL_901",
+			ExchangeOrderID: 901,
+			Symbol:          "SOLUSDT",
+			Status:          model.StatusPartiallyFilled,
+			CumFilledQty:    decimal.NewFromFloat(0.3),
+			AvgPrice:        decimal.NewFromFloat(95.0),
+			RealizedProfit:  decimal.NewFromFloat(-1.5),
+		})
+		b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
+			ClientOrderID:   "ALGO_SL_901",
+			ExchangeOrderID: 901,
+			Symbol:          "SOLUSDT",
+			Status:          model.StatusPartiallyFilled,
+			CumFilledQty:    decimal.NewFromFloat(0.2),
+			AvgPrice:        decimal.NewFromFloat(95.0),
+			RealizedProfit:  decimal.NewFromFloat(-1.0),
+		})
+		b.Mu.Lock()
+		midQtyAfterDup := b.ActivePositions["SOLUSDT"]
+		b.Mu.Unlock()
+		if !midQtyAfterDup.Equal(decimal.NewFromFloat(0.7)) {
+			t.Fatalf("expected duplicate/out-of-order frames NOT to mutate qty, got %s", midQtyAfterDup)
+		}
+
+		b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
+			ClientOrderID:   "ALGO_SL_901",
+			ExchangeOrderID: 901,
+			Symbol:          "SOLUSDT",
+			Status:          model.StatusFilled,
+			CumFilledQty:    decimal.NewFromFloat(1.0),
+			LastFilledQty:   decimal.NewFromFloat(0.7),
+			AvgPrice:        decimal.NewFromFloat(95.0),
+			RealizedProfit:  decimal.NewFromFloat(-3.5),
+		})
+		select {
+		case rec := <-closedCh:
+			if !rec.Qty.Equal(decimal.NewFromFloat(1.0)) {
+				t.Fatalf("expected full closed qty=1.0, got %+v", rec)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for full close callback")
+		}
+		b.Mu.Lock()
+		finalQty, stillOpen := b.ActivePositions["SOLUSDT"]
+		b.Mu.Unlock()
+		if stillOpen || !finalQty.IsZero() {
+			t.Fatalf("expected SOLUSDT flat (0) after FILLED 1.0, got stillOpen=%v qty=%s", stillOpen, finalQty)
+		}
+	})
+
+	t.Run("account_update_first_then_partially_filled_then_filled_no_double_deduct", func(t *testing.T) {
+		now := time.Now().UTC()
+		b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5.0})
+		defer b.Close()
+
+		closedCh := make(chan TradeClosedRecord, 2)
+		b.OnTradeClosedFn = func(rec TradeClosedRecord) { closedCh <- rec }
+
+		b.Mu.Lock()
+		b.ActivePositions["ETHUSDT"] = decimal.NewFromFloat(1.0)
+		b.InitialQtys["ETHUSDT"] = decimal.NewFromFloat(1.0)
+		b.PositionSides["ETHUSDT"] = model.SideLong
+		b.PositionEntryPrices["ETHUSDT"] = decimal.NewFromFloat(2000.0)
+		b.Protections["ETHUSDT"] = &model.LivePositionProtection{
+			Symbol:         "ETHUSDT",
+			Side:           model.SideLong,
+			TPOrderID:      902,
+			TPClientAlgoID: "ALGO_TP_902",
+			TPPrice:        decimal.NewFromFloat(2200.0),
+			TPStatus:       model.ProtectionAcked,
+			ProtectedQty:   decimal.NewFromFloat(1.0),
+		}
+		b.OrdersByClient["ALGO_TP_902"] = &model.LiveOrderRecord{
+			ClientOrderID:   "ALGO_TP_902",
+			ExchangeOrderID: 902,
+			Symbol:          "ETHUSDT",
+			Side:            model.SideShort,
+			IsEntry:         false,
+			TPPrice:         decimal.NewFromFloat(2200.0),
+			TargetQty:       decimal.NewFromFloat(1.0),
+			Status:          model.StatusNew,
+			PositionSide:    model.SideLong,
+		}
+		b.OrdersByExchangeID[902] = b.OrdersByClient["ALGO_TP_902"]
+		b.Mu.Unlock()
+
+		// 1) ACCOUNT_UPDATE arrives FIRST shrinking pos to 0.7 (LastAccountPosPrevQty = 1.0).
+		b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
+			WalletBalance:    decimal.NewFromFloat(260),
+			AvailableBalance: decimal.NewFromFloat(200),
+			EventTime:        now,
+			Positions: map[string]model.LivePosition{
+				"ETHUSDT": {Symbol: "ETHUSDT", Side: model.SideLong, Qty: decimal.NewFromFloat(0.7), EntryPrice: decimal.NewFromFloat(2000.0)},
+			},
+		})
+		// 2) PARTIALLY_FILLED 0.3 arrives after ACCOUNT_UPDATE -> must stay 0.7 (not 0.4!).
+		b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
+			ClientOrderID:   "ALGO_TP_902",
+			ExchangeOrderID: 902,
+			Symbol:          "ETHUSDT",
+			Status:          model.StatusPartiallyFilled,
+			CumFilledQty:    decimal.NewFromFloat(0.3),
+			AvgPrice:        decimal.NewFromFloat(2200.0),
+			RealizedProfit:  decimal.NewFromFloat(60.0),
+		})
+		b.Mu.Lock()
+		midQty := b.ActivePositions["ETHUSDT"]
+		b.Mu.Unlock()
+		if !midQty.Equal(decimal.NewFromFloat(0.7)) {
+			t.Fatalf("expected ETHUSDT qty=0.7 without double-deduction, got %s", midQty)
+		}
+
+		// 3) Final FILLED 1.0 arrives -> closes cleanly to 0.
+		b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
+			ClientOrderID:   "ALGO_TP_902",
+			ExchangeOrderID: 902,
+			Symbol:          "ETHUSDT",
+			Status:          model.StatusFilled,
+			CumFilledQty:    decimal.NewFromFloat(1.0),
+			AvgPrice:        decimal.NewFromFloat(2200.0),
+			RealizedProfit:  decimal.NewFromFloat(140.0),
+		})
+		select {
+		case rec := <-closedCh:
+			if !rec.Qty.Equal(decimal.NewFromFloat(1.0)) {
+				t.Fatalf("expected closed qty=1.0, got %+v", rec)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for ETHUSDT close callback")
+		}
+		b.Mu.Lock()
+		finalQty, stillOpen := b.ActivePositions["ETHUSDT"]
+		b.Mu.Unlock()
+		if stillOpen || !finalQty.IsZero() {
+			t.Fatalf("expected ETHUSDT flat after FILLED 1.0, got stillOpen=%v qty=%s", stillOpen, finalQty)
 		}
 	})
 }

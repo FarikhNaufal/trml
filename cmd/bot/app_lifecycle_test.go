@@ -931,3 +931,94 @@ func TestReconcileLivePositionsAtBoot_PreservesMetadataBeforeRefreshAndValidates
 		}
 	})
 }
+
+func TestReconcileLivePositionsAtBoot_GetPositionRiskFailureHaltsEntriesFailClosed(t *testing.T) {
+	now := time.Now().UTC()
+	todayEpoch := now.Unix() / 86400
+	weekEpoch := strategy.UTCWeekStartEpochDay(now)
+
+	db, err := storage.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	repo := storage.NewRepository(db)
+	if err := repo.SaveDailyStateForMode(context.Background(), "LIVE_TESTNET", todayEpoch, decimal.NewFromFloat(200), decimal.NewFromFloat(200), false); err != nil {
+		t.Fatalf("SaveDailyStateForMode: %v", err)
+	}
+	if err := repo.SaveWeeklyStateForMode(context.Background(), "LIVE_TESTNET", weekEpoch, decimal.NewFromFloat(200), decimal.NewFromFloat(200), false); err != nil {
+		t.Fatalf("SaveWeeklyStateForMode: %v", err)
+	}
+	if err := repo.SavePeakStateForMode(context.Background(), "LIVE_TESTNET", decimal.NewFromFloat(200), false); err != nil {
+		t.Fatalf("SavePeakStateForMode: %v", err)
+	}
+	if err := repo.SaveLivePosition(context.Background(), storage.StoredLivePosition{
+		Symbol:                   "SOLUSDT",
+		Side:                     "LONG",
+		StrategyID:               strategy.StrategyIDSLV6H8TrendLong,
+		Qty:                      decimal.NewFromFloat(1.0),
+		InitialQty:               decimal.NewFromFloat(1.0),
+		EntryPrice:               decimal.NewFromFloat(100.0),
+		SLOrderID:                9401,
+		SLClientAlgoID:           "ALGO_SL_9401",
+		SLPrice:                  decimal.NewFromFloat(94.0),
+		InitialSLPrice:           decimal.NewFromFloat(94.0),
+		OpenedAt:                 now.Add(-4 * time.Hour),
+		UpdatedAt:                now.Add(-2 * time.Minute),
+		PendingExitReason:        "H8_EMA50_EXIT",
+		PendingExitStrategyID:    strategy.StrategyIDSLV6H8TrendLong,
+		PendingExitSide:          "LONG",
+		PendingExitClientOrderID: "SLV6_CID",
+	}); err != nil {
+		t.Fatalf("SaveLivePosition: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/fapi/v2/account":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"totalWalletBalance":    "200",
+				"availableBalance":      "180",
+				"totalUnrealizedProfit": "0",
+				"positions":             []map[string]any{},
+			})
+		case "/fapi/v2/positionRisk":
+			http.Error(w, `{"code":-1001,"msg":"positionRisk down"}`, http.StatusInternalServerError)
+		case "/fapi/v1/openAlgoOrders":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"algoId":       9401,
+				"clientAlgoId": "ALGO_SL_9401",
+				"orderType":    "STOP_MARKET",
+				"symbol":       "SOLUSDT",
+				"side":         "SELL",
+				"quantity":     "1.0",
+				"algoStatus":   "NEW",
+				"triggerPrice": "94.0",
+			}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	eng := newLiveTestBotEngine(t, repo, srv.URL)
+	defer eng.liveBroker.Close()
+
+	eng.recoverSessionDrawdownStates(context.Background())
+	eng.reconcileLivePositionsAtBoot(context.Background(), repo)
+
+	if !eng.liveBroker.IsRiskStateRecoveryFailed() || !eng.liveBroker.IsCircuitBreakerTripped() {
+		t.Fatalf("expected GetPositionRisk HTTP 500 at boot to latch fail-closed recovery halt")
+	}
+	ok, resErr := eng.liveBroker.ReserveEntryIntent(testOrderIntent("ETHUSDT", now))
+	if ok || resErr == nil {
+		t.Fatalf("expected ReserveEntryIntent rejected after GetPositionRisk boot failure, ok=%v err=%v", ok, resErr)
+	}
+	eng.liveBroker.Mu.Lock()
+	prot := eng.liveBroker.Protections["SOLUSDT"]
+	eng.liveBroker.Mu.Unlock()
+	if prot == nil || !prot.SLPrice.Equal(decimal.NewFromFloat(94.0)) {
+		t.Fatalf("expected existing SOLUSDT SL protection preserved even on GetPositionRisk failure, got %+v", prot)
+	}
+}
