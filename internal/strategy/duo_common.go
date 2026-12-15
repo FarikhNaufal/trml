@@ -84,6 +84,23 @@ func evaluateDuoPreGuards(
 	return true, "", ""
 }
 
+// EffectiveSleeveRiskPct computes the exact per-trade equity risk fraction used by order sizing,
+// applying DD throttling, MaxEffectiveRiskPerTradePct cap, and per-sleeve RiskScale consistently.
+func EffectiveSleeveRiskPct(baseRisk decimal.Decimal, portfolioDDPct float64, slv DuoSleeveConfig, cfg EvaluatorConfig) decimal.Decimal {
+	snap := model.MarketSnapshot{PortfolioDrawdownPct: portfolioDDPct}
+	riskPct := applyPortfolioDDThrottleAndCap(baseRisk, snap, cfg)
+	if slv.RiskScale > 0 && slv.RiskScale != 1.0 {
+		riskPct = riskPct.Mul(decimal.NewFromFloat(slv.RiskScale))
+		if isFinitePositive(cfg.MaxEffectiveRiskPerTradePct) {
+			maxEff := decimal.NewFromFloat(cfg.MaxEffectiveRiskPerTradePct)
+			if riskPct.GreaterThan(maxEff) {
+				riskPct = maxEff
+			}
+		}
+	}
+	return riskPct
+}
+
 func applyPortfolioDDThrottleAndCap(riskPct decimal.Decimal, snap model.MarketSnapshot, cfg EvaluatorConfig) decimal.Decimal {
 	if cfg.DDThrottleTier2ThresholdPct > 0 && isFinitePositive(cfg.DDThrottleTier2RiskMult) && cfg.DDThrottleTier2RiskMult < 1.0 &&
 		snap.PortfolioDrawdownPct >= cfg.DDThrottleTier2ThresholdPct {

@@ -1403,10 +1403,10 @@ func TestWeb_SignalAllowlist_OutcomeFilters_Tier3Trailing_AndDynamicRateLimit(t 
 		t.Fatalf("expected 429 with dynamic '4 req/menit', got code=%d body=%s", rec429.Code, rec429.Body.String())
 	}
 
-	// Verify static UI contains updated cache version v29 without /index.html precache, plus S5A & SLV5/SLV6 UI wiring
+	// Verify static UI contains updated cache version v30 without /index.html precache, plus S5A & SLV5/SLV6 UI wiring
 	swRec := httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(swRec, httptest.NewRequest("GET", "/sw.js", nil))
-	if swRec.Code != http.StatusOK || !strings.Contains(swRec.Body.String(), "trml-webtui-v29") || strings.Contains(swRec.Body.String(), "'/index.html'") {
+	if swRec.Code != http.StatusOK || !strings.Contains(swRec.Body.String(), "trml-webtui-v30") || strings.Contains(swRec.Body.String(), "'/index.html'") {
 		t.Fatalf("unexpected sw.js response: code=%d body=%s", swRec.Code, swRec.Body.String())
 	}
 	indexRec := httptest.NewRecorder()
@@ -1416,9 +1416,9 @@ func TestWeb_SignalAllowlist_OutcomeFilters_Tier3Trailing_AndDynamicRateLimit(t 
 		!strings.Contains(indexRec.Body.String(), `value="SLV5_PULLBACK1H_S"`) ||
 		!strings.Contains(indexRec.Body.String(), `data-scan-pod="SLV6"`) ||
 		!strings.Contains(indexRec.Body.String(), `value="SLV6_H8TREND_L"`) ||
-		!strings.Contains(indexRec.Body.String(), `/app.js?v=29`) ||
-		!strings.Contains(indexRec.Body.String(), `/style.css?v=29`) {
-		t.Fatalf("expected SLV5 and SLV6 filter, strategy options, and v29 cache busting in index.html, code=%d", indexRec.Code)
+		!strings.Contains(indexRec.Body.String(), `/app.js?v=30`) ||
+		!strings.Contains(indexRec.Body.String(), `/style.css?v=30`) {
+		t.Fatalf("expected SLV5 and SLV6 filter, strategy options, and v30 cache busting in index.html, code=%d", indexRec.Code)
 	}
 	appRec := httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(appRec, httptest.NewRequest("GET", "/app.js", nil))

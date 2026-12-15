@@ -145,11 +145,11 @@ function fmtShortTimeUTC(iso) {
 }
 
 const STRATEGY_META = {
-  SLV2_CTA4H_L_100M: { short: 'SLV2_L', name: 'SLV2 CTA 4h Trend Following LONG ($100M+, LIMIT 4h)',  pod: 'SLV2', tf: '4h', tagCls: 'tag-strat-core' },
-  SLV3_TREND2H_S:    { short: 'SLV3_S', name: 'SLV3 2h Trend Following SHORT ($25M+, LIMIT 4h)',       pod: 'SLV3', tf: '2h', tagCls: 'tag-pod-cta' },
-  SLV4_CARRY4H_L:    { short: 'SLV4_L', name: 'SLV4 4h Negative-Carry Squeeze LONG ($25M+)',           pod: 'SLV4', tf: '4h', tagCls: 'tag-strat-core' },
-  SLV5_PULLBACK1H_S: { short: 'SLV5_S', name: 'SLV5 1h EMA20 Pullback Rejection SHORT (Standby)',      pod: 'SLV5', tf: '1h', tagCls: 'tag-pod-maj' },
-  SLV6_H8TREND_L:    { short: 'SLV6_L', name: 'SLV6 8h Slow Trend Breakout LONG (Companion, MARKET)',  pod: 'SLV6', tf: '8h', tagCls: 'tag-strat-bo' }
+  SLV2_CTA4H_L_100M: { short: 'SLV2_L', name: 'SLV2 CTA 4h Trend Following LONG ($100M+)',        pod: 'SLV2', tf: '4h', tagCls: 'tag-strat-core' },
+  SLV3_TREND2H_S:    { short: 'SLV3_S', name: 'SLV3 2h Trend Following SHORT ($25M+)',            pod: 'SLV3', tf: '2h', tagCls: 'tag-pod-cta' },
+  SLV4_CARRY4H_L:    { short: 'SLV4_L', name: 'SLV4 4h Negative-Carry Squeeze LONG ($25M+)',      pod: 'SLV4', tf: '4h', tagCls: 'tag-strat-core' },
+  SLV5_PULLBACK1H_S: { short: 'SLV5_S', name: 'SLV5 1h EMA20 Pullback Rejection SHORT (Standby)', pod: 'SLV5', tf: '1h', tagCls: 'tag-pod-maj' },
+  SLV6_H8TREND_L:    { short: 'SLV6_L', name: 'SLV6 8h Slow Trend Breakout LONG (Companion)',     pod: 'SLV6', tf: '8h', tagCls: 'tag-strat-bo' }
 };
 
 function getStrategyMeta(raw) {
@@ -770,10 +770,12 @@ function renderSummary(data) {
         const orderType = String(pod.entry_order_type || '').toUpperCase();
         const orderShort = orderType === 'LIMIT' ? `LMT${pod.limit_ttl ? ` ${pod.limit_ttl}` : ''}` : (orderType === 'MARKET' ? 'MKT' : '');
         const riskNum = Number(pod.risk_pct || 0);
+        const nomRiskNum = Number(pod.nominal_risk_pct || 0);
         const riskStr = riskNum > 0 ? `${Number(riskNum.toFixed(2))}%R` : '';
+        const nomRiskNote = nomRiskNum > 0 && Math.abs(nomRiskNum - riskNum) > 0.005 ? ` (nom ${Number(nomRiskNum.toFixed(2))}%)` : '';
         const execMeta = [orderShort, riskStr].filter(Boolean).join(' · ');
         const execHtml = execMeta ? `<span class="tui-muted-xs">${escapeHtml(execMeta)}</span>` : '';
-        const rowTip = [pod.label || pid, orderType === 'LIMIT' ? `LIMIT${pod.limit_ttl ? ` (${pod.limit_ttl})` : ''}` : orderType, riskNum > 0 ? `Risk ${riskNum}%` : ''].filter(Boolean).join(' · ');
+        const rowTip = [pod.label || pid, orderType === 'LIMIT' ? `LIMIT${pod.limit_ttl ? ` (${pod.limit_ttl})` : ''}` : orderType, riskNum > 0 ? `Risk ${riskNum}%${nomRiskNote}` : ''].filter(Boolean).join(' · ');
         return `<div class="macro-pod-row" title="${escapeHtml(rowTip)}">
           <div class="macro-pod-head">
             <span class="tui-tag ${badgeCls}">${escapeHtml(pid)}</span>

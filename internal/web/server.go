@@ -45,6 +45,7 @@ type ActivePodDTO struct {
 	EntryOrderType string   `json:"entry_order_type,omitempty"`
 	LimitTTL       string   `json:"limit_ttl,omitempty"`
 	RiskPct        float64  `json:"risk_pct,omitempty"`
+	NominalRiskPct float64  `json:"nominal_risk_pct,omitempty"`
 }
 
 type TelemetryDTO struct {

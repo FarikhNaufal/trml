@@ -228,13 +228,24 @@ func (e *BotEngine) getTelemetry() *web.TelemetryDTO {
 		slv6Used = counter.GetActiveSlotCountByFilter(strategy.IsSLV6Strategy)
 	}
 
+	portfolioDD := 0.0
+	if e.broker != nil {
+		portfolioDD = e.broker.GetDrawdownFromPeakPct()
+	}
+	evalCfg := e.evaluatorCfg
+	if evalCfg.Sizing.RiskPerTradePct.IsZero() {
+		evalCfg = strategy.FromAppConfig(*e.cfg)
+	}
+
 	var activePods []web.ActivePodDTO
 	appendPod := func(id, label, tf, side, stratID string, slv config.DuoSleeveConfig, used, maxOwn, universe int) {
 		if maxOwn <= 0 {
 			maxOwn = e.cfg.MaxSlots
 		}
 		orderType, limitTTL := podExecMeta(e.cfg, slv)
-		activePods = append(activePods, web.ActivePodDTO{
+		effRisk := math.Round(strategy.EffectiveSleeveRiskPct(e.cfg.RiskPerTradePct, portfolioDD, slv, evalCfg).InexactFloat64()*10000) / 100
+		nomRisk := math.Round(strategy.EffectiveSleeveRiskPct(e.cfg.RiskPerTradePct, 0, slv, evalCfg).InexactFloat64()*10000) / 100
+		pod := web.ActivePodDTO{
 			ID:             id,
 			Label:          label,
 			Timeframe:      tf,
@@ -245,8 +256,12 @@ func (e *BotEngine) getTelemetry() *web.TelemetryDTO {
 			Universe:       universe,
 			EntryOrderType: orderType,
 			LimitTTL:       limitTTL,
-			RiskPct:        podRiskPct(e.cfg, slv.RiskScale),
-		})
+			RiskPct:        effRisk,
+		}
+		if math.Abs(nomRisk-effRisk) > 1e-6 {
+			pod.NominalRiskPct = nomRisk
+		}
+		activePods = append(activePods, pod)
 	}
 	if e.cfg.Duo.SLV2.Enabled {
 		appendPod("SLV2", "SLV2 CTA 4H LONG", "4h", "LONG", strategy.StrategyIDSLV2CTA4hLong, e.cfg.Duo.SLV2, slv2Used, e.cfg.MaxSlots, slv2Count)
@@ -296,20 +311,6 @@ func (e *BotEngine) getTelemetry() *web.TelemetryDTO {
 		SLV6Count:             slv6Count,
 		ActivePods:            activePods,
 	}
-}
-
-func podRiskPct(cfg *config.Config, scale float64) float64 {
-	if cfg == nil {
-		return 0
-	}
-	eff := cfg.RiskPerTradePct.InexactFloat64()
-	if scale > 0 && scale != 1.0 {
-		eff *= scale
-		if cfg.MaxEffectiveRiskPerTradePct > 0 && eff > cfg.MaxEffectiveRiskPerTradePct {
-			eff = cfg.MaxEffectiveRiskPerTradePct
-		}
-	}
-	return math.Round(eff*10000) / 100
 }
 
 func podExecMeta(cfg *config.Config, slv config.DuoSleeveConfig) (string, string) {
