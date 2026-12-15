@@ -477,29 +477,29 @@ func (e *BotEngine) initLiveBroker(allExitProfiles map[string]protection.Strateg
 		return client.EmergencyMarketClose(ctx, symbol, positionSide, qty)
 	}
 	e.liveBroker.OnPositionSavedFn = func(pos broker.LiveOpenPosition) {
-		_ = repo.SaveLivePosition(context.Background(), storage.StoredLivePosition{
-			Symbol:           pos.Symbol,
-			Side:             string(pos.Side),
-			StrategyID:       pos.StrategyID,
-			Qty:              pos.Qty,
-			InitialQty:       pos.InitialQty,
-			EntryPrice:       pos.EntryPrice,
-			SLOrderID:        pos.SLOrderID,
-			SLClientAlgoID:   pos.SLClientAlgoID,
-			SLPrice:          pos.SLPrice,
-			InitialSLPrice:   pos.InitialSLPrice,
-			TPOrderID:        pos.TPOrderID,
-			TPClientAlgoID:   pos.TPClientAlgoID,
-			TPPrice:          pos.TPPrice,
-			TP1Price:         pos.TP1Price,
-			TP1OrderID:       pos.TP1OrderID,
-			TP1ClientOrderID: pos.TP1ClientOrderID,
-			IsTP1Hit:         pos.IsTP1Hit,
-			ATRAtEntry:       pos.ATRAtEntry,
-			ProtectionTier:   pos.ProtectionTier,
-			SignalAuditID:    pos.SignalAuditID,
-			OpenedAt:         pos.OpenTime,
-			MaxMAE:           pos.MaxMAE,
+		if err := repo.SaveLivePosition(context.Background(), storage.StoredLivePosition{
+			Symbol:                   pos.Symbol,
+			Side:                     string(pos.Side),
+			StrategyID:               pos.StrategyID,
+			Qty:                      pos.Qty,
+			InitialQty:               pos.InitialQty,
+			EntryPrice:               pos.EntryPrice,
+			SLOrderID:                pos.SLOrderID,
+			SLClientAlgoID:           pos.SLClientAlgoID,
+			SLPrice:                  pos.SLPrice,
+			InitialSLPrice:           pos.InitialSLPrice,
+			TPOrderID:                pos.TPOrderID,
+			TPClientAlgoID:           pos.TPClientAlgoID,
+			TPPrice:                  pos.TPPrice,
+			TP1Price:                 pos.TP1Price,
+			TP1OrderID:               pos.TP1OrderID,
+			TP1ClientOrderID:         pos.TP1ClientOrderID,
+			IsTP1Hit:                 pos.IsTP1Hit,
+			ATRAtEntry:               pos.ATRAtEntry,
+			ProtectionTier:           pos.ProtectionTier,
+			SignalAuditID:            pos.SignalAuditID,
+			OpenedAt:                 pos.OpenTime,
+			MaxMAE:                   pos.MaxMAE,
 			MaxMFE:                   pos.MaxMFE,
 			UpdatedAt:                pos.UpdatedAt,
 			PeakPrice:                pos.PeakPrice,
@@ -507,10 +507,14 @@ func (e *BotEngine) initLiveBroker(allExitProfiles map[string]protection.Strateg
 			PendingExitStrategyID:    pos.PendingExitStrategyID,
 			PendingExitSide:          string(pos.PendingExitSide),
 			PendingExitClientOrderID: pos.PendingExitClientOrderID,
-		})
+		}); err != nil {
+			slog.Error("failed to persist live position state to database", "symbol", pos.Symbol, "err", err)
+		}
 	}
 	e.liveBroker.OnPositionDeletedFn = func(symbol string) {
-		_ = repo.DeleteLivePosition(context.Background(), symbol)
+		if err := repo.DeleteLivePosition(context.Background(), symbol); err != nil {
+			slog.Error("failed to delete closed live position from database", "symbol", symbol, "err", err)
+		}
 	}
 	e.liveBroker.OnStrategyCooldownRecordedFn = func(symbol, strategyID string, closedAt time.Time, exitReason string) {
 		e.recordSymbolExitForStrategy(symbol, strategyID, closedAt, exitReason)

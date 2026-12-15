@@ -196,9 +196,10 @@ type BinanceLiveBroker struct {
 	accountRefreshSeq        atomic.Uint64
 	wsAccountEventSeq        atomic.Uint64
 	appliedAccountRefreshSeq uint64
-	lastWSAccountEventTime   time.Time
-	peakNotifyMu             sync.Mutex
-	shuttingDown             atomic.Bool
+	lastWSAccountEventTime      time.Time
+	peakNotifyMu                sync.Mutex
+	shuttingDown                atomic.Bool
+	suppressPositionPersistence atomic.Bool
 
 	PlaceEntryFn                 func(ctx context.Context, intent model.OrderIntent) (exchangeOrderID int64, err error)
 	PlaceMarketEntryFn           func(ctx context.Context, intent model.OrderIntent) (exchangeOrderID int64, err error)
@@ -453,8 +454,28 @@ func (b *BinanceLiveBroker) ClearSymbolState(symbol string) {
 	b.clearSymbolStateLocked(symbol)
 }
 
+func (b *BinanceLiveBroker) SetSuppressPositionPersistence(suppress bool) {
+	if b == nil {
+		return
+	}
+	b.suppressPositionPersistence.Store(suppress)
+}
+
+func (b *BinanceLiveBroker) PersistAllOpenPositions() {
+	if b == nil || b.suppressPositionPersistence.Load() {
+		return
+	}
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	for sym, qty := range b.ActivePositions {
+		if qty.GreaterThan(decimal.Zero) {
+			b.notifyPositionSavedLocked(sym)
+		}
+	}
+}
+
 func (b *BinanceLiveBroker) notifyPositionSavedLocked(symbol string) {
-	if b.OnPositionSavedFn == nil {
+	if b.OnPositionSavedFn == nil || b.suppressPositionPersistence.Load() {
 		return
 	}
 	qty, ok := b.ActivePositions[symbol]
@@ -513,6 +534,9 @@ func (b *BinanceLiveBroker) notifyPositionSavedLocked(symbol string) {
 }
 
 func (b *BinanceLiveBroker) notifyPositionDeleted(symbol string) {
+	if b.suppressPositionPersistence.Load() {
+		return
+	}
 	b.enqueuePositionEvent(LivePositionEvent{
 		Type:   LivePositionEventDelete,
 		Symbol: symbol,

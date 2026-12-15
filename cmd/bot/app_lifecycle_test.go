@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/shopspring/decimal"
+	"trml/internal/broker"
 	"trml/internal/broker/protection"
 	"trml/internal/config"
 	"trml/internal/exchange"
@@ -728,4 +729,205 @@ func TestReconcileLivePositionsAtBoot_GetOpenOrdersFailureHaltsEntriesFailClosed
 	if ok || resErr == nil {
 		t.Fatalf("expected ReserveEntryIntent rejected after GetOpenOrders boot failure, ok=%v err=%v", ok, resErr)
 	}
+}
+
+func TestReconcileLivePositionsAtBoot_PreservesMetadataBeforeRefreshAndValidatesPendingExitIdentity(t *testing.T) {
+	now := time.Now().UTC()
+
+	t.Run("scenario_A_read_before_refresh_preserves_strategy_sl_and_pending_exit", func(t *testing.T) {
+		db, err := storage.OpenDB(":memory:")
+		if err != nil {
+			t.Fatalf("OpenDB: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		repo := storage.NewRepository(db)
+
+		if err := repo.SaveLivePosition(context.Background(), storage.StoredLivePosition{
+			Symbol:                   "SOLUSDT",
+			Side:                     "LONG",
+			StrategyID:               strategy.StrategyIDSLV6H8TrendLong,
+			Qty:                      decimal.NewFromFloat(1.0),
+			InitialQty:               decimal.NewFromFloat(1.0),
+			EntryPrice:               decimal.NewFromFloat(100.0),
+			SLOrderID:                9401,
+			SLClientAlgoID:           "ALGO_SL_9401",
+			SLPrice:                  decimal.NewFromFloat(94.0),
+			InitialSLPrice:           decimal.NewFromFloat(94.0),
+			OpenedAt:                 now.Add(-8 * time.Hour),
+			UpdatedAt:                now.Add(-5 * time.Minute),
+			PendingExitReason:        "H8_EMA50_EXIT",
+			PendingExitStrategyID:    strategy.StrategyIDSLV6H8TrendLong,
+			PendingExitSide:          "LONG",
+			PendingExitClientOrderID: "SLV6_SOL_CID",
+		}); err != nil {
+			t.Fatalf("SaveLivePosition: %v", err)
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/fapi/v2/account":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"totalWalletBalance":    "200",
+					"availableBalance":      "180",
+					"totalUnrealizedProfit": "0",
+					"positions": []map[string]any{{
+						"symbol":           "SOLUSDT",
+						"positionAmt":      "1.0",
+						"entryPrice":       "100.0",
+						"unrealizedProfit": "0",
+					}},
+				})
+			case "/fapi/v2/positionRisk":
+				_ = json.NewEncoder(w).Encode([]map[string]any{{
+					"symbol":           "SOLUSDT",
+					"positionAmt":      "1.0",
+					"entryPrice":       "100.0",
+					"unRealizedProfit": "0",
+				}})
+			case "/fapi/v1/openAlgoOrders":
+				_ = json.NewEncoder(w).Encode([]map[string]any{{
+					"algoId":       9401,
+					"clientAlgoId": "ALGO_SL_9401",
+					"orderType":    "STOP_MARKET",
+					"symbol":       "SOLUSDT",
+					"side":         "SELL",
+					"quantity":     "1.0",
+					"algoStatus":   "NEW",
+					"triggerPrice": "94.0",
+				}})
+			case "/fapi/v1/openOrders":
+				_, _ = w.Write([]byte("[]"))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		eng := newLiveTestBotEngine(t, repo, srv.URL)
+		defer eng.liveBroker.Close()
+		eng.liveBroker.OnPositionSavedFn = func(pos broker.LiveOpenPosition) {
+			_ = repo.SaveLivePosition(context.Background(), storage.StoredLivePosition{
+				Symbol:                   pos.Symbol,
+				Side:                     string(pos.Side),
+				StrategyID:               pos.StrategyID,
+				Qty:                      pos.Qty,
+				InitialQty:               pos.InitialQty,
+				EntryPrice:               pos.EntryPrice,
+				SLOrderID:                pos.SLOrderID,
+				SLClientAlgoID:           pos.SLClientAlgoID,
+				SLPrice:                  pos.SLPrice,
+				InitialSLPrice:           pos.InitialSLPrice,
+				OpenedAt:                 pos.OpenTime,
+				UpdatedAt:                pos.UpdatedAt,
+				PendingExitReason:        pos.PendingExitReason,
+				PendingExitStrategyID:    pos.PendingExitStrategyID,
+				PendingExitSide:          string(pos.PendingExitSide),
+				PendingExitClientOrderID: pos.PendingExitClientOrderID,
+			})
+		}
+
+		eng.reconcileLivePositionsAtBoot(context.Background(), repo)
+		// Drain async broker event worker so final persisted SQLite state reflects end-of-boot persistence.
+		time.Sleep(50 * time.Millisecond)
+
+		eng.liveBroker.Mu.Lock()
+		strat := eng.liveBroker.PositionStrategyIDs["SOLUSDT"]
+		prot := eng.liveBroker.Protections["SOLUSDT"]
+		eng.liveBroker.Mu.Unlock()
+		if strat != strategy.StrategyIDSLV6H8TrendLong || prot == nil || !prot.SLPrice.Equal(decimal.NewFromFloat(94.0)) || prot.SLStatus != model.ProtectionAcked {
+			t.Fatalf("expected restored SLV6 & SL=94 Acked, got strat=%s prot=%+v", strat, prot)
+		}
+
+		stored, err := repo.GetAllLivePositions(context.Background())
+		if err != nil || len(stored) != 1 {
+			t.Fatalf("GetAllLivePositions failed: len=%d err=%v", len(stored), err)
+		}
+		if stored[0].StrategyID != strategy.StrategyIDSLV6H8TrendLong || !stored[0].SLPrice.Equal(decimal.NewFromFloat(94.0)) || stored[0].PendingExitReason != "H8_EMA50_EXIT" {
+			t.Fatalf("SQLite row was clobbered by temporary boot snapshot: %+v", stored[0])
+		}
+	})
+
+	t.Run("scenario_B_qty_and_entry_mismatch_discards_stale_pending_exit", func(t *testing.T) {
+		db, err := storage.OpenDB(":memory:")
+		if err != nil {
+			t.Fatalf("OpenDB: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		repo := storage.NewRepository(db)
+
+		if err := repo.SaveLivePosition(context.Background(), storage.StoredLivePosition{
+			Symbol:                   "SOLUSDT",
+			Side:                     "LONG",
+			StrategyID:               strategy.StrategyIDSLV6H8TrendLong,
+			Qty:                      decimal.NewFromFloat(1.0),
+			InitialQty:               decimal.NewFromFloat(1.0),
+			EntryPrice:               decimal.NewFromFloat(100.0),
+			SLOrderID:                9401,
+			SLClientAlgoID:           "ALGO_SL_9401",
+			SLPrice:                  decimal.NewFromFloat(94.0),
+			InitialSLPrice:           decimal.NewFromFloat(94.0),
+			OpenedAt:                 now.Add(-8 * time.Hour),
+			UpdatedAt:                now.Add(-5 * time.Minute),
+			PendingExitReason:        "H8_EMA50_EXIT",
+			PendingExitStrategyID:    strategy.StrategyIDSLV6H8TrendLong,
+			PendingExitSide:          "LONG",
+			PendingExitClientOrderID: "SLV6_SOL_CID",
+		}); err != nil {
+			t.Fatalf("SaveLivePosition: %v", err)
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/fapi/v2/account":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"totalWalletBalance":    "200",
+					"availableBalance":      "140",
+					"totalUnrealizedProfit": "0",
+					"positions": []map[string]any{{
+						"symbol":           "SOLUSDT",
+						"positionAmt":      "2.0",
+						"entryPrice":       "130.0",
+						"unrealizedProfit": "0",
+					}},
+				})
+			case "/fapi/v2/positionRisk":
+				_ = json.NewEncoder(w).Encode([]map[string]any{{
+					"symbol":           "SOLUSDT",
+					"positionAmt":      "2.0",
+					"entryPrice":       "130.0",
+					"unRealizedProfit": "0",
+				}})
+			case "/fapi/v1/openAlgoOrders", "/fapi/v1/openOrders":
+				_, _ = w.Write([]byte("[]"))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		eng := newLiveTestBotEngine(t, repo, srv.URL)
+		defer eng.liveBroker.Close()
+
+		var closeCalled atomic.Int32
+		eng.liveBroker.EmergencyMarketCloseFn = func(ctx context.Context, symbol string, side model.Side, qty decimal.Decimal, reason string) error {
+			closeCalled.Add(1)
+			return nil
+		}
+
+		eng.reconcileLivePositionsAtBoot(context.Background(), repo)
+		eng.liveBroker.ProcessPendingStrategyExits(now)
+		time.Sleep(50 * time.Millisecond)
+
+		if closeCalled.Load() != 0 {
+			t.Fatalf("expected stale PendingExit discarded when exchange qty/entry changed (LONG 1@100 -> LONG 2@130), got closeCalled=%d", closeCalled.Load())
+		}
+		eng.liveBroker.Mu.Lock()
+		qty := eng.liveBroker.ActivePositions["SOLUSDT"]
+		eng.liveBroker.Mu.Unlock()
+		if !qty.Equal(decimal.NewFromFloat(2.0)) {
+			t.Fatalf("expected active exchange position qty=2.0 preserved, got %s", qty)
+		}
+	})
 }

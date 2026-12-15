@@ -17,8 +17,32 @@ import (
 	"trml/internal/strategy"
 )
 
+func pendingExitMatchesExchangePosition(sp storage.StoredLivePosition, ep exchange.PositionRiskResponse, actualSide model.Side) (bool, string) {
+	if strings.TrimSpace(sp.PendingExitReason) == "" {
+		return false, ""
+	}
+	if sp.Side != "" && model.Side(sp.Side) != actualSide {
+		return false, fmt.Sprintf("side mismatch (stored=%s exchange=%s)", sp.Side, actualSide)
+	}
+	exQty := ep.PositionAmt.Abs()
+	if sp.Qty.LessThanOrEqual(decimal.Zero) || exQty.GreaterThan(sp.Qty) {
+		return false, fmt.Sprintf("quantity increased or invalid (stored=%s exchange=%s)", sp.Qty, exQty)
+	}
+	if sp.EntryPrice.LessThanOrEqual(decimal.Zero) || ep.EntryPrice.LessThanOrEqual(decimal.Zero) {
+		return false, fmt.Sprintf("missing entry price (stored=%s exchange=%s)", sp.EntryPrice, ep.EntryPrice)
+	}
+	relDelta, _ := ep.EntryPrice.Sub(sp.EntryPrice).Abs().Div(sp.EntryPrice).Float64()
+	if relDelta > 0.001 {
+		return false, fmt.Sprintf("entry price changed (stored=%s exchange=%s)", sp.EntryPrice, ep.EntryPrice)
+	}
+	return true, ""
+}
+
 func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo storage.Repository) {
 	liveMode := e.storageMode()
+	e.liveBroker.SetSuppressPositionPersistence(true)
+	defer e.liveBroker.SetSuppressPositionPersistence(false)
+
 	if !e.cfg.ResetPeakEquityOnBoot {
 		if peakEq, peakHit, okState, errState := repo.GetPeakStateForMode(ctx, liveMode); errState != nil {
 			e.latchRiskStateRecoveryFailure("live_peak_state", errState)
@@ -47,9 +71,19 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 			slog.Warn("failed to reset LIVE peak drawdown kill-switch state in database", "mode", liveMode, "err", errReset)
 		}
 	}
+	slog.Info("reconciling live open positions with Binance exchange...")
+	// Load persisted positions from SQLite BEFORE RefreshAccount so temporary REST-adopted snapshots
+	// never overwrite stored StrategyID, initial SL, or PendingExit metadata.
+	storedLivePositions, storedPositionsLoadErr := repo.GetAllLivePositions(ctx)
+	if storedPositionsLoadErr != nil {
+		slog.Error("failed to load stored live positions from database; holding new entries fail-closed and disabling orphan auto-close", "err", storedPositionsLoadErr)
+		e.latchRiskStateRecoveryFailure("live_boot_load_positions", storedPositionsLoadErr)
+	}
+
 	initCtx, initCancel := context.WithTimeout(ctx, 10*time.Second)
 	if err := e.liveBroker.RefreshAccount(initCtx); err != nil {
-		slog.Error("failed to seed initial live account balance via REST", "err", err)
+		slog.Error("failed to seed initial live account balance via REST; holding new entries fail-closed", "err", err)
+		e.latchRiskStateRecoveryFailure("live_boot_refresh_account", err)
 	} else {
 		e.liveBroker.Mu.Lock()
 		sDay := e.liveBroker.SessionStartEpochDay
@@ -63,12 +97,6 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 		}
 	}
 	initCancel()
-
-	slog.Info("reconciling live open positions with Binance exchange...")
-	storedLivePositions, storedPositionsLoadErr := repo.GetAllLivePositions(ctx)
-	if storedPositionsLoadErr != nil {
-		slog.Error("failed to load stored live positions from database; orphan emergency auto-close disabled", "err", storedPositionsLoadErr)
-	}
 
 	var exchangePositions []exchange.PositionRiskResponse
 	var err error
@@ -259,6 +287,15 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 				sp.PendingExitStrategyID = ""
 				sp.PendingExitSide = ""
 				sp.PendingExitClientOrderID = ""
+			} else if sp.PendingExitReason != "" {
+				if matchOK, mismatchReason := pendingExitMatchesExchangePosition(sp, ep, actualSide); !matchOK {
+					slog.Warn("reconcile: discarding persisted pending strategy exit because exchange position identity changed",
+						"symbol", sym, "reason", sp.PendingExitReason, "mismatch", mismatchReason)
+					sp.PendingExitReason = ""
+					sp.PendingExitStrategyID = ""
+					sp.PendingExitSide = ""
+					sp.PendingExitClientOrderID = ""
+				}
 			}
 			e.liveBroker.RestoreOpenPosition(&broker.LiveOpenPosition{
 				Symbol:                   sp.Symbol,
@@ -340,7 +377,9 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 				slog.Info("reconcile: recovered offline-closed LIVE trade from userTrades", "symbol", sym, "exitPrice", rec.ExitPrice, "netPnL", rec.NetPnL, "exitReason", rec.ExitReason)
 			}
 			e.recordSymbolExitForStrategy(sym, sp.StrategyID, closedAt, exitReason)
-			_ = repo.DeleteLivePosition(ctx, sym)
+			if delErr := repo.DeleteLivePosition(ctx, sym); delErr != nil {
+				slog.Error("reconcile: failed to delete offline-closed live position from database", "symbol", sym, "err", delErr)
+			}
 		}
 	}
 
@@ -459,6 +498,9 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 			})
 		}
 	}
+
+	e.liveBroker.SetSuppressPositionPersistence(false)
+	e.liveBroker.PersistAllOpenPositions()
 }
 
 // nextDuoEvalDelay waits until 6 seconds after the next UTC 2h boundary (covering 2h SLV3 & 4h SLV2 closes).

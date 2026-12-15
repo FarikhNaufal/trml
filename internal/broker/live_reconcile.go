@@ -179,7 +179,8 @@ func (b *BinanceLiveBroker) RestoreOpenPosition(pos *LiveOpenPosition) {
 	}
 
 	if pendReason := strings.TrimSpace(pos.PendingExitReason); pendReason != "" &&
-		(pos.PendingExitSide == "" || pos.PendingExitSide == pos.Side) {
+		(pos.PendingExitSide == "" || pos.PendingExitSide == pos.Side) &&
+		(pos.ProtectedQty.LessThanOrEqual(decimal.Zero) || pos.Qty.LessThanOrEqual(pos.ProtectedQty)) {
 		if b.ops.pendingStrategyExits == nil {
 			b.ops.pendingStrategyExits = make(map[string]*pendingStrategyExit)
 		}
