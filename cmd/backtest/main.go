@@ -47,6 +47,8 @@ func main() {
 		handleCompareCommand(os.Args[2:])
 	case "audit-parity":
 		handleAuditParityCommand(os.Args[2:])
+	case "audit-forward":
+		handleAuditForwardCommand(os.Args[2:])
 	case "ledger":
 		handleLedgerCommand(os.Args[2:])
 	case "history":
@@ -69,6 +71,7 @@ func printHelp() {
 	fmt.Println("  stress                              Friction stress matrix across escalating slippage/penetration assumptions")
 	fmt.Println("  compare <A> <B>                     Paired TradeKey comparison + 10d daily-R MBB + CB-R + manifest diff")
 	fmt.Println("  audit-parity                        Compare live/dry-run SQLite signal_audit_log vs backtest setups.csv")
+	fmt.Println("  audit-forward                       Summarize forward fill rate, slippage, markouts, ledger, and optional parity")
 	fmt.Println("  ledger                              Inspect experiment_ledger distinct trial counts (DSR N) & history")
 	fmt.Println("  history                             Inspect persisted backtest runs in data/backtest/backtest.db")
 	fmt.Println("\nOpsi Umum:")
