@@ -64,9 +64,13 @@ type StoredLivePosition struct {
 	SignalAuditID    int64
 	OpenedAt         time.Time
 	MaxMAE           float64
-	MaxMFE           float64
-	UpdatedAt        time.Time
-	PeakPrice        decimal.Decimal
+	MaxMFE                   float64
+	UpdatedAt                time.Time
+	PeakPrice                decimal.Decimal
+	PendingExitReason        string
+	PendingExitStrategyID    string
+	PendingExitSide          string
+	PendingExitClientOrderID string
 }
 
 type RecentExitRecord struct {
@@ -1227,8 +1231,9 @@ func (r *SQLiteRepository) SaveLivePosition(ctx context.Context, pos StoredLiveP
 		symbol, side, strategy_id, qty, initial_qty, entry_price, sl_order_id, sl_client_algo_id,
 		sl_price, initial_sl_price, tp_order_id, tp_client_algo_id, tp_price, tp1_price,
 		tp1_order_id, tp1_client_order_id, is_tp1_hit,
-		atr_at_entry, protection_tier, signal_audit_id, opened_at_utc, max_mae, max_mfe, updated_at_utc, peak_price
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		atr_at_entry, protection_tier, signal_audit_id, opened_at_utc, max_mae, max_mfe, updated_at_utc, peak_price,
+		pending_exit_reason, pending_exit_strategy_id, pending_exit_side, pending_exit_client_order_id
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(symbol) DO UPDATE SET
 		side = excluded.side,
 		strategy_id = excluded.strategy_id,
@@ -1253,7 +1258,11 @@ func (r *SQLiteRepository) SaveLivePosition(ctx context.Context, pos StoredLiveP
 		max_mae = excluded.max_mae,
 		max_mfe = excluded.max_mfe,
 		updated_at_utc = excluded.updated_at_utc,
-		peak_price = excluded.peak_price;
+		peak_price = excluded.peak_price,
+		pending_exit_reason = excluded.pending_exit_reason,
+		pending_exit_strategy_id = excluded.pending_exit_strategy_id,
+		pending_exit_side = excluded.pending_exit_side,
+		pending_exit_client_order_id = excluded.pending_exit_client_order_id;
 	`
 	openTime := formatSQLiteTime(pos.OpenedAt)
 	if pos.OpenedAt.IsZero() {
@@ -1310,6 +1319,10 @@ func (r *SQLiteRepository) SaveLivePosition(ctx context.Context, pos StoredLiveP
 		pos.MaxMFE,
 		updTime,
 		peakStr,
+		strings.TrimSpace(pos.PendingExitReason),
+		strings.TrimSpace(pos.PendingExitStrategyID),
+		strings.TrimSpace(pos.PendingExitSide),
+		strings.TrimSpace(pos.PendingExitClientOrderID),
 	)
 	if err != nil {
 		return fmt.Errorf("storage: failed to save live position %s: %w", pos.Symbol, err)
@@ -1333,7 +1346,9 @@ func (r *SQLiteRepository) GetAllLivePositions(ctx context.Context) ([]StoredLiv
 	SELECT symbol, side, COALESCE(strategy_id, 'UNKNOWN'), qty, initial_qty, entry_price, sl_order_id, sl_client_algo_id,
 	       sl_price, initial_sl_price, tp_order_id, tp_client_algo_id, tp_price, tp1_price,
 	       COALESCE(tp1_order_id, 0), COALESCE(tp1_client_order_id, ''), is_tp1_hit,
-	       atr_at_entry, protection_tier, signal_audit_id, opened_at_utc, max_mae, max_mfe, updated_at_utc, peak_price
+	       atr_at_entry, protection_tier, signal_audit_id, opened_at_utc, max_mae, max_mfe, updated_at_utc, peak_price,
+	       COALESCE(pending_exit_reason, ''), COALESCE(pending_exit_strategy_id, ''),
+	       COALESCE(pending_exit_side, ''), COALESCE(pending_exit_client_order_id, '')
 	FROM live_open_positions;
 	`
 	rows, err := r.db.conn.QueryContext(ctx, query)
@@ -1374,6 +1389,10 @@ func (r *SQLiteRepository) GetAllLivePositions(ctx context.Context) ([]StoredLiv
 			&p.MaxMFE,
 			&updTimeStr,
 			&peakStr,
+			&p.PendingExitReason,
+			&p.PendingExitStrategyID,
+			&p.PendingExitSide,
+			&p.PendingExitClientOrderID,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("storage: failed to scan live position: %w", err)

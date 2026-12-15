@@ -500,9 +500,13 @@ func (e *BotEngine) initLiveBroker(allExitProfiles map[string]protection.Strateg
 			SignalAuditID:    pos.SignalAuditID,
 			OpenedAt:         pos.OpenTime,
 			MaxMAE:           pos.MaxMAE,
-			MaxMFE:           pos.MaxMFE,
-			UpdatedAt:        pos.UpdatedAt,
-			PeakPrice:        pos.PeakPrice,
+			MaxMFE:                   pos.MaxMFE,
+			UpdatedAt:                pos.UpdatedAt,
+			PeakPrice:                pos.PeakPrice,
+			PendingExitReason:        pos.PendingExitReason,
+			PendingExitStrategyID:    pos.PendingExitStrategyID,
+			PendingExitSide:          string(pos.PendingExitSide),
+			PendingExitClientOrderID: pos.PendingExitClientOrderID,
 		})
 	}
 	e.liveBroker.OnPositionDeletedFn = func(symbol string) {

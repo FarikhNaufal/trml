@@ -14,8 +14,9 @@ RUN apk add --no-cache ca-certificates tzdata
 COPY go.mod go.sum ./
 RUN go mod download
 
-# Copy application source code
-COPY . .
+# Copy application source code only (excludes local .env backups, notes, and logs)
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
 
 # Build statically linked binary (pure Go, CGO disabled for modernc sqlite)
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /app/bot ./cmd/bot

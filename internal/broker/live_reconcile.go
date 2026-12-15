@@ -178,6 +178,37 @@ func (b *BinanceLiveBroker) RestoreOpenPosition(pos *LiveOpenPosition) {
 		SignalAuditID:    pos.SignalAuditID,
 	}
 
+	if pendReason := strings.TrimSpace(pos.PendingExitReason); pendReason != "" &&
+		(pos.PendingExitSide == "" || pos.PendingExitSide == pos.Side) {
+		if b.ops.pendingStrategyExits == nil {
+			b.ops.pendingStrategyExits = make(map[string]*pendingStrategyExit)
+		}
+		pendSide := pos.PendingExitSide
+		if pendSide == "" {
+			pendSide = pos.Side
+		}
+		pendStrat := normalizeBrokerStrategyID(pos.PendingExitStrategyID)
+		if pendStrat == "" || pendStrat == "UNKNOWN" {
+			pendStrat = normStrat
+		}
+		pendCID := strings.TrimSpace(pos.PendingExitClientOrderID)
+		if pendCID != "" && b.PositionClientOrderIDs[pos.Symbol] == "" {
+			b.PositionClientOrderIDs[pos.Symbol] = pendCID
+		} else if pendCID == "" {
+			pendCID = b.PositionClientOrderIDs[pos.Symbol]
+		}
+		b.ops.pendingStrategyExits[pos.Symbol] = &pendingStrategyExit{
+			symbol:        pos.Symbol,
+			strategyID:    pendStrat,
+			clientOrderID: pendCID,
+			openTime:      pos.OpenTime,
+			generation:    b.currentPositionGenerationLocked(pos.Symbol),
+			side:          pendSide,
+			reason:        pendReason,
+			requestedAt:   pos.UpdatedAt,
+		}
+	}
+
 	if slClientAlgoID != "" {
 		b.OrdersByClient[slClientAlgoID] = &model.LiveOrderRecord{
 			ClientOrderID:   slClientAlgoID,

@@ -92,29 +92,33 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 				Symbol:           sp.Symbol,
 				Side:             model.Side(sp.Side),
 				StrategyID:       sp.StrategyID,
-				Qty:              sp.Qty,
-				InitialQty:       sp.InitialQty,
-				ProtectedQty:     sp.Qty,
-				EntryPrice:       sp.EntryPrice,
-				SLOrderID:        sp.SLOrderID,
-				SLClientAlgoID:   sp.SLClientAlgoID,
-				SLPrice:          sp.SLPrice,
-				InitialSLPrice:   sp.InitialSLPrice,
-				TPOrderID:        sp.TPOrderID,
-				TPClientAlgoID:   sp.TPClientAlgoID,
-				TPPrice:          sp.TPPrice,
-				TP1Price:         sp.TP1Price,
-				TP1OrderID:       sp.TP1OrderID,
-				TP1ClientOrderID: sp.TP1ClientOrderID,
-				IsTP1Hit:         sp.IsTP1Hit,
-				ATRAtEntry:       sp.ATRAtEntry,
-				ProtectionTier:   sp.ProtectionTier,
-				SignalAuditID:    sp.SignalAuditID,
-				OpenTime:         sp.OpenedAt,
-				MaxMAE:           sp.MaxMAE,
-				MaxMFE:           sp.MaxMFE,
-				PeakPrice:        sp.PeakPrice,
-				UpdatedAt:        sp.UpdatedAt,
+				Qty:                      sp.Qty,
+				InitialQty:               sp.InitialQty,
+				ProtectedQty:             sp.Qty,
+				EntryPrice:               sp.EntryPrice,
+				SLOrderID:                sp.SLOrderID,
+				SLClientAlgoID:           sp.SLClientAlgoID,
+				SLPrice:                  sp.SLPrice,
+				InitialSLPrice:           sp.InitialSLPrice,
+				TPOrderID:                sp.TPOrderID,
+				TPClientAlgoID:           sp.TPClientAlgoID,
+				TPPrice:                  sp.TPPrice,
+				TP1Price:                 sp.TP1Price,
+				TP1OrderID:               sp.TP1OrderID,
+				TP1ClientOrderID:         sp.TP1ClientOrderID,
+				IsTP1Hit:                 sp.IsTP1Hit,
+				ATRAtEntry:               sp.ATRAtEntry,
+				ProtectionTier:           sp.ProtectionTier,
+				SignalAuditID:            sp.SignalAuditID,
+				OpenTime:                 sp.OpenedAt,
+				MaxMAE:                   sp.MaxMAE,
+				MaxMFE:                   sp.MaxMFE,
+				PeakPrice:                sp.PeakPrice,
+				UpdatedAt:                sp.UpdatedAt,
+				PendingExitReason:        sp.PendingExitReason,
+				PendingExitStrategyID:    sp.PendingExitStrategyID,
+				PendingExitSide:          model.Side(sp.PendingExitSide),
+				PendingExitClientOrderID: sp.PendingExitClientOrderID,
 			})
 		}
 		e.liveBroker.Mu.Lock()
@@ -153,6 +157,10 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 	ctxOpen, cancelOpen := context.WithTimeout(ctx, 15*time.Second)
 	allOpenOrders, errOpen := e.client.GetOpenOrders(ctxOpen, "")
 	cancelOpen()
+	if errOpen != nil {
+		slog.Error("failed to fetch open orders from Binance at boot reconciliation; holding new entries fail-closed", "err", errOpen)
+		e.latchRiskStateRecoveryFailure("live_boot_open_orders", errOpen)
+	}
 	if errOpen == nil && len(allOpenOrders) > 0 {
 		for _, ord := range allOpenOrders {
 			if !model.IsTRMLClientOrderID(ord.ClientOrderID) && !knownClientIDs[ord.ClientOrderID] {
@@ -247,34 +255,42 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 				sp.SLClientAlgoID = ""
 				sp.TPOrderID = 0
 				sp.TPClientAlgoID = ""
+				sp.PendingExitReason = ""
+				sp.PendingExitStrategyID = ""
+				sp.PendingExitSide = ""
+				sp.PendingExitClientOrderID = ""
 			}
 			e.liveBroker.RestoreOpenPosition(&broker.LiveOpenPosition{
-				Symbol:           sp.Symbol,
-				Side:             actualSide,
-				StrategyID:       sp.StrategyID,
-				Qty:              ep.PositionAmt.Abs(),
-				InitialQty:       sp.InitialQty,
-				ProtectedQty:     sp.Qty,
-				EntryPrice:       ep.EntryPrice,
-				SLOrderID:        sp.SLOrderID,
-				SLClientAlgoID:   sp.SLClientAlgoID,
-				SLPrice:          sp.SLPrice,
-				InitialSLPrice:   sp.InitialSLPrice,
-				TPOrderID:        sp.TPOrderID,
-				TPClientAlgoID:   sp.TPClientAlgoID,
-				TPPrice:          sp.TPPrice,
-				TP1Price:         sp.TP1Price,
-				TP1OrderID:       sp.TP1OrderID,
-				TP1ClientOrderID: sp.TP1ClientOrderID,
-				IsTP1Hit:         sp.IsTP1Hit,
-				ATRAtEntry:       sp.ATRAtEntry,
-				ProtectionTier:   sp.ProtectionTier,
-				SignalAuditID:    sp.SignalAuditID,
-				OpenTime:         sp.OpenedAt,
-				MaxMAE:           sp.MaxMAE,
-				MaxMFE:           sp.MaxMFE,
-				PeakPrice:        sp.PeakPrice,
-				UpdatedAt:        sp.UpdatedAt,
+				Symbol:                   sp.Symbol,
+				Side:                     actualSide,
+				StrategyID:               sp.StrategyID,
+				Qty:                      ep.PositionAmt.Abs(),
+				InitialQty:               sp.InitialQty,
+				ProtectedQty:             sp.Qty,
+				EntryPrice:               ep.EntryPrice,
+				SLOrderID:                sp.SLOrderID,
+				SLClientAlgoID:           sp.SLClientAlgoID,
+				SLPrice:                  sp.SLPrice,
+				InitialSLPrice:           sp.InitialSLPrice,
+				TPOrderID:                sp.TPOrderID,
+				TPClientAlgoID:           sp.TPClientAlgoID,
+				TPPrice:                  sp.TPPrice,
+				TP1Price:                 sp.TP1Price,
+				TP1OrderID:               sp.TP1OrderID,
+				TP1ClientOrderID:         sp.TP1ClientOrderID,
+				IsTP1Hit:                 sp.IsTP1Hit,
+				ATRAtEntry:               sp.ATRAtEntry,
+				ProtectionTier:           sp.ProtectionTier,
+				SignalAuditID:            sp.SignalAuditID,
+				OpenTime:                 sp.OpenedAt,
+				MaxMAE:                   sp.MaxMAE,
+				MaxMFE:                   sp.MaxMFE,
+				PeakPrice:                sp.PeakPrice,
+				UpdatedAt:                sp.UpdatedAt,
+				PendingExitReason:        sp.PendingExitReason,
+				PendingExitStrategyID:    sp.PendingExitStrategyID,
+				PendingExitSide:          model.Side(sp.PendingExitSide),
+				PendingExitClientOrderID: sp.PendingExitClientOrderID,
 			})
 		} else {
 			for _, algoID := range []int64{sp.SLOrderID, sp.TPOrderID} {

@@ -297,6 +297,10 @@ func OpenDB(dbPath string) (*DB, error) {
 		{"atr_at_entry", "TEXT NOT NULL DEFAULT ''"},
 		{"tp1_order_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"tp1_client_order_id", "TEXT NOT NULL DEFAULT ''"},
+		{"pending_exit_reason", "TEXT NOT NULL DEFAULT ''"},
+		{"pending_exit_strategy_id", "TEXT NOT NULL DEFAULT ''"},
+		{"pending_exit_side", "TEXT NOT NULL DEFAULT ''"},
+		{"pending_exit_client_order_id", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, lc := range liveSpecificCols {
 		if err := ensureColumn("live_open_positions", lc.col, lc.def); err != nil {

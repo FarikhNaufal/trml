@@ -976,6 +976,7 @@ func (b *BinanceLiveBroker) latchPendingStrategyExitLocked(symbol, strategyID, r
 		reason:        strings.TrimSpace(reason),
 		requestedAt:   now,
 	}
+	b.notifyPositionSavedLocked(symbol)
 }
 
 func (b *BinanceLiveBroker) pendingExitMatchesPositionLocked(sym string, pend *pendingStrategyExit) (decimal.Decimal, bool) {

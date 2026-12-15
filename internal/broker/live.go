@@ -77,8 +77,12 @@ type LiveOpenPosition struct {
 	OpenTime         time.Time
 	MaxMAE           float64
 	MaxMFE           float64
-	PeakPrice        decimal.Decimal
-	UpdatedAt        time.Time
+	PeakPrice                decimal.Decimal
+	UpdatedAt                time.Time
+	PendingExitReason        string
+	PendingExitStrategyID    string
+	PendingExitSide          model.Side
+	PendingExitClientOrderID string
 }
 
 type AlgoOrderVerifyResult struct {
@@ -494,6 +498,12 @@ func (b *BinanceLiveBroker) notifyPositionSavedLocked(symbol string) {
 		MaxMFE:           b.ActiveMFE[symbol],
 		PeakPrice:        b.PeakPrices[symbol],
 		UpdatedAt:        time.Now().UTC(),
+	}
+	if pend := b.ops.pendingStrategyExits[symbol]; pend != nil {
+		savedPos.PendingExitReason = pend.reason
+		savedPos.PendingExitStrategyID = pend.strategyID
+		savedPos.PendingExitSide = pend.side
+		savedPos.PendingExitClientOrderID = pend.clientOrderID
 	}
 	b.enqueuePositionEvent(LivePositionEvent{
 		Type: LivePositionEventSave,

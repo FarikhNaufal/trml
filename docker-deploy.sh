@@ -26,9 +26,12 @@ PRESERVED_KEYS=(
   GEMINI_TIMEOUT_SEC
   AI_RATE_LIMIT_RPM
   INITIAL_EQUITY
+  RISK_PER_TRADE_PCT
+  MAX_EFFECTIVE_RISK_PER_TRADE_PCT
   MAX_SLOTS
   MAX_DIRECTIONAL_SLOTS
   MAX_ENTRIES_PER_CYCLE
+  MAX_DAILY_DRAWDOWN_PCT
   MAX_WEEKLY_DRAWDOWN_PCT
   MAX_PEAK_DRAWDOWN_PCT
   DD_THROTTLE_THRESHOLD_PCT
@@ -41,6 +44,8 @@ PRESERVED_KEYS=(
   SLV2_LIMIT_TTL
   SLV2_MAX_SL_DISTANCE_PCT
   SLV3_ENABLED
+  SLV3_ENTRY_ORDER_TYPE
+  SLV3_LIMIT_TTL
   SLV3_MAX_SL_DISTANCE_PCT
   SLV4_ENABLED
   SLV4_RISK_SCALE
@@ -50,9 +55,11 @@ PRESERVED_KEYS=(
   SLV5_STANDBY_MAX_OWN_SLOTS
   SLV5_MAX_SL_DISTANCE_PCT
   SLV6_ENABLED
+  SLV6_ENTRY_ORDER_TYPE
   SLV6_RISK_SCALE
   SLV6_MAX_OWN_SLOTS
   SLV6_RESERVE_CORE_SLOTS
+  SLV6_MIN_SL_DISTANCE_PCT
   SLV6_MAX_SL_DISTANCE_PCT
 )
 
@@ -157,7 +164,7 @@ sync_env_file() {
     exit 1
   fi
 
-  local ts backup_file tmp_file line key val preserved_count
+  local ts backup_file tmp_file line key val preserved_count emitted_keys
   ts="$(date +%Y%m%d_%H%M%S)"
   tmp_file=".env.tmp.$$"
   trap 'rm -f "$tmp_file"' EXIT
@@ -170,28 +177,106 @@ sync_env_file() {
 
     : > "$tmp_file"
     preserved_count=0
+    emitted_keys=" "
 
     while IFS= read -r line || [ -n "$line" ]; do
       line="${line%$'\r'}"
+      case "$line" in
+        ""|\#*)
+          printf '%s\n' "$line" >> "$tmp_file"
+          continue
+          ;;
+      esac
+
+      local line_key="${line%%=*}"
       local matched=0
       for key in "${PRESERVED_KEYS[@]}"; do
-        case "$line" in
-          "${key}="*)
-            if val="$(get_env_val "$backup_file" "$key")"; then
-              printf '%s=%s\n' "$key" "$val" >> "$tmp_file"
-              preserved_count=$((preserved_count + 1))
-            else
-              printf '%s\n' "$line" >> "$tmp_file"
-            fi
-            matched=1
-            break
-            ;;
-        esac
+        if [ "$line_key" = "$key" ]; then
+          emitted_keys="${emitted_keys}${key} "
+          if val="$(get_env_val "$backup_file" "$key")"; then
+            printf '%s=%s\n' "$key" "$val" >> "$tmp_file"
+            preserved_count=$((preserved_count + 1))
+          else
+            case "$key" in
+              SLV*_ENABLED)
+                local tmpl_val
+                tmpl_val="$(printf '%s' "${line#*=}" | tr '[:upper:]' '[:lower:]')"
+                if [ "$tmpl_val" = "true" ]; then
+                  printf '%s=false\n' "$key" >> "$tmp_file"
+                  echo "⚠️  New sleeve ${key} defaulted to false during existing .env migration (was unset in backup)."
+                else
+                  printf '%s\n' "$line" >> "$tmp_file"
+                fi
+                ;;
+              *)
+                printf '%s\n' "$line" >> "$tmp_file"
+                ;;
+            esac
+          fi
+          matched=1
+          break
+        fi
       done
       if [ "$matched" -eq 0 ]; then
+        if [ "$line_key" != "$line" ]; then
+          emitted_keys="${emitted_keys}${line_key} "
+        fi
         printf '%s\n' "$line" >> "$tmp_file"
       fi
     done < .env.example
+
+    local appended_header=0
+    for key in "${PRESERVED_KEYS[@]}"; do
+      case "$emitted_keys" in
+        *" ${key} "*)
+          continue
+          ;;
+      esac
+      if val="$(get_env_val "$backup_file" "$key")"; then
+        if [ "$appended_header" -eq 0 ]; then
+          printf '\n# Preserved Custom Overrides\n' >> "$tmp_file"
+          appended_header=1
+        fi
+        printf '%s=%s\n' "$key" "$val" >> "$tmp_file"
+        preserved_count=$((preserved_count + 1))
+      fi
+    done
+
+    local diff_summary
+    diff_summary="$(awk -F= '
+      function is_secret(k) { return (k ~ /KEY|SECRET|PIN|TOKEN|PASS/) }
+      FNR == NR {
+        gsub(/\r$/, "")
+        if ($0 ~ /^[[:space:]]*#/ || $0 !~ /=/) next
+        k = $1; sub(/^[[:space:]]+/, "", k)
+        v = substr($0, length($1) + 2)
+        old[k] = v
+        next
+      }
+      {
+        gsub(/\r$/, "")
+        if ($0 ~ /^[[:space:]]*#/ || $0 !~ /=/) next
+        k = $1; sub(/^[[:space:]]+/, "", k)
+        v = substr($0, length($1) + 2)
+        newk[k] = v
+        if (!(k in old)) {
+          print "  + " k "=" (is_secret(k) ? "<REDACTED>" : v)
+        } else if (old[k] != v && !is_secret(k)) {
+          print "  ~ " k ": " old[k] " -> " v
+        }
+      }
+      END {
+        for (k in old) {
+          if (!(k in newk)) {
+            print "  - " k "=" (is_secret(k) ? "<REDACTED>" : old[k])
+          }
+        }
+      }
+    ' "$backup_file" "$tmp_file")"
+    if [ -n "$diff_summary" ]; then
+      echo "📝 .env changes applied vs backup:"
+      printf '%s\n' "$diff_summary"
+    fi
 
     mv "$tmp_file" .env
     chmod 600 .env
