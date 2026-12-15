@@ -42,28 +42,28 @@ type StoredDryRunPosition struct {
 }
 
 type StoredLivePosition struct {
-	Symbol           string
-	Side             string
-	StrategyID       string
-	Qty              decimal.Decimal
-	InitialQty       decimal.Decimal
-	EntryPrice       decimal.Decimal
-	SLOrderID        int64
-	SLClientAlgoID   string
-	SLPrice          decimal.Decimal
-	InitialSLPrice   decimal.Decimal
-	TPOrderID        int64
-	TPClientAlgoID   string
-	TPPrice          decimal.Decimal
-	TP1Price         decimal.Decimal
-	TP1OrderID       int64
-	TP1ClientOrderID string
-	IsTP1Hit         bool
-	ATRAtEntry       decimal.Decimal
-	ProtectionTier   int
-	SignalAuditID    int64
-	OpenedAt         time.Time
-	MaxMAE           float64
+	Symbol                   string
+	Side                     string
+	StrategyID               string
+	Qty                      decimal.Decimal
+	InitialQty               decimal.Decimal
+	EntryPrice               decimal.Decimal
+	SLOrderID                int64
+	SLClientAlgoID           string
+	SLPrice                  decimal.Decimal
+	InitialSLPrice           decimal.Decimal
+	TPOrderID                int64
+	TPClientAlgoID           string
+	TPPrice                  decimal.Decimal
+	TP1Price                 decimal.Decimal
+	TP1OrderID               int64
+	TP1ClientOrderID         string
+	IsTP1Hit                 bool
+	ATRAtEntry               decimal.Decimal
+	ProtectionTier           int
+	SignalAuditID            int64
+	OpenedAt                 time.Time
+	MaxMAE                   float64
 	MaxMFE                   float64
 	UpdatedAt                time.Time
 	PeakPrice                decimal.Decimal

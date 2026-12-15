@@ -53,30 +53,30 @@ type LiveBrokerConfig struct {
 }
 
 type LiveOpenPosition struct {
-	Symbol           string
-	Side             model.Side
-	StrategyID       string
-	Qty              decimal.Decimal
-	InitialQty       decimal.Decimal
-	ProtectedQty     decimal.Decimal
-	EntryPrice       decimal.Decimal
-	SLOrderID        int64
-	SLClientAlgoID   string
-	SLPrice          decimal.Decimal
-	InitialSLPrice   decimal.Decimal
-	TPOrderID        int64
-	TPClientAlgoID   string
-	TPPrice          decimal.Decimal
-	TP1Price         decimal.Decimal
-	TP1OrderID       int64
-	TP1ClientOrderID string
-	IsTP1Hit         bool
-	ATRAtEntry       decimal.Decimal
-	ProtectionTier   int
-	SignalAuditID    int64
-	OpenTime         time.Time
-	MaxMAE           float64
-	MaxMFE           float64
+	Symbol                   string
+	Side                     model.Side
+	StrategyID               string
+	Qty                      decimal.Decimal
+	InitialQty               decimal.Decimal
+	ProtectedQty             decimal.Decimal
+	EntryPrice               decimal.Decimal
+	SLOrderID                int64
+	SLClientAlgoID           string
+	SLPrice                  decimal.Decimal
+	InitialSLPrice           decimal.Decimal
+	TPOrderID                int64
+	TPClientAlgoID           string
+	TPPrice                  decimal.Decimal
+	TP1Price                 decimal.Decimal
+	TP1OrderID               int64
+	TP1ClientOrderID         string
+	IsTP1Hit                 bool
+	ATRAtEntry               decimal.Decimal
+	ProtectionTier           int
+	SignalAuditID            int64
+	OpenTime                 time.Time
+	MaxMAE                   float64
+	MaxMFE                   float64
 	PeakPrice                decimal.Decimal
 	UpdatedAt                time.Time
 	PendingExitReason        string
@@ -170,32 +170,32 @@ type BinanceLiveBroker struct {
 	ATRAtEntry          map[string]decimal.Decimal // symbol -> atr at entry
 	PeakPrices          map[string]decimal.Decimal // symbol -> highest (long) or lowest (short) mark price
 
-	PositionClientOrderIDs  map[string]string          // symbol -> clientOrderID of original entry
-	PositionStrategyIDs     map[string]string          // symbol -> strategyID of original entry
-	PositionEntryOrderTypes map[string]string          // symbol -> effective entry order type ("LIMIT" / "MARKET")
-	ClosingReason           map[string]string          // symbol -> reason for closing (e.g. TIME_STOP_MAX_HOLDING)
-	PositionUnrealizedPnLs  map[string]decimal.Decimal // symbol -> latest unrealized PnL per symbol
-	LastMarkPrices          map[string]decimal.Decimal // symbol -> latest mark price from OnRealtimeTick
-	LastMarkUpdatedAt       map[string]time.Time       // symbol -> timestamp of latest mark price tick
-	EntryFeesUSDT           map[string]decimal.Decimal // symbol -> accumulated entry commissions in USD
-	EntryWasMaker           map[string]bool            // symbol -> true if entry filled as maker
-	ExitRealizedProfits     map[string]decimal.Decimal // symbol -> accumulated partial exit realizedProfit
-	ExitFeesUSDT            map[string]decimal.Decimal // symbol -> accumulated partial exit commissions in USD
-	TP1FeesUSDT             map[string]decimal.Decimal // symbol -> accumulated partial TP1 commissions in USD
-	ReservedEntryMargins    map[string]decimal.Decimal // clientOrderID -> locally reserved initial margin pending REST sync
-	LastAlgoFailTimes       map[string]time.Time       // symbol -> last dynamic/BE SL placement failure timestamp
-	LastClosingAttempt      map[string]time.Time       // symbol -> last successful EmergencyMarketClose dispatch timestamp
-	TP1FallbackAttempts     map[string]int             // symbol -> count of TP1 market fallback attempts
-	LastTP1FallbackTime     map[string]time.Time       // symbol -> last TP1 market fallback attempt timestamp
-	LastAccountPosPrevQty   map[string]decimal.Decimal // symbol -> pre-reduction position qty observed in ACCOUNT_UPDATE
-	LastWSCloseDetectedAt   map[string]time.Time       // symbol -> timestamp ACCOUNT_UPDATE first observed pa=0
-	LastSLVerifiedAt        map[string]time.Time       // symbol -> last periodic VerifyAlgoOrderDetails check timestamp
-	LastBaseEntryFillTime   time.Time                  // timestamp of most recent filled base sleeve entry (excluding SLV5)
-	ops                      brokerOpsState
-	lastAsyncRefresh         time.Time // debounce timestamp for background RefreshAccount
-	accountRefreshSeq        atomic.Uint64
-	wsAccountEventSeq        atomic.Uint64
-	appliedAccountRefreshSeq uint64
+	PositionClientOrderIDs      map[string]string          // symbol -> clientOrderID of original entry
+	PositionStrategyIDs         map[string]string          // symbol -> strategyID of original entry
+	PositionEntryOrderTypes     map[string]string          // symbol -> effective entry order type ("LIMIT" / "MARKET")
+	ClosingReason               map[string]string          // symbol -> reason for closing (e.g. TIME_STOP_MAX_HOLDING)
+	PositionUnrealizedPnLs      map[string]decimal.Decimal // symbol -> latest unrealized PnL per symbol
+	LastMarkPrices              map[string]decimal.Decimal // symbol -> latest mark price from OnRealtimeTick
+	LastMarkUpdatedAt           map[string]time.Time       // symbol -> timestamp of latest mark price tick
+	EntryFeesUSDT               map[string]decimal.Decimal // symbol -> accumulated entry commissions in USD
+	EntryWasMaker               map[string]bool            // symbol -> true if entry filled as maker
+	ExitRealizedProfits         map[string]decimal.Decimal // symbol -> accumulated partial exit realizedProfit
+	ExitFeesUSDT                map[string]decimal.Decimal // symbol -> accumulated partial exit commissions in USD
+	TP1FeesUSDT                 map[string]decimal.Decimal // symbol -> accumulated partial TP1 commissions in USD
+	ReservedEntryMargins        map[string]decimal.Decimal // clientOrderID -> locally reserved initial margin pending REST sync
+	LastAlgoFailTimes           map[string]time.Time       // symbol -> last dynamic/BE SL placement failure timestamp
+	LastClosingAttempt          map[string]time.Time       // symbol -> last successful EmergencyMarketClose dispatch timestamp
+	TP1FallbackAttempts         map[string]int             // symbol -> count of TP1 market fallback attempts
+	LastTP1FallbackTime         map[string]time.Time       // symbol -> last TP1 market fallback attempt timestamp
+	LastAccountPosPrevQty       map[string]decimal.Decimal // symbol -> pre-reduction position qty observed in ACCOUNT_UPDATE
+	LastWSCloseDetectedAt       map[string]time.Time       // symbol -> timestamp ACCOUNT_UPDATE first observed pa=0
+	LastSLVerifiedAt            map[string]time.Time       // symbol -> last periodic VerifyAlgoOrderDetails check timestamp
+	LastBaseEntryFillTime       time.Time                  // timestamp of most recent filled base sleeve entry (excluding SLV5)
+	ops                         brokerOpsState
+	lastAsyncRefresh            time.Time // debounce timestamp for background RefreshAccount
+	accountRefreshSeq           atomic.Uint64
+	wsAccountEventSeq           atomic.Uint64
+	appliedAccountRefreshSeq    uint64
 	lastWSAccountEventTime      time.Time
 	peakNotifyMu                sync.Mutex
 	shuttingDown                atomic.Bool

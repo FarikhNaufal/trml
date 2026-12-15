@@ -344,9 +344,9 @@ func (b *BinanceLiveBroker) HandleUserDataOrderUpdateDetailed(evt model.OrderTra
 			"orderPosSide", rec.PositionSide, "curPosSide", b.PositionSides[evt.Symbol])
 		if rec.ClientOrderID != "" && b.OrdersByClient[rec.ClientOrderID] == rec {
 			if rec != nil && evt.CumFilledQty.GreaterThan(rec.AppliedExitQty) {
-			rec.AppliedExitQty = evt.CumFilledQty
-		}
-		delete(b.OrdersByClient, rec.ClientOrderID)
+				rec.AppliedExitQty = evt.CumFilledQty
+			}
+			delete(b.OrdersByClient, rec.ClientOrderID)
 		}
 		if rec.ExchangeOrderID != 0 && b.OrdersByExchangeID[rec.ExchangeOrderID] == rec {
 			delete(b.OrdersByExchangeID, rec.ExchangeOrderID)

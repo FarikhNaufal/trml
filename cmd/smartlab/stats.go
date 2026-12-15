@@ -24,12 +24,12 @@ type PairedBootstrapResult struct {
 
 // MinNotionalBreakdown attributes MIN_NOTIONAL rejections accurately per sleeve.
 type MinNotionalBreakdown struct {
-	Total               int64
-	SLV2                int64
-	SLV3                int64
-	SLV6                int64
-	Other               int64
-	BelowMinNotional    int64
+	Total                int64
+	SLV2                 int64
+	SLV3                 int64
+	SLV6                 int64
+	Other                int64
+	BelowMinNotional     int64
 	MarginCapMinNotional int64
 }
 
@@ -352,11 +352,11 @@ func ExtractMinNotionalBySleeve(details map[string]int64) MinNotionalBreakdown {
 // ComputePostFillSLRiskAudit measures actual post-fill initial stop distances and initial-SL dollar risk (% equity).
 func ComputePostFillSLRiskAudit(slices [][]simbroker.SimTradeRecord, initEq float64, makerFeeRate, takerFeeRate float64) []SLRiskAuditRow {
 	type agg struct {
-		trades                                   int
-		abv8, abv10                              int
-		sumSLPct, maxSLPct                       float64
-		sumRiskUSDT, maxRiskUSDT                 float64
-		sumRiskPctEq, maxRiskPctEq               float64
+		trades                     int
+		abv8, abv10                int
+		sumSLPct, maxSLPct         float64
+		sumRiskUSDT, maxRiskUSDT   float64
+		sumRiskPctEq, maxRiskPctEq float64
 	}
 	bySleeve := make(map[string]*agg)
 	getAgg := func(k string) *agg {

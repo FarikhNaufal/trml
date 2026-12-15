@@ -74,34 +74,34 @@ type SimExecutionStats struct {
 }
 
 type SimTradeRecord struct {
-	ID               string          `json:"id"`
-	TradeKey         string          `json:"trade_key,omitempty"`
-	Symbol           string          `json:"symbol"`
-	Side             model.Side      `json:"side"`
-	StrategyID       string          `json:"strategy_id,omitempty"`
-	SignalTime       time.Time       `json:"signal_time,omitempty"`
-	EntryTime        time.Time       `json:"entry_time"`
-	ExitTime         time.Time       `json:"exit_time"`
-	EntryPrice       decimal.Decimal `json:"entry_price"`
-	ExitPrice        decimal.Decimal `json:"exit_price"`
-	Qty              decimal.Decimal `json:"qty"`
-	InitialQty       decimal.Decimal `json:"initial_qty"`
-	SLPrice          decimal.Decimal `json:"sl_price"`
-	TPPrice          decimal.Decimal `json:"tp_price"`
-	TP1Price         decimal.Decimal `json:"tp1_price"`
-	GrossPnL         decimal.Decimal `json:"gross_pnl"`
-	NetPnL           decimal.Decimal `json:"net_pnl"`
-	FeeTotal         decimal.Decimal `json:"fee_total"`
-	FundingTotal     decimal.Decimal `json:"funding_total"`
-	SlippageTotal    decimal.Decimal `json:"slippage_total"`
-	ExitReason       string          `json:"exit_reason"`
-	MAE              float64         `json:"mae"`
-	MFE              float64         `json:"mfe"`
-	HoldingBars      int             `json:"holding_bars"`
-	SignalAuditID    int64           `json:"signal_audit_id"`
-	ATRAtEntry       decimal.Decimal `json:"atr_at_entry"`
-	RepegCount       int             `json:"repeg_count"`
-	EntryWasMaker    bool            `json:"entry_was_maker"`
+	ID                    string          `json:"id"`
+	TradeKey              string          `json:"trade_key,omitempty"`
+	Symbol                string          `json:"symbol"`
+	Side                  model.Side      `json:"side"`
+	StrategyID            string          `json:"strategy_id,omitempty"`
+	SignalTime            time.Time       `json:"signal_time,omitempty"`
+	EntryTime             time.Time       `json:"entry_time"`
+	ExitTime              time.Time       `json:"exit_time"`
+	EntryPrice            decimal.Decimal `json:"entry_price"`
+	ExitPrice             decimal.Decimal `json:"exit_price"`
+	Qty                   decimal.Decimal `json:"qty"`
+	InitialQty            decimal.Decimal `json:"initial_qty"`
+	SLPrice               decimal.Decimal `json:"sl_price"`
+	TPPrice               decimal.Decimal `json:"tp_price"`
+	TP1Price              decimal.Decimal `json:"tp1_price"`
+	GrossPnL              decimal.Decimal `json:"gross_pnl"`
+	NetPnL                decimal.Decimal `json:"net_pnl"`
+	FeeTotal              decimal.Decimal `json:"fee_total"`
+	FundingTotal          decimal.Decimal `json:"funding_total"`
+	SlippageTotal         decimal.Decimal `json:"slippage_total"`
+	ExitReason            string          `json:"exit_reason"`
+	MAE                   float64         `json:"mae"`
+	MFE                   float64         `json:"mfe"`
+	HoldingBars           int             `json:"holding_bars"`
+	SignalAuditID         int64           `json:"signal_audit_id"`
+	ATRAtEntry            decimal.Decimal `json:"atr_at_entry"`
+	RepegCount            int             `json:"repeg_count"`
+	EntryWasMaker         bool            `json:"entry_was_maker"`
 	EntryMode             string          `json:"entry_mode,omitempty"`
 	SubReason             string          `json:"sub_reason,omitempty"`
 	EntryFundingRate      float64         `json:"entry_funding_rate,omitempty"`
@@ -119,34 +119,34 @@ type SimPendingOrder struct {
 }
 
 type SimPosition struct {
-	Symbol              string
-	Side                model.Side
-	StrategyID          string
-	Qty                 decimal.Decimal
-	InitialQty          decimal.Decimal
-	EntryPrice          decimal.Decimal
-	EntryFee            decimal.Decimal
-	EntryWasMaker       bool
-	FundingPaid         decimal.Decimal
-	CurrentSLPrice      decimal.Decimal
-	InitialSLPrice      decimal.Decimal
-	TPPrice             decimal.Decimal
-	TP1Price            decimal.Decimal
-	ScheduledExitReason string
-	IsTP1Hit            bool
-	ATRAtEntry          decimal.Decimal
-	PeakPrice           decimal.Decimal
-	SignalTime          time.Time
-	OpenTime            time.Time
-	OpenBarIndex        int64
-	MaxMAE              float64
-	MaxMFE              float64
-	SignalAuditID       int64
-	ProtectionTier      int
-	LastClosePrice      decimal.Decimal
-	LastWorstPrice      decimal.Decimal
-	LastWorstBarIdx     int64
-	RepegCount          int
+	Symbol                string
+	Side                  model.Side
+	StrategyID            string
+	Qty                   decimal.Decimal
+	InitialQty            decimal.Decimal
+	EntryPrice            decimal.Decimal
+	EntryFee              decimal.Decimal
+	EntryWasMaker         bool
+	FundingPaid           decimal.Decimal
+	CurrentSLPrice        decimal.Decimal
+	InitialSLPrice        decimal.Decimal
+	TPPrice               decimal.Decimal
+	TP1Price              decimal.Decimal
+	ScheduledExitReason   string
+	IsTP1Hit              bool
+	ATRAtEntry            decimal.Decimal
+	PeakPrice             decimal.Decimal
+	SignalTime            time.Time
+	OpenTime              time.Time
+	OpenBarIndex          int64
+	MaxMAE                float64
+	MaxMFE                float64
+	SignalAuditID         int64
+	ProtectionTier        int
+	LastClosePrice        decimal.Decimal
+	LastWorstPrice        decimal.Decimal
+	LastWorstBarIdx       int64
+	RepegCount            int
 	SubReason             string
 	EntryFundingRate      float64
 	EntrySizingEquityUSDT decimal.Decimal
