@@ -425,9 +425,9 @@ func (b *BinanceLiveBroker) submitReservedEntryWithParams(intent model.OrderInte
 			}
 		}
 
-		// Jika placement maupun verifikasi query mengalami error ambigu (bukan penolakan bisnis 4xx),
+		// Jika placement maupun verifikasi query mengalami error ambigu (bukan penolakan bisnis 4xx atau konfirmasi order tidak ada),
 		// pertahankan OrdersByClient & metadata SL/TP agar WS fill atau CheckPendingEntryTimeouts tidak kehilangan proteksi.
-		if b.QueryOrderFn != nil && queryErr != nil && !isDefinitiveExchangeReject(err) && !isDefinitiveExchangeReject(queryErr) {
+		if b.QueryOrderFn != nil && queryErr != nil && !isDefinitivePlacementReject(err) && !isDefinitiveOrderNotFound(queryErr) {
 			slog.Warn("live: entry placement and verification both failed ambiguously; preserving local order metadata for reconciliation",
 				"symbol", currIntent.Symbol, "clientOrderID", currIntent.ClientOrderID, "placeErr", err, "queryErr", queryErr)
 			return false, fmt.Errorf("entry placement ambiguous (verify error: %v): %w", queryErr, err)
@@ -486,16 +486,28 @@ func (b *BinanceLiveBroker) submitReservedEntryWithParams(intent model.OrderInte
 	return true, nil
 }
 
-func isDefinitiveExchangeReject(err error) bool {
+func isDefinitiveOrderNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	for _, tok := range []string{"-2013", "Order does not exist", "Unknown order"} {
+		if strings.Contains(msg, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDefinitivePlacementReject(err error) bool {
 	if err == nil {
 		return false
 	}
 	msg := err.Error()
 	for _, tok := range []string{
-		"-2010", "-2011", "-2013", "-2019", "-5022",
+		"-2010", "-2019", "-5022",
 		"-1013", "-1111", "-4003", "-4005", "-4014", "-4131",
-		"Post Only", "Unknown order", "Order does not exist",
-		"API returned HTTP 400",
+		"Post Only",
 	} {
 		if strings.Contains(msg, tok) {
 			return true
@@ -572,7 +584,7 @@ func (b *BinanceLiveBroker) CheckPendingEntryTimeouts(now time.Time) {
 			qRec, qErr := b.QueryOrderFn(qCtx, ord.Symbol, ord.ClientOrderID)
 			qCancel()
 			if qErr != nil {
-				if isDefinitiveExchangeReject(qErr) {
+				if isDefinitiveOrderNotFound(qErr) {
 					b.Mu.Lock()
 					if rec, exists := b.OrdersByClient[ord.ClientOrderID]; exists {
 						if rec.ExchangeOrderID != 0 {
@@ -693,20 +705,36 @@ func (b *BinanceLiveBroker) CheckPendingEntryTimeouts(now time.Time) {
 		}
 
 		if strings.Contains(err.Error(), "Unknown order") || strings.Contains(err.Error(), "-2011") {
-			// Jika order sudah tidak ditemukan (-2011), periksa REST QueryOrder agar fill yang terjadi saat WS mati
-			// tidak terbuang tanpa pemasangan proteksi SL/TP.
+			// Jika cancel mengembalikan -2011, verifikasi lewat REST QueryOrder:
+			// order masih mungkin NEW/PARTIALLY_FILLED/FILLED (race cancel vs match atau status baru).
 			if b.QueryOrderFn != nil {
 				qCtx, qCancel := context.WithTimeout(context.Background(), 5*time.Second)
 				qRec, qErr := b.QueryOrderFn(qCtx, ord.Symbol, ord.ClientOrderID)
 				qCancel()
-				if qErr != nil && !isDefinitiveExchangeReject(qErr) {
+				if qErr != nil && !isDefinitiveOrderNotFound(qErr) {
 					slog.Warn("live: QueryOrder failed ambiguously after -2011 timeout cancel; retaining entry record for retry",
 						"symbol", ord.Symbol, "clientOrderID", ord.ClientOrderID, "err", qErr)
 					continue
 				}
-				if qErr == nil && qRec != nil && qRec.CumulativeFilledQty.GreaterThan(decimal.Zero) {
-					b.reconcileQueriedPendingFill(ord, qRec, now)
-					continue
+				if qErr == nil && qRec != nil {
+					if qRec.CumulativeFilledQty.GreaterThan(decimal.Zero) {
+						b.reconcileQueriedPendingFill(ord, qRec, now)
+						continue
+					}
+					if qRec.Status == model.StatusNew || qRec.Status == model.StatusPendingNew || qRec.Status == model.StatusPartiallyFilled {
+						b.Mu.Lock()
+						if rec, exists := b.OrdersByClient[ord.ClientOrderID]; exists {
+							rec.Status = qRec.Status
+							if qRec.ExchangeOrderID != 0 {
+								rec.ExchangeOrderID = qRec.ExchangeOrderID
+								b.OrdersByExchangeID[qRec.ExchangeOrderID] = rec
+							}
+						}
+						b.Mu.Unlock()
+						slog.Warn("live: timeout cancel returned -2011 but QueryOrder confirmed order still active; retaining tracking",
+							"symbol", ord.Symbol, "clientOrderID", ord.ClientOrderID, "status", qRec.Status, "exchangeOrderID", qRec.ExchangeOrderID)
+						continue
+					}
 				}
 			}
 

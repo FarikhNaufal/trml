@@ -110,20 +110,30 @@ func (b *BinanceLiveBroker) handleAccountUpdateEventInternal(evt model.AccountUp
 		}
 		if pos.Qty.GreaterThan(decimal.Zero) {
 			delete(b.LastWSCloseDetectedAt, sym)
-			if prevQty, existed := b.ActivePositions[sym]; existed && pos.Qty.LessThan(prevQty) {
+			prevSide := b.PositionSides[sym]
+			prevQty, existed := b.ActivePositions[sym]
+			if prevSide != "" && pos.Side != "" && prevSide != pos.Side {
 				hasDecreasedOrClosed = true
-				if existingPrev := b.LastAccountPosPrevQty[sym]; existingPrev.LessThan(prevQty) {
-					b.LastAccountPosPrevQty[sym] = prevQty
+				b.resetForPositionSideFlipLocked(sym, pos.Side, pos.EntryPrice, pos.Qty, evt.EventTime)
+			} else {
+				if !existed || prevQty.LessThanOrEqual(decimal.Zero) {
+					b.bumpPositionGenerationLocked(sym)
 				}
-			} else if existed && pos.Qty.GreaterThan(prevQty) {
-				delete(b.LastAccountPosPrevQty, sym)
+				if existed && pos.Qty.LessThan(prevQty) {
+					hasDecreasedOrClosed = true
+					if existingPrev := b.LastAccountPosPrevQty[sym]; existingPrev.LessThan(prevQty) {
+						b.LastAccountPosPrevQty[sym] = prevQty
+					}
+				} else if existed && pos.Qty.GreaterThan(prevQty) {
+					delete(b.LastAccountPosPrevQty, sym)
+				}
+				if _, exists := b.PositionOpenTimes[sym]; !exists {
+					b.PositionOpenTimes[sym] = evt.EventTime
+				}
+				b.PositionSides[sym] = pos.Side
+				b.PositionEntryPrices[sym] = pos.EntryPrice
+				b.ActivePositions[sym] = pos.Qty
 			}
-			if _, exists := b.PositionOpenTimes[sym]; !exists {
-				b.PositionOpenTimes[sym] = evt.EventTime
-			}
-			b.PositionSides[sym] = pos.Side
-			b.PositionEntryPrices[sym] = pos.EntryPrice
-			b.ActivePositions[sym] = pos.Qty
 			b.PositionUnrealizedPnLs[sym] = pos.UnrealizedPnL
 		} else {
 			hasDecreasedOrClosed = true

@@ -97,6 +97,7 @@ type pendingStrategyExit struct {
 	strategyID    string
 	clientOrderID string
 	openTime      time.Time
+	generation    uint64
 	side          model.Side
 	reason        string
 	requestedAt   time.Time
@@ -107,6 +108,7 @@ type brokerOpsState struct {
 	recentlyClosedClientIDs map[string]time.Time            // clientOrderID -> timestamp closed to ignore late WS/Query replays
 	emergencyFailBackoff    map[string]time.Time            // symbol -> backoff timestamp after failed 3x emergency close attempts
 	pendingStrategyExits    map[string]*pendingStrategyExit // symbol -> durable structural exit awaiting position flat confirmation
+	positionGenerations     map[string]uint64               // symbol -> monotonic generation bumped on flat/side-flip to fence stale intents
 }
 
 func isSLStrictlyTighter(side model.Side, currentSL, candSL decimal.Decimal) bool {
@@ -646,6 +648,53 @@ func (b *BinanceLiveBroker) clearSymbolTransientMetadataLocked(symbol string) {
 	delete(b.ops.pendingStrategyExits, symbol)
 }
 
+func (b *BinanceLiveBroker) currentPositionGenerationLocked(symbol string) uint64 {
+	if b.ops.positionGenerations == nil {
+		return 0
+	}
+	return b.ops.positionGenerations[symbol]
+}
+
+func (b *BinanceLiveBroker) bumpPositionGenerationLocked(symbol string) uint64 {
+	if symbol == "" {
+		return 0
+	}
+	if b.ops.positionGenerations == nil {
+		b.ops.positionGenerations = make(map[string]uint64)
+	}
+	gen := b.ops.positionGenerations[symbol] + 1
+	b.ops.positionGenerations[symbol] = gen
+	return gen
+}
+
+func (b *BinanceLiveBroker) resetForPositionSideFlipLocked(symbol string, newSide model.Side, newEntryPrice, newQty decimal.Decimal, eventTime time.Time) {
+	if symbol == "" || newSide == "" {
+		return
+	}
+	if eventTime.IsZero() {
+		eventTime = time.Now().UTC()
+	}
+	slog.Warn("live: detected position side flip without flat snapshot; clearing stale state and protections",
+		"symbol", symbol, "prevSide", b.PositionSides[symbol], "newSide", newSide, "qty", newQty)
+	delete(b.Protections, symbol)
+	delete(b.PositionClientOrderIDs, symbol)
+	delete(b.PositionStrategyIDs, symbol)
+	delete(b.PositionEntryOrderTypes, symbol)
+	delete(b.InitialQtys, symbol)
+	delete(b.InitialSLPrices, symbol)
+	delete(b.TP1Prices, symbol)
+	delete(b.IsTP1Hits, symbol)
+	delete(b.ATRAtEntry, symbol)
+	delete(b.LastSLVerifiedAt, symbol)
+	delete(b.ops.emergencyFailBackoff, symbol)
+	b.clearSymbolTransientMetadataLocked(symbol)
+	b.bumpPositionGenerationLocked(symbol)
+	b.PositionOpenTimes[symbol] = eventTime
+	b.PositionSides[symbol] = newSide
+	b.PositionEntryPrices[symbol] = newEntryPrice
+	b.ActivePositions[symbol] = newQty
+}
+
 func (b *BinanceLiveBroker) clearSymbolStateLocked(symbol string) {
 	delete(b.ActivePositions, symbol)
 	delete(b.PositionOpenTimes, symbol)
@@ -664,6 +713,7 @@ func (b *BinanceLiveBroker) clearSymbolStateLocked(symbol string) {
 	delete(b.LastSLVerifiedAt, symbol)
 	delete(b.ops.emergencyFailBackoff, symbol)
 	b.clearSymbolTransientMetadataLocked(symbol)
+	b.bumpPositionGenerationLocked(symbol)
 	for cID, ord := range b.OrdersByClient {
 		if ord != nil && ord.Symbol == symbol {
 			delete(b.ReservedEntryMargins, cID)

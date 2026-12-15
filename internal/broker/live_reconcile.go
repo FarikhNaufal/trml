@@ -484,22 +484,32 @@ func (b *BinanceLiveBroker) reconcileAfterAccountSnapshot(positions map[string]m
 			continue
 		}
 		if prot, hasProt := b.Protections[sym]; hasProt && prot != nil {
-			if prot.SLStatus == model.ProtectionPending || prot.SLStatus == model.ProtectionFailed {
-				continue
+			if prot.Side != "" && pos.Side != "" && prot.Side != pos.Side {
+				slog.Warn("live: REST reconcile detected protection side mismatch; clearing stale protection and pending exit",
+					"symbol", sym, "protSide", prot.Side, "posSide", pos.Side)
+				delete(b.Protections, sym)
+				delete(b.ops.pendingStrategyExits, sym)
+			} else {
+				if prot.SLStatus == model.ProtectionPending || prot.SLStatus == model.ProtectionFailed {
+					continue
+				}
+				if prot.SLStatus == model.ProtectionAcked && prot.ProtectedQty.GreaterThanOrEqual(pos.Qty) {
+					continue
+				}
 			}
-			if prot.SLStatus == model.ProtectionAcked && prot.ProtectedQty.GreaterThanOrEqual(pos.Qty) {
-				continue
-			}
+		}
+		sideMatches := func(r *model.LiveOrderRecord) bool {
+			return r != nil && r.IsEntry && r.Symbol == sym && (r.Side == "" || pos.Side == "" || r.Side == pos.Side)
 		}
 		var entryRec *model.LiveOrderRecord
 		if cid, ok := b.PositionClientOrderIDs[sym]; ok && cid != "" {
-			if r := b.OrdersByClient[cid]; r != nil && r.IsEntry && r.Symbol == sym {
+			if r := b.OrdersByClient[cid]; sideMatches(r) {
 				entryRec = r
 			}
 		}
 		if entryRec == nil {
 			for _, r := range b.OrdersByClient {
-				if r != nil && r.IsEntry && r.Symbol == sym {
+				if sideMatches(r) {
 					entryRec = r
 					break
 				}
@@ -723,6 +733,12 @@ func (b *BinanceLiveBroker) applyEntryFillLocked(
 	now time.Time,
 ) (model.ProtectionPlanAction, bool) {
 	symbol := rec.Symbol
+	if prevSide := b.PositionSides[symbol]; prevSide != "" && rec.Side != "" && prevSide != rec.Side {
+		delete(b.ops.pendingStrategyExits, symbol)
+		b.bumpPositionGenerationLocked(symbol)
+	} else if prevQty, existed := b.ActivePositions[symbol]; !existed || prevQty.LessThanOrEqual(decimal.Zero) {
+		delete(b.ops.pendingStrategyExits, symbol)
+	}
 	alreadyTP1 := b.TP1FilledQtys[symbol].Add(b.TP1CommittedQtys[symbol])
 	netQty := filledQty.Sub(alreadyTP1)
 	if netQty.IsNegative() {

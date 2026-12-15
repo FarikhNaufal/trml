@@ -971,6 +971,7 @@ func (b *BinanceLiveBroker) latchPendingStrategyExitLocked(symbol, strategyID, r
 		strategyID:    normalizeBrokerStrategyID(strategyID),
 		clientOrderID: b.PositionClientOrderIDs[symbol],
 		openTime:      b.PositionOpenTimes[symbol],
+		generation:    b.currentPositionGenerationLocked(symbol),
 		side:          side,
 		reason:        strings.TrimSpace(reason),
 		requestedAt:   now,
@@ -978,23 +979,27 @@ func (b *BinanceLiveBroker) latchPendingStrategyExitLocked(symbol, strategyID, r
 }
 
 func (b *BinanceLiveBroker) pendingExitMatchesPositionLocked(sym string, pend *pendingStrategyExit) (decimal.Decimal, bool) {
-	if pend == nil {
+	if pend == nil || pend.side == "" {
 		return decimal.Zero, false
 	}
 	qty, hasPos := b.ActivePositions[sym]
 	if !hasPos || !qty.GreaterThan(decimal.Zero) {
 		return decimal.Zero, false
 	}
+	if b.PositionSides[sym] != pend.side {
+		return decimal.Zero, false
+	}
+	if b.currentPositionGenerationLocked(sym) != pend.generation {
+		return decimal.Zero, false
+	}
 	curStrat := normalizeBrokerStrategyID(b.PositionStrategyIDs[sym])
 	if pend.strategyID != "" && curStrat != pend.strategyID {
 		return decimal.Zero, false
 	}
-	curCID := b.PositionClientOrderIDs[sym]
-	if pend.clientOrderID != "" && curCID != "" && curCID != pend.clientOrderID {
+	if pend.clientOrderID != "" && b.PositionClientOrderIDs[sym] != pend.clientOrderID {
 		return decimal.Zero, false
 	}
-	curOpen := b.PositionOpenTimes[sym]
-	if !pend.openTime.IsZero() && !curOpen.IsZero() && !curOpen.Equal(pend.openTime) {
+	if !pend.openTime.IsZero() && !b.PositionOpenTimes[sym].Equal(pend.openTime) {
 		return decimal.Zero, false
 	}
 	return qty, true
@@ -1431,8 +1436,13 @@ func (b *BinanceLiveBroker) ProcessPendingStrategyExits(now time.Time) {
 	}
 	if b.FetchAccountFn != nil {
 		rCtx, rCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = b.RefreshAccount(rCtx)
+		refreshErr := b.RefreshAccount(rCtx)
 		rCancel()
+		if refreshErr != nil {
+			slog.Warn("live: delaying pending strategy exit retry after RefreshAccount failure",
+				"symbols", candidates, "err", refreshErr)
+			return
+		}
 	}
 
 	b.Mu.Lock()
@@ -1453,14 +1463,7 @@ func (b *BinanceLiveBroker) ProcessPendingStrategyExits(now time.Time) {
 			(!backoffUntil.IsZero() && now.Before(backoffUntil)) {
 			continue
 		}
-		side := pend.side
-		if curSide := b.PositionSides[sym]; curSide != "" {
-			side = curSide
-		}
-		if side == "" {
-			continue
-		}
-		b.dispatchEmergencyCloseLocked(sym, side, qty, pend.reason, pend.reason, now)
+		b.dispatchEmergencyCloseLocked(sym, pend.side, qty, pend.reason, pend.reason, now)
 	}
 }
 
