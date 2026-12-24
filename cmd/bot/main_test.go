@@ -2856,15 +2856,15 @@ func TestInitDryRunBroker_PositionLoadErrorLatchesFailClosed(t *testing.T) {
 		Leverage:         5,
 	}
 	e := &BotEngine{
-		cfg:                cfg,
-		repo:               baseRepo,
-		slv2CooldownExits:  make(map[string]storage.RecentExitRecord),
-		slv3CooldownExits:  make(map[string]storage.RecentExitRecord),
-		slv4CooldownExits:  make(map[string]storage.RecentExitRecord),
-		slv5CooldownExits:  make(map[string]storage.RecentExitRecord),
-		slv6CooldownExits:  make(map[string]storage.RecentExitRecord),
-		activeStates:       make(map[string]*model.SymbolState),
-		exchangeFilters:    make(map[string]model.ExchangeFilter),
+		cfg:               cfg,
+		repo:              baseRepo,
+		slv2CooldownExits: make(map[string]storage.RecentExitRecord),
+		slv3CooldownExits: make(map[string]storage.RecentExitRecord),
+		slv4CooldownExits: make(map[string]storage.RecentExitRecord),
+		slv5CooldownExits: make(map[string]storage.RecentExitRecord),
+		slv6CooldownExits: make(map[string]storage.RecentExitRecord),
+		activeStates:      make(map[string]*model.SymbolState),
+		exchangeFilters:   make(map[string]model.ExchangeFilter),
 	}
 	e.initDryRunBroker(context.Background(), map[string]protection.StrategyExitProfile{}, time.Now().UTC())
 	defer e.dryRunBroker.Close()
@@ -2999,16 +2999,16 @@ func TestReconcileLivePositionsAtBoot_RecoversIntentAndSweepsFlatOrphanAlgoOrder
 	}
 	client := exchange.NewClient(srv.URL, "k", "s")
 	e := &BotEngine{
-		cfg:                cfg,
-		repo:               repo,
-		client:             client,
-		slv2CooldownExits:  make(map[string]storage.RecentExitRecord),
-		slv3CooldownExits:  make(map[string]storage.RecentExitRecord),
-		slv4CooldownExits:  make(map[string]storage.RecentExitRecord),
-		slv5CooldownExits:  make(map[string]storage.RecentExitRecord),
-		slv6CooldownExits:  make(map[string]storage.RecentExitRecord),
-		activeStates:       make(map[string]*model.SymbolState),
-		exchangeFilters:    make(map[string]model.ExchangeFilter),
+		cfg:               cfg,
+		repo:              repo,
+		client:            client,
+		slv2CooldownExits: make(map[string]storage.RecentExitRecord),
+		slv3CooldownExits: make(map[string]storage.RecentExitRecord),
+		slv4CooldownExits: make(map[string]storage.RecentExitRecord),
+		slv5CooldownExits: make(map[string]storage.RecentExitRecord),
+		slv6CooldownExits: make(map[string]storage.RecentExitRecord),
+		activeStates:      make(map[string]*model.SymbolState),
+		exchangeFilters:   make(map[string]model.ExchangeFilter),
 	}
 	e.initLiveBroker(map[string]protection.StrategyExitProfile{})
 	defer e.liveBroker.Close()

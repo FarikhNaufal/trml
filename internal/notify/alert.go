@@ -22,8 +22,8 @@ type Notifier struct {
 	MinAlertInterval time.Duration
 	NowFn            func() time.Time
 
-	mu        sync.Mutex
-	lastSent  map[string]time.Time
+	mu       sync.Mutex
+	lastSent map[string]time.Time
 }
 
 // AlertPayload is a compact JSON body compatible with generic webhooks and alert relays.

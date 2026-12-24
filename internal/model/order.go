@@ -310,10 +310,10 @@ type OrderTradeUpdateEvent struct {
 
 // AccountUpdateEvent distinguishes partial WebSocket ACCOUNT_UPDATE deltas from full REST snapshots.
 type AccountUpdateEvent struct {
-	WalletBalance    decimal.Decimal
-	AvailableBalance decimal.Decimal // Only authoritative when IsFullSnapshot == true
-	CrossWallet      decimal.Decimal
-	UnrealizedPnL    decimal.Decimal
+	WalletBalance     decimal.Decimal
+	AvailableBalance  decimal.Decimal // Only authoritative when IsFullSnapshot == true
+	CrossWallet       decimal.Decimal
+	UnrealizedPnL     decimal.Decimal
 	Positions         map[string]LivePosition
 	EventTime         time.Time
 	ExchangeEventTime time.Time // Authoritative exchange E/T timestamp for out-of-order WS guards
