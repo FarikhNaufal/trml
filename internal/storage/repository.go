@@ -1681,33 +1681,6 @@ func (r *SQLiteRepository) GetAllLivePositions(ctx context.Context) ([]StoredLiv
 	return results, nil
 }
 
-// GetLatestBaseEntryTimeForMode returns the most recent opened_at_utc from trade_ledger
-// for known base sleeves (SLV2, SLV3, SLV4) scoped by mode, ignoring SLV5 and UNKNOWN/legacy rows.
-func (r *SQLiteRepository) GetLatestBaseEntryTimeForMode(ctx context.Context, mode string) (time.Time, error) {
-	normMode := normalizeDailyStateMode(mode)
-	row := r.db.conn.QueryRowContext(
-		ctx,
-		`SELECT COALESCE(MAX(opened_at_utc), '') FROM trade_ledger WHERE mode = ? AND strategy_id IN ('SLV2_CTA4H_L_100M', 'SLV3_TREND2H_S', 'SLV4_CARRY4H_L');`,
-		normMode,
-	)
-	var tsStr string
-	if err := row.Scan(&tsStr); err != nil {
-		return time.Time{}, fmt.Errorf("storage: failed to query latest base entry time: %w", err)
-	}
-	tsStr = strings.TrimSpace(tsStr)
-	if tsStr == "" {
-		return time.Time{}, nil
-	}
-	t, err := time.Parse(time.RFC3339Nano, tsStr)
-	if err != nil {
-		t, err = time.Parse(time.RFC3339, tsStr)
-	}
-	if err != nil {
-		return time.Time{}, fmt.Errorf("storage: invalid latest base entry timestamp %q: %w", tsStr, err)
-	}
-	return t.UTC(), nil
-}
-
 // LogExecutionSlippage inserts a single passive execution slippage telemetry row into execution_slippage_log.
 func (r *SQLiteRepository) LogExecutionSlippage(ctx context.Context, rec model.ExecutionSlippageRecord) error {
 	mode := normalizeDailyStateMode(rec.Mode)

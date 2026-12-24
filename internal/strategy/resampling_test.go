@@ -66,16 +66,16 @@ func TestMergeCompletedCandlesAndMulti4h_InPlaceBufferParity(t *testing.T) {
 	t0 := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
 
 	// Case 1: maxBars=3, incremental overlap + batch larger than maxBars + duplicate zero-appended batch.
-	all15m := makeSubCandles15m(t0, 12*4) // 12 hours (twelve 1h bars)
+	all15m := makeSubCandles15m(t0, 12*8) // 24 hours (twelve 2h bars)
 	for _, maxBars := range []int{0, 3, 5} {
 		var got, want []model.Candle
-		// Feed windows of 3 hours shifting forward by 1 or 4 hours (tests total<=maxBars, keep>0, keep<=0, and appended==0).
-		windows := [][2]int{{0, 8}, {4, 16}, {4, 16}, {12, 40}, {32, 48}}
+		// Feed windows shifting forward by 2 or 8 hours (tests total<=maxBars, keep>0, keep<=0, and appended==0).
+		windows := [][2]int{{0, 16}, {8, 32}, {8, 32}, {24, 80}, {64, 96}}
 		for _, w := range windows {
 			sub := all15m[w[0]:w[1]]
-			got = MergeCompleted1HourlyCandle(got, sub, 15*time.Minute, maxBars)
-			want = naiveMergeInterval(want, sub, time.Hour, 15*time.Minute, maxBars)
-			assertCandlesEqual(t, "MergeCompleted1HourlyCandle", got, want)
+			got = MergeCompleted2HourlyCandle(got, sub, 15*time.Minute, maxBars)
+			want = naiveMergeInterval(want, sub, 2*time.Hour, 15*time.Minute, maxBars)
+			assertCandlesEqual(t, "MergeCompleted2HourlyCandle", got, want)
 		}
 	}
 

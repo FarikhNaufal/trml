@@ -244,25 +244,14 @@ func TestResampling_ClassifyBTC4hRegime_And_Helpers(t *testing.T) {
 	}
 
 	baseT := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
-	if Is4HourCloseTimestamp(time.Time{}) || Is2HourCloseTimestamp(time.Time{}) || Is1HourCloseTimestamp(time.Time{}) {
+	if Is4HourCloseTimestamp(time.Time{}) || Is2HourCloseTimestamp(time.Time{}) {
 		t.Fatalf("expected zero timestamp to return false")
-	}
-	if !Is1HourCloseTimestamp(baseT.Add(-time.Millisecond)) || Is1HourCloseTimestamp(baseT.Add(30*time.Minute)) {
-		t.Fatalf("unexpected Is1HourCloseTimestamp result")
 	}
 	if Is2HourCloseTimestamp(baseT.Add(time.Hour)) || Is4HourCloseTimestamp(baseT.Add(2*time.Hour)) {
 		t.Fatalf("expected odd boundaries to return false")
 	}
 
 	sub := buildTest15mSubCandles(baseT.Add(-8*time.Hour), 32, func(i int) float64 { return 100.0 + float64(i)*0.2 }, 100_000)
-	r1h := ResampleCompleted1HourlyStrict(sub, 15*time.Minute)
-	if len(r1h) != 8 {
-		t.Fatalf("expected 8 completed 1h bars, got %d", len(r1h))
-	}
-	// Duplicate/older bars preserve capped slice; newer bars append & trim to maxBars.
-	if same := MergeCompleted1HourlyCandle(r1h, sub, 15*time.Minute, 4); len(same) != 4 {
-		t.Fatalf("expected capped duplicate merge len=4, got %d", len(same))
-	}
 	if merged4 := MergeCompleted4HourlyCandle(ResampleCompleted4HourlyStrict(sub[:16], 15*time.Minute), sub[16:], 15*time.Minute, 1); len(merged4) != 1 {
 		t.Fatalf("expected MergeCompleted4HourlyCandle cap=1, got len=%d", len(merged4))
 	}

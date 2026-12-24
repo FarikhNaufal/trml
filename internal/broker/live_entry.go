@@ -596,40 +596,6 @@ func isDefinitivePlacementReject(err error) bool {
 	return false
 }
 
-func (b *BinanceLiveBroker) collectAndDetachPendingEntriesLocked(symbol string) []model.LiveOrderRecord {
-	var entries []model.LiveOrderRecord
-	for cID, ord := range b.OrdersByClient {
-		if ord != nil && ord.Symbol == symbol && ord.IsEntry &&
-			(ord.Status == model.StatusNew || ord.Status == model.StatusPendingNew || ord.Status == model.StatusPartiallyFilled) {
-			entries = append(entries, *ord)
-			delete(b.OrdersByClient, cID)
-			delete(b.ReservedEntryMargins, cID)
-			if ord.ExchangeOrderID != 0 {
-				delete(b.OrdersByExchangeID, ord.ExchangeOrderID)
-			}
-		}
-	}
-	if len(entries) > 0 {
-		if curPos := b.ActivePositions[symbol]; curPos.GreaterThan(decimal.Zero) {
-			b.InitialQtys[symbol] = curPos
-		}
-	}
-	return entries
-}
-
-func (b *BinanceLiveBroker) cancelEntryOrdersAsync(entries []model.LiveOrderRecord) {
-	if len(entries) == 0 || b.CancelOrderFn == nil {
-		return
-	}
-	b.goAsync(func() {
-		for _, ord := range entries {
-			ctxE, cancelE := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = b.CancelOrderFn(ctxE, ord.Symbol, ord.ExchangeOrderID, ord.ClientOrderID)
-			cancelE()
-		}
-	})
-}
-
 const ambiguousMarketEntryTimeout = 15 * time.Second
 
 func (b *BinanceLiveBroker) CheckPendingEntryTimeouts(now time.Time) {

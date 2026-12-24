@@ -118,15 +118,6 @@ type WebReader struct {
 	mode     string
 }
 
-// SetMode restricts all trade_ledger queries to the normalized trading mode ("DRY_RUN" or "LIVE").
-// An empty mode disables mode filtering (preserving compatibility with legacy/test schemas).
-func (r *WebReader) SetMode(mode string) {
-	if r == nil {
-		return
-	}
-	r.mode = strings.ToUpper(strings.TrimSpace(mode))
-}
-
 func OpenReadOnlyReader(dbPath string, leverage float64, mode ...string) (*WebReader, error) {
 	sep := "?"
 	if strings.Contains(dbPath, "?") {
@@ -366,46 +357,6 @@ func (r *WebReader) GetTradesPaginated(ctx context.Context, page, limit int, sta
 	}
 
 	return items, total, nil
-}
-
-// GetTradeByClientOrderID mencari 1 data trade berdasarkan client_order_id
-func (r *WebReader) GetTradeByClientOrderID(ctx context.Context, clientOrderID string) (*TradeItem, error) {
-	if r == nil || r.db == nil {
-		return nil, errors.New("reader: database not available")
-	}
-	whereClauses := []string{"client_order_id = ?"}
-	args := []any{clientOrderID}
-	if modeClause, modeArgs := r.modeFilterClause(""); modeClause != "" {
-		whereClauses = append(whereClauses, modeClause)
-		args = append(args, modeArgs...)
-	}
-	query := `
-		SELECT client_order_id, symbol, side, COALESCE(NULLIF(strategy_id, ''), 'UNKNOWN'), qty, entry_price, exit_price,
-		       COALESCE(sl_price_initial, ''), COALESCE(tp_price_initial, ''),
-		       net_pnl_usdt, mae_pct, mfe_pct, exit_reason, opened_at_utc, closed_at_utc, signal_audit_id,
-		       COALESCE(ai_autopsy, '')
-		FROM trade_ledger
-		WHERE ` + strings.Join(whereClauses, " AND ") + `
-		LIMIT 1;
-	`
-	var it TradeItem
-	var pnlStr string
-	err := r.db.QueryRowContext(ctx, query, args...).Scan(
-		&it.ClientOrderID, &it.Symbol, &it.Side, &it.StrategyID, &it.Qty, &it.EntryPrice, &it.ExitPrice,
-		&it.SLPriceInitial, &it.TPPriceInitial,
-		&pnlStr, &it.MAEPct, &it.MFEPct, &it.ExitReason, &it.OpenedAtUTC, &it.ClosedAtUTC, &it.SignalAuditID,
-		&it.AIAutopsy,
-	)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("scan trade by id: %w", err)
-	}
-	it.NetPnLUSDT, _ = strconv.ParseFloat(pnlStr, 64)
-	enrichTradeItem(&it, r.leverage)
-
-	return &it, nil
 }
 
 const activeStrategyAllowlistClause = "COALESCE(NULLIF(strategy_id, ''), 'UNKNOWN') IN ('SLV2_CTA4H_L_100M', 'SLV3_TREND2H_S', 'SLV4_CARRY4H_L', 'SLV5_PULLBACK1H_S', 'SLV6_H8TREND_L', 'UNKNOWN')"
@@ -740,25 +691,6 @@ func (r *WebReader) GetSignalAuditSummary(ctx context.Context) (SignalAuditSumma
 	}
 
 	return summary, nil
-}
-
-// GetTradesForPatternMiner mengambil riwayat trade untuk penambangan pola AI tanpa memuat teks autopsy lama
-func (r *WebReader) GetTradesForPatternMiner(ctx context.Context, limit int) ([]TradeItem, error) {
-	if r == nil || r.db == nil {
-		return nil, errors.New("reader: database not available")
-	}
-	if limit <= 0 || limit > 100 {
-		limit = 50
-	}
-	items, _, err := r.GetTradesPaginated(ctx, 1, limit, "ALL")
-	if err != nil {
-		return nil, err
-	}
-	// Kosongkan teks autopsy lama agar hemat token prompt
-	for i := range items {
-		items[i].AIAutopsy = ""
-	}
-	return items, nil
 }
 
 // GetEquityCurve membangun kurva ekuitas kronologis dari trade_ledger (terisolasi per mode)

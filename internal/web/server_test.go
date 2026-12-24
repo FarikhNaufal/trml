@@ -873,8 +873,7 @@ func TestWebReader_ModeIsolation(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	liveReader := &WebReader{db: db, leverage: 8.0}
-	liveReader.SetMode("LIVE")
+	liveReader := &WebReader{db: db, leverage: 8.0, mode: "LIVE"}
 
 	stats, err := liveReader.GetOverallStats(ctx)
 	if err != nil {
@@ -888,12 +887,8 @@ func TestWebReader_ModeIsolation(t *testing.T) {
 	if err != nil || total != 1 || len(trades) != 1 || trades[0].ClientOrderID != "LIVE_1" {
 		t.Fatalf("expected only LIVE_1 in paginated trades, got total=%d trades=%+v err=%v", total, trades, err)
 	}
-	if tr, err := liveReader.GetTradeByClientOrderID(ctx, "DRY_1"); err != nil || tr != nil {
-		t.Fatalf("expected DRY_1 hidden from LIVE reader, got tr=%+v err=%v", tr, err)
-	}
 
-	dryReader := &WebReader{db: db, leverage: 8.0}
-	dryReader.SetMode("DRY_RUN")
+	dryReader := &WebReader{db: db, leverage: 8.0, mode: "DRY_RUN"}
 	dryStats, err := dryReader.GetOverallStats(ctx)
 	if err != nil || dryStats.TotalTrades != 1 || math.Abs(dryStats.TotalNetPnLUSDT-50.0) > 1e-6 {
 		t.Fatalf("expected only DRY_RUN trade ($50), got %+v err=%v", dryStats, err)

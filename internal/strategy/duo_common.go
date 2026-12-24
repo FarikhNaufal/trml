@@ -150,44 +150,6 @@ func calculateEMALastTwo(candles []model.Candle, period int) (prev, curr float64
 	return prev, ema, true
 }
 
-func calculateEMASeriesTail(candles []model.Candle, period, tail int) ([]float64, bool) {
-	if period <= 0 || tail <= 0 || len(candles) < period+tail-1 {
-		return nil, false
-	}
-	sum := 0.0
-	for i := 0; i < period; i++ {
-		c := candles[i].Close
-		if !isFinitePositive(c) {
-			return nil, false
-		}
-		sum += c
-	}
-	ema := sum / float64(period)
-	if !isFinitePositive(ema) {
-		return nil, false
-	}
-	k := 2.0 / float64(period+1)
-	tailStart := len(candles) - tail
-	out := make([]float64, tail)
-	if period-1 >= tailStart {
-		out[period-1-tailStart] = ema
-	}
-	for i := period; i < len(candles); i++ {
-		c := candles[i].Close
-		if !isFinitePositive(c) {
-			return nil, false
-		}
-		ema = (c-ema)*k + ema
-		if !isFinitePositive(ema) {
-			return nil, false
-		}
-		if i >= tailStart {
-			out[i-tailStart] = ema
-		}
-	}
-	return out, true
-}
-
 func findCurrentEMAEpisodeOpenTime(candles []model.Candle, fastPeriod, slowPeriod int, bullish bool) (time.Time, bool) {
 	if fastPeriod <= 0 || slowPeriod <= fastPeriod || len(candles) <= slowPeriod {
 		return time.Time{}, false

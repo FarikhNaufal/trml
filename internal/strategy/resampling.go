@@ -62,15 +62,6 @@ func Is2HourCloseTimestamp(t time.Time) bool {
 	return norm.Hour()%2 == 0 && norm.Minute() == 0 && norm.Second() == 0
 }
 
-// Is1HourCloseTimestamp reports whether t falls on an exact UTC 1h bar boundary.
-func Is1HourCloseTimestamp(t time.Time) bool {
-	if t.IsZero() {
-		return false
-	}
-	norm := normalizeBoundaryTime(t).UTC()
-	return norm.Minute() == 0 && norm.Second() == 0
-}
-
 type intervalResampleBucket struct {
 	candle   model.Candle
 	count    int
@@ -324,24 +315,9 @@ func MergeCompleted2HourlyCandle(existing, recentSubCandles []model.Candle, expe
 	return mergeCompletedIntervalCandle(existing, recentSubCandles, 2*time.Hour, expectedSubStep, maxBars)
 }
 
-// ResampleCompleted1HourlyStrict deterministically aggregates closed sub-1h candles into complete UTC 1h bars.
-func ResampleCompleted1HourlyStrict(candles []model.Candle, expectedSubStep time.Duration) []model.Candle {
-	return resampleCompletedIntervalStrict(candles, 1*time.Hour, expectedSubStep)
-}
-
-// MergeCompleted1HourlyCandle resamples recent sub-1h bars into completed UTC 1h candles capped to maxBars.
-func MergeCompleted1HourlyCandle(existing, recentSubCandles []model.Candle, expectedSubStep time.Duration, maxBars int) []model.Candle {
-	return mergeCompletedIntervalCandle(existing, recentSubCandles, 1*time.Hour, expectedSubStep, maxBars)
-}
-
 // ResampleCompleted8HourlyStrict deterministically aggregates closed sub-8h candles into complete UTC 8h bars.
 func ResampleCompleted8HourlyStrict(candles []model.Candle, expectedSubStep time.Duration) []model.Candle {
 	return resampleCompletedIntervalStrict(candles, 8*time.Hour, expectedSubStep)
-}
-
-// MergeCompleted8HourlyCandle resamples recent sub-8h bars into completed UTC 8h candles capped to maxBars.
-func MergeCompleted8HourlyCandle(existing, recentSubCandles []model.Candle, expectedSubStep time.Duration, maxBars int) []model.Candle {
-	return mergeCompletedIntervalCandle(existing, recentSubCandles, 8*time.Hour, expectedSubStep, maxBars)
 }
 
 // MergeCompletedMulti4hBar appends one completed multi-4h bar (such as 8h = 2x4h or 1d = 6x4h) ending at barClose

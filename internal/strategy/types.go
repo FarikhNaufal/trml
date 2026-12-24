@@ -40,7 +40,7 @@ func IsBaseDuoStrategy(id string) bool {
 	return ok && !spec.IsCompanion
 }
 
-// IsDuoStrategy reports whether id belongs to any active D1_DUO / SLV4 / SLV5 sleeve.
+// IsDuoStrategy reports whether id belongs to any active D1_DUO sleeve.
 func IsDuoStrategy(id string) bool {
 	_, ok := LookupSleeveSpec(id)
 	return ok
