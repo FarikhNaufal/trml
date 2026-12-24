@@ -242,10 +242,6 @@ func (a *Actor) callSync(fn func(st *actorState)) bool {
 }
 
 func (a *Actor) dispatchIO(fn func()) {
-	if a.cfg.SyncIO {
-		fn()
-		return
-	}
 	a.closedMu.RLock()
 	if a.closed {
 		a.closedMu.RUnlock()
@@ -264,9 +260,15 @@ func (a *Actor) WaitIdle() {
 	if a == nil {
 		return
 	}
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 4; i++ {
 		a.ioWg.Wait()
 		a.callSync(func(_ *actorState) {})
+	}
+}
+
+func (a *Actor) maybeWaitSync() {
+	if a != nil && a.cfg.SyncIO {
+		a.WaitIdle()
 	}
 }
 
@@ -760,6 +762,7 @@ func (a *Actor) SubmitEntry(intent model.OrderIntent) (bool, error) {
 	if needQueryImmediate {
 		a.resolveUnknownOrder(intent.Symbol, gen, intent.ClientOrderID, placeRes.ExchangeOrderID)
 	}
+	a.maybeWaitSync()
 	return accepted, outErr
 }
 

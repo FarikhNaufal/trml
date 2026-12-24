@@ -453,6 +453,7 @@ func (a *Actor) ClosePositionByStrategy(symbol, strategyID, reason string, fallb
 	})
 	if shouldDispatch {
 		a.dispatchPendingExit(upSym, gen, side, qty, fallbackPrice, reason)
+		a.maybeWaitSync()
 		return true
 	}
 	return false
@@ -707,11 +708,19 @@ func (a *Actor) UpdateStrategyTrailingSL(symbol, strategyID string, candSL, curr
 		}
 		scheduled = st.scheduleStopSync(s, candSL, "STRATEGY_TRAIL_SL", true)
 	})
+	if scheduled {
+		a.maybeWaitSync()
+	}
 	return scheduled
 }
 
 // OnOrderUpdate processes an exchange ORDER_TRADE_UPDATE event through the single actor goroutine.
 func (a *Actor) OnOrderUpdate(evt model.OrderTradeUpdateEvent) {
+	a.applyOrderUpdate(evt)
+	a.maybeWaitSync()
+}
+
+func (a *Actor) applyOrderUpdate(evt model.OrderTradeUpdateEvent) {
 	now := a.now()
 	a.callSync(func(st *actorState) {
 		s := st.sym(evt.Symbol)
@@ -925,6 +934,7 @@ func (a *Actor) OnAccountSnapshot(snap AccountSnapshot) {
 			st.scheduleStopSync(s, r.sl, "ACCOUNT_RECONCILE_REPAIR", false)
 		})
 	}
+	a.maybeWaitSync()
 }
 
 // OnRealtimeTick updates mark/MAE/MFE/breakers/trailing and drives SimExchangeAdapter when running in dry-run.
@@ -941,7 +951,7 @@ func (a *Actor) OnRealtimeTick(symbol string, bestBid, bestAsk, markPrice, trade
 			a.OnAlgoStopUpdate(se)
 		}
 		for _, oe := range evts.OrderUpdates {
-			a.OnOrderUpdate(oe)
+			a.applyOrderUpdate(oe)
 		}
 	}
 
@@ -1031,6 +1041,7 @@ func (a *Actor) OnRealtimeTick(symbol string, bestBid, bestAsk, markPrice, trade
 			st.scheduleStopSync(s, dec.NewSLPrice, dec.TriggerReason, true)
 		}
 	})
+	a.maybeWaitSync()
 }
 
 // ApplyFundingTick settles periodic funding on SimExchangeAdapter and mirrors cashflow into actor state.
@@ -1161,6 +1172,7 @@ func (a *Actor) CheckTimeouts(now time.Time) {
 	for _, cr := range closeRetries {
 		a.dispatchPendingExit(cr.sym, cr.gen, cr.side, cr.qty, cr.ref, cr.reason)
 	}
+	a.maybeWaitSync()
 }
 
 func (a *Actor) resolveUnknownOrder(symbol string, opGen uint64, clientOrderID string, exchangeOrderID int64) {
@@ -1194,7 +1206,7 @@ func (a *Actor) resolveUnknownOrder(symbol string, opGen uint64, clientOrderID s
 			})
 			return
 		}
-		a.OnOrderUpdate(model.OrderTradeUpdateEvent{
+		a.applyOrderUpdate(model.OrderTradeUpdateEvent{
 			ClientOrderID:   qRes.ClientOrderID,
 			ExchangeOrderID: qRes.ExchangeOrderID,
 			Symbol:          symbol,
@@ -1238,7 +1250,7 @@ func (a *Actor) cancelExpiredEntry(symbol string, opGen uint64, clientOrderID st
 				})
 				return
 			}
-			a.OnOrderUpdate(model.OrderTradeUpdateEvent{
+			a.applyOrderUpdate(model.OrderTradeUpdateEvent{
 				ClientOrderID:   clientOrderID,
 				ExchangeOrderID: cRes.ExchangeOrderID,
 				Symbol:          symbol,
