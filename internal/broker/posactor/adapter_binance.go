@@ -70,6 +70,13 @@ func (b *BinanceExchangeAdapter) CancelOrder(ctx context.Context, symbol string,
 		if clientOrderID != "" {
 			if qRec, qErr := b.Client.QueryOrder(ctx, symbol, clientOrderID); qErr == nil && qRec != nil {
 				return liveRecToQueryResult(qRec), nil
+			} else if qErr != nil && isOrderNotFoundError(qErr) && !isUncertainExchangeError(qErr) {
+				return OrderQueryResult{
+					Found:           false,
+					ExchangeOrderID: exchangeOrderID,
+					ClientOrderID:   clientOrderID,
+					Uncertain:       false,
+				}, nil
 			}
 		}
 		return OrderQueryResult{
@@ -290,24 +297,48 @@ func (b *BinanceExchangeAdapter) FetchClosedTradePnL(ctx context.Context, req Cl
 	}
 
 	exitExecSide := model.ExecSideForExit(req.Side)
+	upperBound := endUTC.Add(5 * time.Second)
 	var exitQty, exitNotional, exitRealized, exitFee, entryFee decimal.Decimal
 	var lastExitTime time.Time
+	takerRate := decimal.NewFromFloat(req.TakerFeeRate)
 	for _, tr := range trades {
 		if tr.Time.Before(req.OpenTime.Add(-2 * time.Second)) {
 			continue
 		}
+		if tr.Time.After(upperBound) {
+			continue
+		}
+		isUSDTFee := tr.CommissionAsset == "" || strings.EqualFold(tr.CommissionAsset, "USDT")
 		if strings.EqualFold(tr.Side, exitExecSide) {
-			exitQty = exitQty.Add(tr.Qty)
-			exitNotional = exitNotional.Add(tr.Price.Mul(tr.Qty))
-			exitRealized = exitRealized.Add(tr.RealizedPnL)
-			if tr.CommissionAsset == "" || strings.EqualFold(tr.CommissionAsset, "USDT") {
-				exitFee = exitFee.Add(tr.Commission)
+			tradeQty := tr.Qty
+			scale := decimal.NewFromInt(1)
+			if req.Qty.GreaterThan(decimal.Zero) {
+				rem := req.Qty.Sub(exitQty)
+				if rem.LessThanOrEqual(decimal.Zero) {
+					continue
+				}
+				if tradeQty.GreaterThan(rem) {
+					scale = rem.Div(tradeQty)
+					tradeQty = rem
+				}
+			}
+			exitQty = exitQty.Add(tradeQty)
+			exitNotional = exitNotional.Add(tr.Price.Mul(tradeQty))
+			exitRealized = exitRealized.Add(tr.RealizedPnL.Mul(scale))
+			if isUSDTFee {
+				exitFee = exitFee.Add(tr.Commission.Mul(scale))
+			} else if takerRate.GreaterThan(decimal.Zero) {
+				exitFee = exitFee.Add(tr.Price.Mul(tradeQty).Mul(takerRate))
 			}
 			if tr.Time.After(lastExitTime) {
 				lastExitTime = tr.Time
 			}
-		} else if tr.CommissionAsset == "" || strings.EqualFold(tr.CommissionAsset, "USDT") {
-			entryFee = entryFee.Add(tr.Commission)
+		} else {
+			if isUSDTFee {
+				entryFee = entryFee.Add(tr.Commission)
+			} else if takerRate.GreaterThan(decimal.Zero) {
+				entryFee = entryFee.Add(tr.Price.Mul(tr.Qty).Mul(takerRate))
+			}
 		}
 	}
 	if exitQty.LessThanOrEqual(decimal.Zero) {
@@ -324,6 +355,7 @@ func (b *BinanceExchangeAdapter) FetchClosedTradePnL(ctx context.Context, req Cl
 	return &ClosedTradeFillSummary{
 		ExitPrice:  avgExit,
 		NetPnL:     netPnL,
+		HasNetPnL:  true,
 		ExitReason: req.ExitReason,
 		ClosedAt:   lastExitTime,
 		FundingPnL: fundingPnL,

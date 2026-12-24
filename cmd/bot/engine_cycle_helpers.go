@@ -423,6 +423,8 @@ func (e *BotEngine) dispatchAndPersistDuoResults(ctx context.Context, barEndUTC 
 		if rec.approved {
 			acceptedRecs = append(acceptedRecs, *rec)
 			streamSyms = append(streamSyms, rec.sym)
+		} else if e.broker != nil && e.broker.HasActiveOrderOrPosition(rec.sym) {
+			streamSyms = append(streamSyms, rec.sym)
 		}
 	}
 

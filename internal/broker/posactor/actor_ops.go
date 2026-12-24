@@ -89,7 +89,12 @@ func (st *actorState) applyEntryFill(
 		p := s.Position
 		newQty := p.Qty.Add(deltaQty)
 		if fillPrice.GreaterThan(decimal.Zero) && newQty.GreaterThan(decimal.Zero) {
-			p.EntryPrice = p.EntryPrice.Mul(p.Qty).Add(fillPrice.Mul(deltaQty)).Div(newQty)
+			if p.ClientOrderID != "" && p.ClientOrderID == ord.ClientOrderID {
+				// Binance ORDER_TRADE_UPDATE.ap and QueryOrder.avgPrice are already cumulative averages.
+				p.EntryPrice = fillPrice
+			} else {
+				p.EntryPrice = p.EntryPrice.Mul(p.Qty).Add(fillPrice.Mul(deltaQty)).Div(newQty)
+			}
 		}
 		p.Qty = newQty
 		if cumFilledQty.GreaterThan(p.InitialQty) {
@@ -118,6 +123,15 @@ func (st *actorState) applyEntryFill(
 	}
 
 	if ord.State.IsTerminal() {
+		if !ord.SlippageLogged {
+			ord.SlippageLogged = true
+			refSrc := "LIMIT_PRICE"
+			if ord.EntryOrderType == "MARKET" {
+				refSrc = "SIGNAL_PRICE"
+			}
+			st.emitSlippageAsync(ord.Symbol, ord.ClientOrderID, ord.ExchangeOrderID, ord.StrategyID, ord.Side,
+				model.ExecSideForEntry(ord.Side), "ENTRY", "", ord.EntryOrderType, refSrc, ord.RefPrice, fillPrice, ord.FilledQty, now)
+		}
 		s.recordClosedOrder(ord.ClientOrderID, ord.ExchangeOrderID, now)
 		st.emitOrderLifecycleAsync(ord, mapFSMToLifecycleString(ord.State), mapFSMToLifecycleString(ord.State), now)
 		if st.actor.store != nil {
@@ -382,6 +396,10 @@ func (a *Actor) onStopOpComplete(
 			s.Position.CurrentSLPrice = req.StopPrice
 		}
 		sp.ProtectedQty = req.Qty
+		if sp.TargetTier > s.Position.ProtectionTier {
+			s.Position.ProtectionTier = sp.TargetTier
+		}
+		sp.TargetTier = 0
 		if s.State != PosStateClosing {
 			_ = s.transitionPosition(PosStateProtected)
 		}
@@ -551,6 +569,9 @@ func (a *Actor) dispatchPendingExit(symbol string, opGen uint64, side model.Side
 			}
 			if res.ExecutedQty.GreaterThan(decimal.Zero) {
 				st.applyExitFill(s, exitCID, res.OrderID, side, res.ExecutedQty, res.AvgPrice, res.RealizedPnL, res.Fee, reason, a.now())
+			} else if s.PendingExit != nil && s.PendingExit.Generation == opGen {
+				// Exchange accepted close without immediate fill details; wait for WS fill frame before retrying.
+				s.PendingExit.NextRetryAt = a.now().Add(10 * time.Second)
 			}
 		})
 	})
@@ -666,6 +687,10 @@ func (st *actorState) applyExitFill(
 	if recCID == "" {
 		recCID = fmt.Sprintf("RECOV_%s_%d", p.Symbol, now.UnixMilli())
 	}
+	exitSL := p.InitialSLPrice
+	if exitSL.LessThanOrEqual(decimal.Zero) {
+		exitSL = p.CurrentSLPrice
+	}
 	rec := ClosedTradeEvent{
 		ClientOrderID: recCID,
 		Symbol:        p.Symbol,
@@ -675,7 +700,7 @@ func (st *actorState) applyExitFill(
 		Qty:           p.InitialQty,
 		EntryPrice:    p.EntryPrice,
 		ExitPrice:     exitPrice,
-		SLPrice:       p.CurrentSLPrice,
+		SLPrice:       exitSL,
 		TPPrice:       p.TPPrice,
 		NetPnL:        netPnL,
 		ExitReason:    reason,
@@ -685,6 +710,14 @@ func (st *actorState) applyExitFill(
 		MFE:           p.MaxMFE,
 		SignalAuditID: p.SignalAuditID,
 	}
+	exitRef := p.CurrentSLPrice
+	refSrc := "STOP_TRIGGER"
+	if reason != "STOP_LOSS" && reason != "TRAILING_STOP" && p.LastMarkPrice.GreaterThan(decimal.Zero) {
+		exitRef = p.LastMarkPrice
+		refSrc = "MARK_PRICE"
+	}
+	st.emitSlippageAsync(p.Symbol, recCID, exchangeOrderID, p.StrategyID, p.Side,
+		model.ExecSideForExit(p.Side), "EXIT", reason, "MARKET", refSrc, exitRef, exitPrice, p.InitialQty, now)
 	lookupReq := ClosedTradeLookupRequest{
 		Symbol:        p.Symbol,
 		Side:          p.Side,
@@ -859,7 +892,15 @@ func (a *Actor) applyOrderUpdate(evt model.OrderTradeUpdateEvent) {
 			reason := ""
 			if s.StopPlan != nil && evt.ClientOrderID != "" && s.StopPlan.ClientAlgoID == evt.ClientOrderID {
 				reason = "STOP_LOSS"
-				if s.Position.ProtectionTier >= int(protection.Tier3TrailingRatchet) {
+				slTightened := false
+				if s.Position.InitialSLPrice.GreaterThan(decimal.Zero) && s.Position.CurrentSLPrice.GreaterThan(decimal.Zero) {
+					if s.Position.Side == model.SideLong && s.Position.CurrentSLPrice.GreaterThan(s.Position.InitialSLPrice) {
+						slTightened = true
+					} else if s.Position.Side == model.SideShort && s.Position.CurrentSLPrice.LessThan(s.Position.InitialSLPrice) {
+						slTightened = true
+					}
+				}
+				if s.Position.ProtectionTier >= int(protection.Tier3TrailingRatchet) || slTightened {
 					reason = "TRAILING_STOP"
 				}
 			} else if s.PendingExit != nil && s.PendingExit.Generation == s.Generation {
@@ -1179,6 +1220,10 @@ func (a *Actor) verifyAndRecoverVanishedPosition(symbol string, opGen uint64, no
 			if recCID == "" {
 				recCID = fmt.Sprintf("RECOV_%s_%d", p.Symbol, now.UnixMilli())
 			}
+			exitSL := p.InitialSLPrice
+			if exitSL.LessThanOrEqual(decimal.Zero) {
+				exitSL = p.CurrentSLPrice
+			}
 			rec = ClosedTradeEvent{
 				ClientOrderID: recCID,
 				Symbol:        p.Symbol,
@@ -1188,7 +1233,7 @@ func (a *Actor) verifyAndRecoverVanishedPosition(symbol string, opGen uint64, no
 				Qty:           p.InitialQty,
 				EntryPrice:    p.EntryPrice,
 				ExitPrice:     exitPrice,
-				SLPrice:       p.CurrentSLPrice,
+				SLPrice:       exitSL,
 				TPPrice:       p.TPPrice,
 				NetPnL:        gross.Sub(p.EntryFee).Sub(p.ExitFees).Add(p.FundingPaid),
 				ExitReason:    reason,
@@ -1324,8 +1369,8 @@ func (a *Actor) OnRealtimeTick(symbol string, bestBid, bestAsk, markPrice, trade
 				if movePct > p.MaxMFE {
 					p.MaxMFE = movePct
 				}
-				if movePct < p.MaxMAE {
-					p.MaxMAE = movePct
+				if movePct < 0 && -movePct > p.MaxMAE {
+					p.MaxMAE = -movePct
 				}
 			}
 		} else {
@@ -1337,8 +1382,8 @@ func (a *Actor) OnRealtimeTick(symbol string, bestBid, bestAsk, markPrice, trade
 				if movePct > p.MaxMFE {
 					p.MaxMFE = movePct
 				}
-				if movePct < p.MaxMAE {
-					p.MaxMAE = movePct
+				if movePct < 0 && -movePct > p.MaxMAE {
+					p.MaxMAE = -movePct
 				}
 			}
 		}
@@ -1375,15 +1420,40 @@ func (a *Actor) OnRealtimeTick(symbol string, bestBid, bestAsk, markPrice, trade
 			TickSize:       tickSize,
 		}, mp, effProt)
 		if dec.ShouldUpdate {
-			if int(dec.NewTier) > p.ProtectionTier {
-				p.ProtectionTier = int(dec.NewTier)
-			}
-			if !st.scheduleStopSync(s, dec.NewSLPrice, dec.TriggerReason, true) {
-				if s.StopPlan != nil && (s.StopPlan.InFlight || !s.StopPlan.Confirmed) {
-					if best, ch := TightenStopPrice(p.Side, s.StopPlan.PendingSLPrice, dec.NewSLPrice); ch {
-						s.StopPlan.PendingSLPrice = best
-						s.StopPlan.PendingReason = dec.TriggerReason
+			isSim := a.adapter != nil && a.adapter.IsSimulated()
+			tierUpgrade := int(dec.NewTier) > p.ProtectionTier
+			throttled := false
+			if !isSim && !tierUpgrade && s.StopPlan != nil {
+				if !s.StopPlan.LastTrailAt.IsZero() && now.Sub(s.StopPlan.LastTrailAt) < 3*time.Second {
+					throttled = true
+				}
+				if !throttled && p.ATRAtEntry.GreaterThan(decimal.Zero) && s.StopPlan.StopPrice.GreaterThan(decimal.Zero) {
+					minStep := p.ATRAtEntry.Mul(decimal.NewFromFloat(0.05))
+					if dec.NewSLPrice.Sub(s.StopPlan.StopPrice).Abs().LessThan(minStep) {
+						throttled = true
 					}
+				}
+			}
+			if throttled {
+				return
+			}
+			if s.StopPlan != nil && tierUpgrade {
+				s.StopPlan.TargetTier = int(dec.NewTier)
+			}
+			if st.scheduleStopSync(s, dec.NewSLPrice, dec.TriggerReason, true) {
+				if s.StopPlan != nil {
+					s.StopPlan.LastTrailAt = now
+					if tierUpgrade {
+						s.StopPlan.TargetTier = int(dec.NewTier)
+					}
+				}
+			} else if s.StopPlan != nil && (s.StopPlan.InFlight || !s.StopPlan.Confirmed) {
+				if best, ch := TightenStopPrice(p.Side, s.StopPlan.PendingSLPrice, dec.NewSLPrice); ch {
+					s.StopPlan.PendingSLPrice = best
+					s.StopPlan.PendingReason = dec.TriggerReason
+				}
+				if tierUpgrade && int(dec.NewTier) > s.StopPlan.TargetTier {
+					s.StopPlan.TargetTier = int(dec.NewTier)
 				}
 			}
 		}
@@ -1439,7 +1509,8 @@ func (a *Actor) CheckTimeouts(now time.Time) {
 	var closeRetries []closeRetry
 
 	a.callSync(func(st *actorState) {
-		st.evaluateAllBreakers(now)
+		dailyHit, weeklyHit, peakHit := st.evaluateAllBreakers(now)
+		breakerTripped := st.recoveryFailed || dailyHit || weeklyHit || peakHit
 		for _, s := range st.symbols {
 			// 1. Unknown orders -> poll QueryOrder (Rule #2).
 			if s.EntryOrder != nil && s.EntryOrder.State == OrderStateUnknown {
@@ -1454,13 +1525,13 @@ func (a *Actor) CheckTimeouts(now time.Time) {
 					})
 				}
 			}
-			// 2. Expired resting LIMIT orders -> cancel via adapter (P0.2: keep tracking until confirmed!).
+			// 2. Expired resting LIMIT orders (or any breaker trip) -> cancel via adapter (P0.2: keep tracking until confirmed!).
 			if s.EntryOrder != nil && (s.EntryOrder.State == OrderStateActive || s.EntryOrder.State == OrderStatePartiallyFilled) {
 				ttl := s.EntryOrder.LimitTTL
 				if ttl <= 0 {
 					ttl = a.cfg.LimitOrderTimeout
 				}
-				if ttl > 0 && now.Sub(s.EntryOrder.CreatedAt) >= ttl && !s.EntryOrder.CancelRequested {
+				if ((ttl > 0 && now.Sub(s.EntryOrder.CreatedAt) >= ttl) || breakerTripped) && !s.EntryOrder.CancelRequested {
 					s.EntryOrder.CancelRequested = true
 					orderActions = append(orderActions, orderAction{
 						sym:   s.Symbol,
@@ -1497,7 +1568,8 @@ func (a *Actor) CheckTimeouts(now time.Time) {
 				if maxHold > 0 && !p.OpenTime.IsZero() && now.Sub(p.OpenTime) >= maxHold {
 					st.setPendingExitLocked(s, "TIME_STOP_MAX_HOLDING", p.StrategyID, p.LastMarkPrice, now)
 				} else if staleLoss > 0 && !p.OpenTime.IsZero() && now.Sub(p.OpenTime) >= staleLoss {
-					if p.LastMarkPrice.GreaterThan(decimal.Zero) && p.EntryPrice.GreaterThan(decimal.Zero) {
+					markFresh := a.cfg.MaxMarkStaleness <= 0 || (!p.MarkUpdatedAt.IsZero() && now.Sub(p.MarkUpdatedAt) <= a.cfg.MaxMarkStaleness)
+					if markFresh && p.LastMarkPrice.GreaterThan(decimal.Zero) && p.EntryPrice.GreaterThan(decimal.Zero) {
 						losing := (p.Side == model.SideLong && p.LastMarkPrice.LessThan(p.EntryPrice)) ||
 							(p.Side == model.SideShort && p.LastMarkPrice.GreaterThan(p.EntryPrice))
 						if losing {
@@ -1601,6 +1673,27 @@ func (a *Actor) cancelExpiredEntry(symbol string, opGen uint64, clientOrderID st
 			})
 			return
 		}
+		if !cRes.Uncertain && !cRes.Found {
+			a.callSync(func(st *actorState) {
+				s := st.sym(symbol)
+				if s.Generation != opGen || s.EntryOrder == nil || s.EntryOrder.ClientOrderID != clientOrderID {
+					return
+				}
+				_ = s.transitionOrder(OrderStateCanceled)
+				st.emitOrderLifecycleAsync(s.EntryOrder, "CANCELED", "NOT_FOUND_ON_CANCEL", a.now())
+				s.recordClosedOrder(clientOrderID, exchangeOrderID, a.now())
+				if s.Position == nil {
+					st.resetSymbolToIdle(s)
+				} else {
+					s.EntryOrder = nil
+				}
+				if a.store != nil {
+					store := a.store
+					a.enqueueDB(func() { _ = store.DeleteEntryIntent(context.Background(), clientOrderID) })
+				}
+			})
+			return
+		}
 		if cRes.Found {
 			if cRes.Status == model.StatusNew || cRes.Status == model.StatusPendingNew {
 				// Still alive on exchange (e.g. -2011 race resolved via QueryOrder returning NEW) — retain!
@@ -1624,6 +1717,14 @@ func (a *Actor) cancelExpiredEntry(symbol string, opGen uint64, clientOrderID st
 				CumFilledQty:    cRes.ExecutedQty,
 				AvgPrice:        cRes.AvgPrice,
 			})
+			if cRes.Status == model.StatusPartiallyFilled {
+				a.callSync(func(st *actorState) {
+					s := st.sym(symbol)
+					if s.Generation == opGen && s.EntryOrder != nil && s.EntryOrder.ClientOrderID == clientOrderID {
+						s.EntryOrder.CancelRequested = false
+					}
+				})
+			}
 		}
 	})
 }
@@ -2228,9 +2329,9 @@ func (a *Actor) GetAvailableBalanceUSDT() decimal.Decimal {
 	var out decimal.Decimal
 	a.callSync(func(st *actorState) {
 		avail := st.availableBalance
+		lev := decimal.NewFromFloat(a.cfg.AccountLeverage)
 		if a.adapter != nil && a.adapter.IsSimulated() {
 			used := decimal.Zero
-			lev := decimal.NewFromFloat(a.cfg.AccountLeverage)
 			for _, s := range st.symbols {
 				if s.Position != nil && s.Position.Qty.GreaterThan(decimal.Zero) {
 					used = used.Add(s.Position.EntryPrice.Mul(s.Position.Qty).Div(lev))
@@ -2244,6 +2345,28 @@ func (a *Actor) GetAvailableBalanceUSDT() decimal.Decimal {
 			avail = st.effectiveEquity().Sub(used)
 			if avail.IsNegative() {
 				avail = decimal.Zero
+			}
+		} else if lev.GreaterThan(decimal.Zero) {
+			// In LIVE mode, deduct margin reserved by local IntentSaved/Submitted/Unknown orders
+			// not yet reflected in Binance's availableBalance snapshot.
+			pendUsed := decimal.Zero
+			for _, s := range st.symbols {
+				if s.EntryOrder == nil {
+					continue
+				}
+				switch s.EntryOrder.State {
+				case OrderStateIntentSaved, OrderStateSubmitted, OrderStateUnknown:
+					rem := s.EntryOrder.TargetQty.Sub(s.EntryOrder.FilledQty)
+					if rem.GreaterThan(decimal.Zero) {
+						pendUsed = pendUsed.Add(s.EntryOrder.LimitPrice.Mul(rem).Div(lev))
+					}
+				}
+			}
+			if pendUsed.GreaterThan(decimal.Zero) {
+				avail = avail.Sub(pendUsed)
+				if avail.IsNegative() {
+					avail = decimal.Zero
+				}
 			}
 		}
 		out = avail
@@ -2259,6 +2382,49 @@ func (a *Actor) GetDailyTotalDrawdownPct() float64 {
 		}
 	})
 	return out
+}
+
+func (a *Actor) GetWeeklyTotalDrawdownPct() float64 {
+	var out float64
+	a.callSync(func(st *actorState) {
+		if st.weekStartEquity.GreaterThan(decimal.Zero) {
+			out = st.effectiveEquity().Sub(st.weekStartEquity).Div(st.weekStartEquity).InexactFloat64()
+		}
+	})
+	return out
+}
+
+func (a *Actor) GetPureRealizedEquityClosedTradesUSDT() decimal.Decimal {
+	var out decimal.Decimal
+	a.callSync(func(st *actorState) {
+		out = st.walletBalance
+	})
+	return out
+}
+
+func (a *Actor) UpdateLiquidationSafetySL(symbol string, safeSL decimal.Decimal) bool {
+	if safeSL.LessThanOrEqual(decimal.Zero) {
+		return false
+	}
+	upSym := strings.ToUpper(strings.TrimSpace(symbol))
+	scheduled := false
+	a.callSync(func(st *actorState) {
+		s := st.sym(upSym)
+		if s.Position == nil || s.Position.Qty.LessThanOrEqual(decimal.Zero) {
+			return
+		}
+		bestSL, changed := TightenStopPrice(s.Position.Side, s.Position.CurrentSLPrice, safeSL)
+		if !changed {
+			return
+		}
+		s.Position.CurrentSLPrice = bestSL
+		st.persistPositionAsync(s)
+		scheduled = st.scheduleStopSync(s, bestSL, "LIQUIDATION_SAFETY_GUARD", false)
+	})
+	if scheduled {
+		a.maybeWaitSync()
+	}
+	return scheduled
 }
 
 func (a *Actor) GetDrawdownFromPeakPct() float64 {

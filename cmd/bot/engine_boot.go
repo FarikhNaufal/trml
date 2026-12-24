@@ -785,7 +785,12 @@ type positionRiskGetter interface {
 	GetPositionRisk(ctx context.Context, symbol string) ([]exchange.PositionRiskResponse, error)
 }
 
-func auditLiveLiquidationMargins(ctx context.Context, client positionRiskGetter, live *broker.BinanceLiveBroker) int {
+type liquidationAuditTarget interface {
+	GetActivePositions() []broker.ActivePositionDTO
+	UpdateLiquidationSafetySL(symbol string, safeSL decimal.Decimal) bool
+}
+
+func auditLiveLiquidationMargins(ctx context.Context, client positionRiskGetter, live liquidationAuditTarget) int {
 	if client == nil || live == nil {
 		return 0
 	}

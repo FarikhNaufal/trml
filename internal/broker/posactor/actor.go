@@ -34,6 +34,8 @@ type Config struct {
 	TakerFeeRate           float64
 	SlippageRate           float64
 	EntryOrderType         string
+	MaxEntryRepegAttempts  int
+	MaxEntryRepegDriftPct  float64
 	TrailingEnabled        bool
 	ChandelierTrailing     bool
 	TrailingActivateATR    float64
@@ -652,8 +654,9 @@ func (st *actorState) resetSymbolToIdle(s *SymbolState) {
 	s.Generation++
 }
 
-// SubmitEntry validates breakers + single-door hard caps, synchronously persists intent (Rule #1),
-// and submits the entry order through ExchangeAdapter.
+// SubmitEntry validates breakers + single-door hard caps, applies GTX pre-repeg & -5022 retry,
+// synchronously persists intent (Rule #1), and submits the entry order through ExchangeAdapter.
+// dailyOrdersCount is incremented ONLY on accepted or uncertain (UNKNOWN) exchange outcomes.
 func (a *Actor) SubmitEntry(intent model.OrderIntent) (bool, error) {
 	now := intent.CreatedAt.UTC()
 	if intent.CreatedAt.IsZero() {
@@ -663,12 +666,35 @@ func (a *Actor) SubmitEntry(intent model.OrderIntent) (bool, error) {
 	intent.Symbol = strings.ToUpper(strings.TrimSpace(intent.Symbol))
 	intent.StrategyID = normalizeStrategyID(intent.StrategyID)
 	intent.EntryOrderType = effectiveOrderType(intent.EntryOrderType, a.cfg.EntryOrderType)
+	origLimit := intent.LimitPrice
+
+	// Pre-repeg crossing LIMIT orders when BBO and exchange filter are available.
+	maxRepegAttempts := a.cfg.MaxEntryRepegAttempts
+	maxRepegDriftPct := a.cfg.MaxEntryRepegDriftPct
+	if maxRepegAttempts == 0 {
+		maxRepegAttempts, maxRepegDriftPct = protection.ResolveEntryRepegSettings(0, maxRepegDriftPct)
+	} else if maxRepegAttempts < 0 {
+		maxRepegAttempts = 0
+	} else if maxRepegDriftPct <= 0 {
+		maxRepegDriftPct = protection.DefaultMaxEntryRepegDriftPct
+	}
+	attempt := 0
+	if intent.EntryOrderType == "LIMIT" && maxRepegAttempts > 0 && a.cfg.GetBestQuoteFn != nil && a.cfg.GetExchangeFilterFn != nil {
+		if bid, ask, okQ := a.cfg.GetBestQuoteFn(intent.Symbol); okQ && protection.WouldCrossMakerBook(intent.Side, intent.LimitPrice, bid, ask) {
+			if flt, okF := a.cfg.GetExchangeFilterFn(intent.Symbol); okF {
+				repegged, okR, rReason := protection.RepegLimitEntryIntent(intent, origLimit, bid, ask, flt, maxRepegDriftPct)
+				if !okR {
+					return false, fmt.Errorf("gtx pre-repeg failed for %s: %s", intent.Symbol, rReason)
+				}
+				intent = repegged
+				attempt = 1
+			}
+		}
+	}
 
 	// Step 1: Validate & reserve slot + transition Idle -> Submitting / IntentSaved inside actor loop.
 	var resErr error
 	var gen uint64
-	var dailyCount int
-	var epochDay int64
 	reserved := false
 	ok := a.callSync(func(st *actorState) {
 		if err := st.checkEntryGate(now); err != nil {
@@ -713,7 +739,7 @@ func (a *Actor) SubmitEntry(intent model.OrderIntent) (bool, error) {
 			Generation:     gen,
 			TargetQty:      intent.Qty,
 			LimitPrice:     intent.LimitPrice,
-			RefPrice:       intent.LimitPrice,
+			RefPrice:       origLimit,
 			SLPrice:        intent.SLPrice,
 			InitialSLPrice: intent.SLPrice,
 			TPPrice:        intent.TPPrice,
@@ -727,8 +753,6 @@ func (a *Actor) SubmitEntry(intent model.OrderIntent) (bool, error) {
 			resErr = err
 			return
 		}
-		epochDay = st.dailyOrdersEpochDay
-		dailyCount = st.dailyOrdersCount
 		reserved = true
 	})
 	if !ok {
@@ -752,36 +776,68 @@ func (a *Actor) SubmitEntry(intent model.OrderIntent) (bool, error) {
 		}
 	}
 
-	// Commit daily order count and mark Submitted before RPC.
 	a.callSync(func(st *actorState) {
 		s := st.sym(intent.Symbol)
 		if s.Generation != gen || s.EntryOrder == nil {
 			return
 		}
 		_ = s.transitionOrder(OrderStateSubmitted)
-		st.dailyOrdersCount++
-		dailyCount = st.dailyOrdersCount
-		epochDay = st.dailyOrdersEpochDay
 	})
-	if a.store != nil {
-		_ = a.store.SaveDailyOrderCount(context.Background(), epochDay, dailyCount)
-	}
-	if a.cfg.OnDailyOrderCountFn != nil {
-		a.cfg.OnDailyOrderCountFn(epochDay, dailyCount)
-	}
 
 	if a.adapter == nil {
 		return false, fmt.Errorf("posactor: exchange adapter not configured")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	placeRes, placeErr := a.adapter.PlaceEntryOrder(ctx, intent)
-	cancel()
+	// Retry loop for definite Binance -5022 post-only rejections when BBO and filter allow repegging.
+	maxTotalAttempts := 1
+	if intent.EntryOrderType == "LIMIT" && maxRepegAttempts > 0 {
+		maxTotalAttempts = maxRepegAttempts + 1
+	}
+	var placeRes PlaceEntryResult
+	var placeErr error
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		placeRes, placeErr = a.adapter.PlaceEntryOrder(ctx, intent)
+		cancel()
+
+		if placeErr != nil && !placeRes.Uncertain && intent.EntryOrderType == "LIMIT" &&
+			strings.Contains(placeErr.Error(), "-5022") && attempt+1 < maxTotalAttempts &&
+			a.cfg.GetBestQuoteFn != nil && a.cfg.GetExchangeFilterFn != nil {
+			bid, ask, okQ := a.cfg.GetBestQuoteFn(intent.Symbol)
+			flt, okF := a.cfg.GetExchangeFilterFn(intent.Symbol)
+			if okQ && okF {
+				if repegged, okR, _ := protection.RepegLimitEntryIntent(intent, origLimit, bid, ask, flt, maxRepegDriftPct); okR {
+					attempt++
+					intent = repegged
+					if a.store != nil {
+						if sErr := a.store.SaveEntryIntentSync(context.Background(), intent); sErr != nil {
+							placeErr = fmt.Errorf("posactor: failed to persist repegged entry intent: %w", sErr)
+							break
+						}
+					}
+					a.callSync(func(st *actorState) {
+						s := st.sym(intent.Symbol)
+						if s.Generation == gen && s.EntryOrder != nil && s.EntryOrder.ClientOrderID == intent.ClientOrderID {
+							s.EntryOrder.LimitPrice = intent.LimitPrice
+							s.EntryOrder.SLPrice = intent.SLPrice
+							s.EntryOrder.InitialSLPrice = intent.SLPrice
+							s.EntryOrder.TPPrice = intent.TPPrice
+						}
+					})
+					continue
+				}
+			}
+		}
+		break
+	}
 
 	// Process exchange outcome strictly inside actor loop.
 	var accepted bool
 	var outErr error
 	var needQueryImmediate bool
+	var recordDailyCount bool
+	var dailyCount int
+	var epochDay int64
 	a.callSync(func(st *actorState) {
 		s := st.sym(intent.Symbol)
 		if s.Generation != gen || s.EntryOrder == nil || s.EntryOrder.ClientOrderID != intent.ClientOrderID {
@@ -789,6 +845,10 @@ func (a *Actor) SubmitEntry(intent model.OrderIntent) (bool, error) {
 			if s.Generation == gen && s.EntryOrder == nil &&
 				((s.Position != nil && s.Position.ClientOrderID == intent.ClientOrderID) ||
 					s.isOrderAlreadyClosed(intent.ClientOrderID, placeRes.ExchangeOrderID)) {
+				st.dailyOrdersCount++
+				dailyCount = st.dailyOrdersCount
+				epochDay = st.dailyOrdersEpochDay
+				recordDailyCount = true
 				accepted = true
 				outErr = nil
 			}
@@ -803,12 +863,17 @@ func (a *Actor) SubmitEntry(intent model.OrderIntent) (bool, error) {
 				// Rule #2: Uncertain placement enters UNKNOWN and retains slot/heat/intent!
 				_ = s.transitionOrder(OrderStateUnknown)
 				ord.UncertainReason = placeErr.Error()
+				st.dailyOrdersCount++
+				dailyCount = st.dailyOrdersCount
+				epochDay = st.dailyOrdersEpochDay
+				recordDailyCount = true
 				accepted = false
 				outErr = fmt.Errorf("entry placement uncertain (retained as UNKNOWN): %w", placeErr)
 				return
 			}
-			// Definite rejection: clean up and release slot.
+			// Definite rejection: do NOT burn dailyOrdersCount; emit REJECTED lifecycle and release slot.
 			_ = s.transitionOrder(OrderStateRejected)
+			st.emitOrderLifecycleAsync(ord, "REJECTED", placeErr.Error(), now)
 			s.recordClosedOrder(ord.ClientOrderID, ord.ExchangeOrderID, now)
 			st.resetSymbolToIdle(s)
 			if a.store != nil {
@@ -820,6 +885,12 @@ func (a *Actor) SubmitEntry(intent model.OrderIntent) (bool, error) {
 			outErr = placeErr
 			return
 		}
+
+		// Accepted / resting / filled / missing fill details -> count toward daily orders cap.
+		st.dailyOrdersCount++
+		dailyCount = st.dailyOrdersCount
+		epochDay = st.dailyOrdersEpochDay
+		recordDailyCount = true
 
 		// A3: MARKET response missing avgPrice/executedQty -> keep UNKNOWN and immediately query order.
 		if placeRes.MissingFillDetails {
@@ -837,11 +908,19 @@ func (a *Actor) SubmitEntry(intent model.OrderIntent) (bool, error) {
 		}
 
 		if err := s.transitionOrder(OrderStateActive); err == nil {
-			st.emitOrderLifecycleAsync(ord, "NEW", "", now)
+			st.emitOrderLifecycleAsync(ord, "SUBMITTED", "", now)
 		}
 		accepted = true
 	})
 
+	if recordDailyCount {
+		if a.store != nil {
+			_ = a.store.SaveDailyOrderCount(context.Background(), epochDay, dailyCount)
+		}
+		if a.cfg.OnDailyOrderCountFn != nil {
+			a.cfg.OnDailyOrderCountFn(epochDay, dailyCount)
+		}
+	}
 	if needQueryImmediate {
 		a.resolveUnknownOrder(intent.Symbol, gen, intent.ClientOrderID, placeRes.ExchangeOrderID)
 	}
@@ -900,9 +979,22 @@ func isFinitePositive(v float64) bool {
 	return v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
+func isTerminalLifecycleString(status string) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "FILLED", "CANCELED", "EXPIRED", "REJECTED":
+		return true
+	default:
+		return false
+	}
+}
+
 func (st *actorState) emitOrderLifecycleAsync(ord *OrderRecord, status, reason string, now time.Time) {
 	if st.actor.store == nil || ord == nil {
 		return
+	}
+	var terminalAt time.Time
+	if isTerminalLifecycleString(status) {
+		terminalAt = now
 	}
 	rec := model.ExecutionOrderLifecycle{
 		ClientOrderID:  ord.ClientOrderID,
@@ -923,11 +1015,53 @@ func (st *actorState) emitOrderLifecycleAsync(ord *OrderRecord, status, reason s
 		SignalAuditID:  ord.SignalAuditID,
 		SubmittedAt:    ord.CreatedAt,
 		FirstFillAt:    ord.FirstFillAt,
-		TerminalAt:     now,
+		TerminalAt:     terminalAt,
 	}
 	store := st.actor.store
 	st.actor.enqueueDB(func() {
 		_ = store.UpsertOrderLifecycle(context.Background(), rec)
+	})
+}
+
+func (st *actorState) emitSlippageAsync(
+	symbol, clientOrderID string,
+	exchangeOrderID int64,
+	strategyID string,
+	posSide model.Side,
+	execSide, kind, exitReason, orderType, refSource string,
+	refPrice, fillPrice, qty decimal.Decimal,
+	now time.Time,
+) {
+	if st.actor.store == nil || refPrice.LessThanOrEqual(decimal.Zero) || fillPrice.LessThanOrEqual(decimal.Zero) {
+		return
+	}
+	slipBps, ok := model.ComputeSlippageBps(execSide, refPrice, fillPrice)
+	if !ok {
+		return
+	}
+	rec := model.ExecutionSlippageRecord{
+		Mode:            st.actor.cfg.Mode,
+		ClientOrderID:   clientOrderID,
+		ExchangeOrderID: exchangeOrderID,
+		Symbol:          symbol,
+		StrategyID:      strategyID,
+		Sleeve:          model.SleeveFromStrategyID(strategyID),
+		PositionSide:    string(posSide),
+		ExecSide:        execSide,
+		Kind:            kind,
+		ExitReason:      exitReason,
+		OrderType:       orderType,
+		RefSource:       refSource,
+		RefPrice:        refPrice,
+		FillPrice:       fillPrice,
+		Qty:             qty,
+		NotionalUSDT:    fillPrice.Mul(qty),
+		SlippageBps:     slipBps,
+		ExecutedAt:      now,
+	}
+	store := st.actor.store
+	st.actor.enqueueDB(func() {
+		_ = store.RecordSlippage(context.Background(), rec)
 	})
 }
 

@@ -967,6 +967,7 @@ func (e *BotEngine) startBackgroundWorkers(
 								}
 							}
 							if e.actorBroker.GetActiveSlotCount() > 0 {
+								auditLiveLiquidationMargins(pollCtx, e.client, e.actorBroker)
 								e.actorBroker.VerifyProtections(pollCtx)
 							}
 						}

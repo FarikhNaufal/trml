@@ -107,6 +107,8 @@ func (e *BotEngine) initActorDryRunBroker(ctx context.Context, allExitProfiles m
 		TakerFeeRate:          takerFee,
 		SlippageRate:          slip,
 		EntryOrderType:        cfg.EntryOrderType,
+		MaxEntryRepegAttempts: resolveBrokerRepegAttempts(cfg.EntryRepegMaxAttempts),
+		MaxEntryRepegDriftPct: cfg.EntryRepegMaxDriftPct,
 		TrailingEnabled:       cfg.TrailingEnabled,
 		ChandelierTrailing:    cfg.ChandelierTrailing,
 		TrailingActivateATR:   cfg.TrailingActivateATR,
@@ -135,6 +137,10 @@ func (e *BotEngine) initActorDryRunBroker(ctx context.Context, allExitProfiles m
 				e.notifyAlertAsync("peak_breaker_hit_dryrun", "critical", "TRML peak drawdown kill-switch latched (DRY_RUN)",
 					fmt.Sprintf("peakEquity=%s", peakEquity.StringFixed(2)))
 			}
+		},
+		OnProtectionIncidentFn: func(symbol, reason string) {
+			e.notifyAlertAsync("posactor_incident_dryrun_"+symbol, "critical", "TRML protection incident (DRY_RUN)",
+				fmt.Sprintf("symbol=%s %s", symbol, reason))
 		},
 	}, sim, store)
 
@@ -184,6 +190,8 @@ func (e *BotEngine) initActorLiveBroker(allExitProfiles map[string]protection.St
 		TakerFeeRate:          cfg.TakerFeeRate.InexactFloat64(),
 		SlippageRate:          cfg.SlippageRate.InexactFloat64(),
 		EntryOrderType:        cfg.EntryOrderType,
+		MaxEntryRepegAttempts: resolveBrokerRepegAttempts(cfg.EntryRepegMaxAttempts),
+		MaxEntryRepegDriftPct: cfg.EntryRepegMaxDriftPct,
 		TrailingEnabled:       cfg.TrailingEnabled,
 		ChandelierTrailing:    cfg.ChandelierTrailing,
 		TrailingActivateATR:   cfg.TrailingActivateATR,
@@ -211,6 +219,10 @@ func (e *BotEngine) initActorLiveBroker(allExitProfiles map[string]protection.St
 				e.notifyAlertAsync("peak_breaker_hit_live", "critical", "TRML peak drawdown kill-switch latched (LIVE)",
 					fmt.Sprintf("mode=%s peakEquity=%s", stateMode, peakEquity.StringFixed(2)))
 			}
+		},
+		OnProtectionIncidentFn: func(symbol, reason string) {
+			e.notifyAlertAsync("posactor_incident_live_"+symbol, "critical", "TRML protection incident (LIVE)",
+				fmt.Sprintf("mode=%s symbol=%s %s", stateMode, symbol, reason))
 		},
 	}, adapter, store)
 

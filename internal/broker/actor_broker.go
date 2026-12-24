@@ -43,6 +43,14 @@ func (b *ActorBroker) GetDailyTotalDrawdownPct() float64 {
 	return b.Actor.GetDailyTotalDrawdownPct()
 }
 
+func (b *ActorBroker) GetWeeklyTotalDrawdownPct() float64 {
+	return b.Actor.GetWeeklyTotalDrawdownPct()
+}
+
+func (b *ActorBroker) GetPureRealizedEquityClosedTradesUSDT() decimal.Decimal {
+	return b.Actor.GetPureRealizedEquityClosedTradesUSDT()
+}
+
 func (b *ActorBroker) GetDrawdownFromPeakPct() float64 {
 	return b.Actor.GetDrawdownFromPeakPct()
 }
@@ -107,6 +115,10 @@ func (b *ActorBroker) ClosePositionByStrategy(symbol, strategyID, reason string,
 
 func (b *ActorBroker) UpdateStrategyTrailingSL(symbol, strategyID string, candSL, currentPrice decimal.Decimal) bool {
 	return b.Actor.UpdateStrategyTrailingSL(symbol, strategyID, candSL, currentPrice)
+}
+
+func (b *ActorBroker) UpdateLiquidationSafetySL(symbol string, safeSL decimal.Decimal) bool {
+	return b.Actor.UpdateLiquidationSafetySL(symbol, safeSL)
 }
 
 func (b *ActorBroker) AttachSignalAuditID(symbol, clientOrderID string, sigID int64) {

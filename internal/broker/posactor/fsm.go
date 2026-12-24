@@ -415,7 +415,7 @@ func orderLifecycleToFSM(status model.OrderLifecycleStatus) OrderState {
 func mapFSMToLifecycleString(s OrderState) string {
 	switch s {
 	case OrderStateIntentSaved, OrderStateSubmitted, OrderStateActive:
-		return "NEW"
+		return "SUBMITTED"
 	case OrderStateUnknown:
 		return "UNKNOWN"
 	case OrderStatePartiallyFilled:
