@@ -202,11 +202,8 @@ func (e *BotEngine) initDryRunBroker(ctx context.Context, allExitProfiles map[st
 	e.dryRunBroker.OnStrategyCooldownRecordedFn = func(symbol, strategyID string, closedAt time.Time, exitReason string) {
 		e.recordSymbolExitForStrategy(symbol, strategyID, closedAt, exitReason)
 	}
-	e.dryRunBroker.OnTradeClosedFn = func(rec broker.TradeClosedRecord) {
+	e.dryRunBroker.OnTradeCloseAtomicFn = func(rec broker.TradeClosedRecord) error {
 		slog.Info("TRADE CLOSED (DRY-RUN)", "symbol", rec.Symbol, "side", rec.Side, "strategyID", rec.StrategyID, "pnl", rec.NetPnL, "reason", rec.ExitReason, "maePct", rec.MAE, "mfePct", rec.MFE, "signalAuditID", rec.SignalAuditID)
-		if err := repo.LogTradeForMode(context.Background(), "DRY_RUN", rec.ClientOrderID, rec.Symbol, rec.Side, rec.Qty, rec.EntryPrice, rec.ExitPrice, rec.SLPrice, rec.TPPrice, rec.NetPnL, rec.ExitReason, rec.OpenedAt, rec.ClosedAt, rec.MAE, rec.MFE, rec.SignalAuditID, rec.StrategyID); err != nil {
-			slog.Error("failed to log DRY_RUN closed trade", "symbol", rec.Symbol, "clientOrderID", rec.ClientOrderID, "err", err)
-		}
 		pureRealEq := e.dryRunBroker.GetPureRealizedEquityClosedTradesUSDT()
 		e.dryRunBroker.Mu.Lock()
 		epochDay := e.dryRunBroker.SessionDayEpochUTC
@@ -217,24 +214,49 @@ func (e *BotEngine) initDryRunBroker(ctx context.Context, allExitProfiles map[st
 		wBreaker := e.dryRunBroker.WeeklyBreakerTripped
 		recoveryFailed := e.dryRunBroker.RiskStateRecoveryFailed
 		e.dryRunBroker.Mu.Unlock()
-		if !recoveryFailed {
-			if epochDay <= 0 {
-				epochDay = time.Now().UTC().Unix() / 86400
-			}
-			if startEq.GreaterThan(decimal.Zero) {
-				if err := repo.SaveDailyStateForMode(context.Background(), "DRY_RUN", epochDay, startEq, pureRealEq, breakerHit); err != nil {
-					slog.Warn("failed to save DRY_RUN daily state", "err", err)
-				}
-			}
-			if wDay <= 0 {
-				wDay = strategy.UTCWeekStartEpochDay(time.Now().UTC())
-			}
-			if wEq.GreaterThan(decimal.Zero) {
-				if err := repo.SaveWeeklyStateForMode(context.Background(), "DRY_RUN", wDay, wEq, pureRealEq, wBreaker); err != nil {
-					slog.Warn("failed to save DRY_RUN weekly state", "err", err)
-				}
-			}
+		if epochDay <= 0 {
+			epochDay = time.Now().UTC().Unix() / 86400
 		}
+		if wDay <= 0 {
+			wDay = strategy.UTCWeekStartEpochDay(time.Now().UTC())
+		}
+		err := repo.RecordDryRunTradeCloseTx(context.Background(), storage.DryRunTradeCloseParams{
+			ClientOrderID:      rec.ClientOrderID,
+			Symbol:             rec.Symbol,
+			Side:               rec.Side,
+			StrategyID:         rec.StrategyID,
+			Qty:                rec.Qty,
+			EntryPrice:         rec.EntryPrice,
+			ExitPrice:          rec.ExitPrice,
+			SLPrice:            rec.SLPrice,
+			TPPrice:            rec.TPPrice,
+			NetPnL:             rec.NetPnL,
+			ExitReason:         rec.ExitReason,
+			OpenedAt:           rec.OpenedAt,
+			ClosedAt:           rec.ClosedAt,
+			MAE:                rec.MAE,
+			MFE:                rec.MFE,
+			SignalAuditID:      rec.SignalAuditID,
+			UpdateRiskStates:   !recoveryFailed,
+			EpochDay:           epochDay,
+			SessionStartEquity: startEq,
+			PureRealizedEquity: pureRealEq,
+			DailyBreakerHit:    breakerHit,
+			WeekStartEpochDay:  wDay,
+			WeekStartEquity:    wEq,
+			WeeklyBreakerHit:   wBreaker,
+		})
+		if err != nil {
+			slog.Error("failed atomic DRY_RUN trade close transaction", "symbol", rec.Symbol, "clientOrderID", rec.ClientOrderID, "err", err)
+			e.notifyAlertAsync("dryrun_atomic_close_failed", "critical", "TRML DB write failed",
+				fmt.Sprintf("RecordDryRunTradeCloseTx failed for %s: %v", rec.Symbol, err))
+			return err
+		}
+		if breakerHit || wBreaker {
+			e.notifyAlertAsync("breaker_hit_dryrun", "warning", "TRML breaker tripped (DRY_RUN)",
+				fmt.Sprintf("daily=%v weekly=%v equity=%s", breakerHit, wBreaker, pureRealEq.StringFixed(2)))
+		}
+		return nil
 	}
 	e.dryRunBroker.OnPositionSavedFn = func(pos broker.VirtualOpenPosition) {
 		if err := repo.SaveDryRunPosition(context.Background(), storage.StoredDryRunPosition{
@@ -309,7 +331,11 @@ func (e *BotEngine) initDryRunBroker(ctx context.Context, allExitProfiles map[st
 		return out, nil
 	}
 
-	if storedPositions, err := repo.GetAllDryRunPositions(ctx); err == nil && len(storedPositions) > 0 {
+	storedPositions, err := repo.GetAllDryRunPositions(ctx)
+	if err != nil {
+		slog.Error("CRITICAL: failed to load dry-run open positions from database; holding new entries fail-closed", "err", err)
+		e.latchRiskStateRecoveryFailure("dryrun_boot_load_positions", err)
+	} else if len(storedPositions) > 0 {
 		for _, sp := range storedPositions {
 			e.dryRunBroker.RestoreOpenPosition(&broker.VirtualOpenPosition{
 				ClientOrderID:    sp.ClientOrderID,
@@ -557,6 +583,15 @@ func (e *BotEngine) initLiveBroker(allExitProfiles map[string]protection.Strateg
 	e.broker = e.liveBroker
 }
 
+func (e *BotEngine) notifyAlertAsync(key, severity, title, body string) {
+	if e == nil || e.notifier == nil {
+		return
+	}
+	go func() {
+		_ = e.notifier.Alert(context.Background(), key, severity, title, body)
+	}()
+}
+
 func (e *BotEngine) latchRiskStateRecoveryFailure(stage string, err error) {
 	if e == nil || err == nil {
 		return
@@ -570,6 +605,7 @@ func (e *BotEngine) latchRiskStateRecoveryFailure(stage string, err error) {
 	if e.dryRunBroker != nil {
 		e.dryRunBroker.LatchRiskStateRecoveryFailure(reason)
 	}
+	e.notifyAlertAsync("risk_recovery_"+stage, "critical", "TRML risk state recovery failed", reason)
 }
 
 func (e *BotEngine) recoverSessionDrawdownStates(ctx context.Context) {
@@ -734,7 +770,7 @@ func (e *BotEngine) startBackgroundWorkers(
 				timer.Stop()
 				return
 			case <-timer.C:
-				e.evaluateDuoCycle(ctx)
+				e.evaluateDuoCycleWithRetry(ctx, 3, 20*time.Second)
 			}
 		}
 	}()
@@ -941,12 +977,29 @@ func (e *BotEngine) startBackgroundWorkers(
 						return false, "exchange_ip_banned"
 					}
 				}
+				if e.dryRunBroker != nil {
+					e.dryRunBroker.Mu.Lock()
+					recFailed := e.dryRunBroker.RiskStateRecoveryFailed
+					e.dryRunBroker.Mu.Unlock()
+					if recFailed {
+						return false, "risk_state_recovery_failed"
+					}
+				}
+				if e.liveBroker != nil {
+					e.liveBroker.Mu.Lock()
+					recFailed := e.liveBroker.RiskStateRecoveryFailed
+					e.liveBroker.Mu.Unlock()
+					if recFailed {
+						return false, "risk_state_recovery_failed"
+					}
+				}
 				lastUnix := e.lastCycleCompletedAtUnix.Load()
 				if lastUnix > 0 {
-					stallLimit := 3 * cfg.ScannerInterval
-					if stallLimit < 10*time.Minute {
-						stallLimit = 10 * time.Minute
+					step := 2 * time.Hour
+					if cfg.Duo.SLV5.Enabled {
+						step = time.Hour
 					}
+					stallLimit := step + 20*time.Minute
 					if time.Since(time.Unix(lastUnix, 0).UTC()) > stallLimit {
 						return false, "cycle_stalled"
 					}

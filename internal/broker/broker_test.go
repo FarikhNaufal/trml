@@ -12045,3 +12045,64 @@ func TestDryRunBroker_SlippageAndOrderLifecycleTelemetry(t *testing.T) {
 		t.Fatalf("expected single FILLED lifecycle for MARKET order, got %+v", mktEvents)
 	}
 }
+
+func TestDryRunBroker_AtomicCloseSerializesAfterSaveAndSkipsLegacyCallbacks(t *testing.T) {
+	b := NewDryRunBroker(decimal.NewFromFloat(200), DryRunConfig{
+		MaxSlots:        3,
+		AccountLeverage: 5,
+		EntryOrderType:  "MARKET",
+		TrailingEnabled: false,
+	})
+	var mu sync.Mutex
+	var events []string
+	b.OnPositionSavedFn = func(pos VirtualOpenPosition) {
+		mu.Lock()
+		events = append(events, "SAVE:"+pos.Symbol)
+		mu.Unlock()
+	}
+	b.OnPositionDeletedFn = func(id string) {
+		mu.Lock()
+		events = append(events, "DELETE:"+id)
+		mu.Unlock()
+	}
+	b.OnTradeClosedFn = func(rec TradeClosedRecord) {
+		mu.Lock()
+		events = append(events, "LEGACY_CLOSE:"+rec.ClientOrderID)
+		mu.Unlock()
+	}
+	b.OnTradeCloseAtomicFn = func(rec TradeClosedRecord) error {
+		mu.Lock()
+		events = append(events, "ATOMIC_CLOSE:"+rec.ClientOrderID)
+		mu.Unlock()
+		return nil
+	}
+
+	t0 := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	ok, err := b.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID:  "DRY_ATOM_SERIAL",
+		Symbol:         "SOLUSDT",
+		Side:           model.SideLong,
+		StrategyID:     "SLV6_H8TREND_L",
+		EntryOrderType: "MARKET",
+		LimitPrice:     decimal.NewFromFloat(100),
+		SLPrice:        decimal.NewFromFloat(95),
+		Qty:            decimal.NewFromFloat(0.2),
+		CreatedAt:      t0,
+	})
+	if !ok || err != nil {
+		t.Fatalf("SubmitLimitEntry failed: ok=%v err=%v", ok, err)
+	}
+	b.OnRealtimeTick("SOLUSDT", 94.5, 94.6, 94.5, 94.5, 1, true, t0.Add(time.Minute))
+	b.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) < 2 || events[0] != "SAVE:SOLUSDT" || events[len(events)-1] != "ATOMIC_CLOSE:DRY_ATOM_SERIAL" {
+		t.Fatalf("expected FIFO SAVE -> ATOMIC_CLOSE, got %v", events)
+	}
+	for _, ev := range events {
+		if strings.HasPrefix(ev, "DELETE:") || strings.HasPrefix(ev, "LEGACY_CLOSE:") {
+			t.Fatalf("expected legacy delete/close callbacks skipped when OnTradeCloseAtomicFn wired, got %v", events)
+		}
+	}
+}

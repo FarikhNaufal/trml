@@ -7,9 +7,9 @@ services:
     container_name: trml-bot
     restart: unless-stopped
     ports:
-      - "${HTTP_PORT:-2020}:${HTTP_PORT:-2020}"
+      - "127.0.0.1:${HTTP_PORT:-2020}:${HTTP_PORT:-2020}"
     env_file:
       - .env
     volumes:
       - ./data:/app/data
-    stop_grace_period: 15s
+    stop_grace_period: 120s

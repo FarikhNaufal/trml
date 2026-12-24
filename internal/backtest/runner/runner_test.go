@@ -328,3 +328,10 @@ func TestRunner_RequestedFromWarmup_ForceMarket_Chandelier_And_InferListingTimes
 		t.Fatalf("expected ComputePreFromWarmupLead >= 125d when SLV6 enabled, got %v", leadSLV6)
 	}
 }
+
+func TestLoadConfigForBacktest_MissingExplicitEnvFailsClosed(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "does_not_exist.env")
+	if _, err := LoadConfigForBacktest(missing); err == nil {
+		t.Fatalf("expected error when explicit env path %q does not exist", missing)
+	}
+}

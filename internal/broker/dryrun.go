@@ -121,12 +121,14 @@ type PositionEventType int
 const (
 	PositionEventSave PositionEventType = iota
 	PositionEventDelete
+	PositionEventAtomicClose
 )
 
 type PositionEvent struct {
 	Type                  PositionEventType
 	Pos                   VirtualOpenPosition
 	ClientOrderIDOrSymbol string
+	ClosedTrade           *TradeClosedRecord
 }
 
 type DryRunBroker struct {
@@ -145,6 +147,7 @@ type DryRunBroker struct {
 	PendingOrders                map[string]*VirtualPendingOrder
 	OpenPositions                map[string]*VirtualOpenPosition
 	OnTradeClosedFn              func(rec TradeClosedRecord)
+	OnTradeCloseAtomicFn         func(rec TradeClosedRecord) error
 	OnSlippageRecordedFn         func(rec model.ExecutionSlippageRecord)
 	OnOrderLifecycleFn           func(rec model.ExecutionOrderLifecycle)
 	OnCooldownRecordedFn         func(symbol string, closedAt time.Time, exitReason string)
@@ -453,10 +456,19 @@ func (d *DryRunBroker) startEventWorker() {
 }
 
 func (d *DryRunBroker) dispatchPositionEvent(evt PositionEvent) {
-	if evt.Type == PositionEventSave && d.OnPositionSavedFn != nil {
-		d.OnPositionSavedFn(evt.Pos)
-	} else if evt.Type == PositionEventDelete && d.OnPositionDeletedFn != nil {
-		d.OnPositionDeletedFn(evt.ClientOrderIDOrSymbol)
+	switch evt.Type {
+	case PositionEventSave:
+		if d.OnPositionSavedFn != nil {
+			d.OnPositionSavedFn(evt.Pos)
+		}
+	case PositionEventDelete:
+		if d.OnPositionDeletedFn != nil {
+			d.OnPositionDeletedFn(evt.ClientOrderIDOrSymbol)
+		}
+	case PositionEventAtomicClose:
+		if d.OnTradeCloseAtomicFn != nil && evt.ClosedTrade != nil {
+			_ = d.OnTradeCloseAtomicFn(*evt.ClosedTrade)
+		}
 	}
 }
 
@@ -1573,14 +1585,22 @@ func (d *DryRunBroker) closePositionAtLocked(pos *VirtualOpenPosition, exitPrice
 	d.PeakEffectiveEquityUSDT, _ = protection.UpdatePeakAndDrawdownPct(d.PeakEffectiveEquityUSDT, d.calculateEffectiveEquityLocked())
 	_ = d.isDailyDrawdownBreachedLocked()
 
-	d.enqueuePositionEvent(PositionEvent{
-		Type:                  PositionEventDelete,
-		ClientOrderIDOrSymbol: clientOrderID,
-	})
-
-	if d.OnTradeClosedFn != nil {
-		cb := d.OnTradeClosedFn
-		d.goAsync(func() { cb(rec) })
+	if d.OnTradeCloseAtomicFn != nil {
+		recCopy := rec
+		d.enqueuePositionEvent(PositionEvent{
+			Type:                  PositionEventAtomicClose,
+			ClientOrderIDOrSymbol: clientOrderID,
+			ClosedTrade:           &recCopy,
+		})
+	} else {
+		d.enqueuePositionEvent(PositionEvent{
+			Type:                  PositionEventDelete,
+			ClientOrderIDOrSymbol: clientOrderID,
+		})
+		if d.OnTradeClosedFn != nil {
+			cb := d.OnTradeClosedFn
+			d.goAsync(func() { cb(rec) })
+		}
 	}
 	return rec
 }

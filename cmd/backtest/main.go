@@ -284,7 +284,11 @@ func handleDataCommand(args []string) {
 		return
 	}
 
-	cfg, _ := runner.LoadConfigForBacktest(*envFlag)
+	cfg, err := runner.LoadConfigForBacktest(*envFlag)
+	if err != nil {
+		slog.Error("Gagal memuat konfigurasi backtest", "env", *envFlag, "err", err)
+		os.Exit(1)
+	}
 	interval, candleDur, _ := runner.ResolveBacktestUniverseConfig(cfg, *intervalFlag)
 	from, to := resolveDateRange(false, false, *pastMonthFlag, *fromFlag, *toFlag)
 	fetchFrom := from

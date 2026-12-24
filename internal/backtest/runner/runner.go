@@ -1133,11 +1133,14 @@ func trimEquityCurveFrom(curve []simbroker.EquityPoint, from time.Time) []simbro
 // --- Shared Config & Universe Loaders (reused by cmd/backtest & tests) ---
 
 // LoadConfigForBacktest safely loads config/env files even when live trading API keys are absent.
+// When envPath is explicitly provided and missing, it fails closed instead of silently falling back.
 func LoadConfigForBacktest(envPath string) (*config.Config, error) {
-	if envPath != "" {
-		if _, err := os.Stat(envPath); err == nil {
-			return config.LoadConfigFile(envPath)
+	trimmed := strings.TrimSpace(envPath)
+	if trimmed != "" {
+		if _, err := os.Stat(trimmed); err != nil {
+			return nil, fmt.Errorf("backtest config env file %q not found: %w", trimmed, err)
 		}
+		return config.LoadConfigFile(trimmed)
 	}
 	if _, err := os.Stat("backtest.env"); err == nil {
 		return config.LoadConfigFile("backtest.env")

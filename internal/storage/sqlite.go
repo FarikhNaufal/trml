@@ -18,7 +18,7 @@ type DB struct {
 
 const SchemaDDL = `
 PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
+PRAGMA synchronous = FULL;
 PRAGMA busy_timeout = 5000;
 
 CREATE TABLE IF NOT EXISTS account_daily_state (

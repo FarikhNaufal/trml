@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"math"
 	"slices"
@@ -438,7 +439,6 @@ func (e *BotEngine) applyUniverseScan(
 	e.lastScanDiag = res.Diagnostics
 	e.lastScanAt = res.ScannedAtUTC
 	e.hasScanDiag = true
-	e.lastCycleCompletedAtUnix.Store(time.Now().UTC().Unix())
 	e.statesMu.Unlock()
 	return res
 }
@@ -458,9 +458,34 @@ func retryOnceWithBackoff[T any](ctx context.Context, delay time.Duration, fn fu
 	return fn()
 }
 
-func (e *BotEngine) evaluateDuoCycle(ctx context.Context) {
+func (e *BotEngine) evaluateDuoCycleWithRetry(ctx context.Context, maxRetries int, retryDelay time.Duration) bool {
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if e.evaluateDuoCycle(ctx) {
+			return true
+		}
+		if attempt == maxRetries {
+			break
+		}
+		slog.Warn("duo cycle: retrying transient failure", "attempt", attempt+1, "maxRetries", maxRetries, "delay", retryDelay)
+		t := time.NewTimer(retryDelay)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return false
+		case <-t.C:
+		}
+	}
+	e.notifyAlertAsync("cycle_eval_failed", "critical", "TRML evaluation cycle failed",
+		fmt.Sprintf("evaluateDuoCycle failed after %d attempts", maxRetries+1))
+	return false
+}
+
+func (e *BotEngine) evaluateDuoCycle(ctx context.Context) bool {
 	if e == nil || e.shuttingDown.Load() || e.broker == nil || e.client == nil || (!e.cfg.Duo.IsEnabled() && len(e.openSLV6Symbols()) == 0) {
-		return
+		return true
 	}
 	now := e.exchangeNow()
 	step := 2 * time.Hour
@@ -471,10 +496,10 @@ func (e *BotEngine) evaluateDuoCycle(ctx context.Context) {
 	barKey := barEndUTC.Unix()
 	lastKey := e.lastEvalBarUnix.Load()
 	if barKey <= lastKey {
-		return
+		return true
 	}
 	if !e.lastEvalBarUnix.CompareAndSwap(lastKey, barKey) {
-		return
+		return true
 	}
 
 	e.evalWg.Add(1)
@@ -490,7 +515,7 @@ func (e *BotEngine) evaluateDuoCycle(ctx context.Context) {
 		slog.Warn("duo cycle: FetchExchangeInfo failed", "err", err)
 		e.managePendingOpenSLV6Fallback(ctx, barEndUTC)
 		e.lastEvalBarUnix.CompareAndSwap(barKey, lastKey)
-		return
+		return false
 	}
 	e.filtersMu.Lock()
 	e.exchangeFilters = filters
@@ -503,7 +528,7 @@ func (e *BotEngine) evaluateDuoCycle(ctx context.Context) {
 		slog.Warn("duo cycle: Fetch24hTickers failed", "err", err)
 		e.managePendingOpenSLV6Fallback(ctx, barEndUTC)
 		e.lastEvalBarUnix.CompareAndSwap(barKey, lastKey)
-		return
+		return false
 	}
 	initialBookMap, err := retryOnceWithBackoff(cycleCtx, 2*time.Second, func() (map[string]model.BookQuote, error) {
 		return e.client.FetchBookTickers(cycleCtx)
@@ -512,7 +537,7 @@ func (e *BotEngine) evaluateDuoCycle(ctx context.Context) {
 		slog.Warn("duo cycle: initial FetchBookTickers failed", "err", err)
 		e.managePendingOpenSLV6Fallback(ctx, barEndUTC)
 		e.lastEvalBarUnix.CompareAndSwap(barKey, lastKey)
-		return
+		return false
 	}
 	initialBookAt := e.exchangeNow()
 
@@ -554,6 +579,7 @@ func (e *BotEngine) evaluateDuoCycle(ctx context.Context) {
 		return freshBooks, freshPrems, bookAt, premAt
 	}
 	e.evaluateDuoBarWithData(cycleCtx, barEndUTC, filters, volMap, initialBookMap, nil, fetchKlinesFn, refreshQuotesFn)
+	return true
 }
 
 func (e *BotEngine) fetchAndMergeBarHistory(
@@ -1061,6 +1087,12 @@ func (e *BotEngine) evaluateDuoBarWithData(
 	}
 
 	e.lastCycleCompletedAtUnix.Store(time.Now().UTC().Unix())
+	if e.notifier != nil {
+		pingMsg := fmt.Sprintf("bar=%s approved=%d", barEndUTC.UTC().Format(time.RFC3339), len(acceptedRecs))
+		go func() {
+			_ = e.notifier.PingHeartbeat(context.Background(), pingMsg)
+		}()
+	}
 	slog.Info("D1_DUO cycle completed",
 		"barEndUTC", barEndUTC.UTC().Format(time.RFC3339),
 		"is4h", is4hClose,

@@ -650,3 +650,17 @@ func TestDockerDeploySyncEnv_SchemaMatchesConfigGo(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadConfig_TrustProxyHeadersDefaultsFalse(t *testing.T) {
+	t.Setenv("BINANCE_ENV", "testnet")
+	t.Setenv("DRY_RUN_MODE", "true")
+	_ = os.Unsetenv("TRUST_PROXY_HEADERS")
+
+	cfg, err := LoadConfigFile("")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.TrustProxyHeaders {
+		t.Fatalf("expected TRUST_PROXY_HEADERS default false, got true")
+	}
+}

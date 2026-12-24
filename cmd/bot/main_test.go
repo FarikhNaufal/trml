@@ -16,9 +16,11 @@ import (
 
 	"github.com/shopspring/decimal"
 	"trml/internal/broker"
+	"trml/internal/broker/protection"
 	"trml/internal/config"
 	"trml/internal/exchange"
 	"trml/internal/model"
+	"trml/internal/notify"
 	"trml/internal/scanner"
 	"trml/internal/storage"
 	"trml/internal/strategy"
@@ -2803,4 +2805,112 @@ func TestBotEngine_GetTelemetry_RiskParityWithSizing(t *testing.T) {
 	// Case 3: Base 1.0%, 20% DD with Tier-2 mult 0.55 -> SLV2 effective 0.55%, nominal 1.00%.
 	cfgDD := makeCfg(0.010, 0.010, 0.10, 0.75, 0.18, 0.55)
 	assertPodMatchesSizing(t, cfgDD, 0.20, strategy.StrategyIDSLV2CTA4hLong, "SLV2", 0.55, 1.00)
+}
+
+func TestApplyUniverseScan_DoesNotRefreshCycleHeartbeat(t *testing.T) {
+	e := &BotEngine{
+		cfg: &config.Config{
+			Timeframe: "15m",
+			Duo: config.DuoStrategyConfig{
+				MinListingAgeDays: 180,
+				SLV2:              config.DuoSleeveConfig{Enabled: true, TopN: 60, MinVolume24hUSDT: 100_000_000},
+				SLV3:              config.DuoSleeveConfig{Enabled: true, TopN: 250, MinVolume24hUSDT: 25_000_000},
+			},
+		},
+		universeCfg:   scanner.UniverseConfig{SLV2Enabled: true, SLV2TopN: 60, SLV2MinVol24h: 100_000_000},
+		activeStates:  make(map[string]*model.SymbolState),
+		duoQuoteCache: make(map[string]duoCachedQuote),
+	}
+	stale := time.Now().UTC().Add(-3 * time.Hour).Unix()
+	e.lastCycleCompletedAtUnix.Store(stale)
+	e.applyUniverseScan(map[string]model.ExchangeFilter{}, map[string]float64{}, map[string]model.BookQuote{}, nil, time.Now().UTC())
+	if got := e.lastCycleCompletedAtUnix.Load(); got != stale {
+		t.Fatalf("expected applyUniverseScan NOT to update lastCycleCompletedAtUnix; want %d, got %d", stale, got)
+	}
+}
+
+func TestInitDryRunBroker_PositionLoadErrorLatchesFailClosed(t *testing.T) {
+	db, err := storage.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	baseRepo := storage.NewRepository(db)
+	// Insert a corrupt decimal row into dryrun_open_positions so GetAllDryRunPositions returns an error.
+	if _, err := db.RawConn().Exec(`INSERT INTO dryrun_open_positions (
+		client_order_id, symbol, side, strategy_id, qty, initial_qty, entry_price, entry_fee,
+		current_sl_price, initial_sl_price, tp_price, tp1_price, is_tp1_hit, atr_at_entry,
+		last_mark_price, mark_updated_at_utc, opened_at_utc, is_breakeven_moved, protection_tier,
+		signal_audit_id, max_mae, max_mfe, peak_price, funding_paid, last_funding_epoch
+	) VALUES ('BAD1','ETHUSDT','LONG','SLV2','not-a-decimal','0.1','3000','0','2900','2900','0','0',0,'10','3000',
+		'2026-12-24T00:00:00Z','2026-12-24T00:00:00Z',0,0,0,0,0,'3000','0',0)`); err != nil {
+		t.Fatalf("insert corrupt dryrun row failed: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	cfg := &config.Config{
+		Env:              config.EnvTestnet,
+		DryRun:           true,
+		InitialEquity:    decimal.NewFromFloat(200),
+		MaxSlots:         6,
+		MaxDailyDrawdown: -0.03,
+		Leverage:         5,
+	}
+	e := &BotEngine{
+		cfg:                cfg,
+		repo:               baseRepo,
+		slv2CooldownExits:  make(map[string]storage.RecentExitRecord),
+		slv3CooldownExits:  make(map[string]storage.RecentExitRecord),
+		slv4CooldownExits:  make(map[string]storage.RecentExitRecord),
+		slv5CooldownExits:  make(map[string]storage.RecentExitRecord),
+		slv6CooldownExits:  make(map[string]storage.RecentExitRecord),
+		activeStates:       make(map[string]*model.SymbolState),
+		exchangeFilters:    make(map[string]model.ExchangeFilter),
+	}
+	e.initDryRunBroker(context.Background(), map[string]protection.StrategyExitProfile{}, time.Now().UTC())
+	defer e.dryRunBroker.Close()
+
+	e.dryRunBroker.Mu.Lock()
+	recFailed := e.dryRunBroker.RiskStateRecoveryFailed
+	reason := e.dryRunBroker.RiskStateRecoveryReason
+	e.dryRunBroker.Mu.Unlock()
+	if !recFailed || !strings.Contains(reason, "dryrun_boot_load_positions") {
+		t.Fatalf("expected dry-run boot load failure to latch RiskStateRecoveryFailed, got recFailed=%v reason=%q", recFailed, reason)
+	}
+}
+
+func TestEvaluateDuoCycleWithRetry_RetriesAndAlertsOnExhaustion(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	var alertHits atomic.Int32
+	alertSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		alertHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer alertSrv.Close()
+
+	client := exchange.NewClient(srv.URL, "", "")
+	e := &BotEngine{
+		cfg: &config.Config{
+			Duo: config.DuoStrategyConfig{SLV2: config.DuoSleeveConfig{Enabled: true}},
+		},
+		client:   client,
+		broker:   broker.NewDryRunBroker(decimal.NewFromFloat(200), broker.DryRunConfig{MaxSlots: 3}),
+		notifier: notify.New(alertSrv.URL, ""),
+	}
+	defer e.broker.(*broker.DryRunBroker).Close()
+
+	ok := e.evaluateDuoCycleWithRetry(context.Background(), 1, 10*time.Millisecond)
+	if ok {
+		t.Fatalf("expected evaluateDuoCycleWithRetry to return false on persistent HTTP 500")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for alertHits.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if alertHits.Load() == 0 {
+		t.Fatalf("expected critical alert webhook after retry exhaustion")
+	}
 }

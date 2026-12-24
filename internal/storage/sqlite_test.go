@@ -1037,3 +1037,109 @@ func TestStorage_PeakStateMonotonicAndExplicitReset(t *testing.T) {
 		t.Fatalf("expected ResetPeakStateForMode to reset to 0/false, got peak=%s hit=%v found=%v err=%v", peak, hit, found, err)
 	}
 }
+
+func TestStorage_SynchronousFullAndVacuumIntoAndAtomicDryRunClose(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := dir + "/trml.db"
+	db, err := OpenDB(dbPath)
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	var syncMode int
+	if err := db.conn.QueryRow("PRAGMA synchronous;").Scan(&syncMode); err != nil {
+		t.Fatalf("PRAGMA synchronous scan failed: %v", err)
+	}
+	if syncMode != 2 {
+		t.Fatalf("expected PRAGMA synchronous = FULL (2), got %d", syncMode)
+	}
+
+	repo := NewRepository(db)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+	if err := repo.SaveDryRunPosition(ctx, StoredDryRunPosition{
+		ClientOrderID:  "DRY_ATOM_1",
+		Symbol:         "ETHUSDT",
+		Side:           "LONG",
+		StrategyID:     "SLV2_CTA4H_L_100M",
+		Qty:            decimal.NewFromFloat(0.1),
+		InitialQty:     decimal.NewFromFloat(0.1),
+		EntryPrice:     decimal.NewFromFloat(3000),
+		CurrentSLPrice: decimal.NewFromFloat(2900),
+		InitialSLPrice: decimal.NewFromFloat(2900),
+		OpenedAt:       now,
+	}); err != nil {
+		t.Fatalf("SaveDryRunPosition failed: %v", err)
+	}
+
+	// Empty clientOrderID must fail without deleting open position.
+	if err := repo.RecordDryRunTradeCloseTx(ctx, DryRunTradeCloseParams{Symbol: "ETHUSDT"}); err == nil {
+		t.Fatalf("expected error on empty clientOrderID")
+	}
+	openBefore, err := repo.GetAllDryRunPositions(ctx)
+	if err != nil || len(openBefore) != 1 {
+		t.Fatalf("expected open position untouched after failed tx, got len=%d err=%v", len(openBefore), err)
+	}
+
+	// Valid atomic close commits ledger + deletes open position + updates daily/weekly states.
+	day := now.Unix() / 86400
+	week := (day - 3) / 7 * 7
+	if err := repo.RecordDryRunTradeCloseTx(ctx, DryRunTradeCloseParams{
+		ClientOrderID:      "DRY_ATOM_1",
+		Symbol:             "ETHUSDT",
+		Side:               "LONG",
+		StrategyID:         "SLV2_CTA4H_L_100M",
+		Qty:                decimal.NewFromFloat(0.1),
+		EntryPrice:         decimal.NewFromFloat(3000),
+		ExitPrice:          decimal.NewFromFloat(3100),
+		SLPrice:            decimal.NewFromFloat(2900),
+		NetPnL:             decimal.NewFromFloat(9.5),
+		ExitReason:         "TRAILING_STOP",
+		OpenedAt:           now,
+		ClosedAt:           now.Add(2 * time.Hour),
+		UpdateRiskStates:   true,
+		EpochDay:           day,
+		SessionStartEquity: decimal.NewFromFloat(200),
+		PureRealizedEquity: decimal.NewFromFloat(209.5),
+		DailyBreakerHit:    false,
+		WeekStartEpochDay:  week,
+		WeekStartEquity:    decimal.NewFromFloat(200),
+		WeeklyBreakerHit:   false,
+	}); err != nil {
+		t.Fatalf("RecordDryRunTradeCloseTx failed: %v", err)
+	}
+
+	openAfter, err := repo.GetAllDryRunPositions(ctx)
+	if err != nil || len(openAfter) != 0 {
+		t.Fatalf("expected 0 open dry-run positions after atomic close, got len=%d err=%v", len(openAfter), err)
+	}
+	var ledgerCount int
+	if err := db.conn.QueryRow("SELECT COUNT(*) FROM trade_ledger WHERE client_order_id = 'DRY_ATOM_1'").Scan(&ledgerCount); err != nil || ledgerCount != 1 {
+		t.Fatalf("expected 1 ledger row for DRY_ATOM_1, got %d err=%v", ledgerCount, err)
+	}
+	_, dEq, _, dFound, err := repo.GetDailyStateForMode(ctx, "DRY_RUN", day)
+	if err != nil || !dFound || !dEq.Equal(decimal.NewFromFloat(209.5)) {
+		t.Fatalf("expected daily realized=209.5, got %s found=%v err=%v", dEq, dFound, err)
+	}
+	_, wEq, _, wFound, err := repo.GetWeeklyStateForMode(ctx, "DRY_RUN", week)
+	if err != nil || !wFound || !wEq.Equal(decimal.NewFromFloat(209.5)) {
+		t.Fatalf("expected weekly realized=209.5, got %s found=%v err=%v", wEq, wFound, err)
+	}
+
+	// Online backup via VACUUM INTO must produce a readable snapshot with the ledger row.
+	backupPath := dir + "/backup.db"
+	if err := repo.VacuumInto(ctx, backupPath); err != nil {
+		t.Fatalf("VacuumInto failed: %v", err)
+	}
+	bdb, err := OpenDB(backupPath)
+	if err != nil {
+		t.Fatalf("OpenDB(backup) failed: %v", err)
+	}
+	defer func() { _ = bdb.Close() }()
+	var backupCount int
+	if err := bdb.conn.QueryRow("SELECT COUNT(*) FROM trade_ledger WHERE client_order_id = 'DRY_ATOM_1'").Scan(&backupCount); err != nil || backupCount != 1 {
+		t.Fatalf("expected backup DB to contain 1 ledger row, got %d err=%v", backupCount, err)
+	}
+}

@@ -17,6 +17,7 @@ import (
 	"trml/internal/config"
 	"trml/internal/exchange"
 	"trml/internal/model"
+	"trml/internal/notify"
 	"trml/internal/scanner"
 	"trml/internal/storage"
 	"trml/internal/strategy"
@@ -68,6 +69,7 @@ type BotEngine struct {
 	broker       broker.ExecutionBroker
 	dryRunBroker *broker.DryRunBroker
 	liveBroker   *broker.BinanceLiveBroker
+	notifier     *notify.Notifier
 
 	statesMu                sync.RWMutex
 	activeStates            map[string]*model.SymbolState
@@ -236,6 +238,7 @@ func main() {
 		slv6LastManaged8hBar: make(map[string]time.Time),
 		evaluatorCfg:         evalCfg,
 		universeCfg:          scanner.FromAppConfig(cfg),
+		notifier:             notify.New(cfg.AlertWebhookURL, cfg.HeartbeatPingURL),
 	}
 
 	nowUTC := time.Now().UTC()

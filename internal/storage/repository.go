@@ -80,6 +80,33 @@ type RecentExitRecord struct {
 	ExitReason string
 }
 
+type DryRunTradeCloseParams struct {
+	ClientOrderID      string
+	Symbol             string
+	Side               string
+	StrategyID         string
+	Qty                decimal.Decimal
+	EntryPrice         decimal.Decimal
+	ExitPrice          decimal.Decimal
+	SLPrice            decimal.Decimal
+	TPPrice            decimal.Decimal
+	NetPnL             decimal.Decimal
+	ExitReason         string
+	OpenedAt           time.Time
+	ClosedAt           time.Time
+	MAE                float64
+	MFE                float64
+	SignalAuditID      int64
+	UpdateRiskStates   bool
+	EpochDay           int64
+	SessionStartEquity decimal.Decimal
+	PureRealizedEquity decimal.Decimal
+	DailyBreakerHit    bool
+	WeekStartEpochDay  int64
+	WeekStartEquity    decimal.Decimal
+	WeeklyBreakerHit   bool
+}
+
 type Repository interface {
 	SaveDailyState(ctx context.Context, epochDay int64, sessionStartEquity, realizedEquity decimal.Decimal, breakerTripped bool) error
 	GetDailyState(ctx context.Context, epochDay int64) (sessionStartEquity, realizedEquity decimal.Decimal, breakerTripped bool, found bool, err error)
@@ -95,6 +122,7 @@ type Repository interface {
 	GetEarliestDailyStartEquitySinceForMode(ctx context.Context, mode string, minEpochDay int64) (sessionStartEquity decimal.Decimal, found bool, err error)
 	LogTrade(ctx context.Context, clientOrderID, symbol, side string, qty, entryPrice, exitPrice, slPrice, tpPrice, netPnL decimal.Decimal, exitReason string, openedAt, closedAt time.Time, mae, mfe float64, signalAuditID int64, strategyID ...string) error
 	LogTradeForMode(ctx context.Context, mode, clientOrderID, symbol, side string, qty, entryPrice, exitPrice, slPrice, tpPrice, netPnL decimal.Decimal, exitReason string, openedAt, closedAt time.Time, mae, mfe float64, signalAuditID int64, strategyID ...string) error
+	RecordDryRunTradeCloseTx(ctx context.Context, p DryRunTradeCloseParams) error
 	LogSignalAudit(ctx context.Context, candleOpenTime time.Time, symbol, side string, closePrice, ema200, sessionVwap, atr14, barDeltaZScore, oiDeltaPct, fundingRate, spreadPct, rvol, impulseATRMult, limitPrice, slPrice, tpPrice float64, decision, rejectReason, rejectSubReason string, strategyID ...string) (int64, error)
 	LogSignalAuditForMode(ctx context.Context, mode string, candleOpenTime time.Time, symbol, side string, closePrice, ema200, sessionVwap, atr14, barDeltaZScore, oiDeltaPct, fundingRate, spreadPct, rvol, impulseATRMult, limitPrice, slPrice, tpPrice float64, decision, rejectReason, rejectSubReason string, strategyID ...string) (int64, error)
 	PruneOldSignalAuditLogs(ctx context.Context, olderThanDays int) (int64, error)
@@ -665,6 +693,113 @@ func (r *SQLiteRepository) LogTradeForMode(
 	)
 	if err != nil {
 		return fmt.Errorf("storage: failed to log trade: %w", err)
+	}
+	return nil
+}
+
+// RecordDryRunTradeCloseTx atomically records the closed trade ledger row, deletes the dry-run open position,
+// and updates daily/weekly risk state inside one SQLite transaction.
+func (r *SQLiteRepository) RecordDryRunTradeCloseTx(ctx context.Context, p DryRunTradeCloseParams) error {
+	if strings.TrimSpace(p.ClientOrderID) == "" {
+		return fmt.Errorf("storage: RecordDryRunTradeCloseTx requires non-empty clientOrderID")
+	}
+	tx, err := r.db.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("storage: failed to begin dry-run close tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stratID := resolveRepoStrategyID(p.StrategyID)
+	ledgerSQL := `
+	INSERT INTO trade_ledger (
+		client_order_id, mode, symbol, side, strategy_id, qty, entry_price, exit_price,
+		sl_price_initial, tp_price_initial, net_pnl_usdt, mae_pct, mfe_pct,
+		exit_reason, opened_at_utc, closed_at_utc, signal_audit_id
+	) VALUES (?, 'DRY_RUN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(client_order_id) DO UPDATE SET
+		mode = 'DRY_RUN',
+		strategy_id = CASE WHEN excluded.strategy_id != '' THEN excluded.strategy_id ELSE trade_ledger.strategy_id END,
+		exit_price = excluded.exit_price,
+		net_pnl_usdt = excluded.net_pnl_usdt,
+		mae_pct = excluded.mae_pct,
+		mfe_pct = excluded.mfe_pct,
+		exit_reason = excluded.exit_reason,
+		closed_at_utc = excluded.closed_at_utc,
+		signal_audit_id = CASE WHEN trade_ledger.signal_audit_id = 0 THEN excluded.signal_audit_id ELSE trade_ledger.signal_audit_id END;
+	`
+	if _, err := tx.ExecContext(
+		ctx, ledgerSQL,
+		p.ClientOrderID, p.Symbol, p.Side, stratID,
+		p.Qty.String(), p.EntryPrice.String(), p.ExitPrice.String(),
+		p.SLPrice.String(), p.TPPrice.String(), p.NetPnL.String(),
+		p.MAE, p.MFE, p.ExitReason,
+		formatSQLiteTime(p.OpenedAt), formatSQLiteTime(p.ClosedAt), p.SignalAuditID,
+	); err != nil {
+		return fmt.Errorf("storage: atomic close ledger upsert failed: %w", err)
+	}
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`DELETE FROM dryrun_open_positions WHERE client_order_id = ? OR symbol = ?`,
+		p.ClientOrderID, p.Symbol,
+	); err != nil {
+		return fmt.Errorf("storage: atomic close delete open position failed: %w", err)
+	}
+
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if p.UpdateRiskStates && p.EpochDay > 0 && p.SessionStartEquity.GreaterThan(decimal.Zero) {
+		breakerInt := 0
+		if p.DailyBreakerHit {
+			breakerInt = 1
+		}
+		dailySQL := `
+		INSERT INTO account_daily_state_by_mode (
+			mode, epoch_day_utc, session_start_equity, realized_equity, circuit_breaker_hit, updated_at_utc
+		) VALUES ('DRY_RUN', ?, ?, ?, ?, ?)
+		ON CONFLICT(mode, epoch_day_utc) DO UPDATE SET
+			realized_equity = excluded.realized_equity,
+			circuit_breaker_hit = MAX(account_daily_state_by_mode.circuit_breaker_hit, excluded.circuit_breaker_hit),
+			updated_at_utc = excluded.updated_at_utc;
+		`
+		if _, err := tx.ExecContext(ctx, dailySQL, p.EpochDay, p.SessionStartEquity.String(), p.PureRealizedEquity.String(), breakerInt, nowStr); err != nil {
+			return fmt.Errorf("storage: atomic close daily state upsert failed: %w", err)
+		}
+	}
+
+	if p.UpdateRiskStates && p.WeekStartEpochDay > 0 && p.WeekStartEquity.GreaterThan(decimal.Zero) {
+		wBreakerInt := 0
+		if p.WeeklyBreakerHit {
+			wBreakerInt = 1
+		}
+		weeklySQL := `
+		INSERT INTO account_weekly_state_by_mode (
+			mode, week_start_epoch_day, week_start_equity, realized_equity, weekly_breaker_hit, updated_at_utc
+		) VALUES ('DRY_RUN', ?, ?, ?, ?, ?)
+		ON CONFLICT(mode, week_start_epoch_day) DO UPDATE SET
+			realized_equity = excluded.realized_equity,
+			weekly_breaker_hit = MAX(account_weekly_state_by_mode.weekly_breaker_hit, excluded.weekly_breaker_hit),
+			updated_at_utc = excluded.updated_at_utc;
+		`
+		if _, err := tx.ExecContext(ctx, weeklySQL, p.WeekStartEpochDay, p.WeekStartEquity.String(), p.PureRealizedEquity.String(), wBreakerInt, nowStr); err != nil {
+			return fmt.Errorf("storage: atomic close weekly state upsert failed: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("storage: atomic close commit failed: %w", err)
+	}
+	return nil
+}
+
+// VacuumInto creates a consistent online SQLite backup snapshot at destPath using VACUUM INTO.
+func (r *SQLiteRepository) VacuumInto(ctx context.Context, destPath string) error {
+	trimmed := strings.TrimSpace(destPath)
+	if trimmed == "" {
+		return fmt.Errorf("storage: VacuumInto requires non-empty destPath")
+	}
+	escaped := strings.ReplaceAll(trimmed, "'", "''")
+	if _, err := r.db.conn.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escaped)); err != nil {
+		return fmt.Errorf("storage: VACUUM INTO %q failed: %w", trimmed, err)
 	}
 	return nil
 }

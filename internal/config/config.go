@@ -160,6 +160,8 @@ type Config struct {
 	GeminiModel       string
 	GeminiTimeoutSec  int
 	AIRateLimitRPM    int
+	AlertWebhookURL   string
+	HeartbeatPingURL  string
 
 	// D1_DUO_PURE Strategy Configuration
 	Duo DuoStrategyConfig
@@ -168,6 +170,7 @@ type Config struct {
 var knownDirectEnvKeys = map[string]bool{
 	"ACCOUNT_LEVERAGE":                 true,
 	"AI_RATE_LIMIT_RPM":                true,
+	"ALERT_WEBHOOK_URL":                true,
 	"BINANCE_API_KEY":                  true,
 	"BINANCE_ENV":                      true,
 	"BINANCE_SECRET_KEY":               true,
@@ -188,6 +191,7 @@ var knownDirectEnvKeys = map[string]bool{
 	"GEMINI_API_KEY":                   true,
 	"GEMINI_MODEL":                     true,
 	"GEMINI_TIMEOUT_SEC":               true,
+	"HEARTBEAT_PING_URL":               true,
 	"HTTP_PORT":                        true,
 	"INITIAL_EQUITY":                   true,
 	"LIMIT_ORDER_TIMEOUT":              true,
@@ -642,7 +646,7 @@ func LoadConfigFile(envPath string) (*Config, error) {
 	if err != nil || geminiTimeout < 1 {
 		return nil, fmt.Errorf("config: invalid GEMINI_TIMEOUT_SEC")
 	}
-	trustProxy, err := parseBoolEnvStrict("TRUST_PROXY_HEADERS", getEnv("TRUST_PROXY_HEADERS", "true"))
+	trustProxy, err := parseBoolEnvStrict("TRUST_PROXY_HEADERS", getEnv("TRUST_PROXY_HEADERS", "false"))
 	if err != nil {
 		return nil, err
 	}
@@ -723,6 +727,8 @@ func LoadConfigFile(envPath string) (*Config, error) {
 		GeminiModel:                 getEnv("GEMINI_MODEL", "gemini-2.5-flash"),
 		GeminiTimeoutSec:            geminiTimeout,
 		AIRateLimitRPM:              aiRPM,
+		AlertWebhookURL:             strings.TrimSpace(getRawEnv("ALERT_WEBHOOK_URL", "")),
+		HeartbeatPingURL:            strings.TrimSpace(getRawEnv("HEARTBEAT_PING_URL", "")),
 		Duo:                         duo,
 	}, nil
 }
