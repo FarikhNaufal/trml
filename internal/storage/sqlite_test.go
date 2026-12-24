@@ -2,6 +2,8 @@ package storage
 
 import (
 	"context"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -9,6 +11,33 @@ import (
 
 	"github.com/shopspring/decimal"
 )
+
+func TestSQLiteVersionAboveCorruptionRange(t *testing.T) {
+	db, err := OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("failed to open in-memory sqlite db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	var ver string
+	if err := db.conn.QueryRow("SELECT sqlite_version()").Scan(&ver); err != nil {
+		t.Fatalf("failed to query sqlite_version(): %v", err)
+	}
+	t.Logf("modernc.org/sqlite runtime sqlite_version() = %s", ver)
+	parts := strings.Split(ver, ".")
+	if len(parts) < 3 {
+		t.Fatalf("unexpected sqlite_version format: %q", ver)
+	}
+	major, err1 := strconv.Atoi(parts[0])
+	minor, err2 := strconv.Atoi(parts[1])
+	patch, err3 := strconv.Atoi(parts[2])
+	if err1 != nil || err2 != nil || err3 != nil {
+		t.Fatalf("failed to parse sqlite_version %q", ver)
+	}
+	if major < 3 || (major == 3 && minor < 51) || (major == 3 && minor == 51 && patch < 3) {
+		t.Fatalf("sqlite_version %s is below minimum safe version 3.51.3", ver)
+	}
+}
 
 func TestSQLiteRepository(t *testing.T) {
 	db, err := OpenDB(":memory:")

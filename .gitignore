@@ -29,11 +29,19 @@ bin/
 # Backtest Archives & Artifacts
 backtest_archive/
 
-# Local Research & Audit Reports
+# Local Research & Audit Reports (selectively track PREREG.md and research-protocol)
 reports/
-research_notes/
+research_notes/*
+!research_notes/*/
+research_notes/*/*
+!research_notes/*/PREREG.md
 
-# Agent Skills (local only)
-.agents/
+# Agent Skills (local only, except research-protocol SKILL.md)
+.agents/*
+!.agents/skills/
+.agents/skills/*
+!.agents/skills/research-protocol/
+.agents/skills/research-protocol/*
+!.agents/skills/research-protocol/SKILL.md
 .claude/
 skills-lock.json
