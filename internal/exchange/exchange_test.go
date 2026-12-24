@@ -1198,3 +1198,187 @@ func TestCheckRequestGate_PrioritizesPositionRiskV2DuringThrottle(t *testing.T) 
 		t.Fatalf("expected non-critical ticker endpoint paused during throttle")
 	}
 }
+
+func TestFetchFundingIncome(t *testing.T) {
+	t0 := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	tEnd := t0.Add(24 * time.Hour)
+	var reqCount atomic.Int32
+	var sawPageParam atomic.Bool
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/fapi/v1/income" {
+			http.NotFound(w, r)
+			return
+		}
+		q := r.URL.Query()
+		if q.Has("page") {
+			sawPageParam.Store(true)
+		}
+		if q.Get("symbol") != "SOLUSDT" || q.Get("incomeType") != "FUNDING_FEE" || q.Get("limit") != "1000" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		n := reqCount.Add(1)
+		if n == 1 {
+			rows := make([]map[string]any, 1000)
+			for i := 0; i < 998; i++ {
+				rows[i] = map[string]any{
+					"symbol":     "SOLUSDT",
+					"incomeType": "FUNDING_FEE",
+					"income":     "0",
+					"asset":      "USDT",
+					"time":       t0.Add(time.Duration(i) * time.Second).UnixMilli(),
+					"tranId":     int64(1000 + i),
+				}
+			}
+			// Include negative paid, positive received, and duplicate boundary tranId
+			rows[998] = map[string]any{
+				"symbol":     "SOLUSDT",
+				"incomeType": "FUNDING_FEE",
+				"income":     "-0.1500",
+				"asset":      "USDT",
+				"time":       t0.Add(2 * time.Hour).UnixMilli(),
+				"tranId":     int64(2001),
+			}
+			rows[999] = map[string]any{
+				"symbol":     "SOLUSDT",
+				"incomeType": "FUNDING_FEE",
+				"income":     "0.0500",
+				"asset":      "USDT",
+				"time":       t0.Add(3 * time.Hour).UnixMilli(),
+				"tranId":     int64(2002),
+			}
+			_ = json.NewEncoder(w).Encode(rows)
+			return
+		}
+		// Page 2: duplicate tranId 2002 + new valid row + ignored non-FUNDING_FEE + ignored non-USD asset
+		rows := []map[string]any{
+			{"symbol": "SOLUSDT", "incomeType": "FUNDING_FEE", "income": "0.0500", "asset": "USDT", "time": t0.Add(3 * time.Hour).UnixMilli(), "tranId": int64(2002)},
+			{"symbol": "SOLUSDT", "incomeType": "FUNDING_FEE", "income": "-0.0250", "asset": "USDC", "time": t0.Add(4 * time.Hour).UnixMilli(), "tranId": int64(2003)},
+			{"symbol": "SOLUSDT", "incomeType": "REALIZED_PNL", "income": "10.0000", "asset": "USDT", "time": t0.Add(4 * time.Hour).UnixMilli(), "tranId": int64(2004)},
+			{"symbol": "SOLUSDT", "incomeType": "FUNDING_FEE", "income": "1.0000", "asset": "BNB", "time": t0.Add(4 * time.Hour).UnixMilli(), "tranId": int64(2005)},
+		}
+		_ = json.NewEncoder(w).Encode(rows)
+	}))
+	defer ts.Close()
+
+	c := NewClient(ts.URL, "KEY", "SECRET")
+	got, err := c.FetchFundingIncome(context.Background(), "solusdt", t0, tEnd)
+	if err != nil {
+		t.Fatalf("FetchFundingIncome failed: %v", err)
+	}
+	if sawPageParam.Load() {
+		t.Fatalf("FetchFundingIncome must NOT send removed `page` query parameter")
+	}
+	if reqCount.Load() != 2 {
+		t.Fatalf("expected 2 paginated requests, got %d", reqCount.Load())
+	}
+	want := decimal.RequireFromString("-0.125")
+	if !got.Equal(want) {
+		t.Fatalf("expected funding sum %s, got %s", want, got)
+	}
+}
+
+func TestGetAPIKeyPermissionsAndValidate(t *testing.T) {
+	var body string
+	var status int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/sapi/v1/account/apiRestrictions" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("X-MBX-APIKEY") != "KEY" || !strings.Contains(r.URL.RawQuery, "signature=") {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer ts.Close()
+
+	c := NewClient("https://fapi.binance.com", "KEY", "SECRET")
+	if c.SpotBaseURL != "https://api.binance.com" {
+		t.Fatalf("expected default SpotBaseURL https://api.binance.com for mainnet futures, got %q", c.SpotBaseURL)
+	}
+	c.SpotBaseURL = ts.URL
+
+	// Valid least-privilege key
+	status = http.StatusOK
+	body = `{"ipRestrict":true,"enableWithdrawals":false,"enableInternalTransfer":false,"permitsUniversalTransfer":false,"enableFutures":true}`
+	perms, err := c.GetAPIKeyPermissions(context.Background())
+	if err != nil {
+		t.Fatalf("GetAPIKeyPermissions failed: %v", err)
+	}
+	if err := ValidateLiveAPIKeyPermissions(perms); err != nil {
+		t.Fatalf("expected valid permissions to pass, got %v", err)
+	}
+
+	// Each unsafe flag must fail
+	unsafeCases := []struct {
+		name string
+		p    APIKeyPermissions
+	}{
+		{"withdrawals", APIKeyPermissions{IPRestrict: true, EnableFutures: true, EnableWithdrawals: true}},
+		{"internalTransfer", APIKeyPermissions{IPRestrict: true, EnableFutures: true, EnableInternalTransfer: true}},
+		{"universalTransfer", APIKeyPermissions{IPRestrict: true, EnableFutures: true, PermitsUniversalTransfer: true}},
+		{"noIPRestrict", APIKeyPermissions{IPRestrict: false, EnableFutures: true}},
+		{"noFutures", APIKeyPermissions{IPRestrict: true, EnableFutures: false}},
+	}
+	for _, tc := range unsafeCases {
+		if err := ValidateLiveAPIKeyPermissions(tc.p); err == nil {
+			t.Fatalf("case %s: expected ValidateLiveAPIKeyPermissions error", tc.name)
+		}
+	}
+
+	// Malformed JSON and HTTP error fail closed
+	body = `{not-json`
+	if _, err := c.GetAPIKeyPermissions(context.Background()); err == nil {
+		t.Fatalf("expected malformed JSON error")
+	}
+	status = http.StatusForbidden
+	body = `{"code":-2015,"msg":"Invalid API-key"}`
+	if _, err := c.GetAPIKeyPermissions(context.Background()); err == nil {
+		t.Fatalf("expected HTTP 403 error")
+	}
+}
+
+func TestGetDualSidePosition(t *testing.T) {
+	var body string
+	var status int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/fapi/v1/positionSide/dual" {
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer ts.Close()
+
+	c := NewClient(ts.URL, "KEY", "SECRET")
+
+	status = http.StatusOK
+	body = `{"dualSidePosition":false}`
+	dual, err := c.GetDualSidePosition(context.Background())
+	if err != nil || dual {
+		t.Fatalf("expected false,nil; got %v,%v", dual, err)
+	}
+
+	body = `{"dualSidePosition":true}`
+	dual, err = c.GetDualSidePosition(context.Background())
+	if err != nil || !dual {
+		t.Fatalf("expected true,nil; got %v,%v", dual, err)
+	}
+
+	body = `{}`
+	if _, err := c.GetDualSidePosition(context.Background()); err == nil {
+		t.Fatalf("expected error on missing dualSidePosition field")
+	}
+
+	status = http.StatusInternalServerError
+	body = `{"code":-1001,"msg":"internal error"}`
+	if _, err := c.GetDualSidePosition(context.Background()); err == nil {
+		t.Fatalf("expected error on HTTP 500")
+	}
+}

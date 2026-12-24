@@ -233,6 +233,7 @@ type BinanceLiveBroker struct {
 	OnEntryIntentDeleteFn        func(clientOrderID string)
 	FetchAccountFn               func(ctx context.Context) (walletBal, unrealizedPnL, availBal decimal.Decimal, positions map[string]model.LivePosition, err error)
 	FetchUserTradesFn            func(ctx context.Context, symbol string, startTime time.Time, limit int) ([]model.LiveUserTrade, error)
+	FetchFundingIncomeFn         func(ctx context.Context, symbol string, startTime, endTime time.Time) (decimal.Decimal, error)
 
 	eventQueue   []LivePositionEvent
 	eventCond    *sync.Cond

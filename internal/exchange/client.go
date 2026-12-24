@@ -36,6 +36,7 @@ const (
 
 type Client struct {
 	BaseURL               string
+	SpotBaseURL           string
 	APIKey                string
 	SecretKey             string
 	HTTPClient            *http.Client
@@ -156,11 +157,16 @@ func parseBanExpiry(header http.Header, msg string) int64 {
 }
 
 func NewClient(baseURL, apiKey, secretKey string) *Client {
+	spotBaseURL := ""
+	if strings.Contains(strings.ToLower(baseURL), "fapi.binance.com") {
+		spotBaseURL = "https://api.binance.com"
+	}
 	return &Client{
-		BaseURL:    baseURL,
-		APIKey:     apiKey,
-		SecretKey:  secretKey,
-		RecvWindow: 5000,
+		BaseURL:     baseURL,
+		SpotBaseURL: spotBaseURL,
+		APIKey:      apiKey,
+		SecretKey:   secretKey,
+		RecvWindow:  5000,
 		HTTPClient: &http.Client{
 			Timeout: 10 * time.Second,
 		},
@@ -221,6 +227,74 @@ func (c *Client) buildEncodedParams(params url.Values, signed bool) string {
 		return "signature=" + sig
 	}
 	return encoded + "&signature=" + sig
+}
+
+func (c *Client) doSignedRequestAtBaseURL(ctx context.Context, baseURL, method, endpoint string, params url.Values) ([]byte, error) {
+	trimmedBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if trimmedBase == "" {
+		return nil, fmt.Errorf("exchange: base URL is empty for %s %s", method, endpoint)
+	}
+	if banned, until := c.IsIPBanned(); banned {
+		return nil, fmt.Errorf("exchange: outgoing requests paused due to active Binance IP ban until %s", until.Format(time.RFC3339))
+	}
+	if params == nil {
+		params = url.Values{}
+	}
+	encodedBody := c.buildEncodedParams(params, true)
+	reqURL := fmt.Sprintf("%s%s", trimmedBase, endpoint)
+	var req *http.Request
+	var err error
+
+	if method == http.MethodGet || method == http.MethodDelete {
+		if encodedBody != "" {
+			reqURL = fmt.Sprintf("%s?%s", reqURL, encodedBody)
+		}
+		req, err = http.NewRequestWithContext(ctx, method, reqURL, nil)
+	} else {
+		req, err = http.NewRequestWithContext(ctx, method, reqURL, strings.NewReader(encodedBody))
+		if req != nil {
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("exchange: failed to create request: %w", err)
+	}
+	if c.APIKey != "" {
+		req.Header.Set("X-MBX-APIKEY", c.APIKey)
+	}
+
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("exchange: network error on %s %s: %w", method, endpoint, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	c.recordResponseHeaders(resp.Header)
+
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+	if readErr != nil {
+		return nil, fmt.Errorf("exchange: failed to read response body: %w", readErr)
+	}
+	if resp.StatusCode == 418 {
+		var apiErr APIError
+		_ = json.Unmarshal(body, &apiErr)
+		apiErr.HTTPStatusCode = 418
+		expiry := parseBanExpiry(resp.Header, apiErr.Msg)
+		c.SetBanUntil(expiry)
+		return body, &apiErr
+	}
+	if resp.StatusCode >= 400 {
+		var apiErr APIError
+		if jsonErr := json.Unmarshal(body, &apiErr); jsonErr == nil && apiErr.Code != 0 {
+			apiErr.HTTPStatusCode = resp.StatusCode
+			if apiErr.Code == -1003 {
+				expiry := parseBanExpiry(resp.Header, apiErr.Msg)
+				c.setSoftThrottleUntil(expiry)
+			}
+			return body, &apiErr
+		}
+		return body, fmt.Errorf("exchange: API returned HTTP %d: %s", resp.StatusCode, string(body))
+	}
+	return body, nil
 }
 
 func (c *Client) DoRequest(ctx context.Context, method, endpoint string, params url.Values, signed bool) ([]byte, error) {

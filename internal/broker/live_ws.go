@@ -1527,7 +1527,11 @@ func (b *BinanceLiveBroker) dispatchExitCloseSideEffects(eff exitCloseSideEffect
 		if b.OnTradeClosedFn != nil {
 			recCopy := *eff.tradeRec
 			cb := b.OnTradeClosedFn
-			b.goAsync(func() { cb(recCopy) })
+			fetchFundingFn := b.FetchFundingIncomeFn
+			b.goAsync(func() {
+				EnrichTradeRecordWithFunding(context.Background(), fetchFundingFn, &recCopy)
+				cb(recCopy)
+			})
 		}
 	} else if eff.fallbackClosedSymbol != "" {
 		b.notifyPositionDeleted(eff.fallbackClosedSymbol)

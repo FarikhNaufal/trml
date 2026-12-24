@@ -1247,3 +1247,52 @@ func TestReconcileLivePositionsAtBoot_SecondGetPositionRiskFailureHaltsEntriesFa
 		t.Fatalf("expected ReserveEntryIntent rejected after second GetPositionRisk failure, ok=%v err=%v", ok, resErr)
 	}
 }
+
+func TestRunLiveExchangeSafetyPreflight(t *testing.T) {
+	ctx := context.Background()
+	validPerms := exchange.APIKeyPermissions{
+		IPRestrict:    true,
+		EnableFutures: true,
+	}
+
+	// 1. Dry-run skips both checks
+	dryCfg := &config.Config{DryRun: true, Env: config.EnvMainnet}
+	if err := runLiveExchangeSafetyPreflight(ctx, dryCfg, nil, nil); err != nil {
+		t.Fatalf("expected dry-run skip, got %v", err)
+	}
+
+	// 2. Testnet fails on Hedge mode and passes on One-Way mode (without calling apiRestrictions)
+	testCfg := &config.Config{DryRun: false, Env: config.EnvTestnet}
+	if err := runLiveExchangeSafetyPreflight(ctx, testCfg,
+		func(context.Context) (bool, error) { return true, nil },
+		func(context.Context) (exchange.APIKeyPermissions, error) {
+			t.Fatal("apiRestrictions must not be called on testnet")
+			return validPerms, nil
+		},
+	); err == nil {
+		t.Fatalf("expected testnet Hedge mode failure")
+	}
+	if err := runLiveExchangeSafetyPreflight(ctx, testCfg,
+		func(context.Context) (bool, error) { return false, nil },
+		nil,
+	); err != nil {
+		t.Fatalf("expected testnet One-Way mode pass, got %v", err)
+	}
+
+	// 3. Mainnet fails on over-privileged key and passes on valid key + One-Way mode
+	mainCfg := &config.Config{DryRun: false, Env: config.EnvMainnet}
+	if err := runLiveExchangeSafetyPreflight(ctx, mainCfg,
+		func(context.Context) (bool, error) { return false, nil },
+		func(context.Context) (exchange.APIKeyPermissions, error) {
+			return exchange.APIKeyPermissions{IPRestrict: true, EnableFutures: true, EnableWithdrawals: true}, nil
+		},
+	); err == nil {
+		t.Fatalf("expected mainnet over-privileged key failure")
+	}
+	if err := runLiveExchangeSafetyPreflight(ctx, mainCfg,
+		func(context.Context) (bool, error) { return false, nil },
+		func(context.Context) (exchange.APIKeyPermissions, error) { return validPerms, nil },
+	); err != nil {
+		t.Fatalf("expected mainnet valid key + One-Way pass, got %v", err)
+	}
+}

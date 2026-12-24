@@ -531,6 +531,7 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 				decimal.Zero,
 				takerFee,
 			); rec != nil {
+				broker.EnrichTradeRecordWithFunding(ctx, e.client.FetchFundingIncome, rec)
 				exitReason = rec.ExitReason
 				closedAt = rec.ClosedAt
 				if logErr := repo.LogTradeForMode(ctx, liveMode, rec.ClientOrderID, rec.Symbol, rec.Side, rec.Qty, rec.EntryPrice, rec.ExitPrice, rec.SLPrice, rec.TPPrice, rec.NetPnL, rec.ExitReason, rec.OpenedAt, rec.ClosedAt, rec.MAE, rec.MFE, rec.SignalAuditID, rec.StrategyID); logErr != nil {

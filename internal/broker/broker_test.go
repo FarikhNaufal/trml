@@ -12544,3 +12544,106 @@ func TestLiveBroker_NonSplitTP1DoesNotDoubleUnlock(t *testing.T) {
 	}
 	waitLiveBrokerAsync(b)
 }
+
+func TestLiveBroker_FundingEnrichment_WSAndOfflineAndError(t *testing.T) {
+	d := decimal.RequireFromString
+	tOpen := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	tClose := tOpen.Add(16 * time.Hour)
+
+	// 1. WS exit close path enriches NetPnL with signed negative funding (paid)
+	b1 := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5, MakerFeeRate: 0.0002, TakerFeeRate: 0.0005})
+	defer b1.Close()
+	gotCh := make(chan TradeClosedRecord, 1)
+	b1.OnTradeClosedFn = func(rec TradeClosedRecord) { gotCh <- rec }
+	b1.FetchFundingIncomeFn = func(ctx context.Context, symbol string, startTime, endTime time.Time) (decimal.Decimal, error) {
+		if symbol != "SOLUSDT" || !startTime.Equal(tOpen) || !endTime.Equal(tClose) {
+			t.Errorf("unexpected funding query args: %s %v %v", symbol, startTime, endTime)
+		}
+		return d("-0.25"), nil
+	}
+	b1.dispatchExitCloseSideEffects(exitCloseSideEffects{
+		tradeRec: &TradeClosedRecord{
+			ClientOrderID: "ENTRY_SOL_1",
+			Symbol:        "SOLUSDT",
+			Side:          string(model.SideLong),
+			NetPnL:        d("2.00"),
+			OpenedAt:      tOpen,
+			ClosedAt:      tClose,
+		},
+	})
+	select {
+	case rec := <-gotCh:
+		if !rec.NetPnL.Equal(d("1.75")) {
+			t.Fatalf("WS close funding enrichment: expected NetPnL 1.75, got %s", rec.NetPnL)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for WS close callback")
+	}
+
+	// 2. Offline recovery path enriches NetPnL with signed positive funding (received)
+	b2 := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5, MakerFeeRate: 0.0002, TakerFeeRate: 0.0005})
+	defer b2.Close()
+	offCh := make(chan TradeClosedRecord, 1)
+	b2.OnTradeClosedFn = func(rec TradeClosedRecord) { offCh <- rec }
+	b2.FetchUserTradesFn = func(ctx context.Context, symbol string, startTime time.Time, limit int) ([]model.LiveUserTrade, error) {
+		return []model.LiveUserTrade{{
+			Symbol:      "ETHUSDT",
+			Side:        "SELL",
+			Price:       d("110"),
+			Qty:         d("1"),
+			RealizedPnL: d("10"),
+			Commission:  d("0.055"),
+			Time:        tClose,
+		}}, nil
+	}
+	b2.FetchFundingIncomeFn = func(ctx context.Context, symbol string, startTime, endTime time.Time) (decimal.Decimal, error) {
+		return d("0.30"), nil
+	}
+	b2.Mu.Lock()
+	b2.ActivePositions["ETHUSDT"] = d("1")
+	b2.PositionSides["ETHUSDT"] = model.SideLong
+	b2.PositionEntryPrices["ETHUSDT"] = d("100")
+	b2.PositionOpenTimes["ETHUSDT"] = tOpen
+	b2.EntryFeesUSDT["ETHUSDT"] = d("0.05")
+	b2.PositionClientOrderIDs["ETHUSDT"] = "ENTRY_ETH_1"
+	b2.Protections["ETHUSDT"] = &model.LivePositionProtection{Symbol: "ETHUSDT", Side: model.SideLong, SLPrice: d("95"), SLStatus: model.ProtectionAcked, ProtectedQty: d("1")}
+	b2.Mu.Unlock()
+
+	b2.reconcileAfterAccountSnapshot(map[string]model.LivePosition{}, tClose.Add(time.Minute))
+	select {
+	case rec := <-offCh:
+		// gross 10 - entryFee 0.05 - exitFee 0.055 + funding 0.30 = 10.195
+		if !rec.NetPnL.Equal(d("10.195")) {
+			t.Fatalf("offline recovery funding enrichment: expected NetPnL 10.195, got %s", rec.NetPnL)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for offline recovery callback")
+	}
+
+	// 3. Funding fetch error logs warning and keeps trade record unmodified
+	b3 := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5, MakerFeeRate: 0.0002, TakerFeeRate: 0.0005})
+	defer b3.Close()
+	errCh := make(chan TradeClosedRecord, 1)
+	b3.OnTradeClosedFn = func(rec TradeClosedRecord) { errCh <- rec }
+	b3.FetchFundingIncomeFn = func(ctx context.Context, symbol string, startTime, endTime time.Time) (decimal.Decimal, error) {
+		return decimal.Zero, context.DeadlineExceeded
+	}
+	b3.dispatchExitCloseSideEffects(exitCloseSideEffects{
+		tradeRec: &TradeClosedRecord{
+			ClientOrderID: "ENTRY_BTC_ERR",
+			Symbol:        "BTCUSDT",
+			Side:          string(model.SideShort),
+			NetPnL:        d("-1.25"),
+			OpenedAt:      tOpen,
+			ClosedAt:      tClose,
+		},
+	})
+	select {
+	case rec := <-errCh:
+		if !rec.NetPnL.Equal(d("-1.25")) {
+			t.Fatalf("funding error fallback: expected unmodified NetPnL -1.25, got %s", rec.NetPnL)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for error-fallback callback")
+	}
+}

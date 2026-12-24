@@ -510,6 +510,7 @@ func (e *BotEngine) initLiveBroker(allExitProfiles map[string]protection.Strateg
 	}
 	e.liveBroker.GetBestQuoteFn = e.getBestQuote
 	e.liveBroker.FetchUserTradesFn = client.FetchSymbolUserTrades
+	e.liveBroker.FetchFundingIncomeFn = client.FetchFundingIncome
 	e.liveBroker.EmergencyMarketCloseFn = func(ctx context.Context, symbol string, positionSide model.Side, qty decimal.Decimal, reason string) error {
 		slog.Warn("TRIGGERING EMERGENCY MARKET CLOSE", "symbol", symbol, "positionSide", positionSide, "qty", qty, "reason", reason)
 		return client.EmergencyMarketClose(ctx, symbol, positionSide, qty)

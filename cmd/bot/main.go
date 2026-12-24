@@ -264,6 +264,17 @@ func main() {
 		preflightCancel()
 	}
 
+	if !cfg.DryRun {
+		safetyCtx, safetyCancel := context.WithTimeout(ctx, 10*time.Second)
+		safetyErr := runLiveExchangeSafetyPreflight(safetyCtx, cfg, client.GetDualSidePosition, client.GetAPIKeyPermissions)
+		safetyCancel()
+		if safetyErr != nil {
+			slog.Error("live exchange safety preflight failed; refusing to start", "env", cfg.Env, "err", safetyErr)
+			os.Exit(1)
+		}
+		slog.Info("live exchange safety preflight passed", "env", cfg.Env)
+	}
+
 	engine.recoverSessionDrawdownStates(ctx)
 
 	if engine.liveBroker != nil {
@@ -286,6 +297,40 @@ func main() {
 
 	<-ctx.Done()
 	engine.shutdownGracefully(workerCancel, webServer, &wg)
+}
+
+func runLiveExchangeSafetyPreflight(
+	ctx context.Context,
+	cfg *config.Config,
+	checkDualSide func(context.Context) (bool, error),
+	checkPerms func(context.Context) (exchange.APIKeyPermissions, error),
+) error {
+	if cfg == nil || cfg.DryRun {
+		return nil
+	}
+	if checkDualSide == nil {
+		return fmt.Errorf("one-way position mode checker is not configured")
+	}
+	dualSide, err := checkDualSide(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to verify one-way position mode: %w", err)
+	}
+	if dualSide {
+		return fmt.Errorf("account is in Hedge Mode (dualSidePosition=true); switch manually to One-Way Mode before running TRML live")
+	}
+	if cfg.Env == config.EnvMainnet {
+		if checkPerms == nil {
+			return fmt.Errorf("mainnet API key permission checker is not configured")
+		}
+		perms, err := checkPerms(ctx)
+		if err != nil {
+			return fmt.Errorf("failed to verify mainnet API key permissions: %w", err)
+		}
+		if err := exchange.ValidateLiveAPIKeyPermissions(perms); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func storageModeFromConfig(cfg *config.Config) string {

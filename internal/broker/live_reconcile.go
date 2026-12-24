@@ -526,10 +526,41 @@ func RecoverOfflineClosedTrade(
 	}
 }
 
+// EnrichTradeRecordWithFunding queries signed exchange funding income for [rec.OpenedAt, rec.ClosedAt]
+// and adds the signed sum (negative = paid, positive = received) to rec.NetPnL.
+// Failures are logged as warnings so trade-ledger recording is never dropped.
+func EnrichTradeRecordWithFunding(
+	ctx context.Context,
+	fetchFn func(ctx context.Context, symbol string, startTime, endTime time.Time) (decimal.Decimal, error),
+	rec *TradeClosedRecord,
+) {
+	if fetchFn == nil || rec == nil || rec.Symbol == "" || rec.OpenedAt.IsZero() {
+		return
+	}
+	endTime := rec.ClosedAt
+	if endTime.IsZero() {
+		endTime = time.Now().UTC()
+	}
+	fCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	fundingSum, err := fetchFn(fCtx, rec.Symbol, rec.OpenedAt, endTime)
+	cancel()
+	if err != nil {
+		slog.Warn("live: failed to fetch funding income for closed trade; keeping NetPnL without funding adjustment",
+			"symbol", rec.Symbol, "clientOrderID", rec.ClientOrderID, "err", err)
+		return
+	}
+	if !fundingSum.IsZero() {
+		rec.NetPnL = rec.NetPnL.Add(fundingSum)
+		slog.Info("live: enriched closed trade NetPnL with funding income",
+			"symbol", rec.Symbol, "clientOrderID", rec.ClientOrderID, "fundingIncome", fundingSum, "netPnL", rec.NetPnL)
+	}
+}
+
 func (b *BinanceLiveBroker) reconcileAfterAccountSnapshot(positions map[string]model.LivePosition, now time.Time) {
 	var plans []model.ProtectionPlanAction
 	var closedCleanups []offlineCloseCleanup
 	fetchTradesFn := b.FetchUserTradesFn
+	fetchFundingFn := b.FetchFundingIncomeFn
 	takerFeeRate := b.effectiveFeeRate(false)
 	onTradeClosedFn := b.OnTradeClosedFn
 
@@ -695,6 +726,7 @@ func (b *BinanceLiveBroker) reconcileAfterAccountSnapshot(positions map[string]m
 			cl.exitFees,
 			takerFeeRate,
 		); rec != nil {
+			EnrichTradeRecordWithFunding(context.Background(), fetchFundingFn, rec)
 			exitReason = rec.ExitReason
 			closedAt = rec.ClosedAt
 			if onTradeClosedFn != nil {

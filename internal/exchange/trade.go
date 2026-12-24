@@ -866,3 +866,164 @@ func (c *Client) FetchSymbolUserTrades(ctx context.Context, symbol string, start
 	})
 	return trades, nil
 }
+
+type rawIncomeRecord struct {
+	Symbol     string `json:"symbol"`
+	IncomeType string `json:"incomeType"`
+	Income     string `json:"income"`
+	Asset      string `json:"asset"`
+	Time       int64  `json:"time"`
+	TranID     int64  `json:"tranId"`
+}
+
+func isUSDFundingAsset(asset string) bool {
+	switch strings.ToUpper(strings.TrimSpace(asset)) {
+	case "", "USDT", "USDC", "BUSD", "FDUSD", "USD":
+		return true
+	default:
+		return false
+	}
+}
+
+// FetchFundingIncome queries signed GET /fapi/v1/income for FUNDING_FEE records in [startTime, endTime].
+// Binance removed the legacy `page` parameter on 2026-10-16, so pagination advances strictly via startTime.
+// Signed sum matches Binance convention: negative = paid, positive = received (callers add it to NetPnL).
+func (c *Client) FetchFundingIncome(ctx context.Context, symbol string, startTime, endTime time.Time) (decimal.Decimal, error) {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	if sym == "" {
+		return decimal.Zero, fmt.Errorf("fetch funding income: symbol is required")
+	}
+	if startTime.IsZero() {
+		return decimal.Zero, fmt.Errorf("fetch funding income: startTime is required")
+	}
+	if endTime.IsZero() {
+		endTime = time.Now().UTC()
+	}
+	curStart := startTime.UTC().UnixMilli()
+	endMs := endTime.UTC().UnixMilli()
+	if curStart > endMs {
+		return decimal.Zero, nil
+	}
+
+	const pageLimit = 1000
+	const maxPages = 10
+	seenTranID := make(map[int64]bool)
+	total := decimal.Zero
+
+	for pageCount := 0; pageCount < maxPages && curStart <= endMs; pageCount++ {
+		params := url.Values{}
+		params.Set("symbol", sym)
+		params.Set("incomeType", "FUNDING_FEE")
+		params.Set("limit", strconv.Itoa(pageLimit))
+		params.Set("startTime", strconv.FormatInt(curStart, 10))
+		params.Set("endTime", strconv.FormatInt(endMs, 10))
+
+		respBytes, err := c.DoRequest(ctx, http.MethodGet, "/fapi/v1/income", params, true)
+		if err != nil {
+			return decimal.Zero, fmt.Errorf("fetch funding income: %w", err)
+		}
+
+		var rows []rawIncomeRecord
+		if err := sonic.Unmarshal(respBytes, &rows); err != nil {
+			return decimal.Zero, fmt.Errorf("fetch funding income decode: %w", err)
+		}
+
+		var maxTime int64
+		for _, row := range rows {
+			if row.Time > maxTime {
+				maxTime = row.Time
+			}
+			if row.TranID != 0 {
+				if seenTranID[row.TranID] {
+					continue
+				}
+				seenTranID[row.TranID] = true
+			}
+			if !strings.EqualFold(strings.TrimSpace(row.IncomeType), "FUNDING_FEE") {
+				continue
+			}
+			if !isUSDFundingAsset(row.Asset) {
+				continue
+			}
+			inc, err := decimal.NewFromString(strings.TrimSpace(row.Income))
+			if err != nil {
+				continue
+			}
+			total = total.Add(inc)
+		}
+
+		if len(rows) < pageLimit || maxTime < curStart {
+			break
+		}
+		curStart = maxTime + 1
+	}
+
+	return total, nil
+}
+
+// APIKeyPermissions captures the security-critical flags returned by Binance GET /sapi/v1/account/apiRestrictions.
+type APIKeyPermissions struct {
+	IPRestrict               bool `json:"ipRestrict"`
+	EnableWithdrawals        bool `json:"enableWithdrawals"`
+	EnableInternalTransfer   bool `json:"enableInternalTransfer"`
+	PermitsUniversalTransfer bool `json:"permitsUniversalTransfer"`
+	EnableFutures            bool `json:"enableFutures"`
+}
+
+// GetAPIKeyPermissions queries signed GET {SpotBaseURL}/sapi/v1/account/apiRestrictions.
+func (c *Client) GetAPIKeyPermissions(ctx context.Context) (APIKeyPermissions, error) {
+	if strings.TrimSpace(c.SpotBaseURL) == "" {
+		return APIKeyPermissions{}, fmt.Errorf("get api key permissions: SpotBaseURL is not configured")
+	}
+	respBytes, err := c.doSignedRequestAtBaseURL(ctx, c.SpotBaseURL, http.MethodGet, "/sapi/v1/account/apiRestrictions", nil)
+	if err != nil {
+		return APIKeyPermissions{}, fmt.Errorf("get api key permissions: %w", err)
+	}
+	var perms APIKeyPermissions
+	if err := sonic.Unmarshal(respBytes, &perms); err != nil {
+		return APIKeyPermissions{}, fmt.Errorf("get api key permissions decode: %w", err)
+	}
+	return perms, nil
+}
+
+// ValidateLiveAPIKeyPermissions enforces least-privilege mainnet API key settings.
+func ValidateLiveAPIKeyPermissions(perms APIKeyPermissions) error {
+	var violations []string
+	if perms.EnableWithdrawals {
+		violations = append(violations, "enableWithdrawals=true")
+	}
+	if perms.EnableInternalTransfer {
+		violations = append(violations, "enableInternalTransfer=true")
+	}
+	if perms.PermitsUniversalTransfer {
+		violations = append(violations, "permitsUniversalTransfer=true")
+	}
+	if !perms.IPRestrict {
+		violations = append(violations, "ipRestrict=false")
+	}
+	if !perms.EnableFutures {
+		violations = append(violations, "enableFutures=false")
+	}
+	if len(violations) > 0 {
+		return fmt.Errorf("exchange CRITICAL: unsafe live API key permissions (%s)", strings.Join(violations, ", "))
+	}
+	return nil
+}
+
+// GetDualSidePosition queries signed GET /fapi/v1/positionSide/dual to verify One-Way vs Hedge mode.
+func (c *Client) GetDualSidePosition(ctx context.Context) (bool, error) {
+	respBytes, err := c.DoRequest(ctx, http.MethodGet, "/fapi/v1/positionSide/dual", nil, true)
+	if err != nil {
+		return false, fmt.Errorf("get dualSidePosition: %w", err)
+	}
+	var resp struct {
+		DualSidePosition *bool `json:"dualSidePosition"`
+	}
+	if err := sonic.Unmarshal(respBytes, &resp); err != nil {
+		return false, fmt.Errorf("get dualSidePosition decode: %w", err)
+	}
+	if resp.DualSidePosition == nil {
+		return false, fmt.Errorf("get dualSidePosition: missing dualSidePosition field")
+	}
+	return *resp.DualSidePosition, nil
+}
