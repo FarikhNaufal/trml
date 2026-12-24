@@ -724,6 +724,7 @@ docker run -d \
   --restart unless-stopped \
   -p "${BIND_HOST}:${PORT}:${PORT}" \
   --env-file .env \
+  -e WEB_BIND_HOST=0.0.0.0 \
   -v "$(pwd)/data:/app/data" \
   --stop-timeout 120 \
   "$IMAGE_NAME"
@@ -762,6 +763,7 @@ if [ "$DEPLOY_HEALTHY" -ne 1 ]; then
       --restart unless-stopped \
       -p "${BIND_HOST}:${PORT}:${PORT}" \
       --env-file .env \
+      -e WEB_BIND_HOST=0.0.0.0 \
       -v "$(pwd)/data:/app/data" \
       --stop-timeout 120 \
       "${APP_NAME}:prev" >/dev/null
