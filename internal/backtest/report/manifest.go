@@ -12,19 +12,19 @@ import (
 // RunManifest captures deterministic provenance, hashes, CLI arguments, holdout status,
 // and sanitized trading parameters for every backtest execution.
 type RunManifest struct {
-	SchemaVersion  string              `json:"schema_version"`
-	RunID          string              `json:"run_id"`
-	Mode           string              `json:"mode"`
-	GeneratedAtUTC string              `json:"generated_at_utc,omitempty"`
-	Git            ManifestGitInfo     `json:"git"`
-	Binary         ManifestBinaryInfo  `json:"binary"`
-	Data           ManifestDataInfo    `json:"data"`
+	SchemaVersion      string              `json:"schema_version"`
+	RunID              string              `json:"run_id"`
+	Mode               string              `json:"mode"`
+	GeneratedAtUTC     string              `json:"generated_at_utc,omitempty"`
+	Git                ManifestGitInfo     `json:"git"`
+	Binary             ManifestBinaryInfo  `json:"binary"`
+	Data               ManifestDataInfo    `json:"data"`
 	StatControl        ManifestStatControl `json:"stat_control"`
 	ConfigHash         string              `json:"config_hash"`
 	StrategyConfigHash string              `json:"strategy_config_hash,omitempty"`
 	TradingConfig      map[string]any      `json:"trading_config"`
-	Argv           []string            `json:"argv"`
-	Summary        *ManifestSummary    `json:"summary,omitempty"`
+	Argv               []string            `json:"argv"`
+	Summary            *ManifestSummary    `json:"summary,omitempty"`
 }
 
 // ManifestGitInfo records commit identity and dirty worktree flag.
