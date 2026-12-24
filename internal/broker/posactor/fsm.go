@@ -247,6 +247,8 @@ type StopPlanRecord struct {
 	ReusedClientAlgoID string
 	StopPrice          decimal.Decimal
 	ProtectedQty       decimal.Decimal
+	PendingSLPrice     decimal.Decimal
+	PendingReason      string
 	InFlight           bool
 	Confirmed          bool
 	LastAttemptAt      time.Time

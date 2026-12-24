@@ -258,7 +258,7 @@ func (e *BotEngine) evaluateDuoCandidatesSnapshot(
 	qw duoQuoteWindow,
 ) (approved, rejected []duoAuditRecord, sizingEquity, availBal decimal.Decimal) {
 	evalNow := e.exchangeNow()
-	accountStale := e.cfg != nil && !e.cfg.DryRun && e.liveBroker != nil && e.liveBroker.IsAccountStale(time.Now().UTC())
+	accountStale := e.cfg != nil && !e.cfg.DryRun && ((e.actorBroker != nil && e.actorBroker.IsAccountStale(time.Now().UTC())) || (e.liveBroker != nil && e.liveBroker.IsAccountStale(time.Now().UTC())))
 	totEq := e.broker.GetEffectiveTotalEquityUSDT()
 	availBal = e.broker.GetAvailableBalanceUSDT()
 	portDD := e.broker.GetDrawdownFromPeakPct()

@@ -496,7 +496,11 @@ func (e *BotEngine) evaluateDuoCycle(ctx context.Context) bool {
 	}
 	initialBookAt := e.exchangeNow()
 
-	if e.cfg != nil && !e.cfg.DryRun && e.liveBroker != nil && e.liveBroker.IsAccountStale(time.Now().UTC()) {
+	if e.cfg != nil && !e.cfg.DryRun && e.actorBroker != nil && e.actorBroker.IsAccountStale(time.Now().UTC()) {
+		rCtx, rCancel := context.WithTimeout(cycleCtx, 3*time.Second)
+		_ = e.actorBroker.RefreshAccount(rCtx)
+		rCancel()
+	} else if e.cfg != nil && !e.cfg.DryRun && e.liveBroker != nil && e.liveBroker.IsAccountStale(time.Now().UTC()) {
 		rCtx, rCancel := context.WithTimeout(cycleCtx, 3*time.Second)
 		_ = e.liveBroker.RefreshAccount(rCtx)
 		rCancel()
@@ -719,7 +723,11 @@ func (e *BotEngine) evaluateDuoBarWithData(
 			if freshApproved, _, _, _ := buildRecs(); len(freshApproved) > 0 {
 				e.seedApprovedQuotes(freshApproved)
 			}
-			if e.liveBroker != nil && e.client != nil && e.liveBroker.IsAccountStale(time.Now().UTC()) {
+			if e.actorBroker != nil && !e.cfg.DryRun && e.client != nil && e.actorBroker.IsAccountStale(time.Now().UTC()) {
+				rCtx, rCancel := context.WithTimeout(ctx, 3*time.Second)
+				_ = e.actorBroker.RefreshAccount(rCtx)
+				rCancel()
+			} else if e.liveBroker != nil && e.client != nil && e.liveBroker.IsAccountStale(time.Now().UTC()) {
 				rCtx, rCancel := context.WithTimeout(ctx, 3*time.Second)
 				_ = e.liveBroker.RefreshAccount(rCtx)
 				rCancel()

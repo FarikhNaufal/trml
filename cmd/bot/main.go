@@ -68,6 +68,7 @@ type BotEngine struct {
 	repo         storage.Repository
 	client       *exchange.Client
 	broker       broker.ExecutionBroker
+	actorBroker  *broker.ActorBroker
 	dryRunBroker *broker.DryRunBroker
 	liveBroker   *broker.BinanceLiveBroker
 	notifier     *notify.Notifier
@@ -228,12 +229,21 @@ func main() {
 	nowUTC := time.Now().UTC()
 	engine.hydrateStartupCooldownsAndGuard(ctx, nowUTC)
 
-	if cfg.DryRun {
-		engine.initDryRunBroker(ctx, allExitProfiles, nowUTC)
-		defer engine.dryRunBroker.Close()
+	if cfg.PositionEngine == "legacy" {
+		if cfg.DryRun {
+			engine.initDryRunBroker(ctx, allExitProfiles, nowUTC)
+			defer engine.dryRunBroker.Close()
+		} else {
+			engine.initLiveBroker(allExitProfiles)
+			defer engine.liveBroker.Close()
+		}
 	} else {
-		engine.initLiveBroker(allExitProfiles)
-		defer engine.liveBroker.Close()
+		if cfg.DryRun {
+			engine.initActorDryRunBroker(ctx, allExitProfiles, nowUTC)
+		} else {
+			engine.initActorLiveBroker(allExitProfiles)
+		}
+		defer engine.actorBroker.Close()
 	}
 
 	if err := client.SyncServerTime(ctx); err != nil {
@@ -264,6 +274,9 @@ func main() {
 	if engine.liveBroker != nil {
 		engine.preloadExchangeFiltersAtBoot(ctx)
 		engine.reconcileLivePositionsAtBoot(ctx, repo)
+	} else if engine.actorBroker != nil && !cfg.DryRun {
+		engine.preloadExchangeFiltersAtBoot(ctx)
+		engine.reconcileActorLivePositionsAtBoot(ctx)
 	}
 
 	slog.Info("running initial D1_DUO_PURE universe scan & WS stream setup...")

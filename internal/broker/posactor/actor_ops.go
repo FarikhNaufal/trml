@@ -172,10 +172,7 @@ func (st *actorState) scheduleStopSync(s *SymbolState, targetSL decimal.Decimal,
 		targetSL = tightSL
 	} else {
 		// Rule #3 (A2): even during initial/repair sync, never loosen confirmed SL!
-		bestSL, _ := TightenStopPrice(pos.Side, decimal.Max(decimal.Zero, sp.StopPrice), pos.CurrentSLPrice)
-		if pos.Side == model.SideShort {
-			bestSL, _ = TightenStopPrice(pos.Side, sp.StopPrice, pos.CurrentSLPrice)
-		}
+		bestSL, _ := TightenStopPrice(pos.Side, sp.StopPrice, pos.CurrentSLPrice)
 		if bestSL.GreaterThan(decimal.Zero) {
 			targetSL = bestSL
 		} else if targetSL.LessThanOrEqual(decimal.Zero) {
@@ -366,6 +363,30 @@ func (a *Actor) onStopOpComplete(
 			cancelOldClientID = oldClientAlgoID
 		}
 		slog.Debug("posactor: stop confirmed", "symbol", symbol, "reason", reason, "algoID", res.AlgoID, "sl", sp.StopPrice, "qty", sp.ProtectedQty)
+
+		// Follow-up serialized stop sync if qty increased (e.g. 2nd partial fill) or a tighter trailing SL arrived while InFlight.
+		if s.State != PosStateClosing && s.Position != nil && s.Position.Qty.GreaterThan(decimal.Zero) {
+			if sp.ProtectedQty.LessThan(s.Position.Qty) {
+				nextSL, _ := TightenStopPrice(s.Position.Side, sp.StopPrice, s.Position.CurrentSLPrice)
+				if sp.PendingSLPrice.GreaterThan(decimal.Zero) {
+					nextSL, _ = TightenStopPrice(s.Position.Side, nextSL, sp.PendingSLPrice)
+				}
+				sp.PendingSLPrice = decimal.Zero
+				sp.PendingReason = ""
+				st.scheduleStopSync(s, nextSL, "FOLLOWUP_QTY_UPGRADE", false)
+			} else if sp.PendingSLPrice.GreaterThan(decimal.Zero) {
+				pendSL := sp.PendingSLPrice
+				pendReason := sp.PendingReason
+				sp.PendingSLPrice = decimal.Zero
+				sp.PendingReason = ""
+				if tightSL, changed := TightenStopPrice(s.Position.Side, sp.StopPrice, pendSL); changed {
+					st.scheduleStopSync(s, tightSL, pendReason, true)
+				}
+			}
+		} else {
+			sp.PendingSLPrice = decimal.Zero
+			sp.PendingReason = ""
+		}
 	})
 
 	if cancelOrphanAlgoID != 0 && a.adapter != nil {
@@ -953,6 +974,9 @@ func (a *Actor) OnRealtimeTick(symbol string, bestBid, bestAsk, markPrice, trade
 		for _, oe := range evts.OrderUpdates {
 			a.applyOrderUpdate(oe)
 		}
+		if len(evts.OrderUpdates) > 0 || len(evts.StopUpdates) > 0 {
+			a.maybeWaitSync()
+		}
 	}
 
 	if !isFinitePositive(markPrice) && !isFinitePositive(tradePrice) {
@@ -1038,7 +1062,14 @@ func (a *Actor) OnRealtimeTick(symbol string, bestBid, bestAsk, markPrice, trade
 			if int(dec.NewTier) > p.ProtectionTier {
 				p.ProtectionTier = int(dec.NewTier)
 			}
-			st.scheduleStopSync(s, dec.NewSLPrice, dec.TriggerReason, true)
+			if !st.scheduleStopSync(s, dec.NewSLPrice, dec.TriggerReason, true) {
+				if s.StopPlan != nil && (s.StopPlan.InFlight || !s.StopPlan.Confirmed) {
+					if best, ch := TightenStopPrice(p.Side, s.StopPlan.PendingSLPrice, dec.NewSLPrice); ch {
+						s.StopPlan.PendingSLPrice = best
+						s.StopPlan.PendingReason = dec.TriggerReason
+					}
+				}
+			}
 		}
 	})
 	a.maybeWaitSync()
@@ -1725,6 +1756,20 @@ func (a *Actor) IsRiskStateRecoveryFailed() bool {
 	var out bool
 	a.callSync(func(st *actorState) { out = st.recoveryFailed })
 	return out
+}
+
+func (a *Actor) IsAccountStale(now time.Time) bool {
+	if a.adapter != nil && a.adapter.IsSimulated() {
+		return false
+	}
+	if now.IsZero() {
+		now = a.now()
+	}
+	var stale bool
+	a.callSync(func(st *actorState) {
+		stale = st.lastAccountUpdate.IsZero() || now.Sub(st.lastAccountUpdate) > a.cfg.MaxAccountStaleness
+	})
+	return stale
 }
 
 func (a *Actor) LatchRiskStateRecoveryFailure(reason string) {

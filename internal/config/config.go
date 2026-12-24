@@ -98,6 +98,7 @@ type Config struct {
 
 	// Execution & Friction
 	EntryOrderType      string
+	PositionEngine      string
 	MakerFeeRate        decimal.Decimal
 	TakerFeeRate        decimal.Decimal
 	SlippageRate        decimal.Decimal
@@ -220,6 +221,7 @@ var knownDirectEnvKeys = map[string]bool{
 	"MIN_SL_DISTANCE_PCT":              true,
 	"MIN_VOLUME_24H_USDT":              true,
 	"ORPHAN_POSITION_POLICY":           true,
+	"POSITION_ENGINE":                  true,
 	"RECV_WINDOW_MS":                   true,
 	"RESET_PEAK_EQUITY_ON_BOOT":        true,
 	"RISK_PER_TRADE_PCT":               true,
@@ -299,7 +301,7 @@ var trmlOwnedEnvPrefixes = []string{
 	"ACCOUNT_LEVERAGE", "EQUITY_MODE_", "ENTRY_ORDER_", "ENTRY_REPEG_", "LIMIT_ORDER_",
 	"MAKER_FEE_", "TAKER_FEE_", "SLIPPAGE_", "SL_ATR_", "SL_GAP_", "TP_ATR_",
 	"TRAILING_", "CHANDELIER_", "STALE_LOSS_", "STOPLOSS_GUARD_", "ORPHAN_POSITION_",
-	"DEDUCT_PENDING_", "FLAG_DEDUCT_", "FLAG_SL_", "DD_THROTTLE_", "RESET_PEAK_",
+	"DEDUCT_PENDING_", "FLAG_DEDUCT_", "FLAG_SL_", "DD_THROTTLE_", "RESET_PEAK_", "POSITION_ENGINE",
 	"RECV_WINDOW_", "SQLITE_DB_", "SCANNER_INTERVAL",
 	"DASHBOARD_PIN", "TRUST_PROXY_", "WEB_BIND_HOST",
 	"GEMINI_", "AI_RATE_LIMIT_", "ALERT_WEBHOOK_", "HEARTBEAT_PING_",
@@ -741,6 +743,10 @@ func parseLoadedConfig() (*Config, error) {
 	if entryOrderType != "LIMIT" && entryOrderType != "MARKET" {
 		return nil, fmt.Errorf("config: invalid ENTRY_ORDER_TYPE '%s' (must be LIMIT or MARKET)", entryOrderType)
 	}
+	positionEngine := strings.ToLower(strings.TrimSpace(getEnv("POSITION_ENGINE", "actor")))
+	if positionEngine != "actor" && positionEngine != "legacy" {
+		return nil, fmt.Errorf("config: invalid POSITION_ENGINE '%s' (must be actor or legacy)", positionEngine)
+	}
 
 	slMult, err := parseFloatEnvStrict("SL_ATR_MULTIPLIER", 2.8)
 	if err != nil || slMult <= 0 {
@@ -799,6 +805,7 @@ func parseLoadedConfig() (*Config, error) {
 		WSPrivateBaseURL:            wsPrivate,
 		WSAPIOrderURL:               wsAPI,
 		EntryOrderType:              entryOrderType,
+		PositionEngine:              positionEngine,
 		MakerFeeRate:                makerFee,
 		TakerFeeRate:                takerFee,
 		SlippageRate:                slippage,

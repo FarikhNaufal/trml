@@ -281,7 +281,9 @@ func (e *BotEngine) applyMarketStreamUpdateLocked(parentCtx context.Context, act
 				st.Mu.Unlock()
 			}
 			e.broker.OnRealtimeTick(symbol, bestBid, bestAsk, markPrice, 0, 0, false, now)
-			if e.dryRunBroker != nil {
+			if e.actorBroker != nil {
+				e.actorBroker.ApplyFundingTick(symbol, markPrice, fundingRate, now)
+			} else if e.dryRunBroker != nil {
 				e.dryRunBroker.ApplyFundingTick(symbol, markPrice, fundingRate, now)
 			}
 		},
@@ -396,7 +398,9 @@ func (e *BotEngine) runUserDataStreamSupervisor(ctx context.Context) {
 		userStreamURL := ws.BuildUserDataStreamURL(e.cfg.WSPrivateBaseURL, listenKey, e.cfg.Env == config.EnvMainnet)
 		handlers := ws.EventHandlers{
 			OnOrderTradeUpdateDetailed: func(evt model.OrderTradeUpdateEvent) {
-				if e.liveBroker != nil {
+				if e.actorBroker != nil {
+					e.actorBroker.HandleUserDataOrderUpdateDetailed(evt)
+				} else if e.liveBroker != nil {
 					e.liveBroker.HandleUserDataOrderUpdateDetailed(evt)
 				}
 			},
@@ -408,7 +412,21 @@ func (e *BotEngine) runUserDataStreamSupervisor(ctx context.Context) {
 				effEq := evt.WalletBalance.Add(evt.UnrealizedPnL)
 				startEquity := effEq
 				weekStartEq := effEq
-				if e.liveBroker != nil {
+				if e.actorBroker != nil {
+					e.actorBroker.HandleAccountUpdateEvent(evt)
+					rs := e.actorBroker.GetRiskStateSnapshot()
+					breakerTripped = rs.DailyBreakerTripped
+					weekBreakerTripped = rs.WeeklyBreakerTripped
+					recoveryFailed = rs.RecoveryFailed
+					weekStartEpoch = rs.WeekStartEpochDay
+					effEq = rs.EffectiveEquity
+					if rs.SessionStartEquity.GreaterThan(decimal.Zero) {
+						startEquity = rs.SessionStartEquity
+					}
+					if rs.WeekStartEquity.GreaterThan(decimal.Zero) {
+						weekStartEq = rs.WeekStartEquity
+					}
+				} else if e.liveBroker != nil {
 					e.liveBroker.HandleAccountUpdateEvent(evt)
 					e.liveBroker.Mu.Lock()
 					breakerTripped = e.liveBroker.CircuitBreakerTripped
@@ -445,11 +463,25 @@ func (e *BotEngine) runUserDataStreamSupervisor(ctx context.Context) {
 				}
 			},
 			OnAlgoOrderUpdate: func(evt model.AlgoOrderUpdateEvent) {
-				if e.liveBroker != nil {
+				if e.actorBroker != nil {
+					e.actorBroker.HandleAlgoOrderUpdate(evt)
+				} else if e.liveBroker != nil {
 					e.liveBroker.HandleAlgoOrderUpdate(evt)
 				}
 			},
 			OnConnected: func() {
+				if e.actorBroker != nil {
+					sessionWg.Add(1)
+					go func() {
+						defer sessionWg.Done()
+						rCtx, rCancel := context.WithTimeout(sessionCtx, 8*time.Second)
+						defer rCancel()
+						if err := e.actorBroker.RefreshAccount(rCtx); err != nil {
+							slog.Warn("user stream reconnect actor account reconciliation failed", "err", err)
+						}
+					}()
+					return
+				}
 				if e.liveBroker == nil {
 					return
 				}

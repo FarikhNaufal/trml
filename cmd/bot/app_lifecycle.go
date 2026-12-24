@@ -656,6 +656,9 @@ func (e *BotEngine) latchRiskStateRecoveryFailure(stage string, err error) {
 	reason := fmt.Sprintf("%s: %v", stage, err)
 	slog.Error("CRITICAL: risk state recovery failed; halting all new entries fail-closed while keeping position protection active",
 		"mode", e.storageMode(), "stage", stage, "err", err)
+	if e.actorBroker != nil {
+		e.actorBroker.LatchRiskStateRecoveryFailure(reason)
+	}
 	if e.liveBroker != nil {
 		e.liveBroker.LatchRiskStateRecoveryFailure(reason)
 	}
@@ -676,7 +679,10 @@ func (e *BotEngine) recoverSessionDrawdownStates(ctx context.Context) {
 	if err != nil {
 		e.latchRiskStateRecoveryFailure("daily_state", err)
 	} else if found {
-		if e.liveBroker != nil {
+		if e.actorBroker != nil {
+			rs := e.actorBroker.GetRiskStateSnapshot()
+			e.actorBroker.RestoreDailyWeeklyState(todayEpochDay, startEq, breakerHit, rs.WeekStartEpochDay, rs.WeekStartEquity, rs.WeeklyBreakerTripped)
+		} else if e.liveBroker != nil {
 			e.liveBroker.Mu.Lock()
 			e.liveBroker.SessionStartEpochDay = todayEpochDay
 			e.liveBroker.SessionStartEquityUSDT = startEq
@@ -688,6 +694,25 @@ func (e *BotEngine) recoverSessionDrawdownStates(ctx context.Context) {
 			e.dryRunBroker.SessionStartEquity = startEq
 			e.dryRunBroker.CircuitBreakerTripped = breakerHit
 			e.dryRunBroker.Mu.Unlock()
+		}
+	} else if e.actorBroker != nil && !e.actorBroker.IsRiskStateRecoveryFailed() {
+		rs := e.actorBroker.GetRiskStateSnapshot()
+		effEq := rs.EffectiveEquity
+		pureReal := rs.WalletBalance
+		if effEq.LessThanOrEqual(decimal.Zero) {
+			_, lastRealEq, _, _, latestFound, errLatest := repo.GetLatestDailyStateForMode(ctx, stateMode)
+			if errLatest != nil {
+				e.latchRiskStateRecoveryFailure("actor_latest_daily_state", errLatest)
+			} else if latestFound && lastRealEq.GreaterThan(decimal.Zero) {
+				effEq = lastRealEq
+				pureReal = lastRealEq
+			}
+		}
+		if !e.actorBroker.IsRiskStateRecoveryFailed() && effEq.GreaterThan(decimal.Zero) {
+			e.actorBroker.RestoreDailyWeeklyState(todayEpochDay, effEq, false, rs.WeekStartEpochDay, rs.WeekStartEquity, rs.WeeklyBreakerTripped)
+			if saveErr := repo.SaveDailyStateForMode(ctx, stateMode, todayEpochDay, effEq, pureReal, false); saveErr != nil {
+				slog.Warn("failed to persist initial actor daily state", "mode", stateMode, "err", saveErr)
+			}
 		}
 	} else if e.dryRunBroker != nil {
 		// Gunakan EffectiveTotalEquity (memperhitungkan posisi terbuka hasil restore) saat boot di hari UTC baru,
@@ -724,7 +749,10 @@ func (e *BotEngine) recoverSessionDrawdownStates(ctx context.Context) {
 	if wErr != nil {
 		e.latchRiskStateRecoveryFailure("weekly_state", wErr)
 	} else if wFound && (wStartEq.GreaterThan(decimal.Zero) || wBreakerHit) {
-		if e.liveBroker != nil {
+		if e.actorBroker != nil {
+			rs := e.actorBroker.GetRiskStateSnapshot()
+			e.actorBroker.RestoreDailyWeeklyState(rs.EpochDay, rs.SessionStartEquity, rs.DailyBreakerTripped, weekStartEpochDay, wStartEq, wBreakerHit)
+		} else if e.liveBroker != nil {
 			e.liveBroker.Mu.Lock()
 			e.liveBroker.WeekStartEpochDayUTC = weekStartEpochDay
 			if wStartEq.GreaterThan(decimal.Zero) {
@@ -746,6 +774,20 @@ func (e *BotEngine) recoverSessionDrawdownStates(ctx context.Context) {
 		earliestEq, foundEarliest, eErr := repo.GetEarliestDailyStartEquitySinceForMode(ctx, stateMode, weekStartEpochDay)
 		if eErr != nil {
 			e.latchRiskStateRecoveryFailure("weekly_earliest_daily_state", eErr)
+		} else if e.actorBroker != nil && !e.actorBroker.IsRiskStateRecoveryFailed() {
+			rs := e.actorBroker.GetRiskStateSnapshot()
+			initWeekEq := rs.EffectiveEquity
+			if foundEarliest && earliestEq.GreaterThan(decimal.Zero) {
+				initWeekEq = earliestEq
+			}
+			pureReal := rs.WalletBalance
+			if pureReal.LessThanOrEqual(decimal.Zero) {
+				pureReal = initWeekEq
+			}
+			if initWeekEq.GreaterThan(decimal.Zero) {
+				e.actorBroker.RestoreDailyWeeklyState(rs.EpochDay, rs.SessionStartEquity, rs.DailyBreakerTripped, weekStartEpochDay, initWeekEq, false)
+				_ = repo.SaveWeeklyStateForMode(ctx, stateMode, weekStartEpochDay, initWeekEq, pureReal, false)
+			}
 		} else if e.dryRunBroker != nil && !e.dryRunBroker.IsRiskStateRecoveryFailed() {
 			effEq := e.dryRunBroker.GetEffectiveTotalEquityUSDT()
 			pureReal := e.dryRunBroker.GetPureRealizedEquityClosedTradesUSDT()
@@ -777,7 +819,9 @@ func (e *BotEngine) recoverSessionDrawdownStates(ctx context.Context) {
 	if ordersToday, oErr := repo.GetDailyOrderCountForMode(ctx, stateMode, todayEpochDay); oErr != nil {
 		e.latchRiskStateRecoveryFailure("daily_order_count", oErr)
 	} else {
-		if e.liveBroker != nil {
+		if e.actorBroker != nil {
+			e.actorBroker.SetDailyOrderCount(todayEpochDay, ordersToday)
+		} else if e.liveBroker != nil {
 			e.liveBroker.SetDailyOrderCount(todayEpochDay, ordersToday)
 		} else if e.dryRunBroker != nil {
 			e.dryRunBroker.SetDailyOrderCount(todayEpochDay, ordersToday)
@@ -866,7 +910,26 @@ func (e *BotEngine) startBackgroundWorkers(
 						syncCancel()
 						lastTimeSync = time.Now()
 					}
-					if e.liveBroker != nil {
+					if e.actorBroker != nil {
+						pollCtx, cancel := context.WithTimeout(workerCtx, 8*time.Second)
+						if err := e.actorBroker.RefreshAccount(pollCtx); err != nil {
+							slog.Warn("periodic actor live account balance sync failed", "err", err)
+						} else {
+							rs := e.actorBroker.GetRiskStateSnapshot()
+							if !rs.RecoveryFailed {
+								if rs.EpochDay > 0 && rs.SessionStartEquity.GreaterThan(decimal.Zero) {
+									_ = repo.SaveDailyStateForMode(workerCtx, stateMode, rs.EpochDay, rs.SessionStartEquity, rs.EffectiveEquity, rs.DailyBreakerTripped)
+								}
+								if rs.WeekStartEpochDay > 0 && rs.WeekStartEquity.GreaterThan(decimal.Zero) {
+									_ = repo.SaveWeeklyStateForMode(workerCtx, stateMode, rs.WeekStartEpochDay, rs.WeekStartEquity, rs.EffectiveEquity, rs.WeeklyBreakerTripped)
+								}
+							}
+							if e.actorBroker.GetActiveSlotCount() > 0 {
+								e.actorBroker.VerifyProtections(pollCtx)
+							}
+						}
+						cancel()
+					} else if e.liveBroker != nil {
 						pollCtx, cancel := context.WithTimeout(workerCtx, 8*time.Second)
 						if err := e.liveBroker.RefreshAccount(pollCtx); err != nil {
 							slog.Warn("periodic live account balance sync failed", "err", err)
@@ -917,7 +980,22 @@ func (e *BotEngine) startBackgroundWorkers(
 				return
 			case <-ticker.C:
 				e.broker.CheckTimeouts(e.exchangeNow())
-				if e.dryRunBroker != nil {
+				if e.actorBroker != nil && e.cfg != nil && e.cfg.DryRun {
+					_ = e.actorBroker.IsCircuitBreakerTripped()
+					rs := e.actorBroker.GetRiskStateSnapshot()
+					if !rs.RecoveryFailed {
+						if rs.EpochDay > 0 && rs.SessionStartEquity.GreaterThan(decimal.Zero) && (rs.EpochDay != lastSavedDryDay || rs.DailyBreakerTripped != lastSavedDryBreaker) {
+							_ = repo.SaveDailyStateForMode(workerCtx, "DRY_RUN", rs.EpochDay, rs.SessionStartEquity, rs.WalletBalance, rs.DailyBreakerTripped)
+							lastSavedDryDay = rs.EpochDay
+							lastSavedDryBreaker = rs.DailyBreakerTripped
+						}
+						if rs.WeekStartEpochDay > 0 && rs.WeekStartEquity.GreaterThan(decimal.Zero) && (rs.WeekStartEpochDay != lastSavedDryWeek || rs.WeeklyBreakerTripped != lastSavedDryWeekBreaker) {
+							_ = repo.SaveWeeklyStateForMode(workerCtx, "DRY_RUN", rs.WeekStartEpochDay, rs.WeekStartEquity, rs.WalletBalance, rs.WeeklyBreakerTripped)
+							lastSavedDryWeek = rs.WeekStartEpochDay
+							lastSavedDryWeekBreaker = rs.WeeklyBreakerTripped
+						}
+					}
+				} else if e.dryRunBroker != nil {
 					_ = e.dryRunBroker.IsCircuitBreakerTripped()
 					e.dryRunBroker.Mu.Lock()
 					sDay := e.dryRunBroker.SessionDayEpochUTC
@@ -1026,6 +1104,9 @@ func (e *BotEngine) startBackgroundWorkers(
 			GetTelemetryFn:       e.getTelemetry,
 			GetScanDiagnosticsFn: e.getScanDiagnostics,
 			IsCircuitBreaker: func() bool {
+				if e.actorBroker != nil {
+					return e.actorBroker.IsCircuitBreakerTripped()
+				}
 				if e.dryRunBroker != nil {
 					return e.dryRunBroker.IsCircuitBreakerTripped()
 				}
@@ -1040,6 +1121,9 @@ func (e *BotEngine) startBackgroundWorkers(
 					if banned, _ := e.client.IsIPBanned(); banned {
 						return false, "exchange_ip_banned"
 					}
+				}
+				if e.actorBroker != nil && e.actorBroker.IsRiskStateRecoveryFailed() {
+					return false, "risk_state_recovery_failed"
 				}
 				if e.dryRunBroker != nil {
 					e.dryRunBroker.Mu.Lock()
@@ -1088,6 +1172,9 @@ func (e *BotEngine) startBackgroundWorkers(
 func (e *BotEngine) shutdownGracefully(workerCancel context.CancelFunc, webServer *web.Server, wg *sync.WaitGroup) {
 	slog.Info("shutdown signal received, initiating graceful termination...")
 	e.shuttingDown.Store(true)
+	if e.actorBroker != nil {
+		e.actorBroker.MarkShuttingDown()
+	}
 	if e.liveBroker != nil {
 		e.liveBroker.MarkShuttingDown()
 	}
@@ -1095,6 +1182,11 @@ func (e *BotEngine) shutdownGracefully(workerCancel context.CancelFunc, webServe
 	// Tunggu siklus evaluasi yang sedang berjalan selesai sebelum membatalkan pending entry dan mematikan User Data Stream.
 	e.evalWg.Wait()
 
+	if e.actorBroker != nil {
+		cancelCtx, cancelPending := context.WithTimeout(context.Background(), 5*time.Second)
+		e.actorBroker.CancelAllPendingEntries(cancelCtx)
+		cancelPending()
+	}
 	if e.liveBroker != nil {
 		cancelCtx, cancelPending := context.WithTimeout(context.Background(), 5*time.Second)
 		e.liveBroker.CancelAllPendingEntries(cancelCtx)
