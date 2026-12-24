@@ -336,21 +336,21 @@ func TestEvaluateDuoBarWithData_SubmitsBothSleevesAndUpdatesTelemetry(t *testing
 	defer dry.Close()
 
 	eng := &BotEngine{
-		cfg:               &cfg,
-		repo:              repo,
-		broker:            dry,
-		dryRunBroker:      dry,
-		activeStates:      make(map[string]*model.SymbolState),
-		slv2Set:           make(map[string]bool),
-		slv3Set:           make(map[string]bool),
-		duoQuoteCache:     make(map[string]duoCachedQuote),
+		cfg:             &cfg,
+		repo:            repo,
+		broker:          dry,
+		dryRunBroker:    dry,
+		activeStates:    make(map[string]*model.SymbolState),
+		slv2Set:         make(map[string]bool),
+		slv3Set:         make(map[string]bool),
+		duoQuoteCache:   make(map[string]duoCachedQuote),
 		exchangeFilters: make(map[string]model.ExchangeFilter),
 		cooldownExits:   make(map[string]map[string]storage.RecentExitRecord),
 		slGuard:         strategy.NewStoplossGuard(evalCfg.StoplossGuard),
-		candles2h:         make(map[string][]model.Candle),
-		candles4h:         make(map[string][]model.Candle),
-		evaluatorCfg:      evalCfg,
-		universeCfg:       scanner.FromAppConfig(&cfg),
+		candles2h:       make(map[string][]model.Candle),
+		candles4h:       make(map[string][]model.Candle),
+		evaluatorCfg:    evalCfg,
+		universeCfg:     scanner.FromAppConfig(&cfg),
 	}
 
 	matureDate := barEndUTC.AddDate(-1, 0, 0)
@@ -566,21 +566,21 @@ func TestEvaluateDuoBarWithData_SubmitsBothSleevesAndUpdatesTelemetry(t *testing
 		evalCap := evalCfg
 		evalCap.MaxEntriesPerCycle = 1
 		engCap := &BotEngine{
-			cfg:               &cfg,
-			repo:              repoCap,
-			broker:            dryCap,
-			dryRunBroker:      dryCap,
-			activeStates:      make(map[string]*model.SymbolState),
-			slv2Set:           make(map[string]bool),
-			slv3Set:           make(map[string]bool),
-			duoQuoteCache:     make(map[string]duoCachedQuote),
+			cfg:             &cfg,
+			repo:            repoCap,
+			broker:          dryCap,
+			dryRunBroker:    dryCap,
+			activeStates:    make(map[string]*model.SymbolState),
+			slv2Set:         make(map[string]bool),
+			slv3Set:         make(map[string]bool),
+			duoQuoteCache:   make(map[string]duoCachedQuote),
 			exchangeFilters: make(map[string]model.ExchangeFilter),
 			cooldownExits:   make(map[string]map[string]storage.RecentExitRecord),
 			slGuard:         strategy.NewStoplossGuard(evalCap.StoplossGuard),
-			candles2h:         make(map[string][]model.Candle),
-			candles4h:         make(map[string][]model.Candle),
-			evaluatorCfg:      evalCap,
-			universeCfg:       scanner.FromAppConfig(&cfg),
+			candles2h:       make(map[string][]model.Candle),
+			candles4h:       make(map[string][]model.Candle),
+			evaluatorCfg:    evalCap,
+			universeCfg:     scanner.FromAppConfig(&cfg),
 		}
 		engCap.evaluateDuoBarWithData(context.Background(), barEndUTC, filters, volMap, bookMap, premMap, fetchFn)
 		if gotSlots := engCap.broker.GetActiveSlotCount(); gotSlots != 1 {

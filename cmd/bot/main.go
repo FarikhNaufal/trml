@@ -100,9 +100,9 @@ type BotEngine struct {
 	exchangeFilters  map[string]model.ExchangeFilter
 	fundingIntervals map[string]float64
 
-	cooldownMu        sync.RWMutex
-	cooldownExits     map[string]map[string]storage.RecentExitRecord
-	slGuard           *strategy.StoplossGuard
+	cooldownMu    sync.RWMutex
+	cooldownExits map[string]map[string]storage.RecentExitRecord
+	slGuard       *strategy.StoplossGuard
 
 	evaluatorCfg strategy.EvaluatorConfig
 	universeCfg  scanner.UniverseConfig

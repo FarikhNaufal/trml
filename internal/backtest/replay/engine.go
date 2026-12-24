@@ -75,11 +75,11 @@ type lastExitInfo struct {
 
 // ReplayEngine replays historical market candles, D1_DUO_PURE signals (4h Long + 2h Short), and SimBroker execution.
 type ReplayEngine struct {
-	cfg               ReplayConfig
-	evaluatorCfg      strategy.EvaluatorConfig
-	broker            *simbroker.SimBroker
-	candleMap         map[string][]data.HistoricalCandle
-	filters           map[string]model.ExchangeFilter
+	cfg                 ReplayConfig
+	evaluatorCfg        strategy.EvaluatorConfig
+	broker              *simbroker.SimBroker
+	candleMap           map[string][]data.HistoricalCandle
+	filters             map[string]model.ExchangeFilter
 	fundingMgr          *data.FundingManager
 	lastExitsByStrategy map[string]map[string]lastExitInfo
 	lastBTCRegime       strategy.BTC4hRegime

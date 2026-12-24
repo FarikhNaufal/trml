@@ -97,22 +97,22 @@ func (b *BinanceLiveBroker) planProtectionSyncLocked(entryRec *model.LiveOrderRe
 	}
 
 	b.Protections[entryRec.Symbol] = &model.LivePositionProtection{
-		Symbol:           entryRec.Symbol,
-		Side:             entryRec.Side,
-		PlanGeneration:   gen,
-		ProtectedQty:     decimal.Zero,
-		InitialQty:       entryRec.CumulativeFilledQty,
-		SLOrderID:        oldSLID,
-		SLStatus:         model.ProtectionPending,
-		SLClientAlgoID:   slAlgoClientID,
-		SLPrice:          slPrice,
-		InitialSLPrice:   initialSL,
-		TPOrderID:        oldTPID,
-		TPStatus:         tpStatus,
-		TPClientAlgoID:   tpAlgoClientID,
+		Symbol:          entryRec.Symbol,
+		Side:            entryRec.Side,
+		PlanGeneration:  gen,
+		ProtectedQty:    decimal.Zero,
+		InitialQty:      entryRec.CumulativeFilledQty,
+		SLOrderID:       oldSLID,
+		SLStatus:        model.ProtectionPending,
+		SLClientAlgoID:  slAlgoClientID,
+		SLPrice:         slPrice,
+		InitialSLPrice:  initialSL,
+		TPOrderID:       oldTPID,
+		TPStatus:        tpStatus,
+		TPClientAlgoID:  tpAlgoClientID,
 		TPPrice:         entryRec.TPPrice,
 		LastAttemptTime: now,
-		SignalAuditID:    entryRec.SignalAuditID,
+		SignalAuditID:   entryRec.SignalAuditID,
 	}
 
 	return action, true

@@ -188,12 +188,12 @@ func (e *BotEngine) getTelemetry() *web.TelemetryDTO {
 		}
 	}
 	countByID := map[string]int{
-		strategy.StrategyIDSLV2CTA4hLong:   slv2Count,
+		strategy.StrategyIDSLV2CTA4hLong:    slv2Count,
 		strategy.StrategyIDSLV3Trend2hShort: slv3Count,
 		strategy.StrategyIDSLV6H8TrendLong:  slv6Count,
 	}
 	labelByID := map[string]string{
-		strategy.StrategyIDSLV2CTA4hLong:   "SLV2 CTA 4H LONG",
+		strategy.StrategyIDSLV2CTA4hLong:    "SLV2 CTA 4H LONG",
 		strategy.StrategyIDSLV3Trend2hShort: "SLV3 TREND 2H SHORT",
 		strategy.StrategyIDSLV6H8TrendLong:  "SLV6 TREND 8H LONG",
 	}
