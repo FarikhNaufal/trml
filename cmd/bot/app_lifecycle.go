@@ -41,69 +41,29 @@ func (e *BotEngine) hydrateStartupCooldownsAndGuard(ctx context.Context, nowUTC 
 	cfg := e.cfg
 	evalCfg := e.evaluatorCfg
 
-	if cfg.Duo.SLV2.Enabled && cfg.Duo.SLV2.CooldownMinutes > 0 {
-		cutoff := nowUTC.Add(-time.Duration(cfg.Duo.SLV2.CooldownMinutes) * time.Minute)
-		if exits, err := repo.GetRecentExitsByStrategyForMode(ctx, stateMode, strategy.StrategyIDSLV2CTA4hLong, cutoff); err != nil {
-			slog.Warn("failed to hydrate SLV2 cooldowns from trade ledger", "mode", stateMode, "err", err)
-		} else if len(exits) > 0 {
-			e.cooldownMu.Lock()
-			for sym, rec := range exits {
-				e.slv2CooldownExits[sym] = rec
-			}
-			e.cooldownMu.Unlock()
-			slog.Info("hydrated SLV2 cooldowns from trade ledger", "mode", stateMode, "count", len(exits), "since", cutoff)
+	for _, spec := range strategy.AllSleeveSpecs() {
+		sc := spec.AppConfig(cfg)
+		if !sc.Enabled || sc.CooldownMinutes <= 0 {
+			continue
 		}
-	}
-	if cfg.Duo.SLV3.Enabled && cfg.Duo.SLV3.CooldownMinutes > 0 {
-		cutoff := nowUTC.Add(-time.Duration(cfg.Duo.SLV3.CooldownMinutes) * time.Minute)
-		if exits, err := repo.GetRecentExitsByStrategyForMode(ctx, stateMode, strategy.StrategyIDSLV3Trend2hShort, cutoff); err != nil {
-			slog.Warn("failed to hydrate SLV3 cooldowns from trade ledger", "mode", stateMode, "err", err)
+		cutoff := nowUTC.Add(-time.Duration(sc.CooldownMinutes) * time.Minute)
+		if exits, err := repo.GetRecentExitsByStrategyForMode(ctx, stateMode, spec.ID, cutoff); err != nil {
+			slog.Warn("failed to hydrate sleeve cooldowns from trade ledger", "sleeve", spec.ShortTag, "mode", stateMode, "err", err)
 		} else if len(exits) > 0 {
 			e.cooldownMu.Lock()
+			if e.cooldownExits == nil {
+				e.cooldownExits = make(map[string]map[string]storage.RecentExitRecord)
+			}
+			m := e.cooldownExits[spec.ID]
+			if m == nil {
+				m = make(map[string]storage.RecentExitRecord, len(exits))
+				e.cooldownExits[spec.ID] = m
+			}
 			for sym, rec := range exits {
-				e.slv3CooldownExits[sym] = rec
+				m[sym] = rec
 			}
 			e.cooldownMu.Unlock()
-			slog.Info("hydrated SLV3 cooldowns from trade ledger", "mode", stateMode, "count", len(exits), "since", cutoff)
-		}
-	}
-	if cfg.Duo.SLV4.Enabled && cfg.Duo.SLV4.CooldownMinutes > 0 {
-		cutoff := nowUTC.Add(-time.Duration(cfg.Duo.SLV4.CooldownMinutes) * time.Minute)
-		if exits, err := repo.GetRecentExitsByStrategyForMode(ctx, stateMode, strategy.StrategyIDSLV4Carry4hLong, cutoff); err != nil {
-			slog.Warn("failed to hydrate SLV4 cooldowns from trade ledger", "mode", stateMode, "err", err)
-		} else if len(exits) > 0 {
-			e.cooldownMu.Lock()
-			for sym, rec := range exits {
-				e.slv4CooldownExits[sym] = rec
-			}
-			e.cooldownMu.Unlock()
-			slog.Info("hydrated SLV4 cooldowns from trade ledger", "mode", stateMode, "count", len(exits), "since", cutoff)
-		}
-	}
-	if cfg.Duo.SLV5.Enabled && cfg.Duo.SLV5.CooldownMinutes > 0 {
-		cutoff := nowUTC.Add(-time.Duration(cfg.Duo.SLV5.CooldownMinutes) * time.Minute)
-		if exits, err := repo.GetRecentExitsByStrategyForMode(ctx, stateMode, strategy.StrategyIDSLV5Pullback1hShort, cutoff); err != nil {
-			slog.Warn("failed to hydrate SLV5 cooldowns from trade ledger", "mode", stateMode, "err", err)
-		} else if len(exits) > 0 {
-			e.cooldownMu.Lock()
-			for sym, rec := range exits {
-				e.slv5CooldownExits[sym] = rec
-			}
-			e.cooldownMu.Unlock()
-			slog.Info("hydrated SLV5 cooldowns from trade ledger", "mode", stateMode, "count", len(exits), "since", cutoff)
-		}
-	}
-	if cfg.Duo.SLV6.Enabled && cfg.Duo.SLV6.CooldownMinutes > 0 {
-		cutoff := nowUTC.Add(-time.Duration(cfg.Duo.SLV6.CooldownMinutes) * time.Minute)
-		if exits, err := repo.GetRecentExitsByStrategyForMode(ctx, stateMode, strategy.StrategyIDSLV6H8TrendLong, cutoff); err != nil {
-			slog.Warn("failed to hydrate SLV6 cooldowns from trade ledger", "mode", stateMode, "err", err)
-		} else if len(exits) > 0 {
-			e.cooldownMu.Lock()
-			for sym, rec := range exits {
-				e.slv6CooldownExits[sym] = rec
-			}
-			e.cooldownMu.Unlock()
-			slog.Info("hydrated SLV6 cooldowns from trade ledger", "mode", stateMode, "count", len(exits), "since", cutoff)
+			slog.Info("hydrated sleeve cooldowns from trade ledger", "sleeve", spec.ShortTag, "mode", stateMode, "count", len(exits), "since", cutoff)
 		}
 	}
 	if evalCfg.StoplossGuard.TradeLimit > 0 && evalCfg.StoplossGuard.Lookback > 0 {
@@ -774,19 +734,13 @@ func (e *BotEngine) startBackgroundWorkers(
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		slog.Info("D1_DUO_PURE scheduler active (1h SLV5 + 2h SLV3 + 4h SLV2/SLV4 + 8h SLV6)",
+		slog.Info("D1_DUO_PURE scheduler active (2h SLV3 + 4h SLV2 + 8h SLV6)",
 			"slv2", cfg.Duo.SLV2.Enabled,
 			"slv3", cfg.Duo.SLV3.Enabled,
-			"slv4", cfg.Duo.SLV4.Enabled,
-			"slv5", cfg.Duo.SLV5.Enabled,
 			"slv6", cfg.Duo.SLV6.Enabled,
 		)
 		for {
-			step := 2 * time.Hour
-			if cfg.Duo.SLV5.Enabled {
-				step = time.Hour
-			}
-			delay := nextDuoEvalDelayStep(e.exchangeNow(), step)
+			delay := nextDuoEvalDelayStep(e.exchangeNow(), 2*time.Hour)
 			timer := time.NewTimer(delay)
 			select {
 			case <-ctx.Done():
@@ -1018,11 +972,7 @@ func (e *BotEngine) startBackgroundWorkers(
 				}
 				lastUnix := e.lastCycleCompletedAtUnix.Load()
 				if lastUnix > 0 {
-					step := 2 * time.Hour
-					if cfg.Duo.SLV5.Enabled {
-						step = time.Hour
-					}
-					stallLimit := step + 20*time.Minute
+					stallLimit := 2*time.Hour + 20*time.Minute
 					if time.Since(time.Unix(lastUnix, 0).UTC()) > stallLimit {
 						return false, "cycle_stalled"
 					}

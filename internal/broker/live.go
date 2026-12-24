@@ -182,7 +182,6 @@ type BinanceLiveBroker struct {
 	LastAccountPosPrevQty       map[string]decimal.Decimal // symbol -> pre-reduction position qty observed in ACCOUNT_UPDATE
 	LastWSCloseDetectedAt       map[string]time.Time       // symbol -> timestamp ACCOUNT_UPDATE first observed pa=0
 	LastSLVerifiedAt            map[string]time.Time       // symbol -> last periodic VerifyAlgoOrderDetails check timestamp
-	LastBaseEntryFillTime       time.Time                  // timestamp of most recent filled base sleeve entry (excluding SLV5)
 	ops                         brokerOpsState
 	lastAsyncRefresh            time.Time // debounce timestamp for background RefreshAccount
 	accountRefreshSeq           atomic.Uint64

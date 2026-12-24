@@ -51,9 +51,6 @@ type DuoSleeveConfig struct {
 	ReserveCoreSlots    int
 	MinRVOL20           float64
 	RiskScale           float64
-	StandbyMaxBaseSlots int
-	StandbyMinIdle      time.Duration
-	StandbyMaxOwnSlots  int
 	MaxOwnSlots         int
 }
 
@@ -68,8 +65,6 @@ type StoplossGuardConfig struct {
 type DuoStrategyConfig struct {
 	SLV2              DuoSleeveConfig
 	SLV3              DuoSleeveConfig
-	SLV4              DuoSleeveConfig
-	SLV5              DuoSleeveConfig
 	SLV6              DuoSleeveConfig
 	MinListingAgeDays int
 	StoplossGuard     StoplossGuardConfig
@@ -77,7 +72,7 @@ type DuoStrategyConfig struct {
 
 // IsEnabled reports whether at least one Duo sleeve is enabled.
 func (d DuoStrategyConfig) IsEnabled() bool {
-	return d.SLV2.Enabled || d.SLV3.Enabled || d.SLV4.Enabled || d.SLV5.Enabled || d.SLV6.Enabled
+	return d.SLV2.Enabled || d.SLV3.Enabled || d.SLV6.Enabled
 }
 
 // Config holds validated runtime, risk, exchange, protection, WebTUI, and D1_DUO_PURE settings.
@@ -259,9 +254,6 @@ var knownSleeveEnvSuffixes = map[string]bool{
 	"RISK_SCALE":             true,
 	"SHORT_MIN_FUNDING_RATE": true,
 	"SL_ATR_MULTIPLIER":      true,
-	"STANDBY_MAX_BASE_SLOTS": true,
-	"STANDBY_MAX_OWN_SLOTS":  true,
-	"STANDBY_MIN_IDLE":       true,
 	"TOP_N":                  true,
 	"TRAILING_ACTIVATE_ATR":  true,
 	"TRAILING_DISTANCE_ATR":  true,
@@ -272,7 +264,7 @@ func isKnownEnvKey(key string) bool {
 	if knownDirectEnvKeys[key] {
 		return true
 	}
-	for _, p := range []string{"SLV2_", "SLV3_", "SLV4_", "SLV5_", "SLV6_"} {
+	for _, p := range []string{"SLV2_", "SLV3_", "SLV6_"} {
 		if strings.HasPrefix(key, p) {
 			return knownSleeveEnvSuffixes[strings.TrimPrefix(key, p)]
 		}
@@ -838,67 +830,6 @@ func loadDuoConfig(defaultTrailingEnabled, defaultChandelier bool, defaultTrailA
 		return DuoStrategyConfig{}, err
 	}
 
-	slv4, err := parseSleeveEnv("SLV4", DuoSleeveConfig{
-		Enabled:             false,
-		TopN:                250,
-		MinVolume24hUSDT:    25_000_000,
-		MinER20:             0.0,
-		EMAFast:             12,
-		EMASlow:             36,
-		EMATrend:            50,
-		BlockBTC4hBear:      false,
-		SLATRMultiplier:     2.5,
-		MinSLDistancePct:    decimal.NewFromFloat(0.018),
-		MaxSLDistancePct:    0.08,
-		TrailingEnabled:     defaultTrailingEnabled,
-		ChandelierTrailing:  defaultChandelier,
-		TrailingActivateATR: defaultTrailActivateATR,
-		TrailingDistanceATR: 2.8,
-		MaxHoldingDuration:  96 * time.Hour,
-		LimitTTL:            0,
-		CooldownMinutes:     480,
-		EntryOrderType:      "MARKET",
-		MaxLongFundingRate:  -0.0001,
-		MinShortFundingRate: -0.99,
-		HighLookback:        20,
-		MinRVOL20:           1.2,
-	})
-	if err != nil {
-		return DuoStrategyConfig{}, err
-	}
-
-	slv5, err := parseSleeveEnv("SLV5", DuoSleeveConfig{
-		Enabled:             false,
-		TopN:                250,
-		MinVolume24hUSDT:    30_000_000,
-		MinER20:             0.22,
-		EMAFast:             20,
-		EMASlow:             50,
-		EMATrend:            200,
-		BlockBTC4hBear:      false,
-		SLATRMultiplier:     1.3,
-		MinSLDistancePct:    decimal.NewFromFloat(0.008),
-		MaxSLDistancePct:    0.08,
-		TrailingEnabled:     defaultTrailingEnabled,
-		ChandelierTrailing:  defaultChandelier,
-		TrailingActivateATR: defaultTrailActivateATR,
-		TrailingDistanceATR: 2.8,
-		MaxHoldingDuration:  48 * time.Hour,
-		LimitTTL:            0,
-		CooldownMinutes:     720,
-		EntryOrderType:      "MARKET",
-		MaxLongFundingRate:  0.99,
-		MinShortFundingRate: -0.99,
-		MinRVOL20:           1.1,
-		RiskScale:           0.50,
-		StandbyMaxBaseSlots: 1,
-		StandbyMinIdle:      18 * time.Hour,
-		StandbyMaxOwnSlots:  1,
-	})
-	if err != nil {
-		return DuoStrategyConfig{}, err
-	}
-
 	slv6, err := parseSleeveEnv("SLV6", DuoSleeveConfig{
 		Enabled:             false,
 		TopN:                40,
@@ -935,8 +866,6 @@ func loadDuoConfig(defaultTrailingEnabled, defaultChandelier bool, defaultTrailA
 	return DuoStrategyConfig{
 		SLV2:              slv2,
 		SLV3:              slv3,
-		SLV4:              slv4,
-		SLV5:              slv5,
 		SLV6:              slv6,
 		MinListingAgeDays: minAge,
 		StoplossGuard: StoplossGuardConfig{
@@ -1035,15 +964,6 @@ func parseSleeveEnv(prefix string, def DuoSleeveConfig) (DuoSleeveConfig, error)
 	}
 	if out.RiskScale, err = parseFloatEnvStrict(prefix+"_RISK_SCALE", defRiskScale); err != nil || out.RiskScale <= 0 || out.RiskScale > 2.0 {
 		return out, fmt.Errorf("config: %s_RISK_SCALE must be in (0, 2.0]", prefix)
-	}
-	if out.StandbyMaxBaseSlots, err = parseIntEnvStrict(prefix+"_STANDBY_MAX_BASE_SLOTS", def.StandbyMaxBaseSlots); err != nil || out.StandbyMaxBaseSlots < 0 {
-		return out, fmt.Errorf("config: %s_STANDBY_MAX_BASE_SLOTS must be >= 0", prefix)
-	}
-	if out.StandbyMinIdle, err = parseDurationEnvStrict(prefix+"_STANDBY_MIN_IDLE", def.StandbyMinIdle); err != nil || out.StandbyMinIdle < 0 {
-		return out, fmt.Errorf("config: %s_STANDBY_MIN_IDLE must be >= 0", prefix)
-	}
-	if out.StandbyMaxOwnSlots, err = parseIntEnvStrict(prefix+"_STANDBY_MAX_OWN_SLOTS", def.StandbyMaxOwnSlots); err != nil || out.StandbyMaxOwnSlots < 0 {
-		return out, fmt.Errorf("config: %s_STANDBY_MAX_OWN_SLOTS must be >= 0", prefix)
 	}
 	if out.ReentryExtremeBars, err = parseIntEnvStrict(prefix+"_REENTRY_EXTREME_BARS", def.ReentryExtremeBars); err != nil || out.ReentryExtremeBars < 0 {
 		return out, fmt.Errorf("config: %s_REENTRY_EXTREME_BARS must be >= 0", prefix)

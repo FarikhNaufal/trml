@@ -17,6 +17,7 @@ import (
 	"trml/internal/backtest/metrics"
 	"trml/internal/backtest/report"
 	"trml/internal/config"
+	"trml/internal/strategy"
 )
 
 // HoldoutStartUTC defines the strict out-of-sample holdout boundary (2026-07-01 00:00:00 UTC).
@@ -96,9 +97,6 @@ func SanitizedTradingConfig(appCfg *config.Config, interval, execTF, universeMod
 			"max_min_notional_usdt":  s.MaxMinNotionalUSDT,
 			"min_rvol20":             s.MinRVOL20,
 			"risk_scale":             s.RiskScale,
-			"standby_max_base_slots": s.StandbyMaxBaseSlots,
-			"standby_min_idle":       s.StandbyMinIdle.String(),
-			"standby_max_own_slots":  s.StandbyMaxOwnSlots,
 			"max_own_slots":          s.MaxOwnSlots,
 			"reserve_core_slots":     s.ReserveCoreSlots,
 		}
@@ -149,19 +147,18 @@ func SanitizedTradingConfig(appCfg *config.Config, interval, execTF, universeMod
 		"trailing_activate_atr_dflt": appCfg.TrailingActivateATR,
 		"trailing_distance_atr_dflt": appCfg.TrailingDistanceATR,
 	}
-	out["duo"] = map[string]any{
+	duoOut := map[string]any{
 		"min_listing_age_days": appCfg.Duo.MinListingAgeDays,
 		"stoploss_guard": map[string]any{
 			"trade_limit":   appCfg.Duo.StoplossGuard.TradeLimit,
 			"lookback":      appCfg.Duo.StoplossGuard.Lookback.String(),
 			"stop_duration": appCfg.Duo.StoplossGuard.StopDuration.String(),
 		},
-		"slv2": sleeveMap(appCfg.Duo.SLV2),
-		"slv3": sleeveMap(appCfg.Duo.SLV3),
-		"slv4": sleeveMap(appCfg.Duo.SLV4),
-		"slv5": sleeveMap(appCfg.Duo.SLV5),
-		"slv6": sleeveMap(appCfg.Duo.SLV6),
 	}
+	for _, spec := range strategy.AllSleeveSpecs() {
+		duoOut[strings.ToLower(spec.ShortTag)] = sleeveMap(spec.AppConfig(appCfg))
+	}
+	out["duo"] = duoOut
 	return out
 }
 

@@ -9,7 +9,6 @@ import (
 
 	"github.com/shopspring/decimal"
 	"trml/internal/model"
-	"trml/internal/strategy"
 )
 
 // RestoreOpenPosition memulihkan posisi live dari database/exchange ke memory saat startup (TD-01 & TD-02)
@@ -129,7 +128,6 @@ func (b *BinanceLiveBroker) RestoreOpenPosition(pos *LiveOpenPosition) {
 	b.PositionStrategyIDs[pos.Symbol] = normStrat
 	b.PositionEntryPrices[pos.Symbol] = pos.EntryPrice
 	b.PositionOpenTimes[pos.Symbol] = pos.OpenTime
-	b.recordBaseEntryFillLocked(normStrat, pos.OpenTime)
 	b.ActiveMAE[pos.Symbol] = pos.MaxMAE
 	b.ActiveMFE[pos.Symbol] = pos.MaxMFE
 	if pos.ProtectionTier > 0 {
@@ -806,7 +804,6 @@ func (b *BinanceLiveBroker) applyEntryFillLocked(
 		openTime = now
 		b.PositionOpenTimes[symbol] = openTime
 	}
-	b.recordBaseEntryFillLocked(b.PositionStrategyIDs[symbol], openTime)
 	if filledQty.GreaterThan(b.InitialQtys[symbol]) {
 		b.InitialQtys[symbol] = filledQty
 	}
@@ -918,17 +915,4 @@ func (b *BinanceLiveBroker) adoptMissingProtectionLocked(sym string, pos model.L
 	b.notifyPositionSavedLocked(sym)
 	slog.Warn("live: adopted unprotected/undersized exchange position without local entry record; flagged ProtectionFailed for immediate SL repair",
 		"symbol", sym, "side", pos.Side, "qty", pos.Qty, "entryPrice", pos.EntryPrice)
-}
-
-// GetLastBaseEntryFillTime returns the timestamp of the most recent filled base sleeve entry.
-func (b *BinanceLiveBroker) GetLastBaseEntryFillTime() time.Time {
-	b.Mu.Lock()
-	defer b.Mu.Unlock()
-	return b.LastBaseEntryFillTime
-}
-
-func (b *BinanceLiveBroker) recordBaseEntryFillLocked(strategyID string, fillAt time.Time) {
-	if strategy.IsBaseDuoStrategy(strategyID) && !fillAt.IsZero() && fillAt.After(b.LastBaseEntryFillTime) {
-		b.LastBaseEntryFillTime = fillAt
-	}
 }

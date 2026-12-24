@@ -17,8 +17,6 @@ func (e *BotEngine) getScannerCoins() []web.ScannerCoinDTO {
 	e.statesMu.RLock()
 	slv2List := slices.Clone(e.slv2Symbols)
 	slv3List := slices.Clone(e.slv3Symbols)
-	slv4List := slices.Clone(e.slv4Symbols)
-	slv5List := slices.Clone(e.slv5Symbols)
 	slv6List := slices.Clone(e.slv6Symbols)
 	slv2Set := make(map[string]bool, len(e.slv2Set))
 	for k, v := range e.slv2Set {
@@ -27,14 +25,6 @@ func (e *BotEngine) getScannerCoins() []web.ScannerCoinDTO {
 	slv3Set := make(map[string]bool, len(e.slv3Set))
 	for k, v := range e.slv3Set {
 		slv3Set[k] = v
-	}
-	slv4Set := make(map[string]bool, len(e.slv4Set))
-	for k, v := range e.slv4Set {
-		slv4Set[k] = v
-	}
-	slv5Set := make(map[string]bool, len(e.slv5Set))
-	for k, v := range e.slv5Set {
-		slv5Set[k] = v
 	}
 	slv6Set := make(map[string]bool, len(e.slv6Set))
 	for k, v := range e.slv6Set {
@@ -50,9 +40,9 @@ func (e *BotEngine) getScannerCoins() []web.ScannerCoinDTO {
 	}
 	e.statesMu.RUnlock()
 
-	seen := make(map[string]bool, len(slv2List)+len(slv3List)+len(slv4List)+len(slv5List)+len(slv6List))
-	ordered := make([]string, 0, len(slv2List)+len(slv3List)+len(slv4List)+len(slv5List)+len(slv6List))
-	for _, list := range [][]string{slv2List, slv3List, slv4List, slv5List, slv6List} {
+	seen := make(map[string]bool, len(slv2List)+len(slv3List)+len(slv6List))
+	ordered := make([]string, 0, len(slv2List)+len(slv3List)+len(slv6List))
+	for _, list := range [][]string{slv2List, slv3List, slv6List} {
 		for _, s := range list {
 			if !seen[s] {
 				seen[s] = true
@@ -65,15 +55,12 @@ func (e *BotEngine) getScannerCoins() []web.ScannerCoinDTO {
 	for _, sym := range ordered {
 		inSLV2 := slv2Set[sym]
 		inSLV3 := slv3Set[sym]
-		inSLV4 := slv4Set[sym]
-		inSLV5 := slv5Set[sym]
 		inSLV6 := slv6Set[sym]
 		var pods, strats []string
 		primaryPod := "SLV2"
 		has8h := false
 		has4h := false
 		has2h := false
-		has1h := false
 		if inSLV2 {
 			pods = append(pods, "SLV2")
 			strats = append(strats, strategy.StrategyIDSLV2CTA4hLong)
@@ -87,27 +74,11 @@ func (e *BotEngine) getScannerCoins() []web.ScannerCoinDTO {
 				primaryPod = "SLV3"
 			}
 		}
-		if inSLV4 {
-			pods = append(pods, "SLV4")
-			strats = append(strats, strategy.StrategyIDSLV4Carry4hLong)
-			has4h = true
-			if !inSLV2 && !inSLV3 {
-				primaryPod = "SLV4"
-			}
-		}
-		if inSLV5 {
-			pods = append(pods, "SLV5")
-			strats = append(strats, strategy.StrategyIDSLV5Pullback1hShort)
-			has1h = true
-			if !inSLV2 && !inSLV3 && !inSLV4 {
-				primaryPod = "SLV5"
-			}
-		}
 		if inSLV6 {
 			pods = append(pods, "SLV6")
 			strats = append(strats, strategy.StrategyIDSLV6H8TrendLong)
 			has8h = true
-			if !inSLV2 && !inSLV3 && !inSLV4 && !inSLV5 {
+			if !inSLV2 && !inSLV3 {
 				primaryPod = "SLV6"
 			}
 		}
@@ -120,9 +91,6 @@ func (e *BotEngine) getScannerCoins() []web.ScannerCoinDTO {
 		}
 		if has2h {
 			tfParts = append(tfParts, "2h")
-		}
-		if has1h {
-			tfParts = append(tfParts, "1h")
 		}
 		tf := "4h"
 		if len(tfParts) > 0 {
@@ -199,8 +167,6 @@ func (e *BotEngine) getTelemetry() *web.TelemetryDTO {
 	ret24 := e.lastBTCRet24hPct
 	slv2Count := len(e.slv2Symbols)
 	slv3Count := len(e.slv3Symbols)
-	slv4Count := len(e.slv4Symbols)
-	slv5Count := len(e.slv5Symbols)
 	slv6Count := len(e.slv6Symbols)
 	e.statesMu.RUnlock()
 
@@ -215,17 +181,21 @@ func (e *BotEngine) getTelemetry() *web.TelemetryDTO {
 		}
 	}
 
-	slv2Used := 0
-	slv3Used := 0
-	slv4Used := 0
-	slv5Used := 0
-	slv6Used := 0
+	usedByID := make(map[string]int, 3)
 	if counter, ok := e.broker.(sleeveSlotCounter); ok {
-		slv2Used = counter.GetActiveSlotCountByFilter(strategy.IsSLV2Strategy)
-		slv3Used = counter.GetActiveSlotCountByFilter(strategy.IsSLV3Strategy)
-		slv4Used = counter.GetActiveSlotCountByFilter(strategy.IsSLV4Strategy)
-		slv5Used = counter.GetActiveSlotCountByFilter(strategy.IsSLV5Strategy)
-		slv6Used = counter.GetActiveSlotCountByFilter(strategy.IsSLV6Strategy)
+		for _, spec := range strategy.AllSleeveSpecs() {
+			usedByID[spec.ID] = counter.GetActiveSlotCountByFilter(strategy.SleeveSlotFilter(spec.ID))
+		}
+	}
+	countByID := map[string]int{
+		strategy.StrategyIDSLV2CTA4hLong:   slv2Count,
+		strategy.StrategyIDSLV3Trend2hShort: slv3Count,
+		strategy.StrategyIDSLV6H8TrendLong:  slv6Count,
+	}
+	labelByID := map[string]string{
+		strategy.StrategyIDSLV2CTA4hLong:   "SLV2 CTA 4H LONG",
+		strategy.StrategyIDSLV3Trend2hShort: "SLV3 TREND 2H SHORT",
+		strategy.StrategyIDSLV6H8TrendLong:  "SLV6 TREND 8H LONG",
 	}
 
 	portfolioDD := 0.0
@@ -263,25 +233,26 @@ func (e *BotEngine) getTelemetry() *web.TelemetryDTO {
 		}
 		activePods = append(activePods, pod)
 	}
-	if e.cfg.Duo.SLV2.Enabled {
-		appendPod("SLV2", "SLV2 CTA 4H LONG", "4h", "LONG", strategy.StrategyIDSLV2CTA4hLong, e.cfg.Duo.SLV2, slv2Used, e.cfg.MaxSlots, slv2Count)
-	}
-	if e.cfg.Duo.SLV3.Enabled {
-		appendPod("SLV3", "SLV3 TREND 2H SHORT", "2h", "SHORT", strategy.StrategyIDSLV3Trend2hShort, e.cfg.Duo.SLV3, slv3Used, e.cfg.MaxSlots, slv3Count)
-	}
-	if e.cfg.Duo.SLV4.Enabled {
-		appendPod("SLV4", "SLV4 CARRY 4H LONG", "4h", "LONG", strategy.StrategyIDSLV4Carry4hLong, e.cfg.Duo.SLV4, slv4Used, e.cfg.MaxSlots, slv4Count)
-	}
-	if e.cfg.Duo.SLV5.Enabled {
-		appendPod("SLV5", "SLV5 PULLBACK 1H SHORT", "1h", "SHORT", strategy.StrategyIDSLV5Pullback1hShort, e.cfg.Duo.SLV5, slv5Used, e.cfg.Duo.SLV5.StandbyMaxOwnSlots, slv5Count)
-	}
-	if e.cfg.Duo.SLV6.Enabled {
-		appendPod("SLV6", "SLV6 TREND 8H LONG", "8h", "LONG", strategy.StrategyIDSLV6H8TrendLong, e.cfg.Duo.SLV6, slv6Used, e.cfg.Duo.SLV6.MaxOwnSlots, slv6Count)
+	hasLong := false
+	hasShort := false
+	for _, spec := range strategy.AllSleeveSpecs() {
+		slv := spec.AppConfig(e.cfg)
+		if !slv.Enabled {
+			continue
+		}
+		maxOwn := e.cfg.MaxSlots
+		if slv.MaxOwnSlots > 0 {
+			maxOwn = slv.MaxOwnSlots
+		}
+		appendPod(spec.ShortTag, labelByID[spec.ID], formatCompactDuration(spec.TriggerDuration), string(spec.Side), spec.ID, slv, usedByID[spec.ID], maxOwn, countByID[spec.ID])
+		if spec.Side == model.SideLong {
+			hasLong = true
+		} else if spec.Side == model.SideShort {
+			hasShort = true
+		}
 	}
 
 	side := "NONE"
-	hasLong := e.cfg.Duo.SLV2.Enabled || e.cfg.Duo.SLV4.Enabled || e.cfg.Duo.SLV6.Enabled
-	hasShort := e.cfg.Duo.SLV3.Enabled || e.cfg.Duo.SLV5.Enabled
 	if hasLong && hasShort {
 		side = "BOTH"
 	} else if hasLong {
@@ -303,10 +274,6 @@ func (e *BotEngine) getTelemetry() *web.TelemetryDTO {
 		SLV2Count:             slv2Count,
 		SLV3Enabled:           e.cfg.Duo.SLV3.Enabled,
 		SLV3Count:             slv3Count,
-		SLV4Enabled:           e.cfg.Duo.SLV4.Enabled,
-		SLV4Count:             slv4Count,
-		SLV5Enabled:           e.cfg.Duo.SLV5.Enabled,
-		SLV5Count:             slv5Count,
 		SLV6Enabled:           e.cfg.Duo.SLV6.Enabled,
 		SLV6Count:             slv6Count,
 		ActivePods:            activePods,
@@ -360,8 +327,6 @@ func (e *BotEngine) getScanDiagnostics() *web.ScanDiagnosticsDTO {
 		AgeRejected:    d.AgeRejected,
 		SLV2Eligible:   d.SLV2Eligible,
 		SLV3Eligible:   d.SLV3Eligible,
-		SLV4Eligible:   d.SLV4Eligible,
-		SLV5Eligible:   d.SLV5Eligible,
 		SLV6Eligible:   d.SLV6Eligible,
 		SelectedCount:  d.SelectedCount,
 		ScannedAtUTC:   scannedAt.UTC().Format(time.RFC3339),

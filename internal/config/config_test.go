@@ -160,8 +160,8 @@ func TestLoadBacktestEnvFile(t *testing.T) {
 	if cfg.MaxSlots != 6 || cfg.MaxDailyDrawdown != -0.03 {
 		t.Errorf("expected D1_DUO_PURE slots=6 & breaker=-0.03, got slots=%d dd=%f", cfg.MaxSlots, cfg.MaxDailyDrawdown)
 	}
-	if !cfg.Duo.SLV2.Enabled || !cfg.Duo.SLV3.Enabled || !cfg.Duo.SLV4.Enabled {
-		t.Errorf("expected SLV2, SLV3, and SLV4 enabled in backtest.env")
+	if !cfg.Duo.SLV2.Enabled || !cfg.Duo.SLV3.Enabled {
+		t.Errorf("expected SLV2 and SLV3 enabled in backtest.env")
 	}
 	if cfg.MaxDirectionalSlots != 5 || cfg.MaxEntriesPerCycle != 3 || cfg.MaxWeeklyDrawdown != -0.10 {
 		t.Errorf("expected MaxDirectionalSlots=5, MaxEntriesPerCycle=3, and MaxWeeklyDrawdown=-0.10 in backtest.env, got dir=%d cycle=%d weekly=%f",
@@ -218,30 +218,26 @@ func TestConfig_LegacyAliasesDDThrottleFractionAndLimitTTL(t *testing.T) {
 	_ = os.Unsetenv("DD_THROTTLE_THRESHOLD_PCT")
 }
 
-func TestSLV4AndPortfolioProtectionConfig(t *testing.T) {
+func TestPortfolioProtectionConfig(t *testing.T) {
 	t.Setenv("DRY_RUN_MODE", "true")
 	cfgDef, err := LoadConfigFile("")
 	if err != nil {
 		t.Fatalf("unexpected default load error: %v", err)
 	}
-	if cfgDef.Duo.SLV4.Enabled || cfgDef.MaxDirectionalSlots != 0 || cfgDef.MaxWeeklyDrawdown != 0 {
-		t.Fatalf("expected Gate 0 defaults (SLV4=false, MaxDir=0, MaxWeeklyDD=0), got slv4=%v dir=%d weekly=%f",
-			cfgDef.Duo.SLV4.Enabled, cfgDef.MaxDirectionalSlots, cfgDef.MaxWeeklyDrawdown)
-	}
-	if cfgDef.Duo.SLV4.MaxLongFundingRate != -0.0001 || cfgDef.Duo.SLV4.HighLookback != 20 || cfgDef.Duo.SLV4.MinRVOL20 != 1.2 {
-		t.Fatalf("unexpected SLV4 defaults: %+v", cfgDef.Duo.SLV4)
+	if cfgDef.MaxDirectionalSlots != 0 || cfgDef.MaxWeeklyDrawdown != 0 {
+		t.Fatalf("expected Gate 0 defaults (MaxDir=0, MaxWeeklyDD=0), got dir=%d weekly=%f",
+			cfgDef.MaxDirectionalSlots, cfgDef.MaxWeeklyDrawdown)
 	}
 
-	t.Setenv("SLV4_ENABLED", "true")
 	t.Setenv("MAX_DIRECTIONAL_SLOTS", "4")
 	t.Setenv("MAX_WEEKLY_DRAWDOWN_PCT", "-0.06")
 	cfgOn, err := LoadConfigFile("")
 	if err != nil {
 		t.Fatalf("unexpected override load error: %v", err)
 	}
-	if !cfgOn.Duo.SLV4.Enabled || cfgOn.MaxDirectionalSlots != 4 || cfgOn.MaxWeeklyDrawdown != -0.06 {
-		t.Fatalf("unexpected overrides: slv4=%v dir=%d weekly=%f",
-			cfgOn.Duo.SLV4.Enabled, cfgOn.MaxDirectionalSlots, cfgOn.MaxWeeklyDrawdown)
+	if cfgOn.MaxDirectionalSlots != 4 || cfgOn.MaxWeeklyDrawdown != -0.06 {
+		t.Fatalf("unexpected overrides: dir=%d weekly=%f",
+			cfgOn.MaxDirectionalSlots, cfgOn.MaxWeeklyDrawdown)
 	}
 
 	t.Setenv("MAX_WEEKLY_DRAWDOWN_PCT", "0.05")
@@ -609,7 +605,7 @@ func TestDockerDeploySyncEnv_SchemaMatchesConfigGo(t *testing.T) {
 		expected[k] = val
 		lines = append(lines, k+"="+val)
 	}
-	for _, p := range []string{"SLV2_", "SLV3_", "SLV4_", "SLV5_", "SLV6_"} {
+	for _, p := range []string{"SLV2_", "SLV3_", "SLV6_"} {
 		for sfx := range knownSleeveEnvSuffixes {
 			k := p + sfx
 			val := "SVAL_" + k

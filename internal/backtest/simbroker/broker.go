@@ -11,7 +11,6 @@ import (
 	"trml/internal/backtest/data"
 	"trml/internal/broker/protection"
 	"trml/internal/model"
-	"trml/internal/strategy"
 )
 
 func isFinitePos(v float64) bool {
@@ -86,7 +85,6 @@ type SimBroker struct {
 	CircuitBreakerTripped   bool
 	WeeklyBreakerTripped    bool
 	CurrentSimTime          time.Time
-	LastBaseEntryFillTime   time.Time
 
 	PendingOrders   map[string]*SimPendingOrder // symbol -> pending
 	OpenPositions   map[string]*SimPosition     // symbol -> open
@@ -1008,13 +1006,6 @@ func (s *SimBroker) GetSizingEquityUSDT() decimal.Decimal {
 	return s.GetEffectiveTotalEquityUSDT()
 }
 
-// GetLastBaseEntryFillTime returns the timestamp of the most recent filled base sleeve entry (excluding SLV5).
-func (s *SimBroker) GetLastBaseEntryFillTime() time.Time {
-	s.Mu.Lock()
-	defer s.Mu.Unlock()
-	return s.LastBaseEntryFillTime
-}
-
 func (s *SimBroker) GetAvailableBalanceUSDT() decimal.Decimal {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
@@ -1202,11 +1193,6 @@ func (s *SimBroker) newSimPositionLocked(
 	stratID := strings.TrimSpace(pending.Intent.StrategyID)
 	if stratID == "" {
 		stratID = "UNKNOWN"
-	}
-	if strategy.IsBaseDuoStrategy(stratID) {
-		if c.OpenTime.After(s.LastBaseEntryFillTime) {
-			s.LastBaseEntryFillTime = c.OpenTime
-		}
 	}
 	return &SimPosition{
 		Symbol:                c.Symbol,

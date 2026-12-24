@@ -77,10 +77,6 @@ type BotEngine struct {
 	slv2Set                 map[string]bool
 	slv3Symbols             []string
 	slv3Set                 map[string]bool
-	slv4Symbols             []string
-	slv4Set                 map[string]bool
-	slv5Symbols             []string
-	slv5Set                 map[string]bool
 	slv6Symbols             []string
 	slv6Set                 map[string]bool
 	duoQuoteCache           map[string]duoCachedQuote
@@ -105,14 +101,8 @@ type BotEngine struct {
 	fundingIntervals map[string]float64
 
 	cooldownMu        sync.RWMutex
-	slv2CooldownExits map[string]storage.RecentExitRecord
-	slv3CooldownExits map[string]storage.RecentExitRecord
-	slv4CooldownExits map[string]storage.RecentExitRecord
-	slv5CooldownExits map[string]storage.RecentExitRecord
-	slv6CooldownExits map[string]storage.RecentExitRecord
+	cooldownExits     map[string]map[string]storage.RecentExitRecord
 	slGuard           *strategy.StoplossGuard
-	lastBaseEntryMu   sync.Mutex
-	lastBaseEntryTime time.Time
 
 	evaluatorCfg strategy.EvaluatorConfig
 	universeCfg  scanner.UniverseConfig
@@ -129,7 +119,6 @@ type BotEngine struct {
 	streamWg         sync.WaitGroup
 
 	barMu                sync.Mutex
-	candles1h            map[string][]model.Candle
 	candles2h            map[string][]model.Candle
 	candles4h            map[string][]model.Candle
 	candles8h            map[string][]model.Candle
@@ -137,11 +126,6 @@ type BotEngine struct {
 	slv6ManageMu         sync.Mutex
 	slv6LastManaged8hBar map[string]time.Time
 
-	settledFundingMu      sync.RWMutex
-	settledFundingCache   map[string]exchange.SettledFundingRate
-	fetchSettledFundingFn func(ctx context.Context, symbol string, barEndUTC time.Time) (exchange.SettledFundingRate, bool, error)
-	slv4FundingTimeout    time.Duration
-	slv4CycleReserve      time.Duration
 	staleCandleRetryDelay time.Duration
 
 	lastEvalBarUnix          atomic.Int64
@@ -170,8 +154,6 @@ func main() {
 		"dryRun", cfg.DryRun,
 		"slv2Enabled", cfg.Duo.SLV2.Enabled,
 		"slv3Enabled", cfg.Duo.SLV3.Enabled,
-		"slv4Enabled", cfg.Duo.SLV4.Enabled,
-		"slv5Enabled", cfg.Duo.SLV5.Enabled,
 		"slv6Enabled", cfg.Duo.SLV6.Enabled,
 		"maxSlots", cfg.MaxSlots,
 		"minListingAgeDays", cfg.Duo.MinListingAgeDays,
@@ -218,19 +200,12 @@ func main() {
 		activeStates:         make(map[string]*model.SymbolState),
 		slv2Set:              make(map[string]bool),
 		slv3Set:              make(map[string]bool),
-		slv4Set:              make(map[string]bool),
-		slv5Set:              make(map[string]bool),
 		slv6Set:              make(map[string]bool),
 		duoQuoteCache:        make(map[string]duoCachedQuote),
 		exchangeFilters:      make(map[string]model.ExchangeFilter),
-		slv2CooldownExits:    make(map[string]storage.RecentExitRecord),
-		slv3CooldownExits:    make(map[string]storage.RecentExitRecord),
-		slv4CooldownExits:    make(map[string]storage.RecentExitRecord),
-		slv5CooldownExits:    make(map[string]storage.RecentExitRecord),
-		slv6CooldownExits:    make(map[string]storage.RecentExitRecord),
+		cooldownExits:        make(map[string]map[string]storage.RecentExitRecord),
 		slGuard:              strategy.NewStoplossGuard(evalCfg.StoplossGuard),
 		verifiedSymbols:      make(map[string]time.Time),
-		candles1h:            make(map[string][]model.Candle),
 		candles2h:            make(map[string][]model.Candle),
 		candles4h:            make(map[string][]model.Candle),
 		candles8h:            make(map[string][]model.Candle),
@@ -281,7 +256,6 @@ func main() {
 		engine.preloadExchangeFiltersAtBoot(ctx)
 		engine.reconcileLivePositionsAtBoot(ctx, repo)
 	}
-	engine.hydrateLastBaseEntryTime(ctx, repo, stateMode)
 
 	slog.Info("running initial D1_DUO_PURE universe scan & WS stream setup...")
 	engine.refreshMarketUniverse(ctx)

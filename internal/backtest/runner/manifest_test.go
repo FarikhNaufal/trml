@@ -38,7 +38,6 @@ func TestSanitizedTradingConfig_NoSecretLeakageAndCanonicalHash(t *testing.T) {
 		APIKey:          "SUPER_SECRET_BINANCE_KEY_999",
 		SecretKey:       "SUPER_SECRET_HMAC_888",
 		DashboardPIN:    "998877",
-		GeminiAPIKey:    "AIzaSy_DO_NOT_EXPORT",
 		RestBaseURL:     "https://private.internal.endpoint",
 		DatabasePath:    "/root/private/trml.db",
 		EntryOrderType:  "GTX_LIMIT",

@@ -9,7 +9,7 @@ import (
 	"trml/internal/model"
 )
 
-// BuildDuoOrderIntent constructs a friction-aware OrderIntent enforcing sleeve entry mode (Market for SLV2/SLV4,
+// BuildDuoOrderIntent constructs a friction-aware OrderIntent enforcing sleeve entry mode (Market for SLV2/SLV6,
 // Limit@Close for SLV3), SL floor, MaxSLDistancePct <= 8%, and Chandelier effective ATR.
 func BuildDuoOrderIntent(
 	cand DuoCandidate,

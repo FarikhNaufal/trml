@@ -1102,8 +1102,6 @@ func TestWebReader_GetEquityCurveAndServerDiagnostics(t *testing.T) {
 				SpreadRejected: 5,
 				SLV2Eligible:   42,
 				SLV3Eligible:   110,
-				SLV4Eligible:   28,
-				SLV5Eligible:   55,
 				SelectedCount:  110,
 				ScannedAtUTC:   "2026-11-26T18:42:34Z",
 			}
@@ -1142,7 +1140,7 @@ func TestWebReader_GetEquityCurveAndServerDiagnostics(t *testing.T) {
 		t.Fatalf("decode /api/scanner: %v", err)
 	}
 	diag, ok := scanPayload["diagnostics"].(map[string]any)
-	if !ok || int(diag["total_perp_usdt"].(float64)) != 280 || int(diag["age_rejected"].(float64)) != 25 || int(diag["slv2_eligible"].(float64)) != 42 || int(diag["slv5_eligible"].(float64)) != 55 {
+	if !ok || int(diag["total_perp_usdt"].(float64)) != 280 || int(diag["age_rejected"].(float64)) != 25 || int(diag["slv2_eligible"].(float64)) != 42 {
 		t.Fatalf("unexpected diagnostics in /api/scanner: %#v", scanPayload["diagnostics"])
 	}
 }
@@ -1293,13 +1291,11 @@ func TestWeb_SignalAllowlist_OutcomeFilters_Tier3Trailing_AndDynamicRateLimit(t 
 	indexRec := httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(indexRec, httptest.NewRequest("GET", "/", nil))
 	if indexRec.Code != http.StatusOK ||
-		!strings.Contains(indexRec.Body.String(), `data-scan-pod="SLV5"`) ||
-		!strings.Contains(indexRec.Body.String(), `value="SLV5_PULLBACK1H_S"`) ||
 		!strings.Contains(indexRec.Body.String(), `data-scan-pod="SLV6"`) ||
 		!strings.Contains(indexRec.Body.String(), `value="SLV6_H8TREND_L"`) ||
 		!strings.Contains(indexRec.Body.String(), `/app.js?v=30`) ||
 		!strings.Contains(indexRec.Body.String(), `/style.css?v=30`) {
-		t.Fatalf("expected SLV5 and SLV6 filter, strategy options, and v30 cache busting in index.html, code=%d", indexRec.Code)
+		t.Fatalf("expected SLV6 filter, strategy option, and v30 cache busting in index.html, code=%d", indexRec.Code)
 	}
 	appRec := httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(appRec, httptest.NewRequest("GET", "/app.js", nil))

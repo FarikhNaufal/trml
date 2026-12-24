@@ -13,8 +13,6 @@ const (
 	SLV2HistoryCap = 600
 	// SLV3HistoryCap retains 600 completed 2h bars (50 days) so 2h EMA200 converges cleanly.
 	SLV3HistoryCap = 600
-	// SLV5HistoryCap retains 600 completed 1h bars (25 days) so 1h EMA/ATR/RVOL converge cleanly.
-	SLV5HistoryCap = 600
 	// SLV6HistoryCap retains 200 completed 8h bars (~66 days) so 8h EMA50/ER20/Donch20/ATR14 converge cleanly.
 	SLV6HistoryCap = 200
 	// SLV6BTC1dHistoryCap retains 120 completed 1d bars so daily BTC EMA50 converges cleanly.

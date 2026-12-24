@@ -206,23 +206,19 @@ func TestSLV6_Resampling1d8hAndPortfolioGatePriority(t *testing.T) {
 		t.Fatalf("expected 30 merged 8h bars, got %d", len(bars8h))
 	}
 
-	// 2. Priority: base (SLV2/SLV3) < companion (SLV6) < standby (SLV5), tie-break Vol24 desc
+	// 2. Priority: base (SLV2/SLV3) < companion (SLV6), tie-break Vol24 desc
 	slv3 := DuoCandidate{Symbol: "SOLUSDT", Side: model.SideShort, StrategyID: StrategyIDSLV3Trend2hShort, Score: 1.0}
 	slv6HighVol := DuoCandidate{Symbol: "XRPUSDT", Side: model.SideLong, StrategyID: StrategyIDSLV6H8TrendLong, Score: 0.2, Vol24hUSDT: 80_000_000}
 	slv6LowVol := DuoCandidate{Symbol: "ADAUSDT", Side: model.SideLong, StrategyID: StrategyIDSLV6H8TrendLong, Score: 0.2, Vol24hUSDT: 40_000_000}
-	slv5HighScore := DuoCandidate{Symbol: "DOGEUSDT", Side: model.SideShort, StrategyID: StrategyIDSLV5Pullback1hShort, Score: 99.0}
 
 	if CompareDuoCandidates(slv3, slv6HighVol) >= 0 {
 		t.Fatalf("expected CORE SLV3 to outrank companion SLV6")
 	}
-	if CompareDuoCandidates(slv6HighVol, slv5HighScore) >= 0 {
-		t.Fatalf("expected companion SLV6 to outrank standby SLV5")
-	}
 	if CompareDuoCandidates(slv6HighVol, slv6LowVol) >= 0 {
 		t.Fatalf("expected higher Vol24hUSDT tie-break for SLV6")
 	}
-	if IsMarketBaseEntry(StrategyIDSLV6H8TrendLong, "MARKET") {
-		t.Fatalf("companion SLV6 must NOT count as base entry in IsMarketBaseEntry")
+	if IsBaseDuoStrategy(StrategyIDSLV6H8TrendLong) {
+		t.Fatalf("companion SLV6 must NOT count as base strategy")
 	}
 
 	// 3. Portfolio Core Reserve & MaxOwnSlots

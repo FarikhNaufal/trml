@@ -12,38 +12,17 @@ import (
 type PortfolioGateInput struct {
 	Now                 time.Time
 	AcceptedInCycle     int
-	BaseAcceptedInCycle bool
-	LastBaseEntryTime   time.Time
 	ActiveSlots         int
 	ActiveLongSlots     int
 	ActiveShortSlots    int
-	ActiveStandbySlots  int
-	ActiveBaseSlots     int
 	HasActiveOwnSlots   bool
 	ActiveOwnSlots      int
 	SymbolAlreadyActive bool
 }
 
-// IsMarketBaseEntry reports whether an accepted entry belongs to a base sleeve executing as MARKET,
-// triggering same-cycle standby (SLV5) suppression.
-func IsMarketBaseEntry(strategyID, effectiveOrderType string) bool {
-	return IsBaseDuoStrategy(strategyID) && strings.EqualFold(effectiveOrderType, "MARKET")
-}
-
-// EvaluatePortfolioCandidateGate enforces standby gating, companion CORE reserves, per-sleeve MaxOwnSlots caps,
+// EvaluatePortfolioCandidateGate enforces companion CORE reserves, per-sleeve MaxOwnSlots caps,
 // and cycle/portfolio slot limits in canonical deterministic order identically across Live, DryRun, and Replay.
 func EvaluatePortfolioCandidateGate(cand DuoCandidate, in PortfolioGateInput, cfg EvaluatorConfig) (allowed bool, reason, subReason string) {
-	if IsSLV5Strategy(cand.StrategyID) {
-		if in.BaseAcceptedInCycle {
-			return false, "STANDBY_IDLE_WINDOW_NOT_MET", ""
-		}
-		if okSB, sbReason := CanEvaluateStandbySleeve(cfg.SLV5, in.ActiveBaseSlots, in.LastBaseEntryTime, in.Now); !okSB {
-			return false, sbReason, ""
-		}
-		if okOwn, ownReason, ownSub := CheckStandbyOwnSlotLimit(cand, in.ActiveStandbySlots, cfg); !okOwn {
-			return false, ownReason, ownSub
-		}
-	}
 	if in.HasActiveOwnSlots {
 		if okSleeveOwn, ownReason, ownSub := CheckSleeveOwnSlotLimit(cand, in.ActiveOwnSlots, cfg); !okSleeveOwn {
 			return false, ownReason, ownSub
@@ -80,19 +59,14 @@ func EvaluatePortfolioCandidateGate(cand DuoCandidate, in PortfolioGateInput, cf
 }
 
 func candidatePriorityTier(strategyID string) int {
-	if spec, ok := LookupSleeveSpec(strategyID); ok {
-		if spec.IsStandby {
-			return 2
-		}
-		if spec.IsCompanion {
-			return 1
-		}
+	if spec, ok := LookupSleeveSpec(strategyID); ok && spec.IsCompanion {
+		return 1
 	}
 	return 0
 }
 
 // CompareDuoCandidates defines deterministic cycle-ranking order across Replay Backtest, DryRun, and Live:
-// base sleeves (SLV2/SLV3/SLV4) before companion sleeves (SLV6) before standby (SLV5),
+// base sleeves (SLV2/SLV3) before companion sleeves (SLV6),
 // then higher Score first, then higher Vol24hUSDT for companion tie-break, then Symbol ascending, then StrategyID ascending.
 func CompareDuoCandidates(a, b DuoCandidate) int {
 	aTier := candidatePriorityTier(a.StrategyID)
@@ -148,14 +122,6 @@ func CheckCycleSlotLimits(
 	}
 	if symbolAlreadyActive {
 		return false, "SYMBOL_ALREADY_ACTIVE", ""
-	}
-	return true, "", ""
-}
-
-// CheckStandbyOwnSlotLimit enforces StandbyMaxOwnSlots for SLV5 across Replay Backtest, DryRun, and Live.
-func CheckStandbyOwnSlotLimit(cand DuoCandidate, activeStandbySlots int, cfg EvaluatorConfig) (allowed bool, reason, subReason string) {
-	if IsSLV5Strategy(cand.StrategyID) && cfg.SLV5.StandbyMaxOwnSlots > 0 && activeStandbySlots >= cfg.SLV5.StandbyMaxOwnSlots {
-		return false, "STANDBY_MAX_OWN_SLOTS_REACHED", fmt.Sprintf("SLV5_%d_MAX_%d", activeStandbySlots, cfg.SLV5.StandbyMaxOwnSlots)
 	}
 	return true, "", ""
 }

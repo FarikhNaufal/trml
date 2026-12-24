@@ -592,29 +592,22 @@ func TestAppLifecycle_HydrateInitAndShutdownGracefully(t *testing.T) {
 	cfg.Duo.SLV2.CooldownMinutes = 120
 	cfg.Duo.SLV3.Enabled = true
 	cfg.Duo.SLV3.CooldownMinutes = 120
-	cfg.Duo.SLV4.Enabled = true
-	cfg.Duo.SLV4.CooldownMinutes = 120
-	cfg.Duo.SLV5.Enabled = true
-	cfg.Duo.SLV5.CooldownMinutes = 120
 
 	slGuardCfg := strategy.StoplossGuardConfig{TradeLimit: 1, Lookback: time.Hour, StopDuration: time.Hour}
 	evalCfg := strategy.FromAppConfig(*cfg)
 	evalCfg.StoplossGuard = slGuardCfg
 	eng := &BotEngine{
-		cfg:               cfg,
-		repo:              repo,
-		client:            exchange.NewClient("http://127.0.0.1:0", "", ""),
-		slv2CooldownExits: make(map[string]storage.RecentExitRecord),
-		slv3CooldownExits: make(map[string]storage.RecentExitRecord),
-		slv4CooldownExits: make(map[string]storage.RecentExitRecord),
-		slv5CooldownExits: make(map[string]storage.RecentExitRecord),
-		slGuard:           strategy.NewStoplossGuard(slGuardCfg),
-		evaluatorCfg:      evalCfg,
+		cfg:           cfg,
+		repo:          repo,
+		client:        exchange.NewClient("http://127.0.0.1:0", "", ""),
+		cooldownExits: make(map[string]map[string]storage.RecentExitRecord),
+		slGuard:       strategy.NewStoplossGuard(slGuardCfg),
+		evaluatorCfg:  evalCfg,
 	}
 
 	eng.hydrateStartupCooldownsAndGuard(ctx, now)
-	if _, ok := eng.slv3CooldownExits["BTCUSDT"]; !ok {
-		t.Fatalf("expected SLV3 exit hydrated into slv3CooldownExits")
+	if _, ok := eng.cooldownExits[strategy.StrategyIDSLV3Trend2hShort]["BTCUSDT"]; !ok {
+		t.Fatalf("expected SLV3 exit hydrated into cooldownExits")
 	}
 	if paused, _ := eng.slGuard.IsPaused(now); !paused {
 		t.Fatalf("expected StoplossGuard hydrated as paused from recent STOP_LOSS")

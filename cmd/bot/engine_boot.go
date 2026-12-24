@@ -14,7 +14,6 @@ import (
 	"trml/internal/exchange"
 	"trml/internal/model"
 	"trml/internal/storage"
-	"trml/internal/strategy"
 )
 
 func storedPositionMatchesExchange(sp storage.StoredLivePosition, actualSide model.Side, exQty, exEntry decimal.Decimal) (bool, string) {
@@ -723,39 +722,6 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 }
 
 // nextDuoEvalDelay waits until 6 seconds after the next UTC 2h boundary (covering 2h SLV3 & 4h SLV2 closes).
-func (e *BotEngine) hydrateLastBaseEntryTime(ctx context.Context, repo *storage.SQLiteRepository, stateMode string) {
-	if e == nil {
-		return
-	}
-	var latest time.Time
-	if repo != nil {
-		if t, err := repo.GetLatestBaseEntryTimeForMode(ctx, stateMode); err == nil && t.After(latest) {
-			latest = t
-		}
-	}
-	if e.broker != nil {
-		for _, pos := range e.broker.GetActivePositions() {
-			upStrat := strings.ToUpper(strings.TrimSpace(pos.StrategyID))
-			if upStrat == "" || upStrat == "UNKNOWN" || strategy.IsSLV5Strategy(upStrat) || pos.OpenTimeUTC == "" {
-				continue
-			}
-			if t, err := time.Parse(time.RFC3339Nano, pos.OpenTimeUTC); err == nil && t.After(latest) {
-				latest = t
-			} else if t, err := time.Parse(time.RFC3339, pos.OpenTimeUTC); err == nil && t.After(latest) {
-				latest = t
-			}
-		}
-	}
-	if !latest.IsZero() {
-		e.lastBaseEntryMu.Lock()
-		if latest.After(e.lastBaseEntryTime) {
-			e.lastBaseEntryTime = latest.UTC()
-		}
-		e.lastBaseEntryMu.Unlock()
-		slog.Info("hydrated standby gate lastBaseEntryTime", "mode", stateMode, "lastBaseEntryUTC", latest.UTC())
-	}
-}
-
 type commissionRateGetter interface {
 	GetCommissionRate(ctx context.Context, symbol string) (exchange.CommissionRateResponse, error)
 }

@@ -64,19 +64,6 @@ func TestSelectLiquidUniverse_FiltersAndRanking(t *testing.T) {
 		t.Fatalf("expected SelectedCount=3, got %d", res.Diagnostics.SelectedCount)
 	}
 
-	// SLV4-only configuration must still populate SLV4Symbols & AllMonitored cleanly
-	slv4OnlyCfg := UniverseConfig{
-		MaxSpreadPct:      0.15,
-		MinListingAgeDays: 180,
-		SLV4Enabled:       true,
-		SLV4MinVol24h:     25_000_000,
-		SLV4TopN:          250,
-	}
-	res4 := SelectLiquidUniverse(filters, vol24, books, now, slv4OnlyCfg)
-	if len(res4.SLV4Symbols) != 3 || res4.Diagnostics.SLV4Eligible != 3 || len(res4.AllMonitored) != 3 {
-		t.Fatalf("expected SLV4-only universe to include 3 liquid symbols, got slv4=%v diag=%+v", res4.SLV4Symbols, res4.Diagnostics)
-	}
-
 	// SLV6 must exclude symbols with MinNotional > $10 (e.g. ETHUSDT $20) BEFORE TopN slicing, while keeping them for SLV2/3
 	filters["ETHUSDT"] = model.ExchangeFilter{OnboardDate: mature, MinNotional: decimal.NewFromFloat(20)}
 	filters["SOLUSDT"] = model.ExchangeFilter{OnboardDate: mature, MinNotional: decimal.NewFromFloat(5)}

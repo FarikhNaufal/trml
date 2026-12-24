@@ -13,7 +13,6 @@ import (
 	"github.com/shopspring/decimal"
 	"trml/internal/broker/protection"
 	"trml/internal/model"
-	"trml/internal/strategy"
 )
 
 type VirtualPendingOrder struct {
@@ -158,7 +157,6 @@ type DryRunBroker struct {
 	GetBestQuoteFn               func(symbol string) (bestBid, bestAsk float64, ok bool)
 	GetFundingIntervalHoursFn    func(symbol string) float64
 	FetchFundingHistoryFn        func(symbol string, startUTC, endUTC time.Time) ([]FundingSettlementRecord, error)
-	LastBaseEntryFillTime        time.Time
 
 	appliedFundingEpochs    map[string]map[int64]bool
 	fundingRecoveryInFlight map[string]bool
@@ -396,22 +394,6 @@ func (d *DryRunBroker) RestoreOpenPosition(pos *VirtualOpenPosition) {
 		d.RealizedEquityUSDT = d.RealizedEquityUSDT.Sub(entryFeeRem).Sub(pos.FundingPaid)
 	}
 	d.OpenPositions[pos.Symbol] = pos
-	if strategy.IsBaseDuoStrategy(pos.StrategyID) && pos.OpenTime.After(d.LastBaseEntryFillTime) {
-		d.LastBaseEntryFillTime = pos.OpenTime
-	}
-}
-
-// GetLastBaseEntryFillTime returns the timestamp of the most recent filled base sleeve entry.
-func (d *DryRunBroker) GetLastBaseEntryFillTime() time.Time {
-	d.Mu.Lock()
-	defer d.Mu.Unlock()
-	return d.LastBaseEntryFillTime
-}
-
-func (d *DryRunBroker) recordBaseEntryFillLocked(strategyID string, fillAt time.Time) {
-	if strategy.IsBaseDuoStrategy(strategyID) && !fillAt.IsZero() && fillAt.After(d.LastBaseEntryFillTime) {
-		d.LastBaseEntryFillTime = fillAt
-	}
 }
 
 func (d *DryRunBroker) enqueuePositionEvent(evt PositionEvent) {
@@ -688,7 +670,6 @@ func (d *DryRunBroker) SubmitLimitEntry(intent model.OrderIntent) (bool, error) 
 			LastFundingEpoch: now.UTC().Unix() / d.fundingEpochIntervalSec(intent.Symbol),
 		}
 		d.OpenPositions[intent.Symbol] = pos
-		d.recordBaseEntryFillLocked(intent.StrategyID, now)
 
 		d.enqueuePositionEvent(PositionEvent{
 			Type: PositionEventSave,
@@ -1369,7 +1350,6 @@ func (d *DryRunBroker) syncPartialFillToOpenPositionLocked(ord *VirtualPendingOr
 			LastFundingEpoch: now.UTC().Unix() / d.fundingEpochIntervalSec(ord.Intent.Symbol),
 		}
 		d.OpenPositions[ord.Intent.Symbol] = pos
-		d.recordBaseEntryFillLocked(ord.Intent.StrategyID, now)
 	} else {
 		// Posisi sudah ada (bisa jadi sebagian sudah di-close oleh TP1).
 		// Tambahkan kuantitas chunk baru ke Qty & InitialQty secara inkremental tanpa menimpa status runner TP1.

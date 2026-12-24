@@ -208,8 +208,7 @@ func TestReconcileMarketStreams_UpgradesIdleSymbolToActiveAndDowngradesBack(t *t
 func TestRecordSymbolExitForStrategy_IsolatedCooldownsAndStoplossGuard(t *testing.T) {
 	t0 := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 	eng := &BotEngine{
-		slv2CooldownExits: make(map[string]storage.RecentExitRecord),
-		slv3CooldownExits: make(map[string]storage.RecentExitRecord),
+		cooldownExits: make(map[string]map[string]storage.RecentExitRecord),
 		slGuard: strategy.NewStoplossGuard(strategy.StoplossGuardConfig{
 			TradeLimit:   2,
 			Lookback:     24 * time.Hour,
@@ -222,17 +221,17 @@ func TestRecordSymbolExitForStrategy_IsolatedCooldownsAndStoplossGuard(t *testin
 	eng.recordSymbolExitForStrategy("XRPUSDT", strategy.StrategyIDSLV3Trend2hShort, t0.Add(2*time.Minute), "STOP_LOSS")
 	eng.recordSymbolExitForStrategy("AVAXUSDT", "", t0.Add(3*time.Minute), "ORPHAN_EMERGENCY_CLOSE")
 
-	if _, ok := eng.slv2CooldownExits["ETHUSDT"]; !ok {
-		t.Fatalf("expected ETHUSDT in slv2CooldownExits")
+	if _, ok := eng.cooldownExits[strategy.StrategyIDSLV2CTA4hLong]["ETHUSDT"]; !ok {
+		t.Fatalf("expected ETHUSDT in SLV2 cooldownExits")
 	}
-	if _, leaked := eng.slv3CooldownExits["ETHUSDT"]; leaked {
-		t.Fatalf("ETHUSDT should not leak into slv3CooldownExits")
+	if _, leaked := eng.cooldownExits[strategy.StrategyIDSLV3Trend2hShort]["ETHUSDT"]; leaked {
+		t.Fatalf("ETHUSDT should not leak into SLV3 cooldownExits")
 	}
-	if _, ok2 := eng.slv2CooldownExits["AVAXUSDT"]; !ok2 {
-		t.Fatalf("expected empty strategyID fallback to record AVAXUSDT in slv2CooldownExits")
+	if _, ok2 := eng.cooldownExits[strategy.StrategyIDSLV2CTA4hLong]["AVAXUSDT"]; !ok2 {
+		t.Fatalf("expected empty strategyID fallback to record AVAXUSDT in SLV2 cooldownExits")
 	}
-	if _, ok3 := eng.slv3CooldownExits["AVAXUSDT"]; !ok3 {
-		t.Fatalf("expected empty strategyID fallback to record AVAXUSDT in slv3CooldownExits")
+	if _, ok3 := eng.cooldownExits[strategy.StrategyIDSLV3Trend2hShort]["AVAXUSDT"]; !ok3 {
+		t.Fatalf("expected empty strategyID fallback to record AVAXUSDT in SLV3 cooldownExits")
 	}
 	paused, until := eng.slGuard.IsPaused(t0.Add(4 * time.Minute))
 	if !paused || !until.Equal(t0.Add(2*time.Minute+12*time.Hour)) {
@@ -345,10 +344,9 @@ func TestEvaluateDuoBarWithData_SubmitsBothSleevesAndUpdatesTelemetry(t *testing
 		slv2Set:           make(map[string]bool),
 		slv3Set:           make(map[string]bool),
 		duoQuoteCache:     make(map[string]duoCachedQuote),
-		exchangeFilters:   make(map[string]model.ExchangeFilter),
-		slv2CooldownExits: make(map[string]storage.RecentExitRecord),
-		slv3CooldownExits: make(map[string]storage.RecentExitRecord),
-		slGuard:           strategy.NewStoplossGuard(evalCfg.StoplossGuard),
+		exchangeFilters: make(map[string]model.ExchangeFilter),
+		cooldownExits:   make(map[string]map[string]storage.RecentExitRecord),
+		slGuard:         strategy.NewStoplossGuard(evalCfg.StoplossGuard),
 		candles2h:         make(map[string][]model.Candle),
 		candles4h:         make(map[string][]model.Candle),
 		evaluatorCfg:      evalCfg,
@@ -576,10 +574,9 @@ func TestEvaluateDuoBarWithData_SubmitsBothSleevesAndUpdatesTelemetry(t *testing
 			slv2Set:           make(map[string]bool),
 			slv3Set:           make(map[string]bool),
 			duoQuoteCache:     make(map[string]duoCachedQuote),
-			exchangeFilters:   make(map[string]model.ExchangeFilter),
-			slv2CooldownExits: make(map[string]storage.RecentExitRecord),
-			slv3CooldownExits: make(map[string]storage.RecentExitRecord),
-			slGuard:           strategy.NewStoplossGuard(evalCap.StoplossGuard),
+			exchangeFilters: make(map[string]model.ExchangeFilter),
+			cooldownExits:   make(map[string]map[string]storage.RecentExitRecord),
+			slGuard:         strategy.NewStoplossGuard(evalCap.StoplossGuard),
 			candles2h:         make(map[string][]model.Candle),
 			candles4h:         make(map[string][]model.Candle),
 			evaluatorCfg:      evalCap,
@@ -644,7 +641,7 @@ func TestBotEngine_IgnoreOrphanAndFailClosedLiveVerification(t *testing.T) {
 		cfg: &cfg, client: exchange.NewClient(ts.URL, "k", "s"), broker: live, liveBroker: live, repo: repo,
 		evaluatorCfg: strategy.FromAppConfig(cfg), universeCfg: scanner.FromAppConfig(&cfg),
 		activeStates: make(map[string]*model.SymbolState), candles2h: make(map[string][]model.Candle), candles4h: make(map[string][]model.Candle),
-		slv2CooldownExits: make(map[string]storage.RecentExitRecord), slv3CooldownExits: make(map[string]storage.RecentExitRecord),
+		cooldownExits: make(map[string]map[string]storage.RecentExitRecord),
 	}
 	matureDate := barEndUTC.AddDate(-1, 0, 0)
 	f := model.ExchangeFilter{TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.01), MinNotional: decimal.NewFromFloat(5), OnboardDate: matureDate}
@@ -814,261 +811,6 @@ func TestBotEngine_FundingIntervalHoursLookup(t *testing.T) {
 	}
 }
 
-func TestSLV5_ColdBootOddHourHydrationAndStandbyGate(t *testing.T) {
-	cfg, err := config.LoadConfigFile("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.DryRun = true
-	cfg.Duo.SLV2.Enabled = false
-	cfg.Duo.SLV3.Enabled = false
-	cfg.Duo.SLV4.Enabled = false
-	cfg.Duo.SLV5.Enabled = true
-	cfg.Duo.SLV5.TopN = 0
-	cfg.Duo.SLV5.MinVolume24hUSDT = 0
-	cfg.Duo.SLV5.StandbyMaxBaseSlots = 1
-	cfg.Duo.SLV5.StandbyMinIdle = 18 * time.Hour
-	cfg.Duo.SLV5.StandbyMaxOwnSlots = 1
-	cfg.MaxSlots = 6
-
-	now := time.Now().UTC()
-	barEndUTC := now.Truncate(time.Hour)
-	if barEndUTC.Hour()%4 == 0 {
-		barEndUTC = barEndUTC.Add(-time.Hour) // Force an odd/non-4h UTC hour!
-	}
-	latest4hEnd := barEndUTC.Truncate(4 * time.Hour)
-
-	db, err := storage.OpenDB(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = db.Close() }()
-	repo := storage.NewRepository(db)
-
-	dry := broker.NewDryRunBroker(decimal.NewFromInt(1000), broker.DryRunConfig{
-		MaxSlots: cfg.MaxSlots, MaxDailyDrawdownPct: cfg.MaxDailyDrawdown, AccountLeverage: cfg.Leverage,
-		TrailingEnabled: true, ChandelierTrailing: true, TrailingDistanceATR: 2.8,
-		MaxHoldingDuration: 48 * time.Hour, StrategyExitProfiles: strategy.BuildDuoExitProfiles(cfg),
-	})
-	defer dry.Close()
-
-	// Build BTC 4h (220 bars, CHOP), SOL/ADA 4h downtrend (80 bars), and SOL/ADA 1h pullback breakdown (220 bars).
-	btc4h := make([]model.Candle, 220)
-	for i := range btc4h {
-		openT := latest4hEnd.Add(time.Duration(i-220) * 4 * time.Hour)
-		btc4h[i] = model.Candle{
-			OpenTime: openT, CloseTime: openT.Add(4*time.Hour - time.Millisecond),
-			Open: 60000, High: 60100, Low: 59900, Close: 60000, QuoteVolumeUSDT: 5e8,
-		}
-	}
-	down4h := make([]model.Candle, 80)
-	for i := range down4h {
-		px := 200.0 - float64(i)*1.2
-		openT := latest4hEnd.Add(time.Duration(i-80) * 4 * time.Hour)
-		down4h[i] = model.Candle{
-			OpenTime: openT, CloseTime: openT.Add(4*time.Hour - time.Millisecond),
-			Open: px + 0.5, High: px + 1.0, Low: px - 1.0, Close: px, QuoteVolumeUSDT: 4e7,
-		}
-	}
-	makeDown1h := func() []model.Candle {
-		c1 := make([]model.Candle, 220)
-		for i := 0; i < 216; i++ {
-			px := 150.0 - float64(i)*0.25
-			openT := barEndUTC.Add(time.Duration(i-220) * time.Hour)
-			c1[i] = model.Candle{
-				OpenTime: openT, CloseTime: openT.Add(time.Hour - time.Millisecond),
-				Open: px + 0.3, High: px + 0.6, Low: px - 0.6, Close: px, QuoteVolumeUSDT: 2e6,
-			}
-		}
-		lastClosed := c1[215].Close
-		// 3 pullback bars bouncing above mild high/close near EMA20, staying below EMA50.
-		for j := 0; j < 3; j++ {
-			idx := 216 + j
-			px := lastClosed + 0.5*float64(j+1)
-			openT := barEndUTC.Add(time.Duration(idx-220) * time.Hour)
-			c1[idx] = model.Candle{
-				OpenTime: openT, CloseTime: openT.Add(time.Hour - time.Millisecond),
-				Open: px - 0.1, High: px + 3.0, Low: px - 0.2, Close: px, QuoteVolumeUSDT: 2.2e6,
-			}
-		}
-		// Trigger red bar breaking prior low with RVOL >= 1.1.
-		openT := barEndUTC.Add(-time.Hour)
-		trigC := c1[218].Low - 0.8
-		c1[219] = model.Candle{
-			OpenTime: openT, CloseTime: openT.Add(time.Hour - time.Millisecond),
-			Open: c1[218].Close, High: c1[218].Close + 0.2, Low: trigC - 0.2, Close: trigC, QuoteVolumeUSDT: 5e6,
-		}
-		return c1
-	}
-	oneHMap := map[string][]model.Candle{"SOLUSDT": makeDown1h(), "ADAUSDT": makeDown1h()}
-
-	fetchFn := func(sym, interval string, limit int) []model.Candle {
-		switch interval {
-		case "4h":
-			if sym == BenchmarkSymbol {
-				return btc4h
-			}
-			return down4h
-		case "1h":
-			return oneHMap[sym]
-		}
-		return nil
-	}
-
-	mature := now.AddDate(-1, 0, 0)
-	ef := model.ExchangeFilter{TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.01), MinQty: decimal.NewFromFloat(0.01), MinNotional: decimal.NewFromFloat(5), OnboardDate: mature}
-	filters := map[string]model.ExchangeFilter{"BTCUSDT": ef, "SOLUSDT": ef, "ADAUSDT": ef}
-	volMap := map[string]float64{"BTCUSDT": 5e9, "SOLUSDT": 8e7, "ADAUSDT": 6e7}
-	bookMap := map[string]model.BookQuote{
-		"BTCUSDT": {BestBid: 59995, BestAsk: 60005},
-		"SOLUSDT": {BestBid: 95.0, BestAsk: 95.05},
-		"ADAUSDT": {BestBid: 95.0, BestAsk: 95.05},
-	}
-	premMap := map[string]exchange.PremiumIndexQuote{
-		"BTCUSDT": {MarkPrice: 60000, LastFundingRate: 0.0001},
-		"SOLUSDT": {MarkPrice: 95.02, LastFundingRate: 0.0001},
-		"ADAUSDT": {MarkPrice: 95.02, LastFundingRate: 0.0001},
-	}
-
-	evalCfg := strategy.FromAppConfig(*cfg)
-	eng := &BotEngine{
-		cfg: cfg, repo: repo, broker: dry, dryRunBroker: dry,
-		activeStates: make(map[string]*model.SymbolState), slv2Set: make(map[string]bool),
-		slv3Set: make(map[string]bool), slv4Set: make(map[string]bool), slv5Set: make(map[string]bool),
-		duoQuoteCache: make(map[string]duoCachedQuote), exchangeFilters: filters,
-		slv2CooldownExits: make(map[string]storage.RecentExitRecord), slv3CooldownExits: make(map[string]storage.RecentExitRecord),
-		slv4CooldownExits: make(map[string]storage.RecentExitRecord), slv5CooldownExits: make(map[string]storage.RecentExitRecord),
-		slGuard:   strategy.NewStoplossGuard(evalCfg.StoplossGuard),
-		candles1h: make(map[string][]model.Candle), candles2h: make(map[string][]model.Candle), candles4h: make(map[string][]model.Candle),
-		evaluatorCfg: evalCfg, universeCfg: scanner.FromAppConfig(cfg),
-		lastBaseEntryTime: now.Add(-6 * time.Hour), // Recent base entry (< 18h) must gate SLV5!
-	}
-
-	eng.evaluateDuoBarWithData(context.Background(), barEndUTC, filters, volMap, bookMap, premMap, fetchFn)
-	if slots := eng.broker.GetActiveSlotCount(); slots != 0 {
-		t.Fatalf("expected SLV5 gated when lastBaseEntryTime is 6h ago (<18h), got slots=%d", slots)
-	}
-
-	// Now advance idle beyond 18h -> cold-boot odd hour must auto-hydrate BTC+symbols 4h klines and open exactly 1 SLV5 position!
-	eng.lastBaseEntryMu.Lock()
-	eng.lastBaseEntryTime = now.Add(-20 * time.Hour)
-	eng.lastBaseEntryMu.Unlock()
-	eng.evaluateDuoBarWithData(context.Background(), barEndUTC, filters, volMap, bookMap, premMap, fetchFn)
-	if !eng.lastBTCRegimeValid {
-		t.Fatalf("expected cold-boot odd hour to auto-hydrate BTC 4h regime")
-	}
-	pos := eng.broker.GetActivePositions()
-	if len(pos) != 1 || pos[0].StrategyID != strategy.StrategyIDSLV5Pullback1hShort {
-		t.Fatalf("expected exactly 1 SLV5 position (OwnCap=1), got %+v", pos)
-	}
-	if telem := eng.getTelemetry(); !telem.SLV5Enabled || telem.SLV5Count != 2 {
-		t.Fatalf("expected SLV5 telemetry enabled with count=2, got %+v", telem)
-	}
-	if diag := eng.getScanDiagnostics(); diag == nil || diag.SLV5Eligible != 2 {
-		t.Fatalf("expected SLV5Eligible=2 in diagnostics, got %+v", diag)
-	}
-
-	// Adversarial Check A: Cached stale 4h bars on SLV5 symbol when odd-hour 4h fetch fails must reject with STALE_4H_CANDLE!
-	nextHour := barEndUTC.Add(time.Hour)
-	if nextHour.Hour()%4 == 0 {
-		nextHour = nextHour.Add(time.Hour)
-	}
-	stale4hBars := down4h[:65] // Ends days earlier than latest4hEnd of nextHour
-	eng.barMu.Lock()
-	eng.candles4h["ADAUSDT"] = slices.Clone(stale4hBars)
-	eng.candles4h[BenchmarkSymbol] = slices.Clone(btc4h)
-	eng.barMu.Unlock()
-	eng.evaluateDuoBarWithData(context.Background(), nextHour, filters, volMap, bookMap, premMap, func(sym, interval string, limit int) []model.Candle {
-		if interval == "1h" && sym == "ADAUSDT" {
-			c1 := makeDown1h()
-			for i := range c1 {
-				openT := nextHour.Add(time.Duration(i-len(c1)) * time.Hour)
-				c1[i].OpenTime = openT
-				c1[i].CloseTime = openT.Add(time.Hour - time.Millisecond)
-			}
-			return c1
-		}
-		return nil // fail 4h refresh for ADAUSDT & BTC
-	})
-	var adaRejReason string
-	_ = db.RawConn().QueryRow(`SELECT reject_reason_code FROM signal_audit_log WHERE symbol = 'ADAUSDT' ORDER BY id DESC LIMIT 1`).Scan(&adaRejReason)
-	if adaRejReason != "STALE_4H_CANDLE" {
-		t.Fatalf("expected ADAUSDT with stale cached 4h bars and failed refresh to reject STALE_4H_CANDLE, got %q", adaRejReason)
-	}
-
-	// Adversarial Check B: hydrateLastBaseEntryTime must ignore UNKNOWN active positions (orphan DB-less boot restore).
-	unknownMock := &mockLastBaseBroker{
-		positions: []broker.ActivePositionDTO{{
-			Symbol:      "ORPHANUSDT",
-			StrategyID:  "UNKNOWN",
-			OpenTimeUTC: nextHour.Format(time.RFC3339Nano),
-		}},
-	}
-	eng2 := &BotEngine{
-		cfg: cfg, broker: unknownMock, lastBaseEntryTime: nextHour.Add(-30 * time.Hour),
-	}
-	eng2.hydrateLastBaseEntryTime(context.Background(), repo, "DRY_RUN")
-	if eng2.lastBaseEntryTime.After(nextHour.Add(-25 * time.Hour)) {
-		t.Fatalf("expected UNKNOWN orphan position NOT to overwrite lastBaseEntryTime, got %v", eng2.lastBaseEntryTime)
-	}
-
-	// Adversarial Check C: Concurrent BTC 4h telemetry update vs evaluation & stale bar open rejection.
-	staleBTCEnd := latest4hEnd.Add(4 * time.Hour)
-	oddAfterStale4h := staleBTCEnd.Add(time.Hour)
-	eng3 := &BotEngine{
-		cfg: cfg, repo: repo, broker: broker.NewDryRunBroker(decimal.NewFromInt(200), broker.DryRunConfig{MaxSlots: 6, AccountLeverage: 8}),
-		activeStates: make(map[string]*model.SymbolState), duoQuoteCache: make(map[string]duoCachedQuote),
-		exchangeFilters: filters, slv5CooldownExits: make(map[string]storage.RecentExitRecord),
-		evaluatorCfg: evalCfg, universeCfg: scanner.FromAppConfig(cfg),
-		candles1h: make(map[string][]model.Candle), candles2h: make(map[string][]model.Candle),
-		candles4h: map[string][]model.Candle{
-			BenchmarkSymbol: slices.Clone(btc4h),
-			"ADAUSDT":       slices.Clone(down4h),
-		},
-		lastBTCRegime: strategy.BTCRegimeChop, lastBTCRegimeValid: true, lastBTCRegimeBarOpen: btc4h[len(btc4h)-1].OpenTime,
-		lastBaseEntryTime: oddAfterStale4h.Add(-24 * time.Hour),
-	}
-	defer eng3.broker.(*broker.DryRunBroker).Close()
-	// Simulate BTC regime bar being older than oddAfterStale4h's expectedBTC4hOpen while fetch fails -> SLV5 must see BTC_4H_REGIME_UNAVAILABLE (not poisoned stale regime)
-	eng3.evaluateDuoBarWithData(context.Background(), oddAfterStale4h, filters, volMap, bookMap, premMap, func(sym, interval string, limit int) []model.Candle {
-		if interval == "1h" && sym == "ADAUSDT" {
-			c1 := makeDown1h()
-			for i := range c1 {
-				openT := oddAfterStale4h.Add(time.Duration(i-len(c1)) * time.Hour)
-				c1[i].OpenTime = openT
-				c1[i].CloseTime = openT.Add(time.Hour - time.Millisecond)
-			}
-			return c1
-		}
-		if interval == "4h" && sym == "ADAUSDT" {
-			d4 := make([]model.Candle, len(down4h))
-			copy(d4, down4h)
-			for i := range d4 {
-				openT := staleBTCEnd.Add(time.Duration(i-len(d4)) * 4 * time.Hour)
-				d4[i].OpenTime = openT
-				d4[i].CloseTime = openT.Add(4*time.Hour - time.Millisecond)
-			}
-			return d4
-		}
-		return nil // fail BTC 4h fetch
-	})
-	var btcRej string
-	_ = db.RawConn().QueryRow(`SELECT reject_reason_code FROM signal_audit_log WHERE symbol = 'ADAUSDT' ORDER BY id DESC LIMIT 1`).Scan(&btcRej)
-	if btcRej != "BTC_4H_REGIME_UNAVAILABLE" {
-		t.Fatalf("expected stale BTC 4h bar open to block with BTC_4H_REGIME_UNAVAILABLE instead of sticky poisoning, got %q", btcRej)
-	}
-	if telem := eng3.getTelemetry(); telem.MacroRegime != "CHOP" {
-		t.Fatalf("expected telemetry MacroRegime CHOP preserved during transient BTC failure, got %q", telem.MacroRegime)
-	}
-}
-
-type mockLastBaseBroker struct {
-	broker.ExecutionBroker
-	positions []broker.ActivePositionDTO
-}
-
-func (m *mockLastBaseBroker) GetActivePositions() []broker.ActivePositionDTO { return m.positions }
-
 func TestBotEngine_StreamRestartUsesRootCtxInsteadOfCycleTimeout(t *testing.T) {
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	defer rootCancel()
@@ -1146,43 +888,6 @@ func TestBotEngine_StreamRestartUsesRootCtxInsteadOfCycleTimeout(t *testing.T) {
 	eng2.streamWg.Wait()
 }
 
-func TestBotEngine_UnfilledSLV3LimitDoesNotLockSLV5(t *testing.T) {
-	dry := broker.NewDryRunBroker(decimal.NewFromFloat(1000), broker.DryRunConfig{
-		MaxSlots:        6,
-		AccountLeverage: 8,
-		EntryOrderType:  "LIMIT",
-	})
-	defer dry.Close()
-
-	// Submit SLV3 LIMIT (pending, unfilled): GetLastBaseEntryFillTime must stay zero!
-	now := time.Now().UTC().Truncate(time.Hour)
-	ok, err := dry.SubmitLimitEntry(model.OrderIntent{
-		ClientOrderID:  "SLV3_PEND_1",
-		Symbol:         "SOLUSDT",
-		Side:           model.SideShort,
-		StrategyID:     strategy.StrategyIDSLV3Trend2hShort,
-		EntryOrderType: "LIMIT",
-		Qty:            decimal.NewFromFloat(1),
-		LimitPrice:     decimal.NewFromFloat(105),
-		SLPrice:        decimal.NewFromFloat(115),
-		CreatedAt:      now,
-		LimitTTL:       4 * time.Hour,
-	})
-	if !ok || err != nil {
-		t.Fatalf("expected pending SLV3 limit submit ok, got ok=%v err=%v", ok, err)
-	}
-	if fillT := dry.GetLastBaseEntryFillTime(); !fillT.IsZero() {
-		t.Fatalf("expected unfilled pending SLV3 limit NOT to set LastBaseEntryFillTime, got %v", fillT)
-	}
-
-	// Simulate fill on SLV3 LIMIT chunk -> stamps LastBaseEntryFillTime cleanly
-	fillAt := now.Add(15 * time.Minute)
-	dry.OnRealtimeTick("SOLUSDT", 104.9, 105.0, 105.0, 105.0, 5.0, false, fillAt)
-	if fillT := dry.GetLastBaseEntryFillTime(); !fillT.Equal(fillAt) {
-		t.Fatalf("expected filled SLV3 limit to set LastBaseEntryFillTime=%v, got %v", fillAt, fillT)
-	}
-}
-
 func TestStorageModeFromConfig_IsolatesTestnetVsMainnet(t *testing.T) {
 	if got := storageModeFromConfig(&config.Config{DryRun: true, Env: config.EnvMainnet}); got != "DRY_RUN" {
 		t.Fatalf("expected DRY_RUN, got %s", got)
@@ -1195,7 +900,7 @@ func TestStorageModeFromConfig_IsolatesTestnetVsMainnet(t *testing.T) {
 	}
 }
 
-func makeSLV4TestEngine(t *testing.T, equity float64) (*BotEngine, *storage.DB, time.Time, map[string]model.ExchangeFilter, map[string]float64, map[string]model.BookQuote, map[string]exchange.PremiumIndexQuote, func(sym, interval string, limit int) []model.Candle, float64) {
+func makeSLV2TestEngine(t *testing.T, equity float64) (*BotEngine, *storage.DB, time.Time, map[string]model.ExchangeFilter, map[string]float64, map[string]model.BookQuote, map[string]exchange.PremiumIndexQuote, func(sym, interval string, limit int) []model.Candle) {
 	t.Helper()
 	db, err := storage.OpenDB(":memory:")
 	if err != nil {
@@ -1234,23 +939,26 @@ func makeSLV4TestEngine(t *testing.T, equity float64) (*BotEngine, *storage.DB, 
 		DeductPendingMargin: true,
 		Duo: config.DuoStrategyConfig{
 			MinListingAgeDays: 30,
-			SLV2:              config.DuoSleeveConfig{Enabled: false},
-			SLV3:              config.DuoSleeveConfig{Enabled: false},
-			SLV4: config.DuoSleeveConfig{
+			SLV2: config.DuoSleeveConfig{
 				Enabled:            true,
 				TopN:               60,
-				MinVolume24hUSDT:   25_000_000,
-				MinRVOL20:          1.2,
-				EMATrend:           50,
-				HighLookback:       20,
-				MaxLongFundingRate: -0.0001,
+				MinVolume24hUSDT:   100_000_000,
+				MinER20:            0.20,
+				EMAFast:            12,
+				EMASlow:            36,
+				EMATrend:           200,
+				BlockBTC4hBear:     true,
 				SLATRMultiplier:    2.8,
 				MinSLDistancePct:   decimal.NewFromFloat(0.02),
 				MaxSLDistancePct:   0.08,
+				TrailingEnabled:    true,
+				ChandelierTrailing: true,
+				MaxHoldingDuration: 168 * time.Hour,
+				MaxLongFundingRate: 0.99,
 				RiskScale:          0.5,
 				EntryOrderType:     "MARKET",
 			},
-			SLV5: config.DuoSleeveConfig{Enabled: false},
+			SLV3: config.DuoSleeveConfig{Enabled: false},
 		},
 	}
 	evalCfg := strategy.FromAppConfig(cfg)
@@ -1265,21 +973,19 @@ func makeSLV4TestEngine(t *testing.T, equity float64) (*BotEngine, *storage.DB, 
 	})
 
 	eng := &BotEngine{
-		cfg:                 &cfg,
-		repo:                repo,
-		broker:              dry,
-		dryRunBroker:        dry,
-		activeStates:        make(map[string]*model.SymbolState),
-		duoQuoteCache:       make(map[string]duoCachedQuote),
-		exchangeFilters:     make(map[string]model.ExchangeFilter),
-		slv4CooldownExits:   make(map[string]storage.RecentExitRecord),
-		slGuard:             strategy.NewStoplossGuard(evalCfg.StoplossGuard),
-		candles1h:           make(map[string][]model.Candle),
-		candles2h:           make(map[string][]model.Candle),
-		candles4h:           make(map[string][]model.Candle),
-		settledFundingCache: make(map[string]exchange.SettledFundingRate),
-		evaluatorCfg:        evalCfg,
-		universeCfg:         scanner.FromAppConfig(&cfg),
+		cfg:             &cfg,
+		repo:            repo,
+		broker:          dry,
+		dryRunBroker:    dry,
+		activeStates:    make(map[string]*model.SymbolState),
+		duoQuoteCache:   make(map[string]duoCachedQuote),
+		exchangeFilters: make(map[string]model.ExchangeFilter),
+		cooldownExits:   make(map[string]map[string]storage.RecentExitRecord),
+		slGuard:         strategy.NewStoplossGuard(evalCfg.StoplossGuard),
+		candles2h:       make(map[string][]model.Candle),
+		candles4h:       make(map[string][]model.Candle),
+		evaluatorCfg:    evalCfg,
+		universeCfg:     scanner.FromAppConfig(&cfg),
 	}
 
 	matureDate := barEndUTC.AddDate(-1, 0, 0)
@@ -1291,45 +997,45 @@ func makeSLV4TestEngine(t *testing.T, equity float64) (*BotEngine, *storage.DB, 
 		OnboardDate: matureDate,
 	}
 	filters := map[string]model.ExchangeFilter{
-		"BTCUSDT":  baseFilter,
-		"ALLOUSDT": baseFilter,
+		"BTCUSDT": baseFilter,
+		"ETHUSDT": baseFilter,
 	}
 	volMap := map[string]float64{
-		"BTCUSDT":  2_000_000_000,
-		"ALLOUSDT": 80_000_000,
+		"BTCUSDT": 2_000_000_000,
+		"ETHUSDT": 500_000_000,
 	}
 	bookMap := map[string]model.BookQuote{
-		"BTCUSDT":  {BestBid: 80000, BestAsk: 80010},
-		"ALLOUSDT": {BestBid: 109.98, BestAsk: 110.02},
+		"BTCUSDT": {BestBid: 80000, BestAsk: 80010},
+		"ETHUSDT": {BestBid: 109.98, BestAsk: 110.02},
 	}
 	premMap := map[string]exchange.PremiumIndexQuote{
-		"BTCUSDT":  {MarkPrice: 80005, LastFundingRate: 0.0001},
-		"ALLOUSDT": {MarkPrice: 110.0, LastFundingRate: -0.000471},
+		"BTCUSDT": {MarkPrice: 80005, LastFundingRate: 0.0001},
+		"ETHUSDT": {MarkPrice: 110.0, LastFundingRate: 0.0001},
 	}
 
-	buildBreakout4h := func(wickHalf float64, volLast float64) []model.Candle {
+	buildCross4h := func(wickHalf float64, volLast float64) []model.Candle {
 		out := make([]model.Candle, 220)
 		for i := 0; i < 220; i++ {
 			openT := bar4hOpen.Add(time.Duration(i-219) * 4 * time.Hour)
-			px := 100.0 + float64(i)*0.02
-			qv := 5_000_000.0
-			if i >= 198 && i < 219 {
-				px = 104.0
+			px := 100.0 + float64(i)*0.01
+			qv := 15_000_000.0
+			if i >= 180 && i < 218 {
+				px = 99.0
 			}
 			op := px
+			if i == 218 {
+				op, px = 99.0, 99.5
+			}
 			if i == 219 {
-				px = 110.0
-				op = 104.2
+				op, px = 100.0, 110.0
 				qv = volLast
 			}
-			hi := max(op, px) + wickHalf
-			lo := min(op, px) - wickHalf
 			out[i] = model.Candle{
 				OpenTime:        openT,
 				CloseTime:       openT.Add(4*time.Hour - time.Millisecond),
 				Open:            op,
-				High:            hi,
-				Low:             lo,
+				High:            max(op, px) + wickHalf,
+				Low:             min(op, px) - wickHalf,
 				Close:           px,
 				VolumeBase:      10000,
 				QuoteVolumeUSDT: qv,
@@ -1338,8 +1044,8 @@ func makeSLV4TestEngine(t *testing.T, equity float64) (*BotEngine, *storage.DB, 
 		return out
 	}
 
-	btc4h := buildBreakout4h(10.0, 500_000_000)
-	alloLowATR := buildBreakout4h(0.4, 25_000_000) // ~1.0% SL -> passes 8% guard
+	btc4h := buildCross4h(10.0, 500_000_000)
+	ethLowATR := buildCross4h(0.4, 40_000_000)
 	fetchFn := func(sym, interval string, limit int) []model.Candle {
 		if interval != "4h" {
 			return nil
@@ -1347,154 +1053,45 @@ func makeSLV4TestEngine(t *testing.T, equity float64) (*BotEngine, *storage.DB, 
 		if sym == "BTCUSDT" {
 			return btc4h
 		}
-		if sym == "ALLOUSDT" {
-			return alloLowATR
+		if sym == "ETHUSDT" {
+			return ethLowATR
 		}
 		return nil
 	}
-	return eng, db, barEndUTC, filters, volMap, bookMap, premMap, fetchFn, 2.8
-}
-
-func TestEvaluateDuoBar_SLV4SettledFundingParity(t *testing.T) {
-	// 1. ALLOUSDT scenario: predictive LastFundingRate=-0.000471 vs settled +0.000050 -> REJECT!
-	eng, db, barEndUTC, filters, volMap, bookMap, premMap, fetchFn, _ := makeSLV4TestEngine(t, 1000.0)
-	defer func() {
-		eng.dryRunBroker.Close()
-		_ = db.Close()
-	}()
-	eng.fetchSettledFundingFn = func(ctx context.Context, symbol string, bEnd time.Time) (exchange.SettledFundingRate, bool, error) {
-		return exchange.SettledFundingRate{
-			Symbol:        symbol,
-			FundingTime:   bEnd.Add(-4 * time.Hour),
-			FundingRate:   0.000050,
-			IntervalHours: 8.0,
-		}, true, nil
-	}
-	eng.evaluateDuoBarWithData(context.Background(), barEndUTC, filters, volMap, bookMap, premMap, fetchFn)
-	if eng.broker.HasActiveOrderOrPosition("ALLOUSDT") {
-		t.Fatalf("expected ALLOUSDT rejected when settled funding is +0.000050 despite predictive -0.000471")
-	}
-	var rejReason string
-	var loggedFR float64
-	_ = db.RawConn().QueryRow(`SELECT reject_reason_code, funding_rate FROM signal_audit_log WHERE symbol='ALLOUSDT' ORDER BY id DESC LIMIT 1`).Scan(&rejReason, &loggedFR)
-	if rejReason != "SLV4_FUNDING_NOT_NEGATIVE_ENOUGH" || loggedFR != 0.000050 {
-		t.Fatalf("expected SLV4_FUNDING_NOT_NEGATIVE_ENOUGH with settled fr=0.000050, got %s fr=%v", rejReason, loggedFR)
-	}
-
-	// 1b. Post-close boundary timestamp (+2ms after barEndUTC) must be excluded (fail-closed STALE_FUNDING_FEED).
-	engBound, dbBound, barEndB, filtersB, volB, bookB, premB, fetchB, _ := makeSLV4TestEngine(t, 1000.0)
-	defer func() {
-		engBound.dryRunBroker.Close()
-		_ = dbBound.Close()
-	}()
-	engBound.fetchSettledFundingFn = func(ctx context.Context, symbol string, bEnd time.Time) (exchange.SettledFundingRate, bool, error) {
-		return exchange.SettledFundingRate{
-			Symbol:        symbol,
-			FundingTime:   bEnd.Add(2 * time.Millisecond),
-			FundingRate:   -0.00023553,
-			IntervalHours: 4.0,
-		}, true, nil
-	}
-	engBound.evaluateDuoBarWithData(context.Background(), barEndB, filtersB, volB, bookB, premB, fetchB)
-	var rejBound string
-	_ = dbBound.RawConn().QueryRow(`SELECT reject_reason_code FROM signal_audit_log WHERE symbol='ALLOUSDT' ORDER BY id DESC LIMIT 1`).Scan(&rejBound)
-	if rejBound != "STALE_FUNDING_FEED" {
-		t.Fatalf("expected boundary +2ms settlement excluded -> STALE_FUNDING_FEED, got %q", rejBound)
-	}
-
-	// 2. Settled funding negative (-0.0003 on 8h interval) even when predictive is +0.0001 -> APPROVE!
-	eng2, db2, barEnd2, filters2, vol2, book2, prem2, fetch2, _ := makeSLV4TestEngine(t, 1000.0)
-	defer func() {
-		eng2.dryRunBroker.Close()
-		_ = db2.Close()
-	}()
-	prem2["ALLOUSDT"] = exchange.PremiumIndexQuote{MarkPrice: 110.0, LastFundingRate: 0.0001}
-	var fetchCalls int
-	eng2.fetchSettledFundingFn = func(ctx context.Context, symbol string, bEnd time.Time) (exchange.SettledFundingRate, bool, error) {
-		fetchCalls++
-		return exchange.SettledFundingRate{
-			Symbol:        symbol,
-			FundingTime:   bEnd.Add(-4 * time.Hour), // 04:00 UTC on 8h interval -> next settlement at 12:00 UTC
-			FundingRate:   -0.0003,
-			IntervalHours: 8.0,
-		}, true, nil
-	}
-	eng2.evaluateDuoBarWithData(context.Background(), barEnd2, filters2, vol2, book2, prem2, fetch2)
-	if !eng2.broker.HasActiveOrderOrPosition("ALLOUSDT") {
-		t.Fatalf("expected ALLOUSDT approved when settled funding is -0.0003 despite positive predictive rate")
-	}
-	if fetchCalls != 1 {
-		t.Fatalf("expected 1 settled funding fetch call, got %d", fetchCalls)
-	}
-
-	// 3. Cache hit check: re-eval at 12:00:00 UTC (cutoff=11:59:59.999Z < 04:00+8h) must still hit cache (0 extra fetch calls)!
-	eng2.dryRunBroker.Mu.Lock()
-	delete(eng2.dryRunBroker.OpenPositions, "ALLOUSDT")
-	eng2.dryRunBroker.Mu.Unlock()
-	eng2.evaluateDuoBarWithData(context.Background(), barEnd2, filters2, vol2, book2, prem2, fetch2)
-	if fetchCalls != 1 {
-		t.Fatalf("expected cache hit with 0 extra fetch calls, got fetchCalls=%d", fetchCalls)
-	}
-
-	// 4. Fail-closed check: fetch error must reject STALE_FUNDING_FEED and NEVER fall back to predictive -0.000471!
-	eng3, db3, barEnd3, filters3, vol3, book3, prem3, fetch3, _ := makeSLV4TestEngine(t, 1000.0)
-	defer func() {
-		eng3.dryRunBroker.Close()
-		_ = db3.Close()
-	}()
-	eng3.fetchSettledFundingFn = func(ctx context.Context, symbol string, bEnd time.Time) (exchange.SettledFundingRate, bool, error) {
-		return exchange.SettledFundingRate{}, false, errors.New("api timeout")
-	}
-	eng3.evaluateDuoBarWithData(context.Background(), barEnd3, filters3, vol3, book3, prem3, fetch3)
-	if eng3.broker.HasActiveOrderOrPosition("ALLOUSDT") {
-		t.Fatalf("expected ALLOUSDT NOT approved when settled funding fetch fails")
-	}
-	var rej3 string
-	_ = db3.RawConn().QueryRow(`SELECT reject_reason_code FROM signal_audit_log WHERE symbol='ALLOUSDT' ORDER BY id DESC LIMIT 1`).Scan(&rej3)
-	if rej3 != "STALE_FUNDING_FEED" {
-		t.Fatalf("expected STALE_FUNDING_FEED fail-closed when settled funding unavailable, got %q", rej3)
-	}
+	return eng, db, barEndUTC, filters, volMap, bookMap, premMap, fetchFn
 }
 
 func TestEvaluateDuoBar_PreSizingSLSubReasonDiagnostics(t *testing.T) {
-	eng, db, barEndUTC, filters, volMap, bookMap, premMap, _, _ := makeSLV4TestEngine(t, 1000.0)
+	eng, db, barEndUTC, filters, volMap, bookMap, premMap, _ := makeSLV2TestEngine(t, 1000.0)
 	defer func() {
 		eng.dryRunBroker.Close()
 		_ = db.Close()
 	}()
-	eng.fetchSettledFundingFn = func(ctx context.Context, symbol string, bEnd time.Time) (exchange.SettledFundingRate, bool, error) {
-		return exchange.SettledFundingRate{
-			Symbol:        symbol,
-			FundingTime:   bEnd.Add(-4 * time.Hour),
-			FundingRate:   -0.0005,
-			IntervalHours: 8.0,
-		}, true, nil
-	}
 
 	bar4hOpen := barEndUTC.Add(-4 * time.Hour)
 	makeHighATR4h := func(wickHalf, lastVol float64) []model.Candle {
 		out := make([]model.Candle, 220)
 		for i := 0; i < 220; i++ {
 			openT := bar4hOpen.Add(time.Duration(i-219) * 4 * time.Hour)
-			px := 100.0 + float64(i)*0.02
-			qv := 5_000_000.0
-			if i >= 198 && i < 219 {
-				px = 104.0
+			px := 100.0 + float64(i)*0.01
+			qv := 15_000_000.0
+			if i >= 180 && i < 218 {
+				px = 99.0
 			}
 			op := px
+			if i == 218 {
+				op, px = 99.0, 99.5
+			}
 			if i == 219 {
-				px = 110.0
-				op = 104.2
+				op, px = 100.0, 110.0
 				qv = lastVol
 			}
-			hi := max(op, px) + wickHalf
-			lo := min(op, px) - wickHalf
 			out[i] = model.Candle{
 				OpenTime:        openT,
 				CloseTime:       openT.Add(4*time.Hour - time.Millisecond),
 				Open:            op,
-				High:            hi,
-				Low:             lo,
+				High:            max(op, px) + wickHalf,
+				Low:             min(op, px) - wickHalf,
 				Close:           px,
 				VolumeBase:      10000,
 				QuoteVolumeUSDT: qv,
@@ -1503,20 +1100,20 @@ func TestEvaluateDuoBar_PreSizingSLSubReasonDiagnostics(t *testing.T) {
 		return out
 	}
 	btc4h := makeHighATR4h(10.0, 500_000_000)
-	alloHighATR := makeHighATR4h(2.2, 25_000_000) // ATR ~4.4 => 2.8*4.4 = ~11.2% > 8% cap
+	ethHighATR := makeHighATR4h(2.2, 40_000_000)
 
 	eng.evaluateDuoBarWithData(context.Background(), barEndUTC, filters, volMap, bookMap, premMap, func(sym, interval string, limit int) []model.Candle {
 		if sym == "BTCUSDT" && interval == "4h" {
 			return btc4h
 		}
-		if sym == "ALLOUSDT" && interval == "4h" {
-			return alloHighATR
+		if sym == "ETHUSDT" && interval == "4h" {
+			return ethHighATR
 		}
 		return nil
 	})
 
 	var dec, reason, subReason string
-	_ = db.RawConn().QueryRow(`SELECT decision, reject_reason_code, reject_sub_reason FROM signal_audit_log WHERE symbol='ALLOUSDT' ORDER BY id DESC LIMIT 1`).Scan(&dec, &reason, &subReason)
+	_ = db.RawConn().QueryRow(`SELECT decision, reject_reason_code, reject_sub_reason FROM signal_audit_log WHERE symbol='ETHUSDT' ORDER BY id DESC LIMIT 1`).Scan(&dec, &reason, &subReason)
 	if dec != "REJECT" || reason != "SIZING_OR_SL_GUARD_FAILED" {
 		t.Fatalf("expected REJECT SIZING_OR_SL_GUARD_FAILED, got %s %s (%s)", dec, reason, subReason)
 	}
@@ -1525,70 +1122,61 @@ func TestEvaluateDuoBar_PreSizingSLSubReasonDiagnostics(t *testing.T) {
 	}
 
 	// Case B1: ~9.0% SL (inside 8%..10% shadow band) on $1000 equity & $5 minNotional -> QTY10_OK=true, still REJECT!
-	alloShadowBand := makeHighATR4h(1.75, 25_000_000) // ATR ~3.52 -> ~8.96% SL
+	ethShadowBand := makeHighATR4h(1.45, 40_000_000)
 	eng.evaluateDuoBarWithData(context.Background(), barEndUTC, filters, volMap, bookMap, premMap, func(sym, interval string, limit int) []model.Candle {
 		if sym == "BTCUSDT" && interval == "4h" {
 			return btc4h
 		}
-		if sym == "ALLOUSDT" && interval == "4h" {
-			return alloShadowBand
+		if sym == "ETHUSDT" && interval == "4h" {
+			return ethShadowBand
 		}
 		return nil
 	})
-	if eng.broker.HasActiveOrderOrPosition("ALLOUSDT") {
-		t.Fatalf("expected baseline 8%% cap to keep rejecting ALLOUSDT during shadow check")
+	if eng.broker.HasActiveOrderOrPosition("ETHUSDT") {
+		t.Fatalf("expected baseline 8%% cap to keep rejecting ETHUSDT during shadow check")
 	}
-	_ = db.RawConn().QueryRow(`SELECT decision, reject_reason_code, reject_sub_reason FROM signal_audit_log WHERE symbol='ALLOUSDT' ORDER BY id DESC LIMIT 1`).Scan(&dec, &reason, &subReason)
+	_ = db.RawConn().QueryRow(`SELECT decision, reject_reason_code, reject_sub_reason FROM signal_audit_log WHERE symbol='ETHUSDT' ORDER BY id DESC LIMIT 1`).Scan(&dec, &reason, &subReason)
 	if dec != "REJECT" || reason != "SIZING_OR_SL_GUARD_FAILED" || !strings.Contains(subReason, "|QTY10_OK=true|QTY10=") {
 		t.Fatalf("expected REJECT with |QTY10_OK=true|QTY10=..., got %s %s (%q)", dec, reason, subReason)
 	}
 
 	// Case B2: ~9.0% SL on $200 equity & $20 minNotional (RiskScale=0.5 -> $1 risk -> ~$11 notional < $20) -> QTY10_OK=false(MIN_NOTIONAL)!
-	engSmall, dbSmall, barEndSmall, filtersSmall, volSmall, bookSmall, premSmall, _, _ := makeSLV4TestEngine(t, 200.0)
+	engSmall, dbSmall, barEndSmall, filtersSmall, volSmall, bookSmall, premSmall, _ := makeSLV2TestEngine(t, 200.0)
 	defer func() {
 		engSmall.dryRunBroker.Close()
 		_ = dbSmall.Close()
 	}()
-	engSmall.fetchSettledFundingFn = eng.fetchSettledFundingFn
-	fAllo := filtersSmall["ALLOUSDT"]
-	fAllo.StepSize = decimal.NewFromFloat(0.01)
-	fAllo.MinQty = decimal.NewFromFloat(0.01)
-	fAllo.MinNotional = decimal.NewFromFloat(20.0)
-	filtersSmall["ALLOUSDT"] = fAllo
+	fEth := filtersSmall["ETHUSDT"]
+	fEth.StepSize = decimal.NewFromFloat(0.01)
+	fEth.MinQty = decimal.NewFromFloat(0.01)
+	fEth.MinNotional = decimal.NewFromFloat(20.0)
+	filtersSmall["ETHUSDT"] = fEth
 	engSmall.evaluateDuoBarWithData(context.Background(), barEndSmall, filtersSmall, volSmall, bookSmall, premSmall, func(sym, interval string, limit int) []model.Candle {
 		if sym == "BTCUSDT" && interval == "4h" {
 			return btc4h
 		}
-		if sym == "ALLOUSDT" && interval == "4h" {
-			return alloShadowBand
+		if sym == "ETHUSDT" && interval == "4h" {
+			return ethShadowBand
 		}
 		return nil
 	})
-	_ = dbSmall.RawConn().QueryRow(`SELECT decision, reject_reason_code, reject_sub_reason FROM signal_audit_log WHERE symbol='ALLOUSDT' ORDER BY id DESC LIMIT 1`).Scan(&dec, &reason, &subReason)
+	_ = dbSmall.RawConn().QueryRow(`SELECT decision, reject_reason_code, reject_sub_reason FROM signal_audit_log WHERE symbol='ETHUSDT' ORDER BY id DESC LIMIT 1`).Scan(&dec, &reason, &subReason)
 	if dec != "REJECT" || reason != "SIZING_OR_SL_GUARD_FAILED" || !strings.Contains(subReason, "|QTY10_OK=false(MIN_NOTIONAL)") {
 		t.Fatalf("expected REJECT with |QTY10_OK=false(MIN_NOTIONAL), got %s %s (%q)", dec, reason, subReason)
 	}
 }
 
 func TestEvaluateDuoBar_StaleCandleMiniRetryRecoversWithoutDuplicateOrders(t *testing.T) {
-	eng, db, barEndUTC, filters, volMap, bookMap, premMap, fetchFull, _ := makeSLV4TestEngine(t, 1000.0)
+	eng, db, barEndUTC, filters, volMap, bookMap, premMap, fetchFull := makeSLV2TestEngine(t, 1000.0)
 	defer func() {
 		eng.dryRunBroker.Close()
 		_ = db.Close()
 	}()
 	eng.staleCandleRetryDelay = 15 * time.Millisecond
-	eng.fetchSettledFundingFn = func(ctx context.Context, symbol string, bEnd time.Time) (exchange.SettledFundingRate, bool, error) {
-		return exchange.SettledFundingRate{
-			Symbol:        symbol,
-			FundingTime:   bEnd.Add(-4 * time.Hour),
-			FundingRate:   -0.0005,
-			IntervalHours: 8.0,
-		}, true, nil
-	}
 
 	btcFull := fetchFull("BTCUSDT", "4h", 250)
-	alloFull := fetchFull("ALLOUSDT", "4h", 250)
-	alloMissingClosing := slices.Clone(alloFull[:len(alloFull)-1])
+	ethFull := fetchFull("ETHUSDT", "4h", 250)
+	ethMissingClosing := slices.Clone(ethFull[:len(ethFull)-1])
 
 	var mu sync.Mutex
 	calls := make(map[string]int)
@@ -1603,11 +1191,11 @@ func TestEvaluateDuoBar_StaleCandleMiniRetryRecoversWithoutDuplicateOrders(t *te
 		if sym == "BTCUSDT" {
 			return btcFull
 		}
-		if sym == "ALLOUSDT" {
+		if sym == "ETHUSDT" {
 			if n == 1 {
-				return alloMissingClosing // closing candle not yet published on pass 1
+				return ethMissingClosing // closing candle not yet published on pass 1
 			}
-			return alloFull // published by pass 2 mini-retry
+			return ethFull // published by pass 2 mini-retry
 		}
 		return nil
 	}
@@ -1616,25 +1204,25 @@ func TestEvaluateDuoBar_StaleCandleMiniRetryRecoversWithoutDuplicateOrders(t *te
 
 	mu.Lock()
 	btcCalls := calls["BTCUSDT"]
-	alloCalls := calls["ALLOUSDT"]
+	ethCalls := calls["ETHUSDT"]
 	mu.Unlock()
-	if btcCalls != 1 || alloCalls != 2 {
-		t.Fatalf("expected BTCUSDT fetched 1x and ALLOUSDT retried once (2x), got btc=%d allo=%d", btcCalls, alloCalls)
+	if btcCalls != 1 || ethCalls != 2 {
+		t.Fatalf("expected BTCUSDT fetched 1x and ETHUSDT retried once (2x), got btc=%d eth=%d", btcCalls, ethCalls)
 	}
-	if !eng.broker.HasActiveOrderOrPosition("ALLOUSDT") {
-		t.Fatalf("expected ALLOUSDT recovered by mini-retry and opened")
+	if !eng.broker.HasActiveOrderOrPosition("ETHUSDT") {
+		t.Fatalf("expected ETHUSDT recovered by mini-retry and opened")
 	}
 	if slots := eng.broker.GetActiveSlotCount(); slots != 1 {
 		t.Fatalf("expected exactly 1 active position (no duplicate orders), got %d", slots)
 	}
 	var approveCount int
-	_ = db.RawConn().QueryRow(`SELECT COUNT(*) FROM signal_audit_log WHERE symbol='ALLOUSDT' AND decision='APPROVE'`).Scan(&approveCount)
+	_ = db.RawConn().QueryRow(`SELECT COUNT(*) FROM signal_audit_log WHERE symbol='ETHUSDT' AND decision='APPROVE'`).Scan(&approveCount)
 	if approveCount != 1 {
-		t.Fatalf("expected exactly 1 APPROVE audit record for ALLOUSDT, got %d", approveCount)
+		t.Fatalf("expected exactly 1 APPROVE audit record for ETHUSDT, got %d", approveCount)
 	}
 }
 
-func makeMultiSleeveSlowSLV4Fixture(t *testing.T) (
+func makeMultiSleeveTestFixture(t *testing.T) (
 	*BotEngine,
 	*storage.DB,
 	time.Time,
@@ -1642,23 +1230,13 @@ func makeMultiSleeveSlowSLV4Fixture(t *testing.T) (
 	map[string]float64,
 	map[string]model.BookQuote,
 	map[string]exchange.PremiumIndexQuote,
-	func(sym, interval string, limit int) []model.Candle,
 ) {
 	t.Helper()
-	eng, db, barEndUTC, filters, volMap, bookMap, premMap, fetchAlloFn, _ := makeSLV4TestEngine(t, 1000.0)
+	eng, db, barEndUTC, filters, volMap, bookMap, premMap, _ := makeSLV2TestEngine(t, 1000.0)
 	t.Cleanup(func() {
 		eng.dryRunBroker.Close()
 		_ = db.Close()
 	})
-
-	// Enable SLV2 (4h Long) + SLV3 (2h Short) alongside SLV4 (4h Carry Long)
-	eng.cfg.Duo.SLV2 = config.DuoSleeveConfig{
-		Enabled: true, TopN: 60, MinVolume24hUSDT: 100_000_000, MinER20: 0.20,
-		EMAFast: 12, EMASlow: 36, EMATrend: 200, BlockBTC4hBear: true,
-		SLATRMultiplier: 2.8, MinSLDistancePct: decimal.NewFromFloat(0.02), MaxSLDistancePct: 0.08,
-		TrailingEnabled: true, ChandelierTrailing: true, TrailingDistanceATR: 2.8,
-		MaxHoldingDuration: 168 * time.Hour, EntryOrderType: "MARKET", MaxLongFundingRate: 0.99,
-	}
 	eng.cfg.Duo.SLV3 = config.DuoSleeveConfig{
 		Enabled: true, TopN: 250, MinVolume24hUSDT: 25_000_000, MinER20: 0.25,
 		EMAFast: 12, EMASlow: 36, EMATrend: 200,
@@ -1668,215 +1246,16 @@ func makeMultiSleeveSlowSLV4Fixture(t *testing.T) (
 	}
 	eng.evaluatorCfg = strategy.FromAppConfig(*eng.cfg)
 	eng.universeCfg = scanner.FromAppConfig(eng.cfg)
-	eng.slv2CooldownExits = make(map[string]storage.RecentExitRecord)
-	eng.slv3CooldownExits = make(map[string]storage.RecentExitRecord)
-
-	bar4hOpen := barEndUTC.Add(-4 * time.Hour)
-	bar2hOpen := barEndUTC.Add(-2 * time.Hour)
 	matureDate := barEndUTC.AddDate(-1, 0, 0)
 	f := model.ExchangeFilter{
 		TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.1),
 		MinQty: decimal.NewFromFloat(0.1), MinNotional: decimal.NewFromFloat(5.0), OnboardDate: matureDate,
 	}
-	filters["ETHUSDT"] = f
 	filters["SOLUSDT"] = f
-	volMap["ETHUSDT"] = 500_000_000
 	volMap["SOLUSDT"] = 60_000_000
-	bookMap["ETHUSDT"] = model.BookQuote{BestBid: 2299.8, BestAsk: 2300.2}
 	bookMap["SOLUSDT"] = model.BookQuote{BestBid: 109.98, BestAsk: 110.02}
-	premMap["ETHUSDT"] = exchange.PremiumIndexQuote{MarkPrice: 2300.0, LastFundingRate: 0.0001}
 	premMap["SOLUSDT"] = exchange.PremiumIndexQuote{MarkPrice: 110.0, LastFundingRate: 0.0001}
-
-	buildSeries := func(n int, dur time.Duration, lastOpen time.Time, startPx, stepPx, spikeLastDelta, quoteVol float64) []model.Candle {
-		out := make([]model.Candle, n)
-		for i := 0; i < n; i++ {
-			openT := lastOpen.Add(time.Duration(i-(n-1)) * dur)
-			px := startPx + float64(i)*stepPx
-			if i == n-1 {
-				px += spikeLastDelta
-			}
-			op := px - stepPx*0.2
-			out[i] = model.Candle{
-				OpenTime: openT, CloseTime: openT.Add(dur - time.Millisecond),
-				Open: op, High: max(op, px) + 1.0, Low: min(op, px) - 1.0, Close: px,
-				VolumeBase: 10000, QuoteVolumeUSDT: quoteVol,
-			}
-		}
-		return out
-	}
-	btcBull := buildSeries(220, 4*time.Hour, bar4hOpen, 50000, 120, 400, 350_000_000)
-	eth4h := func() []model.Candle {
-		s := buildSeries(220, 4*time.Hour, bar4hOpen, 2000, 0.2, 0, 40_000_000)
-		for i := 180; i < 218; i++ {
-			s[i].Close, s[i].Open, s[i].High, s[i].Low = 1990, 1991, 1995, 1985
-		}
-		s[218].Open, s[218].High, s[218].Low, s[218].Close = 1991, 1996, 1989, 1995
-		s[219].Open, s[219].Low, s[219].High, s[219].Close = 2000, 1998, 2310, 2300
-		return s
-	}()
-	sol2h := func() []model.Candle {
-		s := buildSeries(220, 2*time.Hour, bar2hOpen, 125, -0.05, 0, 5_000_000)
-		for i := 180; i < 205; i++ {
-			s[i].Open, s[i].High, s[i].Low, s[i].Close = 114.1, 114.3, 113.8, 114.0
-		}
-		for i := 205; i < 219; i++ {
-			px := 114.0 + float64(i-204)*0.12
-			s[i].Open, s[i].High, s[i].Low, s[i].Close = px-0.1, px+0.3, px-0.3, px
-		}
-		s[219].Open, s[219].High, s[219].Low, s[219].Close = 115.5, 115.6, 109.8, 110.0
-		return s
-	}()
-
-	fetchKlinesFn := func(sym, interval string, limit int) []model.Candle {
-		switch {
-		case sym == "BTCUSDT" && interval == "4h":
-			return btcBull
-		case sym == "ETHUSDT" && interval == "4h":
-			return eth4h
-		case sym == "SOLUSDT" && interval == "2h":
-			return sol2h
-		case sym == "ALLOUSDT" && interval == "4h":
-			return fetchAlloFn(sym, interval, limit)
-		default:
-			return nil
-		}
-	}
-	return eng, db, barEndUTC, filters, volMap, bookMap, premMap, fetchKlinesFn
-}
-
-func TestEvaluateDuoBar_SlowSLV4FundingDoesNotBlockSLV2SLV3(t *testing.T) {
-	eng, db, barEndUTC, filters, volMap, bookMap, premMap, fetchKlinesFn := makeMultiSleeveSlowSLV4Fixture(t)
-	eng.slv4FundingTimeout = 80 * time.Millisecond
-
-	// Simulate hung Binance /fapi/v1/fundingRate blocking until its sub-context cancels.
-	eng.fetchSettledFundingFn = func(fCtx context.Context, symbol string, bEnd time.Time) (exchange.SettledFundingRate, bool, error) {
-		<-fCtx.Done()
-		return exchange.SettledFundingRate{}, false, fCtx.Err()
-	}
-
-	var refreshedAfterTimeout bool
-	refreshQuotesFn := func(qCtx context.Context) (map[string]model.BookQuote, map[string]exchange.PremiumIndexQuote, time.Time, time.Time) {
-		refreshedAfterTimeout = true
-		nowTS := eng.exchangeNow()
-		return bookMap, premMap, nowTS, nowTS
-	}
-
-	start := time.Now()
-	eng.evaluateDuoBarWithData(context.Background(), barEndUTC, filters, volMap, bookMap, premMap, fetchKlinesFn, refreshQuotesFn)
-	elapsed := time.Since(start)
-
-	if elapsed > 2*time.Second {
-		t.Fatalf("expected SLV4 timeout isolation to complete quickly, took %v", elapsed)
-	}
-	if !refreshedAfterTimeout {
-		t.Fatalf("expected refreshQuotesFn to run after SLV4 sub-timeout")
-	}
-	if !eng.broker.HasActiveOrderOrPosition("ETHUSDT") {
-		t.Fatalf("expected ETHUSDT (SLV2) to evaluate with fresh quotes and open despite SLV4 timeout")
-	}
-	if !eng.broker.HasActiveOrderOrPosition("SOLUSDT") {
-		t.Fatalf("expected SOLUSDT (SLV3) to evaluate with fresh quotes and open despite SLV4 timeout")
-	}
-	if eng.broker.HasActiveOrderOrPosition("ALLOUSDT") {
-		t.Fatalf("expected ALLOUSDT (SLV4) to fail closed when settled funding timed out")
-	}
-	var alloRej string
-	_ = db.RawConn().QueryRow(`SELECT reject_reason_code FROM signal_audit_log WHERE symbol='ALLOUSDT' ORDER BY id DESC LIMIT 1`).Scan(&alloRej)
-	if alloRej != "STALE_FUNDING_FEED" {
-		t.Fatalf("expected SLV4 reject STALE_FUNDING_FEED on timeout, got %q", alloRej)
-	}
-}
-
-func TestEvaluateDuoBar_TightCycleDeadlineReservesTimeForSLV2SLV3(t *testing.T) {
-	cases := []struct {
-		name           string
-		cycleDeadline  time.Duration
-		cycleReserve   time.Duration
-		fundingTimeout time.Duration
-		expectRESTCall bool
-	}{
-		{
-			name:           "clamped_budget_preserves_reserve",
-			cycleDeadline:  450 * time.Millisecond,
-			cycleReserve:   250 * time.Millisecond,
-			fundingTimeout: 1 * time.Second,
-			expectRESTCall: true,
-		},
-		{
-			name:           "insufficient_remaining_skips_slv4_rest",
-			cycleDeadline:  250 * time.Millisecond,
-			cycleReserve:   400 * time.Millisecond,
-			fundingTimeout: 1 * time.Second,
-			expectRESTCall: false,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			eng, db, barEndUTC, filters, volMap, bookMap, premMap, fetchKlinesFn := makeMultiSleeveSlowSLV4Fixture(t)
-			eng.slv4FundingTimeout = tc.fundingTimeout
-			eng.slv4CycleReserve = tc.cycleReserve
-
-			var fetchCalls atomic.Int32
-			eng.fetchSettledFundingFn = func(fCtx context.Context, symbol string, bEnd time.Time) (exchange.SettledFundingRate, bool, error) {
-				fetchCalls.Add(1)
-				<-fCtx.Done()
-				return exchange.SettledFundingRate{}, false, fCtx.Err()
-			}
-
-			var refreshed bool
-			var qCtxErr error
-			var remainingAtRefresh time.Duration
-			refreshQuotesFn := func(qCtx context.Context) (map[string]model.BookQuote, map[string]exchange.PremiumIndexQuote, time.Time, time.Time) {
-				refreshed = true
-				qCtxErr = qCtx.Err()
-				if dl, ok := qCtx.Deadline(); ok {
-					remainingAtRefresh = time.Until(dl)
-				}
-				if qCtxErr != nil {
-					return bookMap, nil, time.Time{}, time.Time{}
-				}
-				nowTS := eng.exchangeNow()
-				return bookMap, premMap, nowTS, nowTS
-			}
-
-			cycleCtx, cancel := context.WithTimeout(context.Background(), tc.cycleDeadline)
-			defer cancel()
-
-			// Match evaluateDuoCycle production flow where premMap starts nil until refreshQuotes runs.
-			eng.evaluateDuoBarWithData(cycleCtx, barEndUTC, filters, volMap, bookMap, nil, fetchKlinesFn, refreshQuotesFn)
-
-			if tc.expectRESTCall && fetchCalls.Load() < 1 {
-				t.Fatalf("expected SLV4 REST attempt within clamped budget, got %d calls", fetchCalls.Load())
-			}
-			if !tc.expectRESTCall && fetchCalls.Load() != 0 {
-				t.Fatalf("expected SLV4 REST skipped when remaining <= reserve, got %d calls", fetchCalls.Load())
-			}
-			if !refreshed {
-				t.Fatalf("expected refreshQuotesFn to run")
-			}
-			if qCtxErr != nil {
-				t.Fatalf("expected live parent context at refreshQuotesFn, got err=%v", qCtxErr)
-			}
-			if remainingAtRefresh < 100*time.Millisecond {
-				t.Fatalf("expected reserved remaining time >= 100ms at refreshQuotesFn, got %v", remainingAtRefresh)
-			}
-			if !eng.broker.HasActiveOrderOrPosition("ETHUSDT") {
-				t.Fatalf("expected ETHUSDT (SLV2) to evaluate with fresh quotes and open")
-			}
-			if !eng.broker.HasActiveOrderOrPosition("SOLUSDT") {
-				t.Fatalf("expected SOLUSDT (SLV3) to evaluate with fresh quotes and open")
-			}
-			if eng.broker.HasActiveOrderOrPosition("ALLOUSDT") {
-				t.Fatalf("expected ALLOUSDT (SLV4) to fail closed when settled funding timed out/skipped")
-			}
-			var alloRej string
-			_ = db.RawConn().QueryRow(`SELECT reject_reason_code FROM signal_audit_log WHERE symbol='ALLOUSDT' ORDER BY id DESC LIMIT 1`).Scan(&alloRej)
-			if alloRej != "STALE_FUNDING_FEED" {
-				t.Fatalf("expected SLV4 reject STALE_FUNDING_FEED, got %q", alloRej)
-			}
-		})
-	}
+	return eng, db, barEndUTC, filters, volMap, bookMap, premMap
 }
 
 func TestReconcileLivePositionsAtBoot_PreservesManualOpenOrders(t *testing.T) {
@@ -1977,10 +1356,9 @@ func TestReconcileLivePositionsAtBoot_PreservesManualOpenOrders(t *testing.T) {
 	}
 }
 
-func TestEvaluateDuoBar_AuditTimestampCloseAndStandbySync(t *testing.T) {
-	eng, db, barEndUTC, filters, volMap, bookMap, premMap, _ := makeMultiSleeveSlowSLV4Fixture(t)
+func TestEvaluateDuoBar_AuditTimestampClose(t *testing.T) {
+	eng, db, barEndUTC, filters, volMap, bookMap, premMap := makeMultiSleeveTestFixture(t)
 	eng.evaluatorCfg.SLV2.Enabled = false
-	eng.evaluatorCfg.SLV4.Enabled = false
 	eng.evaluatorCfg.SLV3.Enabled = true
 	eng.evaluatorCfg.SLV3.MinER20 = 0.99 // force early SLV3_LOW_ER20
 
@@ -2034,62 +1412,6 @@ func TestEvaluateDuoBar_AuditTimestampCloseAndStandbySync(t *testing.T) {
 	if err != nil || adaReason != "STALE_2H_CANDLE" || !adaOpenT.Equal(expected2hOpen) {
 		t.Fatalf("expected ADAUSDT STALE_2H_CANDLE at open=%s (not barEndUTC), got open=%s (err=%v) reason=%s", expected2hOpen.Format(time.RFC3339), adaOpenRaw, err, adaReason)
 	}
-
-	// Verify standby idle sync pulls fresh broker fill time before SLV5 evaluation.
-	oddHour := barEndUTC.Add(time.Hour) // 17:00 UTC (odd hour)
-	eng2 := &BotEngine{
-		cfg:          eng.cfg,
-		repo:         eng.repo,
-		broker:       eng.broker,
-		dryRunBroker: eng.dryRunBroker,
-		slGuard:      eng.slGuard,
-		activeStates: make(map[string]*model.SymbolState),
-		slv5Set:      map[string]bool{"SOLUSDT": true},
-		candles1h:    make(map[string][]model.Candle),
-		candles2h:    make(map[string][]model.Candle),
-		candles4h:    make(map[string][]model.Candle),
-		evaluatorCfg: func() strategy.EvaluatorConfig {
-			c := eng.evaluatorCfg
-			c.SLV3.Enabled = false
-			c.SLV5.Enabled = true
-			c.SLV5.StandbyMaxBaseSlots = 1
-			c.SLV5.StandbyMinIdle = 18 * time.Hour
-			return c
-		}(),
-		universeCfg:       eng.universeCfg,
-		lastBaseEntryTime: oddHour.Add(-30 * time.Hour),
-	}
-	fillTime := oddHour.Add(-2 * time.Hour)
-	okSub, subErr := eng.dryRunBroker.SubmitLimitEntry(model.OrderIntent{
-		ClientOrderID:  "BOT_ETHUSDT_SHORT_BASE_SYNC",
-		Symbol:         "ETHUSDT",
-		Side:           model.SideShort,
-		StrategyID:     strategy.StrategyIDSLV3Trend2hShort,
-		EntryOrderType: "MARKET",
-		LimitPrice:     decimal.NewFromFloat(1600),
-		Qty:            decimal.NewFromFloat(0.1),
-		SLPrice:        decimal.NewFromFloat(1700),
-		TPPrice:        decimal.NewFromFloat(1400),
-		ATRAtEntry:     decimal.NewFromFloat(40),
-		CreatedAt:      fillTime,
-	})
-	if !okSub || subErr != nil {
-		t.Fatalf("submit base entry: ok=%v err=%v", okSub, subErr)
-	}
-
-	var slv5Fetched int
-	eng2.evaluateDuoBarWithData(context.Background(), oddHour, filters, volMap, bookMap, premMap, func(sym, interval string, limit int) []model.Candle {
-		if interval == "1h" {
-			slv5Fetched++
-		}
-		return nil
-	})
-	if slv5Fetched != 0 {
-		t.Fatalf("expected SLV5 skipped before 1h kline fetch after syncing broker base entry time, got slv5Fetched=%d", slv5Fetched)
-	}
-	if synced := eng2.syncAndGetLastBaseEntryTime(); !synced.After(oddHour.Add(-10 * time.Hour)) {
-		t.Fatalf("expected lastBaseEntryTime synced from broker, got %v", synced)
-	}
 }
 
 func TestEvaluateDuoBar_SleeveMaxOwnSlotsAndTieBreak(t *testing.T) {
@@ -2109,8 +1431,6 @@ func TestEvaluateDuoBar_SleeveMaxOwnSlotsAndTieBreak(t *testing.T) {
 	cfg.MaxEntriesPerCycle = 4
 	cfg.RiskPerTradePct = decimal.NewFromFloat(0.015)
 	cfg.Duo.SLV2.Enabled = false
-	cfg.Duo.SLV4.Enabled = false
-	cfg.Duo.SLV5.Enabled = false
 	cfg.Duo.SLV3.Enabled = true
 	cfg.Duo.SLV3.MaxOwnSlots = 1
 	cfg.Duo.SLV3.EntryOrderType = "MARKET"
@@ -2223,8 +1543,6 @@ func TestEvaluateDuoBar_SLV6EntryTrailingAndDisabledPositionManagement(t *testin
 	cfg.MaxEntriesPerCycle = 3
 	cfg.Duo.SLV2.Enabled = false
 	cfg.Duo.SLV3.Enabled = false
-	cfg.Duo.SLV4.Enabled = false
-	cfg.Duo.SLV5.Enabled = false
 	cfg.Duo.SLV6.Enabled = true
 	cfg.Duo.SLV6.MinVolume24hUSDT = 25_000_000
 
@@ -2474,7 +1792,7 @@ func TestBotEngine_BTC1dFetchExact120ClosedBarsParity(t *testing.T) {
 	}
 
 	scanRes := scanner.UniverseScanResult{}
-	inputs := eng.collectDuoCycleInputs(context.Background(), barEndUTC, barEndUTC.Add(6*time.Second), scanRes, true, true, true, fetchFn)
+	inputs := eng.collectDuoCycleInputs(context.Background(), barEndUTC, scanRes, true, true, fetchFn)
 	if len(requestedLimits) == 0 || requestedLimits[0] != strategy.SLV6BTC1dHistoryCap+1 {
 		t.Fatalf("expected 1d kline request limit=%d (cap+1 for forming bar), got %v", strategy.SLV6BTC1dHistoryCap+1, requestedLimits)
 	}
@@ -2540,13 +1858,10 @@ func TestBotEngine_OpenSLV6PositionPrioritizedAndCatchesUpAfterFetchFailure(t *t
 		activeStates:         make(map[string]*model.SymbolState),
 		slv2Set:              make(map[string]bool),
 		slv3Set:              make(map[string]bool),
-		slv4Set:              make(map[string]bool),
-		slv5Set:              make(map[string]bool),
 		slv6Set:              make(map[string]bool),
 		duoQuoteCache:        make(map[string]duoCachedQuote),
 		exchangeFilters:      make(map[string]model.ExchangeFilter),
 		slGuard:              strategy.NewStoplossGuard(strategy.FromAppConfig(*cfg).StoplossGuard),
-		candles1h:            make(map[string][]model.Candle),
 		candles2h:            make(map[string][]model.Candle),
 		candles4h:            make(map[string][]model.Candle),
 		candles8h:            make(map[string][]model.Candle),
@@ -2657,8 +1972,6 @@ func TestBotEngine_GetTelemetry_S5AActivePodsMeta(t *testing.T) {
 				EntryOrderType: "LIMIT",
 				LimitTTL:       4 * time.Hour,
 			},
-			SLV4: config.DuoSleeveConfig{Enabled: false, RiskScale: 0.50},
-			SLV5: config.DuoSleeveConfig{Enabled: false, RiskScale: 0.50},
 			SLV6: config.DuoSleeveConfig{
 				Enabled:        true,
 				EntryOrderType: "MARKET",
@@ -2856,15 +2169,11 @@ func TestInitDryRunBroker_PositionLoadErrorLatchesFailClosed(t *testing.T) {
 		Leverage:         5,
 	}
 	e := &BotEngine{
-		cfg:               cfg,
-		repo:              baseRepo,
-		slv2CooldownExits: make(map[string]storage.RecentExitRecord),
-		slv3CooldownExits: make(map[string]storage.RecentExitRecord),
-		slv4CooldownExits: make(map[string]storage.RecentExitRecord),
-		slv5CooldownExits: make(map[string]storage.RecentExitRecord),
-		slv6CooldownExits: make(map[string]storage.RecentExitRecord),
-		activeStates:      make(map[string]*model.SymbolState),
-		exchangeFilters:   make(map[string]model.ExchangeFilter),
+		cfg:             cfg,
+		repo:            baseRepo,
+		cooldownExits:   make(map[string]map[string]storage.RecentExitRecord),
+		activeStates:    make(map[string]*model.SymbolState),
+		exchangeFilters: make(map[string]model.ExchangeFilter),
 	}
 	e.initDryRunBroker(context.Background(), map[string]protection.StrategyExitProfile{}, time.Now().UTC())
 	defer e.dryRunBroker.Close()
@@ -2999,16 +2308,12 @@ func TestReconcileLivePositionsAtBoot_RecoversIntentAndSweepsFlatOrphanAlgoOrder
 	}
 	client := exchange.NewClient(srv.URL, "k", "s")
 	e := &BotEngine{
-		cfg:               cfg,
-		repo:              repo,
-		client:            client,
-		slv2CooldownExits: make(map[string]storage.RecentExitRecord),
-		slv3CooldownExits: make(map[string]storage.RecentExitRecord),
-		slv4CooldownExits: make(map[string]storage.RecentExitRecord),
-		slv5CooldownExits: make(map[string]storage.RecentExitRecord),
-		slv6CooldownExits: make(map[string]storage.RecentExitRecord),
-		activeStates:      make(map[string]*model.SymbolState),
-		exchangeFilters:   make(map[string]model.ExchangeFilter),
+		cfg:             cfg,
+		repo:            repo,
+		client:          client,
+		cooldownExits:   make(map[string]map[string]storage.RecentExitRecord),
+		activeStates:    make(map[string]*model.SymbolState),
+		exchangeFilters: make(map[string]model.ExchangeFilter),
 	}
 	e.initLiveBroker(map[string]protection.StrategyExitProfile{})
 	defer e.liveBroker.Close()

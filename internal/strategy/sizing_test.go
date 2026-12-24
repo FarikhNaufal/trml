@@ -186,7 +186,7 @@ func TestBuildSafeDecimalOrderIntent_MarketVsLimitFriction(t *testing.T) {
 
 func TestEstimateDuoPreSizingSL(t *testing.T) {
 	cfg := EvaluatorConfig{
-		SLV4: DuoSleeveConfig{
+		SLV2: DuoSleeveConfig{
 			Enabled:          true,
 			EntryOrderType:   "MARKET",
 			SLATRMultiplier:  2.8,
@@ -206,7 +206,7 @@ func TestEstimateDuoPreSizingSL(t *testing.T) {
 	cand := DuoCandidate{
 		Symbol:     "ALLOUSDT",
 		Side:       model.SideLong,
-		StrategyID: StrategyIDSLV4Carry4hLong,
+		StrategyID: StrategyIDSLV2CTA4hLong,
 		ATR14:      0.0393,
 		Close:      1.000,
 		Score:      14.5,
