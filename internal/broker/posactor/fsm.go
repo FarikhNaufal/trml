@@ -176,29 +176,29 @@ func TightenStopPrice(side model.Side, currentSL, candidateSL decimal.Decimal) (
 
 // OrderRecord tracks an active/submitting/unknown entry order owned by SymbolState.
 type OrderRecord struct {
-	ClientOrderID   string
-	ExchangeOrderID int64
-	Symbol          string
-	Side            model.Side
-	StrategyID      string
-	EntryOrderType  string
-	State           OrderState
-	Generation      uint64
-	TargetQty       decimal.Decimal
-	FilledQty       decimal.Decimal
-	AvgFillPrice    decimal.Decimal
-	LimitPrice      decimal.Decimal
-	RefPrice        decimal.Decimal
-	SLPrice         decimal.Decimal
-	InitialSLPrice  decimal.Decimal
-	TPPrice         decimal.Decimal
-	ATRAtEntry      decimal.Decimal
-	LimitTTL        time.Duration
-	SignalAuditID   int64
-	CreatedAt       time.Time
-	FirstFillAt     time.Time
-	LastQueryAt     time.Time
-	CancelRequested bool
+	ClientOrderID        string
+	ExchangeOrderID      int64
+	Symbol               string
+	Side                 model.Side
+	StrategyID           string
+	EntryOrderType       string
+	State                OrderState
+	Generation           uint64
+	TargetQty            decimal.Decimal
+	FilledQty            decimal.Decimal
+	AvgFillPrice         decimal.Decimal
+	LimitPrice           decimal.Decimal
+	RefPrice             decimal.Decimal
+	SLPrice              decimal.Decimal
+	InitialSLPrice       decimal.Decimal
+	TPPrice              decimal.Decimal
+	ATRAtEntry           decimal.Decimal
+	LimitTTL             time.Duration
+	SignalAuditID        int64
+	CreatedAt            time.Time
+	FirstFillAt          time.Time
+	LastQueryAt          time.Time
+	CancelRequested      bool
 	UncertainReason      string
 	SlippageLogged       bool
 	UnknownNotFoundCount int
