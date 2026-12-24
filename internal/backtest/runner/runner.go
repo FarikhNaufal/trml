@@ -746,11 +746,17 @@ func buildReportMeta(
 		dataIntegrityInfo = "not_checked"
 	}
 
+	stratCfgHash := ""
+	if ds != nil && ds.AppCfg != nil {
+		stratCfgHash, _ = ds.AppCfg.StrategyConfigFingerprint()
+	}
+
 	return report.ReportMeta{
 		RunID:              runID,
 		CommitHash:         opts.CommitHash,
 		GitDirty:           gitDirty,
 		ConfigHash:         shortHex(cfgHash, 16),
+		StrategyConfigHash: stratCfgHash,
 		DataHash:           shortHex(dataHash, 16),
 		HoldoutUnlocked:    opts.UnlockHoldout,
 		OmitTimestamp:      opts.Deterministic,

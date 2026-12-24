@@ -26,7 +26,7 @@ func WriteTradesCSV(path string, trades []simbroker.SimTradeRecord) error {
 	if err := w.Write([]string{
 		"ID", "Symbol", "Side", "EntryTime", "ExitTime", "EntryPrice", "ExitPrice",
 		"Qty", "InitialQty", "SLPrice", "TPPrice", "TP1Price", "GrossPnL", "NetPnL",
-		"FeeTotal", "FundingTotal", "ExitReason", "MAE", "MFE", "HoldingBars", "ATRAtEntry", "StrategyID",
+		"FeeTotal", "FundingTotal", "ExitReason", "MAE", "MFE", "HoldingBars", "ATRAtEntry", "StrategyID", "ConfigHash",
 	}); err != nil {
 		return err
 	}
@@ -54,6 +54,7 @@ func WriteTradesCSV(path string, trades []simbroker.SimTradeRecord) error {
 			strconv.Itoa(tr.HoldingBars),
 			tr.ATRAtEntry.String(),
 			tr.StrategyID,
+			tr.ConfigHash,
 		}); err != nil {
 			return err
 		}

@@ -62,6 +62,7 @@ type TelemetryDTO struct {
 	SLV3Count             int            `json:"slv3_count"`
 	SLV6Enabled           bool           `json:"slv6_enabled"`
 	SLV6Count             int            `json:"slv6_count"`
+	ConfigHash            string         `json:"config_hash,omitempty"`
 	ActivePods            []ActivePodDTO `json:"active_pods,omitempty"`
 }
 

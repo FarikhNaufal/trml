@@ -16,6 +16,7 @@ type ReportMeta struct {
 	CommitHash         string
 	GitDirty           bool
 	ConfigHash         string
+	StrategyConfigHash string
 	DataHash           string
 	HoldoutUnlocked    bool
 	OmitTimestamp      bool
@@ -65,6 +66,9 @@ func GenerateMarkdownReport(summary metrics.BacktestSummary, meta ReportMeta, re
 	fmt.Fprintf(&sb, "Commit Hash      : %s\n", commitLabel)
 	if meta.ConfigHash != "" || meta.DataHash != "" {
 		fmt.Fprintf(&sb, "Artifact Hashes  : config=%s | data=%s\n", meta.ConfigHash, meta.DataHash)
+	}
+	if meta.StrategyConfigHash != "" {
+		fmt.Fprintf(&sb, "Strategy Hash    : %s\n", meta.StrategyConfigHash)
 	}
 	if meta.HoldoutUnlocked {
 		sb.WriteString("Holdout Status   : UNLOCKED (>= 2026-07-01)\n")

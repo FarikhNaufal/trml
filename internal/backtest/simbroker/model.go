@@ -106,6 +106,7 @@ type SimTradeRecord struct {
 	SubReason             string          `json:"sub_reason,omitempty"`
 	EntryFundingRate      float64         `json:"entry_funding_rate,omitempty"`
 	EntrySizingEquityUSDT decimal.Decimal `json:"entry_sizing_equity_usdt,omitempty"`
+	ConfigHash            string          `json:"config_hash,omitempty"`
 }
 
 type SimPendingOrder struct {

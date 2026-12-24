@@ -61,6 +61,7 @@ func WriteSetupsCSV(outPath string, trades []metrics.AggregatedTrade) error {
 		"entry_funding_rate",
 		"sub_reason",
 		"exit_reasons",
+		"config_hash",
 	}
 	if err := w.Write(header); err != nil {
 		return err
@@ -124,6 +125,7 @@ func WriteSetupsCSV(outPath string, trades []metrics.AggregatedTrade) error {
 			strconv.FormatFloat(tr.EntryFundingRate, 'f', 6, 64),
 			tr.SubReason,
 			strings.Join(tr.ExitReasons, "+"),
+			tr.ConfigHash,
 		}
 		if err := w.Write(row); err != nil {
 			return err
@@ -224,6 +226,7 @@ func ReadSetupsCSV(path string) ([]metrics.AggregatedTrade, error) {
 			EntryFundingRate: parseF(field(row, "entry_funding_rate")),
 			SubReason:        field(row, "sub_reason"),
 			ExitReasons:      reasons,
+			ConfigHash:       field(row, "config_hash"),
 		}
 		if tr.TradeKey == "" {
 			tr.TradeKey = metrics.StableTradeKey(tr.Symbol, tr.Side, tr.StrategyID, tr.SignalTime, tr.EntryTime)

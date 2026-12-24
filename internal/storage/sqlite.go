@@ -56,6 +56,14 @@ CREATE TABLE IF NOT EXISTS account_peak_state_by_mode (
     updated_at_utc       TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS daily_order_counters_by_mode (
+    mode                 TEXT NOT NULL,
+    epoch_day_utc        INTEGER NOT NULL,
+    orders_submitted     INTEGER NOT NULL DEFAULT 0,
+    updated_at_utc       TEXT NOT NULL,
+    PRIMARY KEY (mode, epoch_day_utc)
+);
+
 CREATE TABLE IF NOT EXISTS trade_ledger (
     client_order_id      TEXT PRIMARY KEY,
     mode                 TEXT NOT NULL DEFAULT '',
@@ -74,7 +82,8 @@ CREATE TABLE IF NOT EXISTS trade_ledger (
     opened_at_utc        TEXT NOT NULL,
     closed_at_utc        TEXT NOT NULL,
     signal_audit_id      INTEGER NOT NULL DEFAULT 0,
-    ai_autopsy           TEXT NOT NULL DEFAULT ''
+    ai_autopsy           TEXT NOT NULL DEFAULT '',
+    config_hash          TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS signal_audit_log (
@@ -297,6 +306,7 @@ func OpenDB(dbPath string) (*DB, error) {
 		{"sl_price", "REAL NOT NULL DEFAULT 0.0"},
 		{"tp_price", "REAL NOT NULL DEFAULT 0.0"},
 		{"strategy_id", "TEXT NOT NULL DEFAULT 'UNKNOWN'"},
+		{"config_hash", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, ac := range auditCols {
 		if err := ensureColumn("signal_audit_log", ac.col, ac.def); err != nil {
@@ -311,6 +321,7 @@ func OpenDB(dbPath string) (*DB, error) {
 		{"signal_audit_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"ai_autopsy", "TEXT NOT NULL DEFAULT ''"},
 		{"strategy_id", "TEXT NOT NULL DEFAULT 'UNKNOWN'"},
+		{"config_hash", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, lc := range ledgerCols {
 		if err := ensureColumn("trade_ledger", lc.col, lc.def); err != nil {
@@ -329,6 +340,7 @@ func OpenDB(dbPath string) (*DB, error) {
 		{"initial_sl_price", "TEXT NOT NULL DEFAULT ''"},
 		{"peak_price", "TEXT NOT NULL DEFAULT ''"},
 		{"strategy_id", "TEXT NOT NULL DEFAULT 'UNKNOWN'"},
+		{"config_hash", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, tbl := range posTables {
 		for _, pc := range posCols {

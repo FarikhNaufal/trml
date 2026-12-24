@@ -37,6 +37,7 @@ type TradeItem struct {
 	DurationSec    int64   `json:"duration_sec"`
 	SignalAuditID  int64   `json:"signal_audit_id"`
 	AIAutopsy      string  `json:"ai_autopsy"`
+	ConfigHash     string  `json:"config_hash,omitempty"`
 }
 
 type SignalItem struct {
@@ -323,7 +324,7 @@ func (r *WebReader) GetTradesPaginated(ctx context.Context, page, limit int, sta
 		SELECT client_order_id, symbol, side, COALESCE(NULLIF(strategy_id, ''), 'UNKNOWN'), qty, entry_price, exit_price,
 		       COALESCE(sl_price_initial, ''), COALESCE(tp_price_initial, ''),
 		       net_pnl_usdt, mae_pct, mfe_pct, exit_reason, opened_at_utc, closed_at_utc, signal_audit_id,
-		       COALESCE(ai_autopsy, '')
+		       COALESCE(ai_autopsy, ''), COALESCE(config_hash, '')
 		FROM trade_ledger` + whereSQL + `
 		ORDER BY closed_at_utc DESC, rowid DESC
 		LIMIT ? OFFSET ?;
@@ -343,7 +344,7 @@ func (r *WebReader) GetTradesPaginated(ctx context.Context, page, limit int, sta
 			&it.ClientOrderID, &it.Symbol, &it.Side, &it.StrategyID, &it.Qty, &it.EntryPrice, &it.ExitPrice,
 			&it.SLPriceInitial, &it.TPPriceInitial,
 			&pnlStr, &it.MAEPct, &it.MFEPct, &it.ExitReason, &it.OpenedAtUTC, &it.ClosedAtUTC, &it.SignalAuditID,
-			&it.AIAutopsy,
+			&it.AIAutopsy, &it.ConfigHash,
 		)
 		if err != nil {
 			return nil, 0, fmt.Errorf("scan trade row: %w", err)

@@ -86,6 +86,7 @@ func setupTestDB(t *testing.T) (*sql.DB, func()) {
 		mfe_pct REAL NOT NULL DEFAULT 0.0,
 		signal_audit_id INTEGER NOT NULL DEFAULT 0,
 		ai_autopsy TEXT NOT NULL DEFAULT '',
+		config_hash TEXT NOT NULL DEFAULT '',
 		created_at_utc TEXT NOT NULL
 	);
 
@@ -861,7 +862,8 @@ func TestWebReader_ModeIsolation(t *testing.T) {
 			mae_pct REAL NOT NULL DEFAULT 0.0,
 			mfe_pct REAL NOT NULL DEFAULT 0.0,
 			signal_audit_id INTEGER NOT NULL DEFAULT 0,
-			ai_autopsy TEXT NOT NULL DEFAULT ''
+			ai_autopsy TEXT NOT NULL DEFAULT '',
+			config_hash TEXT NOT NULL DEFAULT ''
 		);
 		INSERT INTO trade_ledger (client_order_id, mode, symbol, side, qty, entry_price, exit_price, sl_price_initial, tp_price_initial, net_pnl_usdt, exit_reason, opened_at_utc, closed_at_utc, signal_audit_id)
 		VALUES

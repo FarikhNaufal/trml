@@ -2,6 +2,8 @@ package storage
 
 import (
 	"context"
+	"database/sql"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -1196,5 +1198,149 @@ func TestStorage_LiveEntryIntentsRoundTrip(t *testing.T) {
 	got, err = repo.GetAllLiveEntryIntents(ctx)
 	if err != nil || len(got) != 0 {
 		t.Fatalf("expected 0 intents after delete, got len=%d err=%v", len(got), err)
+	}
+}
+
+func TestStorage_DailyOrderCounterMonotonicAndModeIsolated(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "order_counter.db")
+	db, err := OpenDB(dbPath)
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	repo := NewRepository(db)
+	ctx := context.Background()
+	day := int64(20811)
+
+	if err := repo.SaveDailyOrderCountForMode(ctx, "DRY_RUN", day, 7); err != nil {
+		t.Fatalf("SaveDailyOrderCountForMode DRY_RUN failed: %v", err)
+	}
+	// Stale lower write must never decrement persisted counter.
+	if err := repo.SaveDailyOrderCountForMode(ctx, "DRY_RUN", day, 3); err != nil {
+		t.Fatalf("stale SaveDailyOrderCountForMode failed: %v", err)
+	}
+	if err := repo.SaveDailyOrderCountForMode(ctx, "LIVE", day, 12); err != nil {
+		t.Fatalf("SaveDailyOrderCountForMode LIVE failed: %v", err)
+	}
+	_ = db.Close()
+
+	// Reopen DB to confirm restart persistence.
+	db2, err := OpenDB(dbPath)
+	if err != nil {
+		t.Fatalf("reopen OpenDB failed: %v", err)
+	}
+	defer func() { _ = db2.Close() }()
+	repo2 := NewRepository(db2)
+
+	gotDry, err := repo2.GetDailyOrderCountForMode(ctx, "DRY_RUN", day)
+	if err != nil || gotDry != 7 {
+		t.Fatalf("expected DRY_RUN count=7 after reopen, got %d err=%v", gotDry, err)
+	}
+	gotLive, err := repo2.GetDailyOrderCountForMode(ctx, "LIVE", day)
+	if err != nil || gotLive != 12 {
+		t.Fatalf("expected LIVE count=12 after reopen, got %d err=%v", gotLive, err)
+	}
+	gotNext, err := repo2.GetDailyOrderCountForMode(ctx, "DRY_RUN", day+1)
+	if err != nil || gotNext != 0 {
+		t.Fatalf("expected next UTC day count=0, got %d err=%v", gotNext, err)
+	}
+}
+
+func TestStorage_TradeLedgerConfigHashAndMigration(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy_hash.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open failed: %v", err)
+	}
+	// Create pre-Stage-4 trade_ledger without config_hash column.
+	legacyDDL := `
+	CREATE TABLE trade_ledger (
+		client_order_id TEXT PRIMARY KEY,
+		symbol TEXT NOT NULL,
+		side TEXT NOT NULL,
+		qty TEXT NOT NULL,
+		entry_price TEXT NOT NULL,
+		exit_price TEXT NOT NULL,
+		sl_price_initial TEXT NOT NULL,
+		tp_price_initial TEXT NOT NULL,
+		net_pnl_usdt TEXT NOT NULL,
+		mae_pct REAL NOT NULL DEFAULT 0.0,
+		mfe_pct REAL NOT NULL DEFAULT 0.0,
+		exit_reason TEXT NOT NULL,
+		opened_at_utc TEXT NOT NULL,
+		closed_at_utc TEXT NOT NULL
+	);`
+	if _, err := rawDB.Exec(legacyDDL); err != nil {
+		t.Fatalf("create legacy table failed: %v", err)
+	}
+	_ = rawDB.Close()
+
+	db, err := OpenDB(dbPath)
+	if err != nil {
+		t.Fatalf("OpenDB migration failed: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	repo := NewRepository(db)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+	const wantHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	if err := repo.LogTradeRecord(ctx, TradeLedgerRecord{
+		Mode:          "LIVE",
+		ClientOrderID: "LIVE_HASH_1",
+		Symbol:        "SOLUSDT",
+		Side:          "LONG",
+		StrategyID:    "SLV2_CTA4H_L_100M",
+		ConfigHash:    wantHash,
+		Qty:           decimal.NewFromInt(1),
+		EntryPrice:    decimal.NewFromInt(100),
+		ExitPrice:     decimal.NewFromInt(105),
+		SLPrice:       decimal.NewFromInt(95),
+		TPPrice:       decimal.Zero,
+		NetPnL:        decimal.NewFromInt(5),
+		ExitReason:    "TRAILING_STOP",
+		OpenedAt:      now,
+		ClosedAt:      now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("LogTradeRecord failed: %v", err)
+	}
+	// Upsert with empty ConfigHash must preserve existing non-empty hash.
+	if err := repo.LogTradeForMode(ctx, "LIVE", "LIVE_HASH_1", "SOLUSDT", "LONG",
+		decimal.NewFromInt(1), decimal.NewFromInt(100), decimal.NewFromInt(105),
+		decimal.NewFromInt(95), decimal.Zero, decimal.NewFromInt(5), "TRAILING_STOP",
+		now, now.Add(time.Hour), 0, 0, 0, "SLV2_CTA4H_L_100M"); err != nil {
+		t.Fatalf("LogTradeForMode conflict update failed: %v", err)
+	}
+	var gotHash string
+	if err := db.conn.QueryRowContext(ctx, `SELECT config_hash FROM trade_ledger WHERE client_order_id = 'LIVE_HASH_1'`).Scan(&gotHash); err != nil {
+		t.Fatalf("query live config_hash failed: %v", err)
+	}
+	if gotHash != wantHash {
+		t.Fatalf("expected preserved config_hash %q, got %q", wantHash, gotHash)
+	}
+
+	if err := repo.RecordDryRunTradeCloseTx(ctx, DryRunTradeCloseParams{
+		ClientOrderID: "DRY_HASH_1",
+		Symbol:        "ADAUSDT",
+		Side:          "SHORT",
+		StrategyID:    "SLV3_TREND2H_S",
+		ConfigHash:    wantHash,
+		Qty:           decimal.NewFromInt(10),
+		EntryPrice:    decimal.NewFromInt(1),
+		ExitPrice:     decimal.NewFromFloat(0.9),
+		SLPrice:       decimal.NewFromFloat(1.05),
+		TPPrice:       decimal.Zero,
+		NetPnL:        decimal.NewFromInt(1),
+		ExitReason:    "TRAILING_STOP",
+		OpenedAt:      now,
+		ClosedAt:      now.Add(2 * time.Hour),
+	}); err != nil {
+		t.Fatalf("RecordDryRunTradeCloseTx failed: %v", err)
+	}
+	var gotDryHash string
+	if err := db.conn.QueryRowContext(ctx, `SELECT config_hash FROM trade_ledger WHERE client_order_id = 'DRY_HASH_1'`).Scan(&gotDryHash); err != nil {
+		t.Fatalf("query dry-run config_hash failed: %v", err)
+	}
+	if gotDryHash != wantHash {
+		t.Fatalf("expected dry-run config_hash %q, got %q", wantHash, gotDryHash)
 	}
 }

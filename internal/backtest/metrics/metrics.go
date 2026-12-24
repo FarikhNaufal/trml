@@ -128,6 +128,7 @@ type AggregatedTrade struct {
 	SubReason        string    `json:"sub_reason,omitempty"`
 	SLDistancePct    float64   `json:"sl_distance_pct,omitempty"`
 	EntryFundingRate float64   `json:"entry_funding_rate,omitempty"`
+	ConfigHash       string    `json:"config_hash,omitempty"`
 }
 
 // CalculateMetrics mengagregasikan seluruh record trade mentah menjadi metrik performa statistik standar.
@@ -367,6 +368,7 @@ func aggregateSetupTrades(rawTrades []simbroker.SimTradeRecord) []AggregatedTrad
 				ExitReasons:      make([]string, 0, 2),
 				RepegCount:       tr.RepegCount,
 				EntryMode:        tr.EntryMode,
+				ConfigHash:       tr.ConfigHash,
 			}
 			grouped[key] = agg
 			orderedKeys = append(orderedKeys, key)

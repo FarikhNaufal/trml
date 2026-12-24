@@ -112,6 +112,7 @@ type DryRunTradeCloseParams struct {
 	MAE                float64
 	MFE                float64
 	SignalAuditID      int64
+	ConfigHash         string
 	UpdateRiskStates   bool
 	EpochDay           int64
 	SessionStartEquity decimal.Decimal
@@ -120,6 +121,28 @@ type DryRunTradeCloseParams struct {
 	WeekStartEpochDay  int64
 	WeekStartEquity    decimal.Decimal
 	WeeklyBreakerHit   bool
+}
+
+// TradeLedgerRecord represents a single closed trade persisted in trade_ledger.
+type TradeLedgerRecord struct {
+	Mode          string
+	ClientOrderID string
+	Symbol        string
+	Side          string
+	StrategyID    string
+	ConfigHash    string
+	Qty           decimal.Decimal
+	EntryPrice    decimal.Decimal
+	ExitPrice     decimal.Decimal
+	SLPrice       decimal.Decimal
+	TPPrice       decimal.Decimal
+	NetPnL        decimal.Decimal
+	ExitReason    string
+	OpenedAt      time.Time
+	ClosedAt      time.Time
+	MAE           float64
+	MFE           float64
+	SignalAuditID int64
 }
 
 type Repository interface {
@@ -134,9 +157,12 @@ type Repository interface {
 	SavePeakStateForMode(ctx context.Context, mode string, peakEquity decimal.Decimal, breakerTripped bool) error
 	ResetPeakStateForMode(ctx context.Context, mode string) error
 	GetPeakStateForMode(ctx context.Context, mode string) (peakEquity decimal.Decimal, breakerTripped bool, found bool, err error)
+	SaveDailyOrderCountForMode(ctx context.Context, mode string, epochDay int64, count int) error
+	GetDailyOrderCountForMode(ctx context.Context, mode string, epochDay int64) (int, error)
 	GetEarliestDailyStartEquitySinceForMode(ctx context.Context, mode string, minEpochDay int64) (sessionStartEquity decimal.Decimal, found bool, err error)
 	LogTrade(ctx context.Context, clientOrderID, symbol, side string, qty, entryPrice, exitPrice, slPrice, tpPrice, netPnL decimal.Decimal, exitReason string, openedAt, closedAt time.Time, mae, mfe float64, signalAuditID int64, strategyID ...string) error
 	LogTradeForMode(ctx context.Context, mode, clientOrderID, symbol, side string, qty, entryPrice, exitPrice, slPrice, tpPrice, netPnL decimal.Decimal, exitReason string, openedAt, closedAt time.Time, mae, mfe float64, signalAuditID int64, strategyID ...string) error
+	LogTradeRecord(ctx context.Context, rec TradeLedgerRecord) error
 	RecordDryRunTradeCloseTx(ctx context.Context, p DryRunTradeCloseParams) error
 	LogSignalAudit(ctx context.Context, candleOpenTime time.Time, symbol, side string, closePrice, ema200, sessionVwap, atr14, barDeltaZScore, oiDeltaPct, fundingRate, spreadPct, rvol, impulseATRMult, limitPrice, slPrice, tpPrice float64, decision, rejectReason, rejectSubReason string, strategyID ...string) (int64, error)
 	LogSignalAuditForMode(ctx context.Context, mode string, candleOpenTime time.Time, symbol, side string, closePrice, ema200, sessionVwap, atr14, barDeltaZScore, oiDeltaPct, fundingRate, spreadPct, rvol, impulseATRMult, limitPrice, slPrice, tpPrice float64, decision, rejectReason, rejectSubReason string, strategyID ...string) (int64, error)
@@ -653,6 +679,50 @@ func (r *SQLiteRepository) LogTrade(
 	)
 }
 
+// SaveDailyOrderCountForMode persists the UTC-day entry order counter monotonically per execution mode.
+func (r *SQLiteRepository) SaveDailyOrderCountForMode(ctx context.Context, mode string, epochDay int64, count int) error {
+	if epochDay <= 0 {
+		return nil
+	}
+	if count < 0 {
+		count = 0
+	}
+	normMode := normalizeDailyStateMode(mode)
+	query := `
+	INSERT INTO daily_order_counters_by_mode (
+		mode, epoch_day_utc, orders_submitted, updated_at_utc
+	) VALUES (?, ?, ?, ?)
+	ON CONFLICT(mode, epoch_day_utc) DO UPDATE SET
+		orders_submitted = MAX(daily_order_counters_by_mode.orders_submitted, excluded.orders_submitted),
+		updated_at_utc = excluded.updated_at_utc;
+	`
+	if _, err := r.db.conn.ExecContext(ctx, query, normMode, epochDay, count, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return fmt.Errorf("storage: failed to save daily order count for mode %s: %w", normMode, err)
+	}
+	return nil
+}
+
+// GetDailyOrderCountForMode retrieves the persisted UTC-day entry order counter for mode.
+func (r *SQLiteRepository) GetDailyOrderCountForMode(ctx context.Context, mode string, epochDay int64) (int, error) {
+	if epochDay <= 0 {
+		return 0, nil
+	}
+	normMode := normalizeDailyStateMode(mode)
+	var count int
+	err := r.db.conn.QueryRowContext(
+		ctx,
+		`SELECT orders_submitted FROM daily_order_counters_by_mode WHERE mode = ? AND epoch_day_utc = ?;`,
+		normMode, epochDay,
+	).Scan(&count)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("storage: failed to query daily order count for mode %s: %w", normMode, err)
+	}
+	return count, nil
+}
+
 // LogTradeForMode records a closed trade tagged with its execution mode (DRY_RUN or LIVE) for mode-isolated lookups.
 func (r *SQLiteRepository) LogTradeForMode(
 	ctx context.Context,
@@ -664,17 +734,41 @@ func (r *SQLiteRepository) LogTradeForMode(
 	signalAuditID int64,
 	strategyID ...string,
 ) error {
+	return r.LogTradeRecord(ctx, TradeLedgerRecord{
+		Mode:          mode,
+		ClientOrderID: clientOrderID,
+		Symbol:        symbol,
+		Side:          side,
+		StrategyID:    resolveRepoStrategyID(strategyID...),
+		Qty:           qty,
+		EntryPrice:    entryPrice,
+		ExitPrice:     exitPrice,
+		SLPrice:       slPrice,
+		TPPrice:       tpPrice,
+		NetPnL:        netPnL,
+		ExitReason:    exitReason,
+		OpenedAt:      openedAt,
+		ClosedAt:      closedAt,
+		MAE:           mae,
+		MFE:           mfe,
+		SignalAuditID: signalAuditID,
+	})
+}
+
+// LogTradeRecord persists a closed trade row including its SHA-256 strategy config fingerprint.
+func (r *SQLiteRepository) LogTradeRecord(ctx context.Context, rec TradeLedgerRecord) error {
 	normMode := ""
-	if strings.TrimSpace(mode) != "" {
-		normMode = normalizeDailyStateMode(mode)
+	if strings.TrimSpace(rec.Mode) != "" {
+		normMode = normalizeDailyStateMode(rec.Mode)
 	}
-	stratID := resolveRepoStrategyID(strategyID...)
+	stratID := resolveRepoStrategyID(rec.StrategyID)
+	cfgHash := strings.TrimSpace(rec.ConfigHash)
 	query := `
 	INSERT INTO trade_ledger (
 		client_order_id, mode, symbol, side, strategy_id, qty, entry_price, exit_price,
 		sl_price_initial, tp_price_initial, net_pnl_usdt, mae_pct, mfe_pct,
-		exit_reason, opened_at_utc, closed_at_utc, signal_audit_id
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		exit_reason, opened_at_utc, closed_at_utc, signal_audit_id, config_hash
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(client_order_id) DO UPDATE SET
 		mode = CASE WHEN excluded.mode != '' THEN excluded.mode ELSE trade_ledger.mode END,
 		strategy_id = CASE WHEN excluded.strategy_id != '' THEN excluded.strategy_id ELSE trade_ledger.strategy_id END,
@@ -684,28 +778,30 @@ func (r *SQLiteRepository) LogTradeForMode(
 		mfe_pct = excluded.mfe_pct,
 		exit_reason = excluded.exit_reason,
 		closed_at_utc = excluded.closed_at_utc,
-		signal_audit_id = CASE WHEN trade_ledger.signal_audit_id = 0 THEN excluded.signal_audit_id ELSE trade_ledger.signal_audit_id END;
+		signal_audit_id = CASE WHEN trade_ledger.signal_audit_id = 0 THEN excluded.signal_audit_id ELSE trade_ledger.signal_audit_id END,
+		config_hash = CASE WHEN excluded.config_hash != '' THEN excluded.config_hash ELSE trade_ledger.config_hash END;
 	`
 	_, err := r.db.conn.ExecContext(
 		ctx,
 		query,
-		clientOrderID,
+		rec.ClientOrderID,
 		normMode,
-		symbol,
-		side,
+		rec.Symbol,
+		rec.Side,
 		stratID,
-		qty.String(),
-		entryPrice.String(),
-		exitPrice.String(),
-		slPrice.String(),
-		tpPrice.String(),
-		netPnL.String(),
-		mae,
-		mfe,
-		exitReason,
-		formatSQLiteTime(openedAt),
-		formatSQLiteTime(closedAt),
-		signalAuditID,
+		rec.Qty.String(),
+		rec.EntryPrice.String(),
+		rec.ExitPrice.String(),
+		rec.SLPrice.String(),
+		rec.TPPrice.String(),
+		rec.NetPnL.String(),
+		rec.MAE,
+		rec.MFE,
+		rec.ExitReason,
+		formatSQLiteTime(rec.OpenedAt),
+		formatSQLiteTime(rec.ClosedAt),
+		rec.SignalAuditID,
+		cfgHash,
 	)
 	if err != nil {
 		return fmt.Errorf("storage: failed to log trade: %w", err)
@@ -730,8 +826,8 @@ func (r *SQLiteRepository) RecordDryRunTradeCloseTx(ctx context.Context, p DryRu
 	INSERT INTO trade_ledger (
 		client_order_id, mode, symbol, side, strategy_id, qty, entry_price, exit_price,
 		sl_price_initial, tp_price_initial, net_pnl_usdt, mae_pct, mfe_pct,
-		exit_reason, opened_at_utc, closed_at_utc, signal_audit_id
-	) VALUES (?, 'DRY_RUN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		exit_reason, opened_at_utc, closed_at_utc, signal_audit_id, config_hash
+	) VALUES (?, 'DRY_RUN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(client_order_id) DO UPDATE SET
 		mode = 'DRY_RUN',
 		strategy_id = CASE WHEN excluded.strategy_id != '' THEN excluded.strategy_id ELSE trade_ledger.strategy_id END,
@@ -741,7 +837,8 @@ func (r *SQLiteRepository) RecordDryRunTradeCloseTx(ctx context.Context, p DryRu
 		mfe_pct = excluded.mfe_pct,
 		exit_reason = excluded.exit_reason,
 		closed_at_utc = excluded.closed_at_utc,
-		signal_audit_id = CASE WHEN trade_ledger.signal_audit_id = 0 THEN excluded.signal_audit_id ELSE trade_ledger.signal_audit_id END;
+		signal_audit_id = CASE WHEN trade_ledger.signal_audit_id = 0 THEN excluded.signal_audit_id ELSE trade_ledger.signal_audit_id END,
+		config_hash = CASE WHEN excluded.config_hash != '' THEN excluded.config_hash ELSE trade_ledger.config_hash END;
 	`
 	if _, err := tx.ExecContext(
 		ctx, ledgerSQL,
@@ -749,7 +846,7 @@ func (r *SQLiteRepository) RecordDryRunTradeCloseTx(ctx context.Context, p DryRu
 		p.Qty.String(), p.EntryPrice.String(), p.ExitPrice.String(),
 		p.SLPrice.String(), p.TPPrice.String(), p.NetPnL.String(),
 		p.MAE, p.MFE, p.ExitReason,
-		formatSQLiteTime(p.OpenedAt), formatSQLiteTime(p.ClosedAt), p.SignalAuditID,
+		formatSQLiteTime(p.OpenedAt), formatSQLiteTime(p.ClosedAt), p.SignalAuditID, strings.TrimSpace(p.ConfigHash),
 	); err != nil {
 		return fmt.Errorf("storage: atomic close ledger upsert failed: %w", err)
 	}
