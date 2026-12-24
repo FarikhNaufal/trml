@@ -3,10 +3,12 @@ package runner
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"sort"
@@ -123,10 +125,16 @@ func SanitizedTradingConfig(appCfg *config.Config, interval, execTF, universeMod
 	}
 	out["portfolio"] = map[string]any{
 		"initial_equity":             appCfg.InitialEquity.String(),
-		"risk_per_trade_pct":         appCfg.RiskPerTradePct.String(),
-		"max_daily_drawdown":         appCfg.MaxDailyDrawdown,
-		"max_weekly_drawdown":        appCfg.MaxWeeklyDrawdown,
-		"max_slots":                  appCfg.MaxSlots,
+		"risk_per_trade_pct":             appCfg.RiskPerTradePct.String(),
+		"max_daily_drawdown":             appCfg.MaxDailyDrawdown,
+		"max_weekly_drawdown":            appCfg.MaxWeeklyDrawdown,
+		"max_peak_drawdown_pct":          appCfg.MaxPeakDrawdownPct,
+		"max_directional_heat_pct":       appCfg.MaxDirectionalHeatPct,
+		"max_total_heat_pct":             appCfg.MaxTotalHeatPct,
+		"max_gross_notional_equity_mult": appCfg.MaxGrossNotionalEquityMult,
+		"max_single_order_notional_mult": appCfg.MaxSingleOrderNotionalMult,
+		"max_orders_per_day":             appCfg.MaxOrdersPerDay,
+		"max_slots":                      appCfg.MaxSlots,
 		"max_directional_slots":      appCfg.MaxDirectionalSlots,
 		"max_entries_per_cycle":      appCfg.MaxEntriesPerCycle,
 		"max_slot_margin_frac":       appCfg.MaxSlotMarginFrac.String(),
@@ -187,20 +195,30 @@ func ComputeDatasetHash(ds *LoadedDataset) string {
 	}
 	sort.Strings(syms)
 
+	var buf [48]byte
 	for _, sym := range syms {
 		bars := ds.CandleMap[sym]
-		var firstMs, lastMs int64
-		var firstClose, lastClose float64
-		if len(bars) > 0 {
-			firstMs = bars[0].OpenTime.UTC().UnixMilli()
-			firstClose = bars[0].Close
-			lastMs = bars[len(bars)-1].OpenTime.UTC().UnixMilli()
-			lastClose = bars[len(bars)-1].Close
-		}
-		subBars := len(ds.ExecCandles[sym])
+		subBars := ds.ExecCandles[sym]
 		fundLen := ds.FundingMgr.FundingSampleCount(sym)
-		_, _ = fmt.Fprintf(h, "%s|%d|%d|%.8f|%d|%.8f|%d|%d\n",
-			sym, len(bars), firstMs, firstClose, lastMs, lastClose, subBars, fundLen)
+		_, _ = fmt.Fprintf(h, "%s|%d|%d|%d\n", sym, len(bars), len(subBars), fundLen)
+		for _, b := range bars {
+			binary.LittleEndian.PutUint64(buf[0:8], uint64(b.OpenTime.UTC().UnixMilli()))
+			binary.LittleEndian.PutUint64(buf[8:16], math.Float64bits(b.Open))
+			binary.LittleEndian.PutUint64(buf[16:24], math.Float64bits(b.High))
+			binary.LittleEndian.PutUint64(buf[24:32], math.Float64bits(b.Low))
+			binary.LittleEndian.PutUint64(buf[32:40], math.Float64bits(b.Close))
+			binary.LittleEndian.PutUint64(buf[40:48], math.Float64bits(b.Volume))
+			_, _ = h.Write(buf[:])
+		}
+		for _, sb := range subBars {
+			binary.LittleEndian.PutUint64(buf[0:8], uint64(sb.OpenTime.UTC().UnixMilli()))
+			binary.LittleEndian.PutUint64(buf[8:16], math.Float64bits(sb.Open))
+			binary.LittleEndian.PutUint64(buf[16:24], math.Float64bits(sb.High))
+			binary.LittleEndian.PutUint64(buf[24:32], math.Float64bits(sb.Low))
+			binary.LittleEndian.PutUint64(buf[32:40], math.Float64bits(sb.Close))
+			binary.LittleEndian.PutUint64(buf[40:48], math.Float64bits(sb.Volume))
+			_, _ = h.Write(buf[:])
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -317,6 +335,11 @@ func buildRunManifest(
 		}
 	}
 
+	stratCfgHash := ""
+	if ds != nil && ds.AppCfg != nil {
+		stratCfgHash, _ = ds.AppCfg.StrategyConfigFingerprint()
+	}
+
 	return report.RunManifest{
 		SchemaVersion:  "trml-backtest-manifest/v1",
 		RunID:          runID,
@@ -353,8 +376,9 @@ func buildRunManifest(
 			SavedToDB:     savedToDB,
 			TrialNote:     common.TrialNote,
 		},
-		ConfigHash:    cfgHash,
-		TradingConfig: cfgMap,
+		ConfigHash:         cfgHash,
+		StrategyConfigHash: stratCfgHash,
+		TradingConfig:      cfgMap,
 		Argv:          append([]string(nil), argv...),
 		Summary:       mSummary,
 	}

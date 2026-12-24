@@ -1131,8 +1131,8 @@ func LoadConfigForBacktest(envPath string) (*config.Config, error) {
 		}
 		return config.LoadConfigFile(trimmed)
 	}
-	if _, err := os.Stat("backtest.env"); err == nil {
-		return config.LoadConfigFile("backtest.env")
+	if _, err := os.Stat(config.DefaultStrategyConfigPath); err == nil {
+		return config.LoadConfigFile(config.DefaultStrategyConfigPath)
 	}
 	return config.LoadConfig()
 }

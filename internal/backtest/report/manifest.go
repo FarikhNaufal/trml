@@ -19,9 +19,10 @@ type RunManifest struct {
 	Git            ManifestGitInfo     `json:"git"`
 	Binary         ManifestBinaryInfo  `json:"binary"`
 	Data           ManifestDataInfo    `json:"data"`
-	StatControl    ManifestStatControl `json:"stat_control"`
-	ConfigHash     string              `json:"config_hash"`
-	TradingConfig  map[string]any      `json:"trading_config"`
+	StatControl        ManifestStatControl `json:"stat_control"`
+	ConfigHash         string              `json:"config_hash"`
+	StrategyConfigHash string              `json:"strategy_config_hash,omitempty"`
+	TradingConfig      map[string]any      `json:"trading_config"`
 	Argv           []string            `json:"argv"`
 	Summary        *ManifestSummary    `json:"summary,omitempty"`
 }

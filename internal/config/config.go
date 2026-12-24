@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/shopspring/decimal"
+	"trml/internal/broker/protection"
 )
 
 type Environment string
@@ -20,6 +21,9 @@ const (
 	EnvTestnet Environment = "testnet"
 	EnvMainnet Environment = "mainnet"
 )
+
+// DefaultStrategyConfigPath is the single git-tracked strategy and risk config shared by bot and backtest.
+const DefaultStrategyConfigPath = "config/strategy.env"
 
 // DuoSleeveConfig configures a single directional sleeve inside D1_DUO_PURE.
 type DuoSleeveConfig struct {
@@ -106,6 +110,11 @@ type Config struct {
 	MaxDailyDrawdown            float64
 	MaxWeeklyDrawdown           float64
 	MaxPeakDrawdownPct          float64
+	MaxDirectionalHeatPct       float64
+	MaxTotalHeatPct             float64
+	MaxGrossNotionalEquityMult  float64
+	MaxSingleOrderNotionalMult  float64
+	MaxOrdersPerDay             int
 	MaxSlots                    int
 	MaxDirectionalSlots         int
 	MaxEntriesPerCycle          int
@@ -189,18 +198,23 @@ var knownDirectEnvKeys = map[string]bool{
 	"MAX_CONCURRENT_SLOTS":             true,
 	"MAX_DAILY_DRAWDOWN_PCT":           true,
 	"MAX_DATA_STALENESS":               true,
+	"MAX_DIRECTIONAL_HEAT_PCT":         true,
 	"MAX_DIRECTIONAL_SLOTS":            true,
 	"MAX_EFFECTIVE_RISK_PER_TRADE_PCT": true,
 	"MAX_ENTRIES_PER_CYCLE":            true,
+	"MAX_GROSS_NOTIONAL_EQUITY_MULT":   true,
 	"MAX_HOLDING_DURATION":             true,
 	"MAX_MARGIN_AVAILABLE_FRACTION":    true,
 	"MAX_MARGIN_AVAIL_FRAC":            true,
 	"MAX_MARK_STALENESS":               true,
+	"MAX_ORDERS_PER_DAY":               true,
 	"MAX_PEAK_DRAWDOWN_PCT":            true,
+	"MAX_SINGLE_ORDER_NOTIONAL_MULT":   true,
 	"MAX_SLOTS":                        true,
 	"MAX_SLOT_MARGIN_FRACTION":         true,
 	"MAX_SL_DISTANCE_PCT":              true,
 	"MAX_SPREAD_PCT":                   true,
+	"MAX_TOTAL_HEAT_PCT":               true,
 	"MAX_WEEKLY_DRAWDOWN_PCT":          true,
 	"MIN_LISTING_AGE_DAYS":             true,
 	"MIN_SL_DISTANCE_PCT":              true,
@@ -218,6 +232,7 @@ var knownDirectEnvKeys = map[string]bool{
 	"STOPLOSS_GUARD_LOOKBACK":          true,
 	"STOPLOSS_GUARD_STOP_DURATION":     true,
 	"STOPLOSS_GUARD_TRADE_LIMIT":       true,
+	"STRATEGY_CONFIG_PATH":             true,
 	"TAKER_FEE_RATE":                   true,
 	"TIMEFRAME":                        true,
 	"TP_ATR_MULTIPLIER":                true,
@@ -398,8 +413,43 @@ func loadDotEnvWithOverwrite(filepath string, overwrite bool) {
 	}
 }
 
+// LoadConfig loads layered configuration with precedence:
+// process env > .env (secrets/overrides) > STRATEGY_CONFIG_PATH or config/strategy.env > code defaults.
 func LoadConfig() (*Config, error) {
-	return LoadConfigFile(".env")
+	stratPath := strings.TrimSpace(os.Getenv("STRATEGY_CONFIG_PATH"))
+	if stratPath != "" {
+		if _, err := os.Stat(stratPath); err != nil {
+			return nil, fmt.Errorf("config: STRATEGY_CONFIG_PATH %q not found: %w", stratPath, err)
+		}
+	} else if _, err := os.Stat(DefaultStrategyConfigPath); err == nil {
+		stratPath = DefaultStrategyConfigPath
+	}
+	return LoadLayeredConfig(stratPath, ".env")
+}
+
+// LoadLayeredConfig validates and loads secretEnvPath (higher precedence) over strategyPath (canonical defaults).
+// Process environment variables always take highest precedence over both files.
+func LoadLayeredConfig(strategyPath, secretEnvPath string) (*Config, error) {
+	if err := validateProcessEnvKeys(); err != nil {
+		return nil, err
+	}
+	if secretEnvPath != "" {
+		if err := validateEnvFileKeys(secretEnvPath); err != nil {
+			return nil, err
+		}
+	}
+	if strategyPath != "" {
+		if err := validateEnvFileKeys(strategyPath); err != nil {
+			return nil, err
+		}
+	}
+	if secretEnvPath != "" {
+		loadDotEnvWithOverwrite(secretEnvPath, false)
+	}
+	if strategyPath != "" {
+		loadDotEnvWithOverwrite(strategyPath, false)
+	}
+	return parseLoadedConfig()
 }
 
 func LoadConfigFile(envPath string) (*Config, error) {
@@ -416,6 +466,10 @@ func LoadConfigFile(envPath string) (*Config, error) {
 			loadDotEnvWithOverwrite(envPath, true)
 		}
 	}
+	return parseLoadedConfig()
+}
+
+func parseLoadedConfig() (*Config, error) {
 
 	envStr := strings.ToLower(getEnv("BINANCE_ENV", "testnet"))
 	var env Environment
@@ -496,12 +550,54 @@ func LoadConfigFile(envPath string) (*Config, error) {
 		slog.Warn("clamping excessive MAX_WEEKLY_DRAWDOWN_PCT in live mode to -25%", "configured", maxWeeklyDD)
 		maxWeeklyDD = -0.25
 	}
-	maxPeakDD, err := parseFloatEnvStrict("MAX_PEAK_DRAWDOWN_PCT", 0.0)
+	maxPeakDD, err := parseFloatEnvStrict("MAX_PEAK_DRAWDOWN_PCT", protection.HardCeilingMaxPeakDrawdownPct)
 	if err != nil {
 		return nil, err
 	}
-	if maxPeakDD > 0 || maxPeakDD < -1.0 {
-		return nil, fmt.Errorf("config: MAX_PEAK_DRAWDOWN_PCT must be between [-1.0, 0]")
+	if maxPeakDD >= 0 || maxPeakDD < protection.HardCeilingMaxPeakDrawdownPct {
+		return nil, fmt.Errorf("config: MAX_PEAK_DRAWDOWN_PCT must be within [%.2f, 0) (immutable ceiling %.2f)",
+			protection.HardCeilingMaxPeakDrawdownPct, protection.HardCeilingMaxPeakDrawdownPct)
+	}
+	maxDirHeat, err := parseFloatEnvStrict("MAX_DIRECTIONAL_HEAT_PCT", protection.HardCeilingDirectionalHeatPct)
+	if err != nil {
+		return nil, err
+	}
+	if maxDirHeat <= 0 || maxDirHeat > protection.HardCeilingDirectionalHeatPct {
+		return nil, fmt.Errorf("config: MAX_DIRECTIONAL_HEAT_PCT must be in (0, %.4f] (immutable ceiling)", protection.HardCeilingDirectionalHeatPct)
+	}
+	maxTotalHeat, err := parseFloatEnvStrict("MAX_TOTAL_HEAT_PCT", protection.HardCeilingTotalHeatPct)
+	if err != nil {
+		return nil, err
+	}
+	if maxTotalHeat <= 0 || maxTotalHeat > protection.HardCeilingTotalHeatPct {
+		return nil, fmt.Errorf("config: MAX_TOTAL_HEAT_PCT must be in (0, %.4f] (immutable ceiling)", protection.HardCeilingTotalHeatPct)
+	}
+	if maxTotalHeat < maxDirHeat {
+		return nil, fmt.Errorf("config: MAX_TOTAL_HEAT_PCT (%.4f) must be >= MAX_DIRECTIONAL_HEAT_PCT (%.4f)", maxTotalHeat, maxDirHeat)
+	}
+	maxGrossMult, err := parseFloatEnvStrict("MAX_GROSS_NOTIONAL_EQUITY_MULT", protection.HardCeilingGrossNotionalEquityMult)
+	if err != nil {
+		return nil, err
+	}
+	if maxGrossMult <= 0 || maxGrossMult > protection.HardCeilingGrossNotionalEquityMult {
+		return nil, fmt.Errorf("config: MAX_GROSS_NOTIONAL_EQUITY_MULT must be in (0, %.2f] (immutable ceiling)", protection.HardCeilingGrossNotionalEquityMult)
+	}
+	maxSingleMult, err := parseFloatEnvStrict("MAX_SINGLE_ORDER_NOTIONAL_MULT", protection.HardCeilingSingleOrderNotionalMult)
+	if err != nil {
+		return nil, err
+	}
+	if maxSingleMult <= 0 || maxSingleMult > protection.HardCeilingSingleOrderNotionalMult {
+		return nil, fmt.Errorf("config: MAX_SINGLE_ORDER_NOTIONAL_MULT must be in (0, %.2f] (immutable ceiling)", protection.HardCeilingSingleOrderNotionalMult)
+	}
+	if maxSingleMult > maxGrossMult {
+		return nil, fmt.Errorf("config: MAX_SINGLE_ORDER_NOTIONAL_MULT (%.2f) must be <= MAX_GROSS_NOTIONAL_EQUITY_MULT (%.2f)", maxSingleMult, maxGrossMult)
+	}
+	maxOrdersPerDay, err := parseIntEnvStrict("MAX_ORDERS_PER_DAY", protection.HardCeilingMaxOrdersPerDay)
+	if err != nil {
+		return nil, err
+	}
+	if maxOrdersPerDay < 1 || maxOrdersPerDay > protection.HardCeilingMaxOrdersPerDay {
+		return nil, fmt.Errorf("config: MAX_ORDERS_PER_DAY must be in [1, %d] (immutable ceiling)", protection.HardCeilingMaxOrdersPerDay)
 	}
 
 	maxSlots, err := parseIntEnvStrictWithAlias("MAX_SLOTS", "MAX_CONCURRENT_SLOTS", 6)
@@ -713,6 +809,11 @@ func LoadConfigFile(envPath string) (*Config, error) {
 		MaxDailyDrawdown:            maxDD,
 		MaxWeeklyDrawdown:           maxWeeklyDD,
 		MaxPeakDrawdownPct:          maxPeakDD,
+		MaxDirectionalHeatPct:       maxDirHeat,
+		MaxTotalHeatPct:             maxTotalHeat,
+		MaxGrossNotionalEquityMult:  maxGrossMult,
+		MaxSingleOrderNotionalMult:  maxSingleMult,
+		MaxOrdersPerDay:             maxOrdersPerDay,
 		MaxSlots:                    maxSlots,
 		MaxDirectionalSlots:         maxDirSlots,
 		MaxEntriesPerCycle:          maxEntriesPerCycle,

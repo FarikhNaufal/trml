@@ -27,6 +27,15 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if cfg.MaxDailyDrawdown != -0.03 {
 		t.Errorf("expected MaxDailyDrawdown=-0.03, got %f", cfg.MaxDailyDrawdown)
 	}
+	if cfg.MaxPeakDrawdownPct != -0.25 {
+		t.Errorf("expected MaxPeakDrawdownPct=-0.25, got %f", cfg.MaxPeakDrawdownPct)
+	}
+	if cfg.MaxDirectionalHeatPct != 0.03 || cfg.MaxTotalHeatPct != 0.04 ||
+		cfg.MaxGrossNotionalEquityMult != 4.0 || cfg.MaxSingleOrderNotionalMult != 1.5 ||
+		cfg.MaxOrdersPerDay != 15 {
+		t.Errorf("unexpected Stage 4 hard ceiling defaults: dir=%.4f tot=%.4f gross=%.2f single=%.2f orders=%d",
+			cfg.MaxDirectionalHeatPct, cfg.MaxTotalHeatPct, cfg.MaxGrossNotionalEquityMult, cfg.MaxSingleOrderNotionalMult, cfg.MaxOrdersPerDay)
+	}
 	if cfg.Duo.MinListingAgeDays != 180 {
 		t.Errorf("expected MinListingAgeDays=180, got %d", cfg.Duo.MinListingAgeDays)
 	}
@@ -142,7 +151,7 @@ func TestParseTimeframeToDuration(t *testing.T) {
 	}
 }
 
-func TestLoadBacktestEnvFile(t *testing.T) {
+func TestLoadUnifiedStrategyConfigFile(t *testing.T) {
 	savedEnv := os.Environ()
 	t.Cleanup(func() {
 		os.Clearenv()
@@ -152,20 +161,30 @@ func TestLoadBacktestEnvFile(t *testing.T) {
 			}
 		}
 	})
-	backtestEnv := filepath.Join("..", "..", "backtest.env")
-	cfg, err := LoadConfigFile(backtestEnv)
+	strategyEnv := filepath.Join("..", "..", DefaultStrategyConfigPath)
+	cfg, err := LoadConfigFile(strategyEnv)
 	if err != nil {
-		t.Fatalf("failed loading backtest.env: %v", err)
+		t.Fatalf("failed loading %s: %v", DefaultStrategyConfigPath, err)
 	}
 	if cfg.MaxSlots != 6 || cfg.MaxDailyDrawdown != -0.03 {
 		t.Errorf("expected D1_DUO_PURE slots=6 & breaker=-0.03, got slots=%d dd=%f", cfg.MaxSlots, cfg.MaxDailyDrawdown)
 	}
-	if !cfg.Duo.SLV2.Enabled || !cfg.Duo.SLV3.Enabled {
-		t.Errorf("expected SLV2 and SLV3 enabled in backtest.env")
+	if !cfg.Duo.SLV2.Enabled || !cfg.Duo.SLV3.Enabled || !cfg.Duo.SLV6.Enabled {
+		t.Errorf("expected SLV2, SLV3, and SLV6 enabled in %s", DefaultStrategyConfigPath)
+	}
+	if cfg.Duo.SLV2.EntryOrderType != "LIMIT" || cfg.Duo.SLV3.EntryOrderType != "LIMIT" || cfg.Duo.SLV6.EntryOrderType != "MARKET" {
+		t.Errorf("unexpected S5A order types in %s: slv2=%s slv3=%s slv6=%s",
+			DefaultStrategyConfigPath, cfg.Duo.SLV2.EntryOrderType, cfg.Duo.SLV3.EntryOrderType, cfg.Duo.SLV6.EntryOrderType)
+	}
+	if cfg.MaxPeakDrawdownPct != -0.25 || cfg.MaxDirectionalHeatPct != 0.03 || cfg.MaxTotalHeatPct != 0.04 ||
+		cfg.MaxGrossNotionalEquityMult != 4.0 || cfg.MaxOrdersPerDay != 15 {
+		t.Errorf("unexpected Stage 4 risk rules in %s: peak=%v dir=%v tot=%v gross=%v orders=%d",
+			DefaultStrategyConfigPath, cfg.MaxPeakDrawdownPct, cfg.MaxDirectionalHeatPct, cfg.MaxTotalHeatPct,
+			cfg.MaxGrossNotionalEquityMult, cfg.MaxOrdersPerDay)
 	}
 	if cfg.MaxDirectionalSlots != 5 || cfg.MaxEntriesPerCycle != 3 || cfg.MaxWeeklyDrawdown != -0.10 {
-		t.Errorf("expected MaxDirectionalSlots=5, MaxEntriesPerCycle=3, and MaxWeeklyDrawdown=-0.10 in backtest.env, got dir=%d cycle=%d weekly=%f",
-			cfg.MaxDirectionalSlots, cfg.MaxEntriesPerCycle, cfg.MaxWeeklyDrawdown)
+		t.Errorf("expected MaxDirectionalSlots=5, MaxEntriesPerCycle=3, and MaxWeeklyDrawdown=-0.10 in %s, got dir=%d cycle=%d weekly=%f",
+			DefaultStrategyConfigPath, cfg.MaxDirectionalSlots, cfg.MaxEntriesPerCycle, cfg.MaxWeeklyDrawdown)
 	}
 }
 
@@ -269,7 +288,7 @@ func TestConfig_RejectsUnknownEnvKeysAndValidatesRepoPresets(t *testing.T) {
 		}
 	})
 
-	for _, preset := range []string{"backtest.env", ".env.example"} {
+	for _, preset := range []string{DefaultStrategyConfigPath, ".env.example"} {
 		os.Clearenv()
 		p := filepath.Join("..", "..", preset)
 		if _, err := LoadConfigFile(p); err != nil {
@@ -684,5 +703,117 @@ func TestLoadConfig_RejectsContainerProcessEnvTypoWithoutDotEnvFile(t *testing.T
 	t.Setenv("OVERFLOW_RISK_PCT", "0.01")
 	if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "OVERFLOW_RISK_PCT") {
 		t.Fatalf("expected unknown OVERFLOW_RISK_PCT rejected without .env file, got err=%v", err)
+	}
+}
+
+func TestConfig_ImmutableHardCeilingsRejectLooseningAndAllowTightening(t *testing.T) {
+	savedEnv := os.Environ()
+	t.Cleanup(func() {
+		os.Clearenv()
+		for _, kv := range savedEnv {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				_ = os.Setenv(k, v)
+			}
+		}
+	})
+
+	rejectCases := []struct {
+		key string
+		val string
+	}{
+		{"MAX_PEAK_DRAWDOWN_PCT", "0"},
+		{"MAX_PEAK_DRAWDOWN_PCT", "-0.30"},
+		{"MAX_DIRECTIONAL_HEAT_PCT", "0.035"},
+		{"MAX_DIRECTIONAL_HEAT_PCT", "0"},
+		{"MAX_TOTAL_HEAT_PCT", "0.05"},
+		{"MAX_GROSS_NOTIONAL_EQUITY_MULT", "5.0"},
+		{"MAX_SINGLE_ORDER_NOTIONAL_MULT", "2.0"},
+		{"MAX_ORDERS_PER_DAY", "16"},
+		{"MAX_ORDERS_PER_DAY", "0"},
+	}
+	for _, tc := range rejectCases {
+		os.Clearenv()
+		_ = os.Setenv("DRY_RUN_MODE", "true")
+		_ = os.Setenv(tc.key, tc.val)
+		if _, err := LoadConfigFile(""); err == nil {
+			t.Errorf("expected %s=%s to be rejected by immutable ceiling", tc.key, tc.val)
+		}
+	}
+
+	// Tighter values MUST be accepted.
+	os.Clearenv()
+	_ = os.Setenv("DRY_RUN_MODE", "true")
+	_ = os.Setenv("MAX_PEAK_DRAWDOWN_PCT", "-0.15")
+	_ = os.Setenv("MAX_DIRECTIONAL_HEAT_PCT", "0.02")
+	_ = os.Setenv("MAX_TOTAL_HEAT_PCT", "0.03")
+	_ = os.Setenv("MAX_GROSS_NOTIONAL_EQUITY_MULT", "2.5")
+	_ = os.Setenv("MAX_SINGLE_ORDER_NOTIONAL_MULT", "1.0")
+	_ = os.Setenv("MAX_ORDERS_PER_DAY", "10")
+	cfg, err := LoadConfigFile("")
+	if err != nil {
+		t.Fatalf("expected tightened limits accepted, got err=%v", err)
+	}
+	if cfg.MaxPeakDrawdownPct != -0.15 || cfg.MaxDirectionalHeatPct != 0.02 || cfg.MaxTotalHeatPct != 0.03 ||
+		cfg.MaxGrossNotionalEquityMult != 2.5 || cfg.MaxSingleOrderNotionalMult != 1.0 || cfg.MaxOrdersPerDay != 10 {
+		t.Fatalf("unexpected tightened config values: %+v", cfg)
+	}
+}
+
+func TestConfig_ServerAndBacktestShareIdenticalSHA256Fingerprint(t *testing.T) {
+	savedEnv := os.Environ()
+	t.Cleanup(func() {
+		os.Clearenv()
+		for _, kv := range savedEnv {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				_ = os.Setenv(k, v)
+			}
+		}
+	})
+
+	strategyPath := filepath.Join("..", "..", DefaultStrategyConfigPath)
+	tmpDir := t.TempDir()
+	secretsPath := filepath.Join(tmpDir, ".env")
+	secrets := strings.Join([]string{
+		"BINANCE_ENV=testnet",
+		"BINANCE_API_KEY=CANARY_SECRET_API_KEY_123",
+		"BINANCE_SECRET_KEY=CANARY_SECRET_HMAC_456",
+		"DRY_RUN_MODE=true",
+		"SQLITE_DB_PATH=/tmp/custom_server.db",
+		"HTTP_PORT=9090",
+		"DASHBOARD_PIN=CANARY_PIN_789",
+		"ALERT_WEBHOOK_URL=https://hooks.example/CANARY_HOOK",
+	}, "\n") + "\n"
+	if err := os.WriteFile(secretsPath, []byte(secrets), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	os.Clearenv()
+	btCfg, err := LoadConfigFile(strategyPath)
+	if err != nil {
+		t.Fatalf("LoadConfigFile(strategy.env): %v", err)
+	}
+	btHash, btJSON := btCfg.StrategyConfigFingerprint()
+
+	os.Clearenv()
+	srvCfg, err := LoadLayeredConfig(strategyPath, secretsPath)
+	if err != nil {
+		t.Fatalf("LoadLayeredConfig(strategy.env, .env): %v", err)
+	}
+	srvHash, srvJSON := srvCfg.StrategyConfigFingerprint()
+
+	if len(btHash) != 64 || btHash != srvHash {
+		t.Fatalf("expected identical 64-char SHA-256 fingerprint between backtest and server:\nbt =%s\nsrv=%s\nbtJSON =%s\nsrvJSON=%s", btHash, srvHash, btJSON, srvJSON)
+	}
+	for _, canary := range []string{"CANARY_SECRET", "CANARY_PIN", "CANARY_HOOK", "/tmp/custom_server.db", "9090"} {
+		if strings.Contains(srvJSON, canary) {
+			t.Fatalf("secret/deployment canary %q leaked into StrategyConfigFingerprint JSON", canary)
+		}
+	}
+
+	// Mutating any risk/strategy parameter MUST alter the fingerprint.
+	srvCfg.MaxOrdersPerDay = 12
+	mutHash, _ := srvCfg.StrategyConfigFingerprint()
+	if mutHash == btHash {
+		t.Fatalf("expected mutating MaxOrdersPerDay to change StrategyConfigFingerprint")
 	}
 }

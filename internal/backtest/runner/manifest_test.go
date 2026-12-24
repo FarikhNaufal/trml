@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/shopspring/decimal"
+	"trml/internal/backtest/data"
 	"trml/internal/config"
 )
 
@@ -88,5 +89,27 @@ func TestResolveOutputPaths_OutDirAndSiblings(t *testing.T) {
 		fileOpts.OutSetupsCSV != "/tmp/reports/e0_setups.csv" ||
 		fileOpts.OutDailyCSV != "/tmp/reports/e0_daily.csv" {
 		t.Fatalf("unexpected sibling resolution: %+v", fileOpts)
+	}
+}
+
+func TestComputeDatasetHash_DetectsMidSeriesCorruption(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	makeDS := func(midClose float64) *LoadedDataset {
+		return &LoadedDataset{
+			Interval: "15m",
+			ExecTF:   "15m",
+			CandleMap: map[string][]data.HistoricalCandle{
+				"BTCUSDT": {
+					{OpenTime: t0, Open: 100, High: 101, Low: 99, Close: 100, Volume: 10},
+					{OpenTime: t0.Add(15 * time.Minute), Open: 100, High: 102, Low: 99, Close: midClose, Volume: 12},
+					{OpenTime: t0.Add(30 * time.Minute), Open: 101, High: 103, Low: 100, Close: 102, Volume: 15},
+				},
+			},
+		}
+	}
+	h1 := ComputeDatasetHash(makeDS(101.0))
+	h2 := ComputeDatasetHash(makeDS(101.0001))
+	if h1 == "" || h1 == h2 {
+		t.Fatalf("expected ComputeDatasetHash to detect mid-series close mutation, got %q vs %q", h1, h2)
 	}
 }

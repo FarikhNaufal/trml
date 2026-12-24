@@ -29,8 +29,9 @@ WORKDIR /app
 # Install CA certificates for HTTPS/WSS and tzdata for timezone management
 RUN apk --no-cache add ca-certificates tzdata
 
-# Copy compiled binary from builder
+# Copy compiled binary and canonical strategy config from builder/context
 COPY --from=builder /app/bot /app/bot
+COPY config/ ./config/
 
 # Create directory for persistent SQLite database
 RUN mkdir -p /app/data
@@ -41,6 +42,7 @@ EXPOSE 2020
 # Default environment configuration
 ENV HTTP_PORT=2020
 ENV SQLITE_DB_PATH=/app/data/trml.db
+ENV STRATEGY_CONFIG_PATH=/app/config/strategy.env
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD wget -qO- "http://127.0.0.1:${HTTP_PORT:-2020}/health" >/dev/null || exit 1

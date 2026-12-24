@@ -130,7 +130,7 @@ func registerCommonFlags(fs *flag.FlagSet, defaultUnconstrained bool) *commonFla
 		pastWeek:      fs.Bool("past-week", false, "Use latest 7 completed days"),
 		today:         fs.Bool("today", false, "Simulate today UTC (+warmup lookback)"),
 		cacheDir:      fs.String("cache-dir", filepath.Join("data", "backtest", "cache"), "Cache directory"),
-		env:           fs.String("env", "backtest.env", "Environment config file path"),
+		env:           fs.String("env", config.DefaultStrategyConfigPath, "Environment config file path"),
 		equity:        fs.Float64("equity", 0.0, "Initial Equity USDT (override env)"),
 		offline:       fs.Bool("offline", false, "Strict offline mode: zero network requests"),
 		universe:      fs.String("universe", "pit", "Universe discovery: pit | cache | legacy-ticker"),
@@ -252,7 +252,7 @@ func handleDataCommand(args []string) {
 	fs := flag.NewFlagSet("data "+sub, flag.ExitOnError)
 	symbolsFlag := fs.String("symbols", "", "Comma-separated symbols (default: resolves point-in-time universe)")
 	intervalFlag := fs.String("interval", "", "Candle interval (default from env or 15m)")
-	envFlag := fs.String("env", "backtest.env", "Environment config file path")
+	envFlag := fs.String("env", config.DefaultStrategyConfigPath, "Environment config file path")
 	fromFlag := fs.String("from", "2026-10-01", "Start date (YYYY-MM-DD)")
 	toFlag := fs.String("to", "2026-10-31", "End date (YYYY-MM-DD)")
 	pastMonthFlag := fs.Bool("past-month", false, "Use past full calendar month")
@@ -699,7 +699,7 @@ func isCompoundingConfigured(envPath string) bool {
 		return true
 	}
 	if envPath == "" {
-		envPath = "backtest.env"
+		envPath = config.DefaultStrategyConfigPath
 	}
 	raw, err := os.ReadFile(envPath)
 	if err != nil {
