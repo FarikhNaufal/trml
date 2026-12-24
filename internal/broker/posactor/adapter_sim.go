@@ -118,15 +118,18 @@ func NewSimExchangeAdapter(cfg SimExchangeConfig) *SimExchangeAdapter {
 		cfg.Leverage = 5.0
 	}
 	return &SimExchangeAdapter{
-		cfg:                  cfg,
-		wallet:               initBal,
-		nextOrderID:          1000,
-		nextAlgoID:           5000,
-		openOrders:           make(map[string]*simOpenOrder),
-		openStops:            make(map[int64]*simOpenStop),
-		orderHistory:         make(map[string]*simOpenOrder),
-		positions:            make(map[string]*simPosition),
-		lastQuotes:           make(map[string]struct{ bid, ask, mark float64; at time.Time }),
+		cfg:          cfg,
+		wallet:       initBal,
+		nextOrderID:  1000,
+		nextAlgoID:   5000,
+		openOrders:   make(map[string]*simOpenOrder),
+		openStops:    make(map[int64]*simOpenStop),
+		orderHistory: make(map[string]*simOpenOrder),
+		positions:    make(map[string]*simPosition),
+		lastQuotes: make(map[string]struct {
+			bid, ask, mark float64
+			at             time.Time
+		}),
 		appliedFundingEpochs: make(map[string]map[int64]bool),
 		lastClosedBySymbol:   make(map[string]ClosedTradeFillSummary),
 		nowFn:                func() time.Time { return time.Now().UTC() },
