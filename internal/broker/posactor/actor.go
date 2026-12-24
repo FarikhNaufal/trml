@@ -80,8 +80,11 @@ type actorState struct {
 	bootReconciled bool
 	shuttingDown   bool
 
-	dailyOrdersEpochDay int64
-	dailyOrdersCount    int
+	dailyOrdersEpochDay   int64
+	dailyOrdersCount      int
+	accountRefreshSeq     uint64
+	lastAppliedRefreshSeq uint64
+	lastWSAccountTime     time.Time
 
 	nextStopPlanSeq uint64
 }
@@ -96,9 +99,16 @@ type Actor struct {
 	doneCh    chan struct{}
 	closeOnce sync.Once
 	loopWg    sync.WaitGroup
-	ioWg      sync.WaitGroup
-	closedMu  sync.RWMutex
-	closed    bool
+
+	ioMu     sync.Mutex
+	ioCond   *sync.Cond
+	ioActive int
+	ioClosed bool
+
+	dbMu     sync.Mutex
+	dbClosed bool
+	dbCh     chan func()
+	dbWg     sync.WaitGroup
 }
 
 // NewActor creates and starts a Position Owner Actor owning all mutable state on one goroutine.
@@ -153,8 +163,20 @@ func NewActor(cfg Config, adapter ExchangeAdapter, store StateStore) *Actor {
 		store:   store,
 		inbox:   make(chan actorMsg, 2048),
 		doneCh:  make(chan struct{}),
+		dbCh:    make(chan func(), 4096),
 	}
+	a.ioCond = sync.NewCond(&a.ioMu)
 	st.actor = a
+
+	a.dbWg.Add(1)
+	go func() {
+		defer a.dbWg.Done()
+		for fn := range a.dbCh {
+			if fn != nil {
+				fn()
+			}
+		}
+	}()
 
 	a.loopWg.Add(1)
 	go func() {
@@ -168,17 +190,7 @@ func (a *Actor) runLoop(st *actorState) {
 	for {
 		select {
 		case <-a.doneCh:
-			// Drain any queued messages cleanly so synchronous callers never hang.
-			for {
-				select {
-				case msg := <-a.inbox:
-					if msg != nil {
-						msg(st)
-					}
-				default:
-					return
-				}
-			}
+			return
 		case msg := <-a.inbox:
 			if msg != nil {
 				msg(st)
@@ -187,36 +199,42 @@ func (a *Actor) runLoop(st *actorState) {
 	}
 }
 
-// Close stops the actor loop and waits for in-flight I/O workers to terminate cleanly.
+// Close stops the actor loop and waits for in-flight I/O and FIFO DB workers to terminate cleanly.
 func (a *Actor) Close() {
 	if a == nil {
 		return
 	}
 	a.closeOnce.Do(func() {
-		a.closedMu.Lock()
-		a.closed = true
-		a.closedMu.Unlock()
+		a.ioMu.Lock()
+		a.ioClosed = true
+		a.ioCond.Broadcast()
+		a.ioMu.Unlock()
 		close(a.doneCh)
 	})
 	a.loopWg.Wait()
-	a.ioWg.Wait()
+	a.waitIO()
+	a.dbMu.Lock()
+	if !a.dbClosed {
+		a.dbClosed = true
+		close(a.dbCh)
+	}
+	a.dbMu.Unlock()
+	a.dbWg.Wait()
 }
 
 func (a *Actor) enqueue(msg actorMsg) bool {
 	if a == nil {
 		return false
 	}
-	a.closedMu.RLock()
-	if a.closed {
-		a.closedMu.RUnlock()
+	select {
+	case <-a.doneCh:
 		return false
+	default:
 	}
 	select {
 	case a.inbox <- msg:
-		a.closedMu.RUnlock()
 		return true
 	case <-a.doneCh:
-		a.closedMu.RUnlock()
 		return false
 	}
 }
@@ -242,27 +260,81 @@ func (a *Actor) callSync(fn func(st *actorState)) bool {
 }
 
 func (a *Actor) dispatchIO(fn func()) {
-	a.closedMu.RLock()
-	if a.closed {
-		a.closedMu.RUnlock()
+	if a == nil || fn == nil {
 		return
 	}
-	a.ioWg.Add(1)
-	a.closedMu.RUnlock()
+	a.ioMu.Lock()
+	if a.ioClosed {
+		a.ioMu.Unlock()
+		return
+	}
+	a.ioActive++
+	a.ioMu.Unlock()
 	go func() {
-		defer a.ioWg.Done()
+		defer func() {
+			a.ioMu.Lock()
+			a.ioActive--
+			if a.ioActive == 0 {
+				a.ioCond.Broadcast()
+			}
+			a.ioMu.Unlock()
+		}()
 		fn()
 	}()
 }
 
-// WaitIdle blocks until all currently queued actor messages and spawned async I/O workers finish.
+func (a *Actor) waitIO() {
+	if a == nil {
+		return
+	}
+	a.ioMu.Lock()
+	for a.ioActive > 0 {
+		a.ioCond.Wait()
+	}
+	a.ioMu.Unlock()
+}
+
+// enqueueDB serializes all asynchronous StateStore mutations on a single FIFO writer goroutine,
+// eliminating SavePosition vs DeletePosition reordering races.
+func (a *Actor) enqueueDB(fn func()) {
+	if a == nil || fn == nil {
+		return
+	}
+	a.dbMu.Lock()
+	if a.dbClosed {
+		a.dbMu.Unlock()
+		return
+	}
+	a.dbCh <- fn
+	a.dbMu.Unlock()
+}
+
+func (a *Actor) flushDB() {
+	if a == nil {
+		return
+	}
+	done := make(chan struct{})
+	a.dbMu.Lock()
+	if a.dbClosed {
+		a.dbMu.Unlock()
+		return
+	}
+	a.dbCh <- func() { close(done) }
+	a.dbMu.Unlock()
+	<-done
+}
+
+// WaitIdle blocks until all currently queued actor messages, async I/O workers, and FIFO DB writes finish.
 func (a *Actor) WaitIdle() {
 	if a == nil {
 		return
 	}
 	for i := 0; i < 4; i++ {
-		a.ioWg.Wait()
-		a.callSync(func(_ *actorState) {})
+		a.waitIO()
+		if !a.callSync(func(_ *actorState) {}) {
+			break
+		}
+		a.flushDB()
 	}
 }
 
@@ -324,6 +396,8 @@ func (st *actorState) rollSessionIfNeeded(now time.Time) {
 			st.sessionStartEquity = effEq
 		}
 		st.dailyTripped = false
+	} else if st.sessionStartEquity.LessThanOrEqual(decimal.Zero) && effEq.GreaterThan(decimal.Zero) {
+		st.sessionStartEquity = effEq
 	}
 	if st.dailyOrdersEpochDay != day {
 		st.dailyOrdersEpochDay = day
@@ -335,6 +409,8 @@ func (st *actorState) rollSessionIfNeeded(now time.Time) {
 			st.weekStartEquity = effEq
 		}
 		st.weeklyTripped = false
+	} else if st.weekStartEquity.LessThanOrEqual(decimal.Zero) && effEq.GreaterThan(decimal.Zero) {
+		st.weekStartEquity = effEq
 	}
 }
 
@@ -381,7 +457,7 @@ func (st *actorState) evaluateAllBreakers(now time.Time) (dailyHit, weeklyHit, p
 		tripSnap := st.peakTripped
 		if st.actor.store != nil && !st.recoveryFailed {
 			store := st.actor.store
-			st.actor.dispatchIO(func() {
+			st.actor.enqueueDB(func() {
 				_ = store.SavePeakState(context.Background(), peakSnap, tripSnap)
 			})
 		}
@@ -553,7 +629,7 @@ func (st *actorState) persistPositionAsync(s *SymbolState) {
 		PendingExitClientOrderID: pendCID,
 	}
 	store := st.actor.store
-	st.actor.dispatchIO(func() {
+	st.actor.enqueueDB(func() {
 		if err := store.SavePosition(context.Background(), snap); err != nil {
 			slog.Error("posactor: failed to persist position", "symbol", snap.Symbol, "err", err)
 		}
@@ -709,6 +785,13 @@ func (a *Actor) SubmitEntry(intent model.OrderIntent) (bool, error) {
 	a.callSync(func(st *actorState) {
 		s := st.sym(intent.Symbol)
 		if s.Generation != gen || s.EntryOrder == nil || s.EntryOrder.ClientOrderID != intent.ClientOrderID {
+			// WS ORDER_TRADE_UPDATE may beat the HTTP PlaceEntryOrder return on fast fills.
+			if s.Generation == gen && s.EntryOrder == nil &&
+				((s.Position != nil && s.Position.ClientOrderID == intent.ClientOrderID) ||
+					s.isOrderAlreadyClosed(intent.ClientOrderID, placeRes.ExchangeOrderID)) {
+				accepted = true
+				outErr = nil
+			}
 			return
 		}
 		ord := s.EntryOrder
@@ -731,7 +814,7 @@ func (a *Actor) SubmitEntry(intent model.OrderIntent) (bool, error) {
 			if a.store != nil {
 				store := a.store
 				cid := intent.ClientOrderID
-				a.dispatchIO(func() { _ = store.DeleteEntryIntent(context.Background(), cid) })
+				a.enqueueDB(func() { _ = store.DeleteEntryIntent(context.Background(), cid) })
 			}
 			accepted = false
 			outErr = placeErr
@@ -843,7 +926,7 @@ func (st *actorState) emitOrderLifecycleAsync(ord *OrderRecord, status, reason s
 		TerminalAt:     now,
 	}
 	store := st.actor.store
-	st.actor.dispatchIO(func() {
+	st.actor.enqueueDB(func() {
 		_ = store.UpsertOrderLifecycle(context.Background(), rec)
 	})
 }

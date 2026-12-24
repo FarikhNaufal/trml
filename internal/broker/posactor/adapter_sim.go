@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -157,21 +158,51 @@ func (s *SimExchangeAdapter) SetWalletBalance(bal decimal.Decimal) {
 
 // SeedInitialPosition injects an already-open position directly into the simulated exchange (boot recovery / restart).
 func (s *SimExchangeAdapter) SeedInitialPosition(pos ExchangePosition, openTime time.Time) {
+	s.SeedInitialPositionFull(pos, openTime, decimal.Zero, decimal.Zero, pos.EntryPrice, 0)
+}
+
+// SeedInitialPositionFull injects an open position while preserving entry fee, accrued funding,
+// mark price, and last settled funding epoch across dry-run restarts.
+func (s *SimExchangeAdapter) SeedInitialPositionFull(
+	pos ExchangePosition,
+	openTime time.Time,
+	entryFee, fundingPaid, lastMarkPrice decimal.Decimal,
+	lastFundingEpoch int64,
+) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if pos.Qty.LessThanOrEqual(decimal.Zero) {
 		delete(s.positions, pos.Symbol)
 		return
 	}
+	if lastMarkPrice.LessThanOrEqual(decimal.Zero) {
+		lastMarkPrice = pos.EntryPrice
+	}
+	if lastFundingEpoch == 0 && !openTime.IsZero() {
+		lastFundingEpoch = openTime.UTC().Unix() / s.fundingEpochIntervalSecLocked(pos.Symbol)
+	}
 	s.positions[pos.Symbol] = &simPosition{
 		symbol:           pos.Symbol,
 		side:             pos.Side,
 		qty:              pos.Qty,
 		entryPrice:       pos.EntryPrice,
+		entryFee:         entryFee,
+		fundingPaid:      fundingPaid,
 		unrealizedPnL:    pos.UnrealizedPnL,
-		lastMarkPrice:    pos.EntryPrice,
-		lastFundingEpoch: openTime.UTC().Unix() / s.fundingEpochIntervalSecLocked(pos.Symbol),
+		lastMarkPrice:    lastMarkPrice,
+		lastFundingEpoch: lastFundingEpoch,
 	}
+}
+
+func (s *SimExchangeAdapter) ConfirmPositionZero(_ context.Context, symbol string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	upSym := strings.ToUpper(strings.TrimSpace(symbol))
+	p, ok := s.positions[upSym]
+	if !ok || p == nil || p.qty.LessThanOrEqual(decimal.Zero) {
+		return true, nil
+	}
+	return false, nil
 }
 
 // SeedOpenStop injects an open conditional stop directly into the simulated exchange (boot recovery / orphan sweep).
@@ -758,6 +789,7 @@ func (s *SimExchangeAdapter) reducePositionLocked(pos *simPosition, closeQty, ex
 		s.lastClosedBySymbol[pos.symbol] = ClosedTradeFillSummary{
 			ExitPrice:  execPrice,
 			NetPnL:     netPnL,
+			HasNetPnL:  true,
 			ExitReason: reason,
 			ClosedAt:   now,
 			FundingPnL: pos.fundingPaid,

@@ -72,12 +72,12 @@ func (e *BotEngine) initActorDryRunBroker(ctx context.Context, allExitProfiles m
 		slog.Error("CRITICAL: failed to load dry-run open positions for actor boot; holding fail-closed", "err", loadErr)
 	} else {
 		for _, sp := range storedPositions {
-			sim.SeedInitialPosition(posactor.ExchangePosition{
+			sim.SeedInitialPositionFull(posactor.ExchangePosition{
 				Symbol:     sp.Symbol,
 				Side:       model.Side(sp.Side),
 				Qty:        sp.Qty,
 				EntryPrice: sp.EntryPrice,
-			}, sp.OpenedAt)
+			}, sp.OpenedAt, sp.EntryFee, sp.FundingPaid.Neg(), sp.LastMarkPrice, sp.LastFundingEpoch)
 			if sp.CurrentSLPrice.GreaterThan(decimal.Zero) {
 				sim.SeedOpenStop(posactor.OpenStopInfo{
 					Symbol:       sp.Symbol,
@@ -163,6 +163,7 @@ func (e *BotEngine) initActorLiveBroker(allExitProfiles map[string]protection.St
 
 	slog.Info("initializing Stage 5 Position Owner Actor (LIVE via BinanceExchangeAdapter)")
 	adapter := posactor.NewBinanceExchangeAdapter(e.client)
+	adapter.NowFn = e.exchangeNow
 	store := posactor.NewSQLiteStateStore(repo, stateMode, false)
 
 	act := posactor.NewActor(posactor.Config{
@@ -232,7 +233,7 @@ func (e *BotEngine) restoreActorPeakState(ctx context.Context, mode string) {
 		return
 	}
 	if e.cfg.ResetPeakEquityOnBoot {
-		e.actorBroker.SetPeakState(decimal.Zero, false)
+		e.actorBroker.ResetPeakState()
 		if errReset := e.repo.ResetPeakStateForMode(ctx, mode); errReset != nil {
 			slog.Warn("failed to reset peak drawdown kill-switch state", "mode", mode, "err", errReset)
 		}

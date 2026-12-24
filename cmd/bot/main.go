@@ -274,14 +274,16 @@ func main() {
 		slog.Info("live exchange safety preflight passed", "env", cfg.Env)
 	}
 
-	engine.recoverSessionDrawdownStates(ctx)
-
-	if engine.liveBroker != nil {
-		engine.preloadExchangeFiltersAtBoot(ctx)
-		engine.reconcileLivePositionsAtBoot(ctx, repo)
-	} else if engine.actorBroker != nil && !cfg.DryRun {
+	if engine.actorBroker != nil && !cfg.DryRun {
 		engine.preloadExchangeFiltersAtBoot(ctx)
 		engine.reconcileActorLivePositionsAtBoot(ctx)
+		engine.recoverSessionDrawdownStates(ctx)
+	} else {
+		engine.recoverSessionDrawdownStates(ctx)
+		if engine.liveBroker != nil {
+			engine.preloadExchangeFiltersAtBoot(ctx)
+			engine.reconcileLivePositionsAtBoot(ctx, repo)
+		}
 	}
 
 	slog.Info("running initial D1_DUO_PURE universe scan & WS stream setup...")

@@ -199,8 +199,9 @@ type OrderRecord struct {
 	FirstFillAt     time.Time
 	LastQueryAt     time.Time
 	CancelRequested bool
-	UncertainReason string
-	SlippageLogged  bool
+	UncertainReason      string
+	SlippageLogged       bool
+	UnknownNotFoundCount int
 }
 
 // PositionRecord holds all state for a single open position on a symbol.
@@ -255,6 +256,8 @@ type StopPlanRecord struct {
 	LastVerifiedAt     time.Time
 	LastError          string
 	RetryCount         int
+	TargetTier         int
+	LastTrailAt        time.Time
 }
 
 // PendingExitRecord represents a durable structural or emergency exit intent bound to a specific position generation.
@@ -438,4 +441,9 @@ func isBotManagedAlgoClientID(clientID string) bool {
 		}
 	}
 	return false
+}
+
+func isStopLossOrderType(orderType string) bool {
+	t := strings.ToUpper(strings.TrimSpace(orderType))
+	return t == "" || t == "STOP_MARKET" || t == "STOP"
 }

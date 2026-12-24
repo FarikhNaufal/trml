@@ -35,6 +35,7 @@ func (s *SQLiteStateStore) SaveEntryIntentSync(ctx context.Context, intent model
 	}
 	return s.Repo.SaveLiveEntryIntent(ctx, storage.StoredLiveEntryIntent{
 		ClientOrderID:  intent.ClientOrderID,
+		Mode:           s.Mode,
 		Symbol:         intent.Symbol,
 		Side:           string(intent.Side),
 		StrategyID:     intent.StrategyID,
@@ -60,7 +61,7 @@ func (s *SQLiteStateStore) LoadEntryIntents(ctx context.Context) ([]storage.Stor
 	if s == nil || s.Repo == nil {
 		return nil, nil
 	}
-	return s.Repo.GetAllLiveEntryIntents(ctx)
+	return s.Repo.GetAllEntryIntentsForMode(ctx, s.Mode)
 }
 
 func (s *SQLiteStateStore) SavePosition(ctx context.Context, pos PersistedPosition) error {
@@ -90,12 +91,13 @@ func (s *SQLiteStateStore) SavePosition(ctx context.Context, pos PersistedPositi
 			MaxMAE:           pos.MaxMAE,
 			MaxMFE:           pos.MaxMFE,
 			PeakPrice:        pos.PeakPrice,
-			FundingPaid:      pos.FundingPaid,
+			FundingPaid:      pos.FundingPaid.Neg(),
 			LastFundingEpoch: pos.LastFundingEpoch,
 		})
 	}
-	err := s.Repo.SaveLivePosition(ctx, storage.StoredLivePosition{
+	return s.Repo.SaveLivePosition(ctx, storage.StoredLivePosition{
 		Symbol:                   pos.Symbol,
+		ClientOrderID:            pos.ClientOrderID,
 		Side:                     string(pos.Side),
 		StrategyID:               pos.StrategyID,
 		Qty:                      pos.Qty,
@@ -121,10 +123,6 @@ func (s *SQLiteStateStore) SavePosition(ctx context.Context, pos PersistedPositi
 		PendingExitSide:          string(pos.PendingExitSide),
 		PendingExitClientOrderID: pos.PendingExitClientOrderID,
 	})
-	if err == nil && pos.ClientOrderID != "" {
-		_ = s.Repo.DeleteLiveEntryIntent(ctx, pos.ClientOrderID)
-	}
-	return err
 }
 
 func (s *SQLiteStateStore) DeletePosition(ctx context.Context, symbol string) error {
@@ -170,7 +168,7 @@ func (s *SQLiteStateStore) LoadPositions(ctx context.Context) ([]PersistedPositi
 				MaxMAE:           r.MaxMAE,
 				MaxMFE:           r.MaxMFE,
 				PeakPrice:        r.PeakPrice,
-				FundingPaid:      r.FundingPaid,
+				FundingPaid:      r.FundingPaid.Neg(),
 				LastFundingEpoch: r.LastFundingEpoch,
 			})
 		}
@@ -184,6 +182,7 @@ func (s *SQLiteStateStore) LoadPositions(ctx context.Context) ([]PersistedPositi
 	for _, r := range raw {
 		out = append(out, PersistedPosition{
 			Symbol:                   r.Symbol,
+			ClientOrderID:            r.ClientOrderID,
 			Side:                     model.Side(r.Side),
 			StrategyID:               r.StrategyID,
 			Qty:                      r.Qty,

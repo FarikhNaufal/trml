@@ -133,12 +133,13 @@ func (b *ActorBroker) HandleAccountUpdateEvent(evt model.AccountUpdateEvent) {
 		}
 	}
 	b.Actor.OnAccountSnapshot(posactor.AccountSnapshot{
-		WalletBalance:    evt.WalletBalance,
-		AvailableBalance: evt.AvailableBalance,
-		UnrealizedPnL:    evt.UnrealizedPnL,
-		Positions:        positions,
-		EventTime:        evt.EventTime,
-		IsFullSnapshot:   evt.IsFullSnapshot,
+		WalletBalance:     evt.WalletBalance,
+		AvailableBalance:  evt.AvailableBalance,
+		UnrealizedPnL:     evt.UnrealizedPnL,
+		Positions:         positions,
+		EventTime:         evt.EventTime,
+		ExchangeEventTime: evt.EventTime,
+		IsFullSnapshot:    evt.IsFullSnapshot,
 	})
 }
 
@@ -180,6 +181,10 @@ func (b *ActorBroker) IsAccountStale(now time.Time) bool {
 
 func (b *ActorBroker) SetPeakState(peakEquity decimal.Decimal, tripped bool) {
 	b.Actor.SetPeakState(peakEquity, tripped)
+}
+
+func (b *ActorBroker) ResetPeakState() {
+	b.Actor.ResetPeakState()
 }
 
 func (b *ActorBroker) SetDailyOrderCount(epochDay int64, count int) {

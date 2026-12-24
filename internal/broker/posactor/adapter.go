@@ -82,12 +82,13 @@ type ExchangePosition struct {
 
 // AccountSnapshot captures wallet/margin balances and active positions from the exchange.
 type AccountSnapshot struct {
-	WalletBalance    decimal.Decimal
-	AvailableBalance decimal.Decimal
-	UnrealizedPnL    decimal.Decimal
-	Positions        map[string]ExchangePosition
-	EventTime        time.Time
-	IsFullSnapshot   bool
+	WalletBalance     decimal.Decimal
+	AvailableBalance  decimal.Decimal
+	UnrealizedPnL     decimal.Decimal
+	Positions         map[string]ExchangePosition
+	EventTime         time.Time
+	ExchangeEventTime time.Time
+	IsFullSnapshot    bool
 }
 
 // OpenOrderInfo describes a resting regular order on the exchange.
@@ -146,6 +147,7 @@ type ClosedTradeLookupRequest struct {
 type ClosedTradeFillSummary struct {
 	ExitPrice  decimal.Decimal
 	NetPnL     decimal.Decimal
+	HasNetPnL  bool
 	ExitReason string
 	ClosedAt   time.Time
 	FundingPnL decimal.Decimal
@@ -165,6 +167,7 @@ type ExchangeAdapter interface {
 	FetchOpenOrders(ctx context.Context, symbol string) ([]OpenOrderInfo, error)
 	FetchOpenStops(ctx context.Context, symbol string) ([]OpenStopInfo, error)
 	FetchClosedTradePnL(ctx context.Context, req ClosedTradeLookupRequest) (*ClosedTradeFillSummary, error)
+	ConfirmPositionZero(ctx context.Context, symbol string) (bool, error)
 }
 
 // PersistedPosition is the durable snapshot saved/restored by StateStore for both live and dry-run.

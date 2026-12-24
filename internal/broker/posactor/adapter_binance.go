@@ -15,6 +15,14 @@ import (
 // BinanceExchangeAdapter is the thin ExchangeAdapter wrapping *exchange.Client.
 type BinanceExchangeAdapter struct {
 	Client *exchange.Client
+	NowFn  func() time.Time
+}
+
+func (b *BinanceExchangeAdapter) now() time.Time {
+	if b != nil && b.NowFn != nil {
+		return b.NowFn().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // NewBinanceExchangeAdapter creates a live Binance exchange adapter.
@@ -127,7 +135,7 @@ func (b *BinanceExchangeAdapter) MarketClose(ctx context.Context, req MarketClos
 	exitSide := model.OppositeSide(req.PositionSide)
 	cid := req.ClientOrderID
 	if cid == "" {
-		cid = model.FormatClientID("live_emg", req.Symbol, time.Now().UTC())
+		cid = model.FormatClientID("live_emg", req.Symbol, b.now())
 	}
 	oid, avgPrice, execQty, err := b.Client.PlaceMarketClose(ctx, req.Symbol, exitSide, req.Qty, cid)
 	if err != nil {
@@ -160,7 +168,7 @@ func (b *BinanceExchangeAdapter) FetchAccountSnapshot(ctx context.Context) (Acco
 		AvailableBalance: ab,
 		UnrealizedPnL:    upnl,
 		Positions:        out,
-		EventTime:        time.Now().UTC(),
+		EventTime:        b.now(),
 		IsFullSnapshot:   true,
 	}, nil
 }
@@ -216,6 +224,9 @@ func (b *BinanceExchangeAdapter) FetchOpenStops(ctx context.Context, symbol stri
 	}
 	out := make([]OpenStopInfo, 0, len(raw))
 	for _, ao := range raw {
+		if !isStopLossOrderType(ao.OrderType) {
+			continue
+		}
 		side := model.SideLong
 		if strings.EqualFold(ao.Side, "SELL") {
 			side = model.SideShort
@@ -237,13 +248,30 @@ func (b *BinanceExchangeAdapter) FetchOpenStops(ctx context.Context, symbol stri
 	return out, nil
 }
 
+func (b *BinanceExchangeAdapter) ConfirmPositionZero(ctx context.Context, symbol string) (bool, error) {
+	if b.Client == nil {
+		return false, nil
+	}
+	upSym := strings.ToUpper(strings.TrimSpace(symbol))
+	risks, err := b.Client.GetPositionRisk(ctx, upSym)
+	if err != nil {
+		return false, err
+	}
+	for _, r := range risks {
+		if strings.EqualFold(r.Symbol, upSym) && !r.PositionAmt.IsZero() {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func (b *BinanceExchangeAdapter) FetchClosedTradePnL(ctx context.Context, req ClosedTradeLookupRequest) (*ClosedTradeFillSummary, error) {
 	if b.Client == nil || req.Symbol == "" || req.OpenTime.IsZero() {
 		return nil, nil
 	}
 	endUTC := req.ClosedAt
 	if endUTC.IsZero() {
-		endUTC = time.Now().UTC()
+		endUTC = b.now()
 	}
 	fundingPnL, fErr := b.Client.FetchFundingIncome(ctx, req.Symbol, req.OpenTime, endUTC)
 	if fErr != nil {

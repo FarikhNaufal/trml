@@ -123,7 +123,7 @@ func (st *actorState) applyEntryFill(
 		if st.actor.store != nil {
 			store := st.actor.store
 			cid := ord.ClientOrderID
-			st.actor.dispatchIO(func() { _ = store.DeleteEntryIntent(context.Background(), cid) })
+			st.actor.enqueueDB(func() { _ = store.DeleteEntryIntent(context.Background(), cid) })
 		}
 		s.EntryOrder = nil
 	} else {
@@ -233,11 +233,14 @@ func (st *actorState) scheduleStopSync(s *SymbolState, targetSL decimal.Decimal,
 		if needVerifyOpen {
 			if openStops, qErr := adapter.FetchOpenStops(ctx, req.Symbol); qErr == nil {
 				for _, osInfo := range openStops {
-					if osInfo.Side != req.ExitSide || osInfo.ClosePosition {
+					if !isStopLossOrderType(osInfo.OrderType) || osInfo.Side != req.ExitSide || osInfo.ClosePosition {
 						continue
 					}
-					if osInfo.ClientAlgoID == req.ClientAlgoID || (osInfo.Qty.GreaterThanOrEqual(req.Qty) && stopCoversOrTighter(req.ExitSide, osInfo.TriggerPrice, req.StopPrice)) {
-						actor.onStopOpComplete(req.Symbol, opGen, opSeq, req, oldAlgoID, oldClientAlgoID, StopOrderResult{
+					if osInfo.Qty.GreaterThanOrEqual(req.Qty) && stopCoversOrTighter(req.ExitSide, osInfo.TriggerPrice, req.StopPrice) {
+						adoptedReq := req
+						adoptedReq.Qty = osInfo.Qty
+						adoptedReq.StopPrice = osInfo.TriggerPrice
+						actor.onStopOpComplete(req.Symbol, opGen, opSeq, adoptedReq, oldAlgoID, oldClientAlgoID, StopOrderResult{
 							AlgoID:       osInfo.AlgoID,
 							ClientAlgoID: osInfo.ClientAlgoID,
 						}, nil, true, reason, isTrailing)
@@ -286,6 +289,7 @@ func (a *Actor) onStopOpComplete(
 	var fallbackSide model.Side
 	var fallbackQty decimal.Decimal
 	var fallbackRef decimal.Decimal
+	var fallbackReason string
 
 	a.callSync(func(st *actorState) {
 		s := st.sym(symbol)
@@ -319,10 +323,15 @@ func (a *Actor) onStopOpComplete(
 					}
 					if markBreached || !sp.Confirmed || sp.AlgoID == 0 {
 						st.setPendingExitLocked(s, "SL_IMMEDIATE_TRIGGER_FALLBACK", s.Position.StrategyID, s.Position.LastMarkPrice, a.now())
-						triggerFallbackClose = true
-						fallbackSide = s.Position.Side
-						fallbackQty = s.Position.Qty
-						fallbackRef = s.Position.LastMarkPrice
+						if s.PendingExit != nil && s.PendingExit.Generation == s.Generation && !s.PendingExit.InFlight {
+							s.PendingExit.InFlight = true
+							s.PendingExit.Attempts++
+							triggerFallbackClose = true
+							fallbackSide = s.Position.Side
+							fallbackQty = s.Position.Qty
+							fallbackRef = s.Position.LastMarkPrice
+							fallbackReason = "SL_IMMEDIATE_TRIGGER_FALLBACK"
+						}
 					}
 				}
 				return
@@ -330,8 +339,29 @@ func (a *Actor) onStopOpComplete(
 			if !res.Uncertain {
 				sp.ReusedClientAlgoID = ""
 			}
-			if !sp.Confirmed || sp.ProtectedQty.LessThan(s.Position.Qty) {
+			if s.State != PosStateClosing && (!sp.Confirmed || sp.ProtectedQty.LessThan(s.Position.Qty)) {
 				_ = s.transitionPosition(PosStateOpenUnprotected)
+			}
+			// After 3 consecutive non--2021 stop failures, emit incident alert and trigger emergency close.
+			if sp.RetryCount >= 3 {
+				if a.cfg.OnProtectionIncidentFn != nil {
+					cb := a.cfg.OnProtectionIncidentFn
+					incErr := sp.LastError
+					retrySnap := sp.RetryCount
+					a.dispatchIO(func() {
+						cb(symbol, fmt.Sprintf("stop placement failed %d consecutive times: %s", retrySnap, incErr))
+					})
+				}
+				st.setPendingExitLocked(s, "SL_PLACEMENT_FAILED_3X", s.Position.StrategyID, s.Position.LastMarkPrice, a.now())
+				if s.PendingExit != nil && s.PendingExit.Generation == s.Generation && !s.PendingExit.InFlight {
+					s.PendingExit.InFlight = true
+					s.PendingExit.Attempts++
+					triggerFallbackClose = true
+					fallbackSide = s.Position.Side
+					fallbackQty = s.Position.Qty
+					fallbackRef = s.Position.LastMarkPrice
+					fallbackReason = "SL_PLACEMENT_FAILED_3X"
+				}
 			}
 			return
 		}
@@ -404,7 +434,7 @@ func (a *Actor) onStopOpComplete(
 		})
 	}
 	if triggerFallbackClose {
-		a.dispatchPendingExit(symbol, opGen, fallbackSide, fallbackQty, fallbackRef, "SL_IMMEDIATE_TRIGGER_FALLBACK")
+		a.dispatchPendingExit(symbol, opGen, fallbackSide, fallbackQty, fallbackRef, fallbackReason)
 	}
 }
 
@@ -581,7 +611,19 @@ func (st *actorState) applyExitFill(
 	}
 
 	if p.Qty.GreaterThan(decimal.Zero) {
-		// Partial exit: keep position open and persist reduced qty; stop remains intact or tightens.
+		// Partial exit: keep position open and persist reduced qty.
+		// If the tracked protective stop itself produced this partial fill, force re-arming for remaining qty.
+		if s.StopPlan != nil &&
+			((clientOrderID != "" && s.StopPlan.ClientAlgoID == clientOrderID) ||
+				(exchangeOrderID != 0 && s.StopPlan.AlgoID == exchangeOrderID)) {
+			s.StopPlan.Confirmed = false
+			s.StopPlan.AlgoID = 0
+			s.StopPlan.ProtectedQty = decimal.Zero
+			if s.State != PosStateClosing {
+				_ = s.transitionPosition(PosStateOpenUnprotected)
+				st.scheduleStopSync(s, p.CurrentSLPrice, "PARTIAL_SL_REARM", false)
+			}
+		}
 		st.recomputeUnrealizedPnL()
 		st.persistPositionAsync(s)
 		return
@@ -620,8 +662,12 @@ func (st *actorState) applyExitFill(
 		cancelAlgoClientID = s.StopPlan.ClientAlgoID
 	}
 
+	recCID := strings.TrimSpace(p.ClientOrderID)
+	if recCID == "" {
+		recCID = fmt.Sprintf("RECOV_%s_%d", p.Symbol, now.UnixMilli())
+	}
 	rec := ClosedTradeEvent{
-		ClientOrderID: p.ClientOrderID,
+		ClientOrderID: recCID,
 		Symbol:        p.Symbol,
 		Side:          string(p.Side),
 		StrategyID:    p.StrategyID,
@@ -643,7 +689,7 @@ func (st *actorState) applyExitFill(
 		Symbol:        p.Symbol,
 		Side:          p.Side,
 		StrategyID:    p.StrategyID,
-		ClientOrderID: p.ClientOrderID,
+		ClientOrderID: recCID,
 		Qty:           p.InitialQty,
 		EntryPrice:    p.EntryPrice,
 		InitialSL:     p.InitialSLPrice,
@@ -667,6 +713,7 @@ func (st *actorState) applyExitFill(
 	st.evaluateAllBreakers(now)
 	riskSnap := st.riskSnapshot()
 	actor := st.actor
+	isSim := actor.adapter != nil && actor.adapter.IsSimulated()
 
 	actor.dispatchIO(func() {
 		// Clean up any leftover protective stop on exchange.
@@ -682,21 +729,36 @@ func (st *actorState) applyExitFill(
 				if summary.ExitPrice.GreaterThan(decimal.Zero) {
 					rec.ExitPrice = summary.ExitPrice
 				}
-				if !actor.adapter.IsSimulated() {
-					if !summary.NetPnL.IsZero() {
-						rec.NetPnL = summary.NetPnL
-					} else if !summary.FundingPnL.IsZero() {
-						rec.NetPnL = rec.NetPnL.Add(summary.FundingPnL)
-					}
-				} else if !summary.NetPnL.IsZero() {
+				if summary.HasNetPnL || !summary.NetPnL.IsZero() {
 					rec.NetPnL = summary.NetPnL
+				} else if !isSim && !summary.FundingPnL.IsZero() {
+					rec.NetPnL = rec.NetPnL.Add(summary.FundingPnL)
 				}
 			}
 			cancelP()
 		}
 		if actor.store != nil {
-			_ = actor.store.RecordTradeClose(context.Background(), rec, riskSnap)
-			_ = actor.store.DeletePosition(context.Background(), rec.Symbol)
+			store := actor.store
+			actor.enqueueDB(func() {
+				recErr := store.RecordTradeClose(context.Background(), rec, riskSnap)
+				if recErr != nil {
+					slog.Error("posactor: failed to record closed trade", "symbol", rec.Symbol, "cid", rec.ClientOrderID, "err", recErr)
+					if actor.cfg.OnProtectionIncidentFn != nil {
+						cb := actor.cfg.OnProtectionIncidentFn
+						actor.dispatchIO(func() {
+							cb(rec.Symbol, fmt.Sprintf("RecordTradeClose failed (%s): %v", rec.ClientOrderID, recErr))
+						})
+					}
+					if isSim {
+						return
+					}
+				}
+				if !isSim {
+					if delErr := store.DeletePosition(context.Background(), rec.Symbol); delErr != nil {
+						slog.Error("posactor: failed to delete closed live position", "symbol", rec.Symbol, "err", delErr)
+					}
+				}
+			})
 		}
 		if actor.cfg.OnCooldownRecordedFn != nil {
 			actor.cfg.OnCooldownRecordedFn(rec.Symbol, rec.StrategyID, rec.ClosedAt, rec.ExitReason)
@@ -772,7 +834,7 @@ func (a *Actor) applyOrderUpdate(evt model.OrderTradeUpdateEvent) {
 				if a.store != nil {
 					store := a.store
 					cid := ord.ClientOrderID
-					a.dispatchIO(func() { _ = store.DeleteEntryIntent(context.Background(), cid) })
+					a.enqueueDB(func() { _ = store.DeleteEntryIntent(context.Background(), cid) })
 				}
 				if s.Position == nil {
 					st.resetSymbolToIdle(s)
@@ -819,14 +881,16 @@ func (a *Actor) OnAlgoStopUpdate(evt model.AlgoOrderUpdateEvent) {
 		if s.StopPlan == nil || s.Position == nil {
 			return
 		}
-		if evt.AlgoID != 0 && s.StopPlan.AlgoID != 0 && evt.AlgoID != s.StopPlan.AlgoID {
+		if evt.AlgoID == 0 && evt.ClientAlgoID == "" {
 			return
 		}
-		if evt.ClientAlgoID != "" && s.StopPlan.ClientAlgoID != "" && evt.ClientAlgoID != s.StopPlan.ClientAlgoID {
+		idMatches := (evt.AlgoID != 0 && s.StopPlan.AlgoID != 0 && evt.AlgoID == s.StopPlan.AlgoID) ||
+			(evt.ClientAlgoID != "" && s.StopPlan.ClientAlgoID != "" && evt.ClientAlgoID == s.StopPlan.ClientAlgoID)
+		if !idMatches {
 			return
 		}
 		switch status {
-		case "CANCELED", "EXPIRED", "REJECTED":
+		case "CANCELED", "EXPIRED", "REJECTED", "TRIGGERED", "FINISHED":
 			s.StopPlan.Confirmed = false
 			s.StopPlan.AlgoID = 0
 			s.StopPlan.ProtectedQty = decimal.Zero
@@ -844,6 +908,10 @@ func (a *Actor) OnAlgoStopUpdate(evt model.AlgoOrderUpdateEvent) {
 
 // OnAccountSnapshot updates wallet/available/unrealized equity and reconciles against exchange truth (Rule #4).
 func (a *Actor) OnAccountSnapshot(snap AccountSnapshot) {
+	a.applyAccountSnapshot(snap, 0)
+}
+
+func (a *Actor) applyAccountSnapshot(snap AccountSnapshot, refreshSeq uint64) {
 	now := snap.EventTime.UTC()
 	if snap.EventTime.IsZero() {
 		now = a.now()
@@ -852,102 +920,199 @@ func (a *Actor) OnAccountSnapshot(snap AccountSnapshot) {
 		sym string
 		sl  decimal.Decimal
 	}
+	var closeOrphans []struct {
+		sym  string
+		side model.Side
+		qty  decimal.Decimal
+	}
+	var vanishedSymbols []struct {
+		sym string
+		gen uint64
+	}
+	normPositions := make(map[string]ExchangePosition, len(snap.Positions))
+	for sym, exPos := range snap.Positions {
+		up := strings.ToUpper(strings.TrimSpace(sym))
+		if up == "" {
+			continue
+		}
+		exPos.Symbol = up
+		normPositions[up] = exPos
+	}
 	a.callSync(func(st *actorState) {
-		if snap.WalletBalance.GreaterThan(decimal.Zero) {
-			st.walletBalance = snap.WalletBalance
+		if refreshSeq > 0 {
+			if refreshSeq < st.lastAppliedRefreshSeq {
+				return
+			}
+			st.lastAppliedRefreshSeq = refreshSeq
 		}
-		if snap.IsFullSnapshot {
-			st.availableBalance = snap.AvailableBalance
-			st.unrealizedPnL = snap.UnrealizedPnL
+		if !snap.IsFullSnapshot && !snap.ExchangeEventTime.IsZero() {
+			if !st.lastWSAccountTime.IsZero() && snap.ExchangeEventTime.Before(st.lastWSAccountTime) {
+				return
+			}
+			st.lastWSAccountTime = snap.ExchangeEventTime
 		}
-		st.lastAccountUpdate = now
-		st.evaluateAllBreakers(now)
 
 		if snap.IsFullSnapshot {
-			for sym, exPos := range snap.Positions {
-				if exPos.Qty.LessThanOrEqual(decimal.Zero) {
-					continue
+			if snap.WalletBalance.GreaterThanOrEqual(decimal.Zero) {
+				st.walletBalance = snap.WalletBalance
+			}
+			st.availableBalance = snap.AvailableBalance
+			st.unrealizedPnL = snap.UnrealizedPnL
+		} else {
+			if snap.WalletBalance.GreaterThan(decimal.Zero) {
+				st.walletBalance = snap.WalletBalance
+			}
+		}
+		st.lastAccountUpdate = now
+
+		reconcilePos := func(sym string, exPos ExchangePosition) {
+			upSym := strings.ToUpper(strings.TrimSpace(sym))
+			s := st.sym(upSym)
+			if s.IgnoredOrphan {
+				return
+			}
+			if exPos.Qty.LessThanOrEqual(decimal.Zero) {
+				if !snap.IsFullSnapshot && s.Position != nil && s.Position.Qty.GreaterThan(decimal.Zero) && s.State != PosStateSubmitting {
+					vanishedSymbols = append(vanishedSymbols, struct {
+						sym string
+						gen uint64
+					}{upSym, s.Generation})
 				}
-				s := st.sym(sym)
-				if s.IgnoredOrphan {
-					continue
-				}
-				if s.Position == nil {
-					if s.EntryOrder != nil && s.EntryOrder.Side == exPos.Side {
-						st.applyEntryFill(s, s.EntryOrder, exPos.Qty, exPos.EntryPrice, decimal.Zero, false, OrderStateFilled, now)
-					} else {
-						// Unmanaged live position spotted on exchange: adopt as OpenUnprotected with fallback SL.
-						fbSL := fallbackStopPrice(exPos.Side, exPos.EntryPrice)
-						s.Generation++
-						s.Position = &PositionRecord{
-							Symbol:                sym,
-							Side:                  exPos.Side,
-							StrategyID:            "UNKNOWN",
-							Generation:            s.Generation,
-							Qty:                   exPos.Qty,
-							InitialQty:            exPos.Qty,
-							EntryPrice:            exPos.EntryPrice,
-							InitialSLPrice:        fbSL,
-							CurrentSLPrice:        fbSL,
-							PeakPrice:             exPos.EntryPrice,
-							LastMarkPrice:         exPos.EntryPrice,
-							MarkUpdatedAt:         now,
-							OpenTime:              now,
-							UnrealizedPnL:         exPos.UnrealizedPnL,
-							AppliedExitQtyByOrder: make(map[string]decimal.Decimal),
-						}
-						_ = s.transitionPosition(PosStateOpenUnprotected)
-						repairSymbols = append(repairSymbols, struct {
-							sym string
-							sl  decimal.Decimal
-						}{sym, fbSL})
+				return
+			}
+			if s.Position == nil {
+				if s.EntryOrder != nil && s.EntryOrder.Side == exPos.Side {
+					ordStatus := OrderStateFilled
+					if s.EntryOrder.TargetQty.GreaterThan(decimal.Zero) && exPos.Qty.LessThan(s.EntryOrder.TargetQty) {
+						ordStatus = OrderStatePartiallyFilled
 					}
+					st.applyEntryFill(s, s.EntryOrder, exPos.Qty, exPos.EntryPrice, decimal.Zero, false, ordStatus, now)
+					return
+				}
+				// Unmanaged live position spotted on exchange: honor OrphanPolicy.
+				if a.cfg.OrphanPolicy == "IGNORE" {
+					s.IgnoredOrphan = true
+					return
+				}
+				fbSL := fallbackStopPrice(exPos.Side, exPos.EntryPrice)
+				s.Generation++
+				s.Position = &PositionRecord{
+					Symbol:                upSym,
+					Side:                  exPos.Side,
+					StrategyID:            "UNKNOWN",
+					Generation:            s.Generation,
+					Qty:                   exPos.Qty,
+					InitialQty:            exPos.Qty,
+					EntryPrice:            exPos.EntryPrice,
+					InitialSLPrice:        fbSL,
+					CurrentSLPrice:        fbSL,
+					PeakPrice:             exPos.EntryPrice,
+					LastMarkPrice:         exPos.EntryPrice,
+					MarkUpdatedAt:         now,
+					OpenTime:              now,
+					UnrealizedPnL:         exPos.UnrealizedPnL,
+					AppliedExitQtyByOrder: make(map[string]decimal.Decimal),
+				}
+				_ = s.transitionPosition(PosStateOpenUnprotected)
+				if a.cfg.OrphanPolicy == "CLOSE_IMMEDIATELY" {
+					closeOrphans = append(closeOrphans, struct {
+						sym  string
+						side model.Side
+						qty  decimal.Decimal
+					}{upSym, exPos.Side, exPos.Qty})
 				} else {
-					s.Position.UnrealizedPnL = exPos.UnrealizedPnL
-					if s.Position.Side != exPos.Side {
-						// Side flipped on exchange! Bump generation and clear stale PendingExit/StopPlan.
-						fbSL := fallbackStopPrice(exPos.Side, exPos.EntryPrice)
-						s.Generation++
-						s.PendingExit = nil
-						s.StopPlan = nil
-						s.Position = &PositionRecord{
-							Symbol:                sym,
-							Side:                  exPos.Side,
-							StrategyID:            "UNKNOWN",
-							Generation:            s.Generation,
-							Qty:                   exPos.Qty,
-							InitialQty:            exPos.Qty,
-							EntryPrice:            exPos.EntryPrice,
-							InitialSLPrice:        fbSL,
-							CurrentSLPrice:        fbSL,
-							PeakPrice:             exPos.EntryPrice,
-							LastMarkPrice:         exPos.EntryPrice,
-							MarkUpdatedAt:         now,
-							OpenTime:              now,
-							UnrealizedPnL:         exPos.UnrealizedPnL,
-							AppliedExitQtyByOrder: make(map[string]decimal.Decimal),
-						}
-						_ = s.transitionPosition(PosStateOpenUnprotected)
-						repairSymbols = append(repairSymbols, struct {
-							sym string
-							sl  decimal.Decimal
-						}{sym, fbSL})
-					} else if !s.Position.Qty.Equal(exPos.Qty) {
-						s.Position.Qty = exPos.Qty
-						if exPos.EntryPrice.GreaterThan(decimal.Zero) {
-							s.Position.EntryPrice = exPos.EntryPrice
-						}
-						if s.StopPlan == nil || s.StopPlan.ProtectedQty.LessThan(exPos.Qty) {
-							_ = s.transitionPosition(PosStateOpenUnprotected)
-							repairSymbols = append(repairSymbols, struct {
-								sym string
-								sl  decimal.Decimal
-							}{sym, s.Position.CurrentSLPrice})
-						}
-					}
+					repairSymbols = append(repairSymbols, struct {
+						sym string
+						sl  decimal.Decimal
+					}{upSym, fbSL})
+				}
+				return
+			}
+
+			s.Position.UnrealizedPnL = exPos.UnrealizedPnL
+			if s.Position.Side != exPos.Side {
+				if a.cfg.OrphanPolicy == "IGNORE" {
+					s.IgnoredOrphan = true
+					return
+				}
+				// Side flipped on exchange! Bump generation and clear stale PendingExit/StopPlan.
+				fbSL := fallbackStopPrice(exPos.Side, exPos.EntryPrice)
+				s.Generation++
+				s.PendingExit = nil
+				s.StopPlan = nil
+				s.Position = &PositionRecord{
+					Symbol:                upSym,
+					Side:                  exPos.Side,
+					StrategyID:            "UNKNOWN",
+					Generation:            s.Generation,
+					Qty:                   exPos.Qty,
+					InitialQty:            exPos.Qty,
+					EntryPrice:            exPos.EntryPrice,
+					InitialSLPrice:        fbSL,
+					CurrentSLPrice:        fbSL,
+					PeakPrice:             exPos.EntryPrice,
+					LastMarkPrice:         exPos.EntryPrice,
+					MarkUpdatedAt:         now,
+					OpenTime:              now,
+					UnrealizedPnL:         exPos.UnrealizedPnL,
+					AppliedExitQtyByOrder: make(map[string]decimal.Decimal),
+				}
+				_ = s.transitionPosition(PosStateOpenUnprotected)
+				if a.cfg.OrphanPolicy == "CLOSE_IMMEDIATELY" {
+					closeOrphans = append(closeOrphans, struct {
+						sym  string
+						side model.Side
+						qty  decimal.Decimal
+					}{upSym, exPos.Side, exPos.Qty})
+				} else {
+					repairSymbols = append(repairSymbols, struct {
+						sym string
+						sl  decimal.Decimal
+					}{upSym, fbSL})
+				}
+			} else if !s.Position.Qty.Equal(exPos.Qty) {
+				s.Position.Qty = exPos.Qty
+				if exPos.EntryPrice.GreaterThan(decimal.Zero) {
+					s.Position.EntryPrice = exPos.EntryPrice
+				}
+				if s.State != PosStateClosing && (s.StopPlan == nil || s.StopPlan.ProtectedQty.LessThan(exPos.Qty)) {
+					_ = s.transitionPosition(PosStateOpenUnprotected)
+					repairSymbols = append(repairSymbols, struct {
+						sym string
+						sl  decimal.Decimal
+					}{upSym, s.Position.CurrentSLPrice})
 				}
 			}
 		}
+
+		for sym, exPos := range normPositions {
+			reconcilePos(sym, exPos)
+		}
+
+		if snap.IsFullSnapshot {
+			for sym, s := range st.symbols {
+				if s.Position == nil || s.Position.Qty.LessThanOrEqual(decimal.Zero) || s.State == PosStateSubmitting {
+					continue
+				}
+				if exPos, ok := normPositions[sym]; !ok || exPos.Qty.LessThanOrEqual(decimal.Zero) {
+					vanishedSymbols = append(vanishedSymbols, struct {
+						sym string
+						gen uint64
+					}{sym, s.Generation})
+				}
+			}
+		} else {
+			// Partial WS ACCOUNT_UPDATE: recompute aggregate uPnL from open positions to prevent double-counting closed uPnL.
+			totalUPnL := decimal.Zero
+			for _, s := range st.symbols {
+				if s.Position != nil && s.Position.Qty.GreaterThan(decimal.Zero) {
+					totalUPnL = totalUPnL.Add(s.Position.UnrealizedPnL)
+				}
+			}
+			st.unrealizedPnL = totalUPnL
+		}
+
+		st.evaluateAllBreakers(now)
 	})
 	for _, r := range repairSymbols {
 		a.callSync(func(st *actorState) {
@@ -955,7 +1120,158 @@ func (a *Actor) OnAccountSnapshot(snap AccountSnapshot) {
 			st.scheduleStopSync(s, r.sl, "ACCOUNT_RECONCILE_REPAIR", false)
 		})
 	}
+	for _, o := range closeOrphans {
+		a.ClosePositionByStrategy(o.sym, "", "ORPHAN_CLOSE_POLICY", decimal.Zero, now)
+	}
+	for _, v := range vanishedSymbols {
+		a.verifyAndRecoverVanishedPosition(v.sym, v.gen, now)
+	}
 	a.maybeWaitSync()
+}
+
+func (a *Actor) verifyAndRecoverVanishedPosition(symbol string, opGen uint64, now time.Time) {
+	if a.adapter == nil {
+		return
+	}
+	a.dispatchIO(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		zero, err := a.adapter.ConfirmPositionZero(ctx, symbol)
+		cancel()
+		if err != nil || !zero {
+			return
+		}
+		var cancelAlgoID int64
+		var cancelAlgoCID string
+		var rec ClosedTradeEvent
+		var lookupReq ClosedTradeLookupRequest
+		var riskSnap RiskStateSnapshot
+		var closed bool
+		a.callSync(func(st *actorState) {
+			s := st.sym(symbol)
+			if s.Generation != opGen || s.Position == nil || s.Position.Qty.LessThanOrEqual(decimal.Zero) {
+				return
+			}
+			p := s.Position
+			if s.StopPlan != nil && s.StopPlan.AlgoID != 0 {
+				cancelAlgoID = s.StopPlan.AlgoID
+				cancelAlgoCID = s.StopPlan.ClientAlgoID
+			}
+			reason := p.LastExitReason
+			if reason == "" && s.PendingExit != nil && s.PendingExit.Reason != "" {
+				reason = s.PendingExit.Reason
+			}
+			if reason == "" {
+				reason = "EXCHANGE_CLOSED"
+			}
+			exitPrice := p.LastMarkPrice
+			if exitPrice.LessThanOrEqual(decimal.Zero) {
+				exitPrice = p.EntryPrice
+			}
+			gross := p.ExitRealizedProfit
+			if gross.IsZero() && exitPrice.GreaterThan(decimal.Zero) {
+				if p.Side == model.SideLong {
+					gross = exitPrice.Sub(p.EntryPrice).Mul(p.InitialQty)
+				} else {
+					gross = p.EntryPrice.Sub(exitPrice).Mul(p.InitialQty)
+				}
+			}
+			recCID := strings.TrimSpace(p.ClientOrderID)
+			if recCID == "" {
+				recCID = fmt.Sprintf("RECOV_%s_%d", p.Symbol, now.UnixMilli())
+			}
+			rec = ClosedTradeEvent{
+				ClientOrderID: recCID,
+				Symbol:        p.Symbol,
+				Side:          string(p.Side),
+				StrategyID:    p.StrategyID,
+				ConfigHash:    a.cfg.ConfigHash,
+				Qty:           p.InitialQty,
+				EntryPrice:    p.EntryPrice,
+				ExitPrice:     exitPrice,
+				SLPrice:       p.CurrentSLPrice,
+				TPPrice:       p.TPPrice,
+				NetPnL:        gross.Sub(p.EntryFee).Sub(p.ExitFees).Add(p.FundingPaid),
+				ExitReason:    reason,
+				OpenedAt:      p.OpenTime,
+				ClosedAt:      now,
+				MAE:           p.MaxMAE,
+				MFE:           p.MaxMFE,
+				SignalAuditID: p.SignalAuditID,
+			}
+			lookupReq = ClosedTradeLookupRequest{
+				Symbol:        p.Symbol,
+				Side:          p.Side,
+				StrategyID:    p.StrategyID,
+				ClientOrderID: recCID,
+				Qty:           p.InitialQty,
+				EntryPrice:    p.EntryPrice,
+				InitialSL:     p.InitialSLPrice,
+				SLPrice:       p.CurrentSLPrice,
+				TPPrice:       p.TPPrice,
+				OpenTime:      p.OpenTime,
+				ClosedAt:      now,
+				EntryFee:      p.EntryFee,
+				ExitRealized:  p.ExitRealizedProfit,
+				ExitFee:       p.ExitFees,
+				FundingPaid:   p.FundingPaid,
+				MAE:           p.MaxMAE,
+				MFE:           p.MaxMFE,
+				SignalAuditID: p.SignalAuditID,
+				ExitReason:    reason,
+				TakerFeeRate:  a.cfg.TakerFeeRate,
+			}
+			st.resetSymbolToIdle(s)
+			st.recomputeUnrealizedPnL()
+			st.evaluateAllBreakers(now)
+			riskSnap = st.riskSnapshot()
+			closed = true
+		})
+		if !closed {
+			return
+		}
+		if cancelAlgoID != 0 {
+			ctxC, cancelC := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = a.adapter.CancelStopOrder(ctxC, symbol, cancelAlgoID, cancelAlgoCID)
+			cancelC()
+		}
+		ctxP, cancelP := context.WithTimeout(context.Background(), 6*time.Second)
+		if summary, sErr := a.adapter.FetchClosedTradePnL(ctxP, lookupReq); sErr == nil && summary != nil {
+			if summary.ExitPrice.GreaterThan(decimal.Zero) {
+				rec.ExitPrice = summary.ExitPrice
+			}
+			if summary.HasNetPnL || !summary.NetPnL.IsZero() {
+				rec.NetPnL = summary.NetPnL
+			} else if !summary.FundingPnL.IsZero() {
+				rec.NetPnL = rec.NetPnL.Add(summary.FundingPnL)
+			}
+			if !summary.ClosedAt.IsZero() {
+				rec.ClosedAt = summary.ClosedAt
+			}
+		}
+		cancelP()
+		if a.store != nil {
+			store := a.store
+			isSim := a.adapter.IsSimulated()
+			a.enqueueDB(func() {
+				recErr := store.RecordTradeClose(context.Background(), rec, riskSnap)
+				if recErr != nil {
+					slog.Error("posactor: failed to record vanished trade close", "symbol", rec.Symbol, "err", recErr)
+					if isSim {
+						return
+					}
+				}
+				if !isSim {
+					_ = store.DeletePosition(context.Background(), rec.Symbol)
+				}
+			})
+		}
+		if a.cfg.OnCooldownRecordedFn != nil {
+			a.cfg.OnCooldownRecordedFn(rec.Symbol, rec.StrategyID, rec.ClosedAt, rec.ExitReason)
+		}
+		if a.cfg.OnTradeClosedFn != nil {
+			a.cfg.OnTradeClosedFn(rec)
+		}
+	})
 }
 
 // OnRealtimeTick updates mark/MAE/MFE/breakers/trailing and drives SimExchangeAdapter when running in dry-run.
@@ -1155,9 +1471,23 @@ func (a *Actor) CheckTimeouts(now time.Time) {
 					})
 				}
 			}
-			// 3. Unprotected open position -> schedule stop repair (A8).
+			// 3. Unprotected open position -> schedule stop repair with exponential backoff (A8).
 			if s.Position != nil && s.Position.Qty.GreaterThan(decimal.Zero) && s.State == PosStateOpenUnprotected {
-				st.scheduleStopSync(s, s.Position.CurrentSLPrice, "WATCHDOG_REPAIR", false)
+				canRepair := true
+				if s.StopPlan != nil && s.StopPlan.RetryCount > 0 && !s.StopPlan.LastAttemptAt.IsZero() {
+					backoff := 2 * time.Second
+					if s.StopPlan.RetryCount == 2 {
+						backoff = 5 * time.Second
+					} else if s.StopPlan.RetryCount >= 3 {
+						backoff = 10 * time.Second
+					}
+					if now.Sub(s.StopPlan.LastAttemptAt) < backoff {
+						canRepair = false
+					}
+				}
+				if canRepair {
+					st.scheduleStopSync(s, s.Position.CurrentSLPrice, "WATCHDOG_REPAIR", false)
+				}
 			}
 			// 4. Time stops -> durable PendingExit.
 			if s.Position != nil && s.Position.Qty.GreaterThan(decimal.Zero) && s.PendingExit == nil {
@@ -1214,27 +1544,31 @@ func (a *Actor) resolveUnknownOrder(symbol string, opGen uint64, clientOrderID s
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		qRes, qErr := a.adapter.QueryOrder(ctx, symbol, exchangeOrderID, clientOrderID)
 		cancel()
-		if qErr != nil || qRes.Uncertain {
-			// Keep UNKNOWN until confirmed resolved!
-			return
-		}
-		if !qRes.Found {
+		if !qRes.Uncertain && !qRes.Found {
 			a.callSync(func(st *actorState) {
 				s := st.sym(symbol)
 				if s.Generation != opGen || s.EntryOrder == nil || s.EntryOrder.ClientOrderID != clientOrderID {
 					return
 				}
 				if s.EntryOrder.EntryOrderType == "MARKET" {
-					// A4: -2013 on MARKET stays UNKNOWN for bounded retries.
-					return
+					// A4: -2013 on MARKET stays UNKNOWN for bounded retries (3 checks and >=20s).
+					s.EntryOrder.UnknownNotFoundCount++
+					if s.EntryOrder.UnknownNotFoundCount < 3 || a.now().Sub(s.EntryOrder.CreatedAt) < 20*time.Second {
+						return
+					}
 				}
 				_ = s.transitionOrder(OrderStateCanceled)
 				s.recordClosedOrder(clientOrderID, exchangeOrderID, a.now())
 				st.resetSymbolToIdle(s)
 				if a.store != nil {
-					_ = a.store.DeleteEntryIntent(context.Background(), clientOrderID)
+					store := a.store
+					a.enqueueDB(func() { _ = store.DeleteEntryIntent(context.Background(), clientOrderID) })
 				}
 			})
+			return
+		}
+		if qErr != nil || qRes.Uncertain {
+			// Keep UNKNOWN until confirmed resolved!
 			return
 		}
 		a.applyOrderUpdate(model.OrderTradeUpdateEvent{
@@ -1310,7 +1644,8 @@ func (a *Actor) BootReconcile(ctx context.Context) error {
 		}
 		storedIntents, err = a.store.LoadEntryIntents(ctx)
 		if err != nil {
-			slog.Warn("posactor: boot failed to load entry intents", "err", err)
+			a.LatchRiskStateRecoveryFailure(fmt.Sprintf("boot_load_entry_intents: %v", err))
+			return err
 		}
 	}
 
@@ -1352,6 +1687,9 @@ func (a *Actor) BootReconcile(ctx context.Context) error {
 	}
 	stopsBySym := make(map[string][]OpenStopInfo)
 	for _, osInfo := range openStops {
+		if !isStopLossOrderType(osInfo.OrderType) {
+			continue
+		}
 		stopsBySym[strings.ToUpper(osInfo.Symbol)] = append(stopsBySym[strings.ToUpper(osInfo.Symbol)], osInfo)
 	}
 
@@ -1370,11 +1708,33 @@ func (a *Actor) BootReconcile(ctx context.Context) error {
 		algoID int64
 		cid    string
 	}
+	var toCancelAfterRepair []struct {
+		sym    string
+		algoID int64
+		cid    string
+	}
+	var toCancelStaleEntries []struct {
+		sym string
+		gen uint64
+		cid string
+		eid int64
+	}
+	var offlineClosedPositions []PersistedPosition
 	var toDeleteDBSyms []string
 	var toDeleteIntents []string
 
+	normAcctPos := make(map[string]ExchangePosition, len(acct.Positions))
+	for sym, exPos := range acct.Positions {
+		up := strings.ToUpper(strings.TrimSpace(sym))
+		if up == "" {
+			continue
+		}
+		exPos.Symbol = up
+		normAcctPos[up] = exPos
+	}
+
 	a.callSync(func(st *actorState) {
-		if acct.WalletBalance.GreaterThan(decimal.Zero) {
+		if acct.WalletBalance.GreaterThanOrEqual(decimal.Zero) {
 			st.walletBalance = acct.WalletBalance
 		}
 		st.availableBalance = acct.AvailableBalance
@@ -1383,11 +1743,10 @@ func (a *Actor) BootReconcile(ctx context.Context) error {
 		st.evaluateAllBreakers(now)
 
 		// 1. Reconcile open exchange positions.
-		for rawSym, exPos := range acct.Positions {
+		for sym, exPos := range normAcctPos {
 			if exPos.Qty.LessThanOrEqual(decimal.Zero) {
 				continue
 			}
-			sym := strings.ToUpper(rawSym)
 			s := st.sym(sym)
 			s.Generation++
 			sp, hasStored := storedBySym[sym]
@@ -1397,6 +1756,8 @@ func (a *Actor) BootReconcile(ctx context.Context) error {
 					matchedStored = true
 				} else {
 					// Mismatch: NEVER inherit old SL / strategy / PendingExit!
+					// Do NOT append sym to toDeleteDBSyms here, because persistPositionAsync below will UPSERT
+					// the reconciled position and a later FIFO DeletePosition would delete it.
 					slog.Warn("posactor: boot stored position mismatch; detaching stale metadata",
 						"symbol", sym, "mismatch", mismatch)
 					if sp.SLOrderID != 0 {
@@ -1406,12 +1767,11 @@ func (a *Actor) BootReconcile(ctx context.Context) error {
 							cid    string
 						}{sym, sp.SLOrderID, sp.SLClientAlgoID})
 					}
-					toDeleteDBSyms = append(toDeleteDBSyms, sym)
 				}
 			}
 
 			var stratID, cid, entryOrderType string
-			var plannedSL, initSL, tpPrice, atr decimal.Decimal
+			var plannedSL, initSL, tpPrice, atr, entryFee, lastMark decimal.Decimal
 			var initQty decimal.Decimal
 			var openTime time.Time
 			var sigID int64
@@ -1429,6 +1789,8 @@ func (a *Actor) BootReconcile(ctx context.Context) error {
 				initSL = sp.InitialSLPrice
 				tpPrice = sp.TPPrice
 				atr = sp.ATRAtEntry
+				entryFee = sp.EntryFee
+				lastMark = sp.LastMarkPrice
 				initQty = sp.InitialQty
 				if initQty.LessThan(exPos.Qty) {
 					initQty = exPos.Qty
@@ -1472,6 +1834,9 @@ func (a *Actor) BootReconcile(ctx context.Context) error {
 				// Unmanaged orphan position.
 				if a.cfg.OrphanPolicy == "IGNORE" {
 					s.IgnoredOrphan = true
+					if hasStored {
+						toDeleteDBSyms = append(toDeleteDBSyms, sym)
+					}
 					continue
 				}
 				stratID = "UNKNOWN"
@@ -1498,6 +1863,9 @@ func (a *Actor) BootReconcile(ctx context.Context) error {
 			if openTime.IsZero() {
 				openTime = now
 			}
+			if lastMark.LessThanOrEqual(decimal.Zero) {
+				lastMark = exPos.EntryPrice
+			}
 			s.Position = &PositionRecord{
 				ClientOrderID:         cid,
 				Symbol:                sym,
@@ -1508,12 +1876,13 @@ func (a *Actor) BootReconcile(ctx context.Context) error {
 				Qty:                   exPos.Qty,
 				InitialQty:            initQty,
 				EntryPrice:            exPos.EntryPrice,
+				EntryFee:              entryFee,
 				InitialSLPrice:        initSL,
 				CurrentSLPrice:        plannedSL,
 				TPPrice:               tpPrice,
 				ATRAtEntry:            atr,
 				PeakPrice:             peakPrice,
-				LastMarkPrice:         exPos.EntryPrice,
+				LastMarkPrice:         lastMark,
 				MarkUpdatedAt:         now,
 				OpenTime:              openTime,
 				ProtectionTier:        tier,
@@ -1527,17 +1896,43 @@ func (a *Actor) BootReconcile(ctx context.Context) error {
 			}
 			s.PendingExit = pendExit
 
-			// Check if an alive exchange stop already covers this position.
+			// Check if an alive exchange stop already covers this position (and whether it is tighter or looser than plannedSL).
 			exitSide := model.OppositeSide(exPos.Side)
 			var validStop *OpenStopInfo
 			for i := range stopsBySym[sym] {
 				osInfo := &stopsBySym[sym][i]
 				if osInfo.Side == exitSide && !osInfo.ClosePosition && osInfo.Qty.GreaterThanOrEqual(exPos.Qty) {
-					validStop = osInfo
-					break
+					if validStop == nil || stopCoversOrTighter(exitSide, osInfo.TriggerPrice, validStop.TriggerPrice) {
+						validStop = osInfo
+					}
+				}
+			}
+			// Cancel duplicate bot-managed stops on the same open symbol after verifying the best stop.
+			// When no valid stop exists, defer cancelling under-qty bot stops until after BOOT_REPAIR succeeds
+			// so place-new-before-cancel-old is strictly preserved.
+			if validStop != nil {
+				for _, osInfo := range stopsBySym[sym] {
+					if osInfo.AlgoID != validStop.AlgoID && isBotManagedAlgoClientID(osInfo.ClientAlgoID) {
+						toCancelStaleStops = append(toCancelStaleStops, struct {
+							sym    string
+							algoID int64
+							cid    string
+						}{sym, osInfo.AlgoID, osInfo.ClientAlgoID})
+					}
+				}
+			} else {
+				for _, osInfo := range stopsBySym[sym] {
+					if isBotManagedAlgoClientID(osInfo.ClientAlgoID) {
+						toCancelAfterRepair = append(toCancelAfterRepair, struct {
+							sym    string
+							algoID int64
+							cid    string
+						}{sym, osInfo.AlgoID, osInfo.ClientAlgoID})
+					}
 				}
 			}
 			if validStop != nil {
+				isTightEnough := stopCoversOrTighter(exitSide, validStop.TriggerPrice, plannedSL)
 				bestSL, _ := TightenStopPrice(exPos.Side, plannedSL, validStop.TriggerPrice)
 				s.Position.CurrentSLPrice = bestSL
 				s.StopPlan = &StopPlanRecord{
@@ -1551,8 +1946,15 @@ func (a *Actor) BootReconcile(ctx context.Context) error {
 				}
 				if pendExit != nil {
 					s.State = PosStateClosing
-				} else {
+				} else if isTightEnough {
 					s.State = PosStateProtected
+				} else {
+					// Existing stop is looser than planned/persisted SL: tighten via place-new-before-cancel-old.
+					s.State = PosStateOpenUnprotected
+					toRepair = append(toRepair, struct {
+						sym string
+						sl  decimal.Decimal
+					}{sym, bestSL})
 				}
 			} else {
 				s.StopPlan = &StopPlanRecord{
@@ -1571,17 +1973,21 @@ func (a *Actor) BootReconcile(ctx context.Context) error {
 			st.persistPositionAsync(s)
 		}
 
-		// 2. Clean up persisted positions that closed offline.
-		for sym := range storedBySym {
-			if _, alive := acct.Positions[sym]; !alive {
-				toDeleteDBSyms = append(toDeleteDBSyms, sym)
+		// 2. Clean up persisted positions that closed offline (recovering live PnL/ledger when available).
+		for sym, sp := range storedBySym {
+			if _, alive := normAcctPos[sym]; !alive {
+				if !a.adapter.IsSimulated() {
+					offlineClosedPositions = append(offlineClosedPositions, sp)
+				} else {
+					toDeleteDBSyms = append(toDeleteDBSyms, sym)
+				}
 			}
 		}
 
-		// 3. Reconcile open exchange entry orders owned by TRML (skip manual non-TRML orders).
+		// 3. Reconcile open exchange entry orders owned by TRML (skip empty CID and manual non-TRML orders).
 		activeOrderCIDs := make(map[string]bool)
 		for _, oo := range openOrders {
-			if oo.ReduceOnly || (!model.IsTRMLClientOrderID(oo.ClientOrderID) && oo.ClientOrderID != "") {
+			if oo.ReduceOnly || oo.ClientOrderID == "" || !model.IsTRMLClientOrderID(oo.ClientOrderID) {
 				continue
 			}
 			sym := strings.ToUpper(oo.Symbol)
@@ -1589,7 +1995,10 @@ func (a *Actor) BootReconcile(ctx context.Context) error {
 			activeOrderCIDs[oo.ClientOrderID] = true
 			ordState := orderLifecycleToFSM(oo.Status)
 			if s.EntryOrder == nil {
-				s.Generation++
+				// Never bump Generation when a position is already restored on this symbol (would invalidate PendingExit/StopPlan).
+				if s.Position == nil {
+					s.Generation++
+				}
 				ord := &OrderRecord{
 					ClientOrderID:   oo.ClientOrderID,
 					ExchangeOrderID: oo.OrderID,
@@ -1618,6 +2027,15 @@ func (a *Actor) BootReconcile(ctx context.Context) error {
 					s.State = PosStateSubmitting
 				}
 			}
+			if a.cfg.LimitOrderTimeout > 0 && !oo.CreatedAt.IsZero() && now.Sub(oo.CreatedAt) >= a.cfg.LimitOrderTimeout {
+				s.EntryOrder.CancelRequested = true
+				toCancelStaleEntries = append(toCancelStaleEntries, struct {
+					sym string
+					gen uint64
+					cid string
+					eid int64
+				}{sym, s.Generation, oo.ClientOrderID, oo.OrderID})
+			}
 		}
 
 		// 4. Delete stale intents that have no open order and no matching position.
@@ -1625,7 +2043,7 @@ func (a *Actor) BootReconcile(ctx context.Context) error {
 			if activeOrderCIDs[it.ClientOrderID] {
 				continue
 			}
-			if _, alive := acct.Positions[strings.ToUpper(it.Symbol)]; alive {
+			if _, alive := normAcctPos[strings.ToUpper(it.Symbol)]; alive {
 				continue
 			}
 			toDeleteIntents = append(toDeleteIntents, it.ClientOrderID)
@@ -1650,19 +2068,94 @@ func (a *Actor) BootReconcile(ctx context.Context) error {
 	})
 
 	// Perform cancellations/deletions/repairs before unlocking entries.
+	for _, oe := range toCancelStaleEntries {
+		a.cancelExpiredEntry(oe.sym, oe.gen, oe.cid, oe.eid)
+	}
 	for _, cs := range toCancelStaleStops {
 		_ = a.adapter.CancelStopOrder(ctx, cs.sym, cs.algoID, cs.cid)
 	}
+	// Recover offline-closed LIVE trades into trade_ledger before deleting DB position rows.
+	for _, sp := range offlineClosedPositions {
+		sym := strings.ToUpper(sp.Symbol)
+		recCID := strings.TrimSpace(sp.ClientOrderID)
+		if recCID == "" {
+			recCID = fmt.Sprintf("RECOV_%s_%d", sym, now.UnixMilli())
+		}
+		summary, sErr := a.adapter.FetchClosedTradePnL(ctx, ClosedTradeLookupRequest{
+			Symbol:        sym,
+			Side:          sp.Side,
+			StrategyID:    normalizeStrategyID(sp.StrategyID),
+			ClientOrderID: recCID,
+			Qty:           sp.InitialQty,
+			EntryPrice:    sp.EntryPrice,
+			InitialSL:     sp.InitialSLPrice,
+			SLPrice:       sp.SLPrice,
+			TPPrice:       sp.TPPrice,
+			OpenTime:      sp.OpenTime,
+			ClosedAt:      now,
+			EntryFee:      sp.EntryFee,
+			FundingPaid:   sp.FundingPaid,
+			MAE:           sp.MaxMAE,
+			MFE:           sp.MaxMFE,
+			SignalAuditID: sp.SignalAuditID,
+			ExitReason:    "OFFLINE_CLOSED",
+			TakerFeeRate:  a.cfg.TakerFeeRate,
+		})
+		if sErr == nil && summary != nil && (summary.ExitPrice.GreaterThan(decimal.Zero) || summary.HasNetPnL) {
+			closedAt := summary.ClosedAt
+			if closedAt.IsZero() {
+				closedAt = now
+			}
+			rec := ClosedTradeEvent{
+				ClientOrderID: recCID,
+				Symbol:        sym,
+				Side:          string(sp.Side),
+				StrategyID:    normalizeStrategyID(sp.StrategyID),
+				ConfigHash:    a.cfg.ConfigHash,
+				Qty:           sp.InitialQty,
+				EntryPrice:    sp.EntryPrice,
+				ExitPrice:     summary.ExitPrice,
+				SLPrice:       sp.InitialSLPrice,
+				TPPrice:       sp.TPPrice,
+				NetPnL:        summary.NetPnL,
+				ExitReason:    "OFFLINE_CLOSED",
+				OpenedAt:      sp.OpenTime,
+				ClosedAt:      closedAt,
+				MAE:           sp.MaxMAE,
+				MFE:           sp.MaxMFE,
+				SignalAuditID: sp.SignalAuditID,
+			}
+			if a.store != nil {
+				riskSnap := a.GetRiskStateSnapshot()
+				store := a.store
+				a.enqueueDB(func() {
+					if err := store.RecordTradeClose(context.Background(), rec, riskSnap); err != nil {
+						slog.Error("posactor: boot failed to record offline-closed trade", "symbol", sym, "err", err)
+					}
+				})
+			}
+			if a.cfg.OnCooldownRecordedFn != nil {
+				a.cfg.OnCooldownRecordedFn(rec.Symbol, rec.StrategyID, rec.ClosedAt, rec.ExitReason)
+			}
+			if a.cfg.OnTradeClosedFn != nil {
+				a.cfg.OnTradeClosedFn(rec)
+			}
+		}
+		toDeleteDBSyms = append(toDeleteDBSyms, sym)
+	}
 	if a.store != nil {
+		store := a.store
 		for _, sym := range toDeleteDBSyms {
-			_ = a.store.DeletePosition(ctx, sym)
+			symCopy := sym
+			a.enqueueDB(func() { _ = store.DeletePosition(context.Background(), symCopy) })
 		}
 		for _, cid := range toDeleteIntents {
-			_ = a.store.DeleteEntryIntent(ctx, cid)
+			cidCopy := cid
+			a.enqueueDB(func() { _ = store.DeleteEntryIntent(context.Background(), cidCopy) })
 		}
 	}
 
-	// Repair every unprotected position synchronously BEFORE unlocking entries!
+	// Repair every unprotected or looser position synchronously BEFORE unlocking entries!
 	for _, r := range toRepair {
 		a.callSync(func(st *actorState) {
 			s := st.sym(r.sym)
@@ -1670,6 +2163,45 @@ func (a *Actor) BootReconcile(ctx context.Context) error {
 		})
 	}
 	a.WaitIdle()
+
+	// Verify every BOOT_REPAIR target is now protected (or closing) before unlocking entries.
+	var failedRepairs []string
+	if len(toRepair) > 0 {
+		a.callSync(func(st *actorState) {
+			for _, r := range toRepair {
+				s := st.sym(r.sym)
+				if s.Position == nil || s.Position.Qty.LessThanOrEqual(decimal.Zero) {
+					continue
+				}
+				if s.State == PosStateClosing && s.PendingExit != nil {
+					continue
+				}
+				if s.State != PosStateProtected || s.StopPlan == nil || !s.StopPlan.Confirmed ||
+					s.StopPlan.AlgoID == 0 || s.StopPlan.ProtectedQty.LessThan(s.Position.Qty) {
+					failedRepairs = append(failedRepairs, r.sym)
+				}
+			}
+		})
+	}
+	if len(failedRepairs) > 0 {
+		reason := fmt.Sprintf("boot_repair_failed: %s", strings.Join(failedRepairs, ","))
+		a.LatchRiskStateRecoveryFailure(reason)
+		return fmt.Errorf("posactor: %s", reason)
+	}
+
+	// Cancel deferred under-qty bot stops only AFTER BOOT_REPAIR succeeded (place-new-before-cancel-old).
+	for _, cs := range toCancelAfterRepair {
+		var curAlgoID int64
+		a.callSync(func(st *actorState) {
+			if s, ok := st.symbols[cs.sym]; ok && s.StopPlan != nil {
+				curAlgoID = s.StopPlan.AlgoID
+			}
+		})
+		if curAlgoID != 0 && curAlgoID == cs.algoID {
+			continue
+		}
+		_ = a.adapter.CancelStopOrder(ctx, cs.sym, cs.algoID, cs.cid)
+	}
 
 	for _, c := range toClose {
 		a.ClosePositionByStrategy(c.sym, "", c.reason, decimal.Zero, now)
@@ -1787,10 +2319,19 @@ func (a *Actor) MarkShuttingDown() {
 
 func (a *Actor) SetPeakState(peakEquity decimal.Decimal, tripped bool) {
 	a.callSync(func(st *actorState) {
-		if peakEquity.GreaterThan(decimal.Zero) {
+		if peakEquity.GreaterThan(st.peakEquity) {
 			st.peakEquity = peakEquity
 		}
-		st.peakTripped = tripped
+		if tripped {
+			st.peakTripped = true
+		}
+	})
+}
+
+func (a *Actor) ResetPeakState() {
+	a.callSync(func(st *actorState) {
+		st.peakEquity = decimal.Zero
+		st.peakTripped = false
 	})
 }
 
@@ -1940,11 +2481,16 @@ func (a *Actor) RefreshAccount(ctx context.Context) error {
 	if a.adapter == nil {
 		return nil
 	}
+	var seq uint64
+	a.callSync(func(st *actorState) {
+		st.accountRefreshSeq++
+		seq = st.accountRefreshSeq
+	})
 	snap, err := a.adapter.FetchAccountSnapshot(ctx)
 	if err != nil {
 		return err
 	}
-	a.OnAccountSnapshot(snap)
+	a.applyAccountSnapshot(snap, seq)
 	return nil
 }
 
@@ -1958,6 +2504,9 @@ func (a *Actor) VerifyProtections(ctx context.Context) {
 	}
 	bySym := make(map[string][]OpenStopInfo)
 	for _, stp := range openStops {
+		if !isStopLossOrderType(stp.OrderType) {
+			continue
+		}
 		bySym[strings.ToUpper(stp.Symbol)] = append(bySym[strings.ToUpper(stp.Symbol)], stp)
 	}
 	a.callSync(func(st *actorState) {
