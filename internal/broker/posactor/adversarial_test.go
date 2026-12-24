@@ -710,3 +710,282 @@ func TestAdversarial_B9_ClosedTradeIncludesFundingIncome(t *testing.T) {
 		t.Fatalf("B9 expected enriched NetPnL=4.25 (incl. funding), got %s", got.NetPnL)
 	}
 }
+
+// 12. Full-inbox Close() + concurrent WaitIdle() + dispatchIO() must never deadlock or panic.
+func TestAdversarial_CloseFullInboxAndConcurrentWaitIdle(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	actor, _ := newTestFaultyActor(t, 1000, now, false)
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	// Flood inbox & dispatchIO concurrently.
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 600; j++ {
+				actor.enqueue(func(_ *actorState) {})
+				actor.dispatchIO(func() { time.Sleep(50 * time.Microsecond) })
+			}
+		}(i)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 200; j++ {
+			actor.WaitIdle()
+		}
+	}()
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		actor.Close()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close() deadlocked under full inbox + concurrent WaitIdle/dispatchIO")
+	}
+	wg.Wait()
+}
+
+// 13. resolveUnknownOrder cleans up LIMIT immediately on -2013 and MARKET after bounded 3 checks & >=20s.
+func TestAdversarial_ResolveUnknownOrder_2013(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	sim := NewSimExchangeAdapter(SimExchangeConfig{InitialBalance: decimal.NewFromInt(1000), Leverage: 5})
+	sim.SetNowFn(func() time.Time { return now })
+	faulty := &FaultyExchangeAdapter{SimExchangeAdapter: sim}
+	faulty.onPlaceEntry = func(ctx context.Context, intent model.OrderIntent) (bool, PlaceEntryResult, error) {
+		return true, PlaceEntryResult{Uncertain: true}, errors.New("HTTP 503")
+	}
+	faulty.onQueryOrder = func(ctx context.Context, symbol string, eid int64, cid string) (bool, OrderQueryResult, error) {
+		return true, OrderQueryResult{Found: false, Uncertain: false}, errors.New("APIError code=-2013: Order does not exist")
+	}
+	actor := NewActor(Config{
+		Mode: "LIVE", MaxSlots: 6, AccountLeverage: 5, InitialEquity: decimal.NewFromInt(1000),
+		NowFn: func() time.Time { return now }, SyncIO: true,
+	}, faulty, nil)
+	defer actor.Close()
+	actor.OnAccountSnapshot(AccountSnapshot{WalletBalance: decimal.NewFromInt(1000), EventTime: now, IsFullSnapshot: true})
+
+	// LIMIT -2013 cleans up on first query.
+	_, _ = actor.SubmitEntry(model.OrderIntent{
+		ClientOrderID: "BOT_U_LIM", Symbol: "SOLUSDT", Side: model.SideLong, EntryOrderType: "LIMIT",
+		Qty: decimal.NewFromInt(1), LimitPrice: decimal.NewFromInt(100), SLPrice: decimal.NewFromInt(95), CreatedAt: now,
+	})
+	now = now.Add(6 * time.Second)
+	actor.CheckTimeouts(now)
+	actor.WaitIdle()
+	if actor.InspectSymbol("SOLUSDT").HasEntryOrder {
+		t.Fatal("expected LIMIT UNKNOWN order cleared on definite -2013")
+	}
+
+	// MARKET -2013 stays UNKNOWN for <3 retries or <20s, then clears at check #3 (>=20s).
+	start := now
+	_, _ = actor.SubmitEntry(model.OrderIntent{
+		ClientOrderID: "BOT_U_MKT", Symbol: "ETHUSDT", Side: model.SideLong, EntryOrderType: "MARKET",
+		Qty: decimal.NewFromFloat(0.1), LimitPrice: decimal.NewFromInt(2000), SLPrice: decimal.NewFromInt(1900), CreatedAt: start,
+	})
+	now = start.Add(6 * time.Second)
+	actor.CheckTimeouts(now)
+	now = start.Add(12 * time.Second)
+	actor.CheckTimeouts(now)
+	if !actor.InspectSymbol("ETHUSDT").HasEntryOrder {
+		t.Fatal("expected MARKET UNKNOWN retained before 3 checks / 20s")
+	}
+	now = start.Add(25 * time.Second)
+	actor.CheckTimeouts(now)
+	actor.WaitIdle()
+	if actor.InspectSymbol("ETHUSDT").HasEntryOrder {
+		t.Fatal("expected MARKET UNKNOWN cleared after 3rd -2013 check >=20s")
+	}
+}
+
+// 14. SubmitEntry WS-beats-HTTP fast fill returns (true, nil).
+func TestAdversarial_SubmitEntry_WSBeatsHTTP(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	actor, faulty := newTestFaultyActor(t, 1000, now, false)
+	faulty.onPlaceEntry = func(ctx context.Context, intent model.OrderIntent) (bool, PlaceEntryResult, error) {
+		actor.OnOrderUpdate(model.OrderTradeUpdateEvent{
+			ClientOrderID: intent.ClientOrderID, ExchangeOrderID: 901, Symbol: intent.Symbol,
+			OrderSide: intent.Side, Status: model.StatusFilled, CumFilledQty: intent.Qty, AvgPrice: intent.LimitPrice,
+		})
+		return true, PlaceEntryResult{ExchangeOrderID: 901, Status: model.StatusNew}, nil
+	}
+	ok, err := actor.SubmitEntry(model.OrderIntent{
+		ClientOrderID: "BOT_FAST_WS", Symbol: "SOLUSDT", Side: model.SideLong, StrategyID: "SLV2_CTA_4H_L",
+		EntryOrderType: "LIMIT", Qty: decimal.NewFromInt(1), LimitPrice: decimal.NewFromInt(100), SLPrice: decimal.NewFromInt(95), CreatedAt: now,
+	})
+	actor.WaitIdle()
+	if !ok || err != nil {
+		t.Fatalf("expected (true, nil) when WS FILLED beats HTTP return, got ok=%v err=%v", ok, err)
+	}
+	if !actor.InspectSymbol("SOLUSDT").HasPosition {
+		t.Fatal("expected active position from fast WS fill")
+	}
+}
+
+// 15. Partial WS ACCOUNT_UPDATE delta + vanished position recovery + 3x SL failure alert/emergency close.
+func TestAdversarial_AccountDeltaVanishedAndSL3xFail(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	var incMu sync.Mutex
+	var incidents []string
+	var closed []ClosedTradeEvent
+
+	sim := NewSimExchangeAdapter(SimExchangeConfig{InitialBalance: decimal.NewFromInt(1000), Leverage: 5})
+	sim.SetNowFn(func() time.Time { return now })
+	faulty := &FaultyExchangeAdapter{SimExchangeAdapter: sim}
+	isSimFalse := false
+	faulty.isSimOverride = &isSimFalse
+	var slCalls int
+	faulty.onPlaceStop = func(ctx context.Context, req StopOrderRequest) (bool, StopOrderResult, error) {
+		slCalls++
+		return true, StopOrderResult{ClientAlgoID: req.ClientAlgoID}, errors.New("exchange SL reject")
+	}
+
+	actor := NewActor(Config{
+		Mode: "LIVE", MaxSlots: 6, AccountLeverage: 5, InitialEquity: decimal.NewFromInt(1000),
+		NowFn: func() time.Time { return now }, SyncIO: true,
+		OnProtectionIncidentFn: func(sym, reason string) {
+			incMu.Lock()
+			incidents = append(incidents, sym+":"+reason)
+			incMu.Unlock()
+		},
+		OnTradeClosedFn: func(rec ClosedTradeEvent) {
+			incMu.Lock()
+			closed = append(closed, rec)
+			incMu.Unlock()
+		},
+	}, faulty, nil)
+	defer actor.Close()
+	actor.OnAccountSnapshot(AccountSnapshot{WalletBalance: decimal.NewFromInt(1000), EventTime: now, IsFullSnapshot: true})
+
+	// Open position via MARKET; SL attempt #1 fails.
+	_, _ = actor.SubmitEntry(model.OrderIntent{
+		ClientOrderID: "BOT_SL3", Symbol: "SOLUSDT", Side: model.SideLong, StrategyID: "SLV6_H8TREND_L",
+		EntryOrderType: "MARKET", Qty: decimal.NewFromInt(1), LimitPrice: decimal.NewFromInt(100), SLPrice: decimal.NewFromInt(95), CreatedAt: now,
+	})
+	// Retry #2 after 3s backoff, Retry #3 after 6s backoff -> triggers incident + SL_PLACEMENT_FAILED_3X close!
+	now = now.Add(3 * time.Second)
+	actor.CheckTimeouts(now)
+	now = now.Add(6 * time.Second)
+	actor.CheckTimeouts(now)
+	actor.WaitIdle()
+
+	incMu.Lock()
+	incLen := len(incidents)
+	var lastReason string
+	if len(closed) > 0 {
+		lastReason = closed[len(closed)-1].ExitReason
+	}
+	incMu.Unlock()
+	if incLen == 0 || lastReason != "SL_PLACEMENT_FAILED_3X" {
+		t.Fatalf("expected incident + SL_PLACEMENT_FAILED_3X close after 3 SL fails, incidents=%d reason=%q slCalls=%d", incLen, lastReason, slCalls)
+	}
+
+	// Open second position with working SL, test empty-ID OnAlgoStopUpdate ignored & TRIGGERED resets protection.
+	faulty.onPlaceStop = nil
+	_, _ = actor.SubmitEntry(model.OrderIntent{
+		ClientOrderID: "BOT_ALGO_ID", Symbol: "ETHUSDT", Side: model.SideLong, StrategyID: "SLV6_H8TREND_L",
+		EntryOrderType: "MARKET", Qty: decimal.NewFromFloat(0.1), LimitPrice: decimal.NewFromInt(2000), SLPrice: decimal.NewFromInt(1900), CreatedAt: now,
+	})
+	actor.WaitIdle()
+	actor.OnAlgoStopUpdate(model.AlgoOrderUpdateEvent{Symbol: "ETHUSDT", AlgoStatus: "CANCELED"})
+	if !actor.InspectSymbol("ETHUSDT").StopConfirmed {
+		t.Fatal("empty-ID ALGO_UPDATE must be ignored")
+	}
+	actor.OnAlgoStopUpdate(model.AlgoOrderUpdateEvent{Symbol: "ETHUSDT", AlgoID: actor.InspectSymbol("ETHUSDT").StopAlgoID, AlgoStatus: "TRIGGERED"})
+	if actor.InspectSymbol("ETHUSDT").StopConfirmed {
+		t.Fatal("TRIGGERED ALGO_UPDATE on open position must clear StopConfirmed")
+	}
+
+	// Partial WS ACCOUNT_UPDATE delta updates uPnL without double-counting; full empty snapshot recovers vanished position.
+	actor.OnAccountSnapshot(AccountSnapshot{
+		WalletBalance: decimal.NewFromInt(1000), ExchangeEventTime: now.Add(10 * time.Second), EventTime: now.Add(10 * time.Second),
+		IsFullSnapshot: false,
+		Positions: map[string]ExchangePosition{
+			"ethusdt": {Symbol: "ethusdt", Side: model.SideLong, Qty: decimal.NewFromFloat(0.1), EntryPrice: decimal.NewFromInt(2000), UnrealizedPnL: decimal.NewFromInt(5)},
+		},
+	})
+	if !actor.GetEffectiveTotalEquityUSDT().Equal(decimal.NewFromInt(1005)) {
+		t.Fatalf("expected equity=1005 from partial WS delta, got %s", actor.GetEffectiveTotalEquityUSDT())
+	}
+	// Stale WS frame older than ExchangeEventTime must be discarded.
+	actor.OnAccountSnapshot(AccountSnapshot{
+		WalletBalance: decimal.NewFromInt(1000), ExchangeEventTime: now.Add(5 * time.Second), EventTime: now.Add(5 * time.Second),
+		IsFullSnapshot: false,
+		Positions: map[string]ExchangePosition{
+			"ETHUSDT": {Symbol: "ETHUSDT", Side: model.SideLong, Qty: decimal.NewFromFloat(0.1), EntryPrice: decimal.NewFromInt(2000), UnrealizedPnL: decimal.NewFromInt(-50)},
+		},
+	})
+	if !actor.GetEffectiveTotalEquityUSDT().Equal(decimal.NewFromInt(1005)) {
+		t.Fatalf("stale WS frame must be ignored, got equity=%s", actor.GetEffectiveTotalEquityUSDT())
+	}
+	// Simulate external close on exchange -> full empty snapshot triggers ConfirmPositionZero recovery.
+	sim.SeedInitialPosition(ExchangePosition{Symbol: "ETHUSDT", Qty: decimal.Zero}, now)
+	actor.OnAccountSnapshot(AccountSnapshot{WalletBalance: decimal.NewFromInt(1000), EventTime: now.Add(20 * time.Second), IsFullSnapshot: true, Positions: map[string]ExchangePosition{}})
+	actor.WaitIdle()
+	if actor.InspectSymbol("ETHUSDT").HasPosition {
+		t.Fatal("expected vanished position recovered after ConfirmPositionZero=true")
+	}
+}
+
+// 16. GTX pre-repeg & -5022 retry must NOT burn dailyOrdersCount on definite reject; breaker cancels pending LIMIT.
+func TestAdversarial_GTXRepegDailyCountAndBreakerCancel(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	sim := NewSimExchangeAdapter(SimExchangeConfig{InitialBalance: decimal.NewFromInt(1000), Leverage: 5})
+	sim.SetNowFn(func() time.Time { return now })
+	faulty := &FaultyExchangeAdapter{SimExchangeAdapter: sim}
+
+	attempts := 0
+	faulty.onPlaceEntry = func(ctx context.Context, intent model.OrderIntent) (bool, PlaceEntryResult, error) {
+		attempts++
+		if attempts == 1 {
+			return true, PlaceEntryResult{}, errors.New("APIError code=-5022: Order would immediately match and take")
+		}
+		return false, PlaceEntryResult{}, nil
+	}
+	actor := NewActor(Config{
+		Mode: "DRY_RUN", MaxSlots: 6, AccountLeverage: 5, InitialEquity: decimal.NewFromInt(1000),
+		MaxDailyDrawdownPct: -0.05, MaxEntryRepegAttempts: 2, MaxEntryRepegDriftPct: 0.01,
+		NowFn: func() time.Time { return now }, SyncIO: true,
+		GetBestQuoteFn: func(sym string) (float64, float64, bool) { return 99.9, 100.0, true },
+		GetExchangeFilterFn: func(sym string) (model.ExchangeFilter, bool) {
+			return model.ExchangeFilter{TickSize: decimal.NewFromFloat(0.1), StepSize: decimal.NewFromFloat(0.1), MinNotional: decimal.NewFromInt(5)}, true
+		},
+	}, faulty, nil)
+	defer actor.Close()
+
+	// Entry repegs on -5022 and succeeds on attempt #2 with dailyOrdersCount == 1 (NOT 2!).
+	ok, err := actor.SubmitEntry(model.OrderIntent{
+		ClientOrderID: "BOT_REPEG_1", Symbol: "SOLUSDT", Side: model.SideLong, StrategyID: "SLV2_CTA_4H_L",
+		EntryOrderType: "LIMIT", Qty: decimal.NewFromInt(1), LimitPrice: decimal.NewFromFloat(99.9), SLPrice: decimal.NewFromInt(95), CreatedAt: now,
+	})
+	if !ok || err != nil || attempts != 2 {
+		t.Fatalf("expected -5022 repeg retry to succeed on attempt 2, got ok=%v err=%v attempts=%d", ok, err, attempts)
+	}
+	if actor.GetRiskStateSnapshot().DailyOrdersCount != 1 {
+		t.Fatalf("expected dailyOrdersCount=1 after repeg success, got %d", actor.GetRiskStateSnapshot().DailyOrdersCount)
+	}
+
+	// Definite rejection must NOT burn dailyOrdersCount.
+	faulty.onPlaceEntry = func(ctx context.Context, intent model.OrderIntent) (bool, PlaceEntryResult, error) {
+		return true, PlaceEntryResult{}, errors.New("APIError code=-2019: Margin is insufficient")
+	}
+	ok, err = actor.SubmitEntry(model.OrderIntent{
+		ClientOrderID: "BOT_REJ_2", Symbol: "ETHUSDT", Side: model.SideLong, StrategyID: "SLV2_CTA_4H_L",
+		EntryOrderType: "LIMIT", Qty: decimal.NewFromFloat(0.1), LimitPrice: decimal.NewFromInt(1900), SLPrice: decimal.NewFromInt(1800), CreatedAt: now,
+	})
+	if ok || err == nil || actor.GetRiskStateSnapshot().DailyOrdersCount != 1 {
+		t.Fatalf("definite reject must not burn dailyOrdersCount, got ok=%v count=%d", ok, actor.GetRiskStateSnapshot().DailyOrdersCount)
+	}
+
+	// Breaker trip cancels resting pending LIMIT order via CheckTimeouts.
+	actor.SetPeakState(decimal.NewFromInt(2000), false)
+	actor.CheckTimeouts(now.Add(5 * time.Second))
+	actor.WaitIdle()
+	if actor.HasActiveOrderOrPosition("SOLUSDT") {
+		t.Fatal("expected resting LIMIT order canceled when breaker tripped")
+	}
+}

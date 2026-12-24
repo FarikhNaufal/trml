@@ -232,11 +232,36 @@ func TestShadowCompare_LegacyDryRunVsActorBroker(t *testing.T) {
 		if lt.Symbol != at.Symbol || lt.Side != at.Side || lt.StrategyID != at.StrategyID {
 			t.Fatalf("trade[%d] identity mismatch: legacy=%+v actor=%+v", i, lt, at)
 		}
-		if lt.NetPnL.Sub(at.NetPnL).Abs().GreaterThan(decimal.NewFromFloat(0.25)) {
-			t.Fatalf("trade[%d] NetPnL diverged beyond tolerance: legacy=%s actor=%s", i, lt.NetPnL, at.NetPnL)
+		if lt.ExitReason != at.ExitReason {
+			t.Fatalf("trade[%d] ExitReason mismatch: legacy=%q actor=%q", i, lt.ExitReason, at.ExitReason)
+		}
+		if lt.NetPnL.Sub(at.NetPnL).Abs().GreaterThan(decimal.NewFromFloat(0.05)) {
+			t.Fatalf("trade[%d] NetPnL diverged beyond $0.05 tolerance: legacy=%s actor=%s", i, lt.NetPnL, at.NetPnL)
 		}
 	}
 	if legacy.HasActiveOrderOrPosition("XRPUSDT") || actorBroker.HasActiveOrderOrPosition("XRPUSDT") {
 		t.Fatal("expired LIMIT order should be cleared on both brokers")
+	}
+
+	// Scenario 7: Breaker trip cancels pending LIMIT order on BOTH brokers.
+	legacy.Mu.Lock()
+	legacy.PeakEffectiveEquityUSDT = decimal.Zero
+	legacy.PeakBreakerTripped = false
+	legacy.Mu.Unlock()
+	actorBroker.ResetPeakState()
+	s7 := model.OrderIntent{
+		ClientOrderID: "SH_BRK_7", Symbol: "DOGEUSDT", Side: model.SideLong, StrategyID: "SLV2_CTA_4H_L",
+		EntryOrderType: "LIMIT", Qty: decimal.NewFromInt(100), LimitPrice: decimal.NewFromFloat(0.10),
+		SLPrice: decimal.NewFromFloat(0.095), LimitTTL: 4 * time.Hour, CreatedAt: now,
+	}
+	legacy.SubmitLimitEntry(s7)
+	actorBroker.SubmitLimitEntry(s7)
+	legacy.SetPeakState(decimal.NewFromInt(5000), false)
+	actorBroker.SetPeakState(decimal.NewFromInt(5000), false)
+	legacy.CheckTimeouts(now.Add(5 * time.Second))
+	actorBroker.CheckTimeouts(now.Add(5 * time.Second))
+	act.WaitIdle()
+	if legacy.HasActiveOrderOrPosition("DOGEUSDT") || actorBroker.HasActiveOrderOrPosition("DOGEUSDT") {
+		t.Fatal("pending LIMIT order should be canceled on breaker trip on both brokers")
 	}
 }

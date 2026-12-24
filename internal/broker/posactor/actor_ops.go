@@ -891,17 +891,27 @@ func (a *Actor) applyOrderUpdate(evt model.OrderTradeUpdateEvent) {
 			}
 			reason := ""
 			if s.StopPlan != nil && evt.ClientOrderID != "" && s.StopPlan.ClientAlgoID == evt.ClientOrderID {
-				reason = "STOP_LOSS"
-				slTightened := false
-				if s.Position.InitialSLPrice.GreaterThan(decimal.Zero) && s.Position.CurrentSLPrice.GreaterThan(decimal.Zero) {
-					if s.Position.Side == model.SideLong && s.Position.CurrentSLPrice.GreaterThan(s.Position.InitialSLPrice) {
-						slTightened = true
-					} else if s.Position.Side == model.SideShort && s.Position.CurrentSLPrice.LessThan(s.Position.InitialSLPrice) {
-						slTightened = true
+				p := s.Position
+				isProfitSideSL := p.EntryPrice.GreaterThan(decimal.Zero) && p.CurrentSLPrice.GreaterThan(decimal.Zero) &&
+					((p.Side == model.SideLong && p.CurrentSLPrice.GreaterThanOrEqual(p.EntryPrice)) ||
+						(p.Side == model.SideShort && p.CurrentSLPrice.LessThanOrEqual(p.EntryPrice)))
+				switch protection.ProtectionTier(p.ProtectionTier) {
+				case protection.Tier3TrailingRatchet:
+					if isProfitSideSL {
+						reason = "TRAILING_STOP"
+					} else {
+						reason = "STOP_LOSS"
 					}
-				}
-				if s.Position.ProtectionTier >= int(protection.Tier3TrailingRatchet) || slTightened {
-					reason = "TRAILING_STOP"
+				case protection.Tier2ProfitLock:
+					reason = "PROFIT_LOCK"
+				case protection.Tier1BreakEven:
+					reason = "BREAK_EVEN"
+				default:
+					if isProfitSideSL {
+						reason = "TRAILING_STOP"
+					} else {
+						reason = "STOP_LOSS"
+					}
 				}
 			} else if s.PendingExit != nil && s.PendingExit.Generation == s.Generation {
 				reason = s.PendingExit.Reason
