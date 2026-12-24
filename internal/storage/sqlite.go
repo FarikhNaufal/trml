@@ -221,6 +221,23 @@ CREATE TABLE IF NOT EXISTS execution_order_lifecycle (
 
 CREATE INDEX IF NOT EXISTS idx_exec_lifecycle_mode_sleeve_status ON execution_order_lifecycle (mode, sleeve, status);
 CREATE INDEX IF NOT EXISTS idx_exec_lifecycle_submitted_at ON execution_order_lifecycle (submitted_at_utc);
+
+CREATE TABLE IF NOT EXISTS live_entry_intents (
+    client_order_id  TEXT PRIMARY KEY,
+    symbol           TEXT NOT NULL,
+    side             TEXT NOT NULL,
+    strategy_id      TEXT NOT NULL DEFAULT 'UNKNOWN',
+    entry_order_type TEXT NOT NULL DEFAULT '',
+    qty              TEXT NOT NULL,
+    limit_price      TEXT NOT NULL,
+    sl_price         TEXT NOT NULL,
+    tp_price         TEXT NOT NULL DEFAULT '0',
+    atr_at_entry     TEXT NOT NULL DEFAULT '0',
+    signal_audit_id  INTEGER NOT NULL DEFAULT 0,
+    created_at_utc   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_live_entry_intents_symbol_side ON live_entry_intents (symbol, side);
 `
 
 func OpenDB(dbPath string) (*DB, error) {
@@ -235,7 +252,7 @@ func OpenDB(dbPath string) (*DB, error) {
 			sep = "&"
 		}
 		// Pastikan PRAGMA WAL, synchronous, dan busy_timeout terkonfigurasi di DSN agar tidak hilang saat recycle
-		dsn = fmt.Sprintf("%s%s_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)", dbPath, sep)
+		dsn = fmt.Sprintf("%s%s_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)", dbPath, sep)
 	}
 
 	conn, err := sql.Open("sqlite", dsn)

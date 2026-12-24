@@ -547,6 +547,29 @@ func (e *BotEngine) initLiveBroker(allExitProfiles map[string]protection.Strateg
 			PendingExitClientOrderID: pos.PendingExitClientOrderID,
 		}); err != nil {
 			slog.Error("failed to persist live position state to database", "symbol", pos.Symbol, "err", err)
+		} else if pos.ClientOrderID != "" {
+			_ = repo.DeleteLiveEntryIntent(context.Background(), pos.ClientOrderID)
+		}
+	}
+	e.liveBroker.OnEntryIntentPersistSyncFn = func(intent model.OrderIntent) error {
+		return repo.SaveLiveEntryIntent(context.Background(), storage.StoredLiveEntryIntent{
+			ClientOrderID:  intent.ClientOrderID,
+			Symbol:         intent.Symbol,
+			Side:           string(intent.Side),
+			StrategyID:     intent.StrategyID,
+			EntryOrderType: intent.EntryOrderType,
+			Qty:            intent.Qty,
+			LimitPrice:     intent.LimitPrice,
+			SLPrice:        intent.SLPrice,
+			TPPrice:        intent.TPPrice,
+			ATRAtEntry:     intent.ATRAtEntry,
+			SignalAuditID:  intent.SignalAuditID,
+			CreatedAt:      intent.CreatedAt,
+		})
+	}
+	e.liveBroker.OnEntryIntentDeleteFn = func(clientOrderID string) {
+		if err := repo.DeleteLiveEntryIntent(context.Background(), clientOrderID); err != nil {
+			slog.Warn("failed to delete live entry intent", "clientOrderID", clientOrderID, "err", err)
 		}
 	}
 	e.liveBroker.OnPositionDeletedFn = func(symbol string) {

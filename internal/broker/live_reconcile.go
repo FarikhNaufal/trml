@@ -125,6 +125,9 @@ func (b *BinanceLiveBroker) RestoreOpenPosition(pos *LiveOpenPosition) {
 	}
 	b.ActivePositions[pos.Symbol] = pos.Qty
 	b.PositionSides[pos.Symbol] = pos.Side
+	if pos.ClientOrderID != "" {
+		b.PositionClientOrderIDs[pos.Symbol] = pos.ClientOrderID
+	}
 	normStrat := normalizeBrokerStrategyID(pos.StrategyID)
 	b.PositionStrategyIDs[pos.Symbol] = normStrat
 	b.PositionEntryPrices[pos.Symbol] = pos.EntryPrice

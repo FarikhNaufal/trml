@@ -53,6 +53,7 @@ type LiveBrokerConfig struct {
 }
 
 type LiveOpenPosition struct {
+	ClientOrderID            string
 	Symbol                   string
 	Side                     model.Side
 	StrategyID               string
@@ -116,6 +117,7 @@ type brokerOpsState struct {
 	emergencyFailBackoff    map[string]time.Time            // symbol -> backoff timestamp after failed 3x emergency close attempts
 	pendingStrategyExits    map[string]*pendingStrategyExit // symbol -> durable structural exit awaiting position flat confirmation
 	positionGenerations     map[string]uint64               // symbol -> monotonic generation bumped on flat/side-flip to fence stale intents
+	pendingRepairClientSL   map[string]string               // symbol -> reused SL repair clientAlgoID until exchange state is resolved
 }
 
 func isSLStrictlyTighter(side model.Side, currentSL, candSL decimal.Decimal) bool {
@@ -227,6 +229,8 @@ type BinanceLiveBroker struct {
 	OnStrategyCooldownRecordedFn func(symbol, strategyID string, closedAt time.Time, exitReason string)
 	OnPositionSavedFn            func(pos LiveOpenPosition)
 	OnPositionDeletedFn          func(symbol string)
+	OnEntryIntentPersistSyncFn   func(intent model.OrderIntent) error
+	OnEntryIntentDeleteFn        func(clientOrderID string)
 	FetchAccountFn               func(ctx context.Context) (walletBal, unrealizedPnL, availBal decimal.Decimal, positions map[string]model.LivePosition, err error)
 	FetchUserTradesFn            func(ctx context.Context, symbol string, startTime time.Time, limit int) ([]model.LiveUserTrade, error)
 
@@ -558,6 +562,7 @@ func (b *BinanceLiveBroker) notifyPositionSavedLocked(symbol string) {
 		initialSL = prot.SLPrice
 	}
 	savedPos := LiveOpenPosition{
+		ClientOrderID:    b.PositionClientOrderIDs[symbol],
 		Symbol:           symbol,
 		Side:             prot.Side,
 		StrategyID:       normalizeBrokerStrategyID(b.PositionStrategyIDs[symbol]),
@@ -796,6 +801,7 @@ func (b *BinanceLiveBroker) clearSymbolTransientMetadataLocked(symbol string) {
 	delete(b.LastTP1FallbackTime, symbol)
 	delete(b.LastAccountPosPrevQty, symbol)
 	delete(b.ops.pendingStrategyExits, symbol)
+	delete(b.ops.pendingRepairClientSL, symbol)
 }
 
 func (b *BinanceLiveBroker) currentPositionGenerationLocked(symbol string) uint64 {

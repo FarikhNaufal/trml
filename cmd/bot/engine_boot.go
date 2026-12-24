@@ -48,6 +48,76 @@ func pendingExitMatchesExchangePosition(sp storage.StoredLivePosition, ep exchan
 	return true, ""
 }
 
+func (e *BotEngine) preloadExchangeFiltersAtBoot(ctx context.Context) {
+	if e == nil || e.client == nil {
+		return
+	}
+	var filters map[string]model.ExchangeFilter
+	var err error
+	for attempt := 1; attempt <= 2; attempt++ {
+		fCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		filters, err = e.client.FetchExchangeInfo(fCtx)
+		cancel()
+		if err == nil && len(filters) > 0 {
+			break
+		}
+		if attempt < 2 {
+			time.Sleep(300 * time.Millisecond)
+		}
+	}
+	if err != nil {
+		slog.Warn("boot: failed to preload exchange filters before live reconciliation", "err", err)
+		return
+	}
+	e.filtersMu.Lock()
+	e.exchangeFilters = filters
+	e.filtersMu.Unlock()
+	slog.Info("boot: preloaded exchange filters before live reconciliation", "count", len(filters))
+}
+
+func isBotManagedAlgoClientID(clientID string) bool {
+	c := strings.TrimSpace(clientID)
+	for _, prefix := range []string{"ALGO_SL_", "ALGOSL_R_", "ALGO_TP_", "live_sl"} {
+		if strings.HasPrefix(c, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *BotEngine) sweepFlatOrphanBotAlgoOrders(ctx context.Context, activeOnExchange map[string]exchange.PositionRiskResponse) {
+	if e == nil || e.client == nil {
+		return
+	}
+	sCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	algoOrds, err := e.client.GetOpenAlgoOrders(sCtx, "")
+	cancel()
+	if err != nil {
+		slog.Warn("reconcile: failed to sweep open algo orders for flat symbols", "err", err)
+		return
+	}
+	for _, ao := range algoOrds {
+		if ao.AlgoID == 0 || !isBotManagedAlgoClientID(ao.ClientAlgoID) {
+			continue
+		}
+		if _, hasPos := activeOnExchange[ao.Symbol]; hasPos {
+			continue
+		}
+		if e.liveBroker != nil && e.liveBroker.HasActiveOrderOrPosition(ao.Symbol) {
+			continue
+		}
+		cCtx, cCancel := context.WithTimeout(ctx, 5*time.Second)
+		if cErr := e.client.CancelAlgoOrder(cCtx, ao.Symbol, ao.AlgoID); cErr != nil {
+			slog.Warn("reconcile: failed to cancel leftover flat bot algo order",
+				"symbol", ao.Symbol, "algoID", ao.AlgoID, "clientAlgoID", ao.ClientAlgoID, "err", cErr)
+		} else {
+			slog.Info("reconcile: canceled leftover flat bot algo order",
+				"symbol", ao.Symbol, "algoID", ao.AlgoID, "clientAlgoID", ao.ClientAlgoID)
+		}
+		cCancel()
+	}
+}
+
 func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo storage.Repository) {
 	liveMode := e.storageMode()
 	e.liveBroker.SetSuppressPositionPersistence(true)
@@ -88,6 +158,22 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 	if storedPositionsLoadErr != nil {
 		slog.Error("failed to load stored live positions from database; holding new entries fail-closed and disabling orphan auto-close", "err", storedPositionsLoadErr)
 		e.latchRiskStateRecoveryFailure("live_boot_load_positions", storedPositionsLoadErr)
+	}
+	storedIntents, intentLoadErr := repo.GetAllLiveEntryIntents(ctx)
+	if intentLoadErr != nil {
+		slog.Warn("reconcile: failed to load durable live entry intents", "err", intentLoadErr)
+	}
+	latestIntentBySymSide := make(map[string]storage.StoredLiveEntryIntent, len(storedIntents))
+	nowBoot := time.Now().UTC()
+	for _, it := range storedIntents {
+		if !it.CreatedAt.IsZero() && nowBoot.Sub(it.CreatedAt) > 24*time.Hour {
+			continue
+		}
+		key := it.Symbol + "|" + it.Side
+		prev, ok := latestIntentBySymSide[key]
+		if !ok || it.CreatedAt.After(prev.CreatedAt) {
+			latestIntentBySymSide[key] = it
+		}
 	}
 
 	initCtx, initCancel := context.WithTimeout(ctx, 10*time.Second)
@@ -515,7 +601,10 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 			}
 		}
 
-		if shouldEmergencyCloseOrphanPosition(storedPositionsLoadErr, hasActiveSL, algoErr, ordErr, e.cfg.OrphanPositionPolicy) {
+		intentKey := sym + "|" + string(side)
+		matchedIntent, hasMatchedIntent := latestIntentBySymSide[intentKey]
+
+		if !hasMatchedIntent && shouldEmergencyCloseOrphanPosition(storedPositionsLoadErr, hasActiveSL, algoErr, ordErr, e.cfg.OrphanPositionPolicy) {
 			slog.Error("CRITICAL: UNMANAGED LIVE POSITION HAS NO ACTIVE SL - EMERGENCY MARKET CLOSE", "symbol", sym, "side", side, "qty", ep.PositionAmt.Abs())
 			// Batalkan reduceOnly open orders terlebih dahulu agar tidak memicu -2022 saat EmergencyMarketClose.
 			for _, oo := range openOrds {
@@ -558,6 +647,49 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 				}
 				e.liveBroker.Mu.Unlock()
 			}
+		} else if hasMatchedIntent {
+			slPriceToUse := activeSLPrice
+			initSLToUse := matchedIntent.SLPrice
+			if slPriceToUse.LessThanOrEqual(decimal.Zero) {
+				slPriceToUse = matchedIntent.SLPrice
+			}
+			if initSLToUse.LessThanOrEqual(decimal.Zero) {
+				initSLToUse = slPriceToUse
+			}
+			openAt := matchedIntent.CreatedAt
+			if openAt.IsZero() {
+				openAt = time.Now().UTC()
+			}
+			slog.Warn("reconcile: recovered live position plan from durable live_entry_intents after crash before position save",
+				"symbol", sym, "side", side, "strategyID", matchedIntent.StrategyID,
+				"clientOrderID", matchedIntent.ClientOrderID, "plannedSL", initSLToUse, "hasActiveSL", hasActiveSL)
+			e.liveBroker.RestoreOpenPosition(&broker.LiveOpenPosition{
+				ClientOrderID:  matchedIntent.ClientOrderID,
+				Symbol:         sym,
+				Side:           side,
+				StrategyID:     matchedIntent.StrategyID,
+				Qty:            ep.PositionAmt.Abs(),
+				InitialQty:     ep.PositionAmt.Abs(),
+				EntryPrice:     ep.EntryPrice,
+				SLOrderID:      slAlgoID,
+				SLClientAlgoID: slClientID,
+				SLPrice:        slPriceToUse,
+				InitialSLPrice: initSLToUse,
+				TPPrice:        matchedIntent.TPPrice,
+				ATRAtEntry:     matchedIntent.ATRAtEntry,
+				SignalAuditID:  matchedIntent.SignalAuditID,
+				OpenTime:       openAt,
+				UpdatedAt:      time.Now().UTC(),
+			})
+			if !hasActiveSL {
+				e.liveBroker.Mu.Lock()
+				if p := e.liveBroker.Protections[sym]; p != nil {
+					p.SLStatus = model.ProtectionFailed
+					p.SLRetryCount = 0
+				}
+				e.liveBroker.Mu.Unlock()
+			}
+			_ = repo.DeleteLiveEntryIntent(ctx, matchedIntent.ClientOrderID)
 		} else {
 			e.liveBroker.RestoreOpenPosition(&broker.LiveOpenPosition{
 				Symbol:         sym,
@@ -575,8 +707,18 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 		}
 	}
 
+	e.sweepFlatOrphanBotAlgoOrders(ctx, activeOnExchange)
+	for _, it := range storedIntents {
+		_, hasPos := activeOnExchange[it.Symbol]
+		isStale := !it.CreatedAt.IsZero() && nowBoot.Sub(it.CreatedAt) > 24*time.Hour
+		if (!hasPos && !e.liveBroker.HasActiveOrderOrPosition(it.Symbol) && isStale) || (hasPos && storedMap[it.Symbol].Symbol != "") {
+			_ = repo.DeleteLiveEntryIntent(ctx, it.ClientOrderID)
+		}
+	}
+
 	e.liveBroker.SetSuppressPositionPersistence(false)
 	e.liveBroker.PersistAllOpenPositions()
+	e.liveBroker.RepairFailedProtections(time.Now().UTC())
 }
 
 // nextDuoEvalDelay waits until 6 seconds after the next UTC 2h boundary (covering 2h SLV3 & 4h SLV2 closes).

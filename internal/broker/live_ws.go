@@ -2162,7 +2162,6 @@ func (b *BinanceLiveBroker) OnRealtimeTick(symbol string, bestBid, bestAsk, mark
 				}
 
 				b.notifyPositionSavedLocked(symbol)
-				b.Mu.Unlock()
 
 				b.cancelEntryOrdersAsync(pendingEntriesToCancel)
 

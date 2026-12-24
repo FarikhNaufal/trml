@@ -73,6 +73,21 @@ type StoredLivePosition struct {
 	PendingExitClientOrderID string
 }
 
+type StoredLiveEntryIntent struct {
+	ClientOrderID  string
+	Symbol         string
+	Side           string
+	StrategyID     string
+	EntryOrderType string
+	Qty            decimal.Decimal
+	LimitPrice     decimal.Decimal
+	SLPrice        decimal.Decimal
+	TPPrice        decimal.Decimal
+	ATRAtEntry     decimal.Decimal
+	SignalAuditID  int64
+	CreatedAt      time.Time
+}
+
 type RecentExitRecord struct {
 	Symbol     string
 	StrategyID string
@@ -132,6 +147,9 @@ type Repository interface {
 	SaveLivePosition(ctx context.Context, pos StoredLivePosition) error
 	DeleteLivePosition(ctx context.Context, symbol string) error
 	GetAllLivePositions(ctx context.Context) ([]StoredLivePosition, error)
+	SaveLiveEntryIntent(ctx context.Context, intent StoredLiveEntryIntent) error
+	DeleteLiveEntryIntent(ctx context.Context, clientOrderID string) error
+	GetAllLiveEntryIntents(ctx context.Context) ([]StoredLiveEntryIntent, error)
 	UpdateTradeAutopsy(ctx context.Context, clientOrderID, autopsy string) error
 	GetTradeAutopsy(ctx context.Context, clientOrderID string) (string, error)
 	GetRecentExits(ctx context.Context, since time.Time) (map[string]RecentExitRecord, error)
@@ -1477,6 +1495,107 @@ func (r *SQLiteRepository) DeleteLivePosition(ctx context.Context, symbol string
 		return fmt.Errorf("storage: failed to delete live position %s: %w", symbol, err)
 	}
 	return nil
+}
+
+// SaveLiveEntryIntent persists an order's SL/strategy/ATR plan synchronously before sending it to Binance.
+func (r *SQLiteRepository) SaveLiveEntryIntent(ctx context.Context, intent StoredLiveEntryIntent) error {
+	if strings.TrimSpace(intent.ClientOrderID) == "" {
+		return fmt.Errorf("storage: SaveLiveEntryIntent requires non-empty clientOrderID")
+	}
+	createdAt := intent.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+	stratID := resolveRepoStrategyID(intent.StrategyID)
+	query := `
+	INSERT INTO live_entry_intents (
+		client_order_id, symbol, side, strategy_id, entry_order_type,
+		qty, limit_price, sl_price, tp_price, atr_at_entry, signal_audit_id, created_at_utc
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(client_order_id) DO UPDATE SET
+		symbol = excluded.symbol,
+		side = excluded.side,
+		strategy_id = excluded.strategy_id,
+		entry_order_type = excluded.entry_order_type,
+		qty = excluded.qty,
+		limit_price = excluded.limit_price,
+		sl_price = excluded.sl_price,
+		tp_price = excluded.tp_price,
+		atr_at_entry = excluded.atr_at_entry,
+		signal_audit_id = excluded.signal_audit_id,
+		created_at_utc = excluded.created_at_utc;
+	`
+	_, err := r.db.conn.ExecContext(
+		ctx, query,
+		intent.ClientOrderID, intent.Symbol, intent.Side, stratID, intent.EntryOrderType,
+		intent.Qty.String(), intent.LimitPrice.String(), intent.SLPrice.String(),
+		intent.TPPrice.String(), intent.ATRAtEntry.String(), intent.SignalAuditID,
+		formatSQLiteTime(createdAt),
+	)
+	if err != nil {
+		return fmt.Errorf("storage: failed to save live entry intent %s: %w", intent.ClientOrderID, err)
+	}
+	return nil
+}
+
+// DeleteLiveEntryIntent removes a consumed, rejected, or expired live entry intent record.
+func (r *SQLiteRepository) DeleteLiveEntryIntent(ctx context.Context, clientOrderID string) error {
+	if strings.TrimSpace(clientOrderID) == "" {
+		return nil
+	}
+	if _, err := r.db.conn.ExecContext(ctx, `DELETE FROM live_entry_intents WHERE client_order_id = ?;`, clientOrderID); err != nil {
+		return fmt.Errorf("storage: failed to delete live entry intent %s: %w", clientOrderID, err)
+	}
+	return nil
+}
+
+// GetAllLiveEntryIntents returns all durable live entry intents ordered oldest to newest.
+func (r *SQLiteRepository) GetAllLiveEntryIntents(ctx context.Context) ([]StoredLiveEntryIntent, error) {
+	rows, err := r.db.conn.QueryContext(ctx, `
+	SELECT client_order_id, symbol, side, COALESCE(strategy_id, 'UNKNOWN'), COALESCE(entry_order_type, ''),
+	       qty, limit_price, sl_price, COALESCE(tp_price, '0'), COALESCE(atr_at_entry, '0'),
+	       COALESCE(signal_audit_id, 0), created_at_utc
+	FROM live_entry_intents
+	ORDER BY created_at_utc ASC;
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("storage: failed to query live entry intents: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var results []StoredLiveEntryIntent
+	for rows.Next() {
+		var it StoredLiveEntryIntent
+		var qtyStr, limStr, slStr, tpStr, atrStr, createdStr string
+		if err := rows.Scan(
+			&it.ClientOrderID, &it.Symbol, &it.Side, &it.StrategyID, &it.EntryOrderType,
+			&qtyStr, &limStr, &slStr, &tpStr, &atrStr, &it.SignalAuditID, &createdStr,
+		); err != nil {
+			return nil, fmt.Errorf("storage: failed to scan live entry intent: %w", err)
+		}
+		var pErr error
+		if it.Qty, pErr = decimal.NewFromString(qtyStr); pErr != nil {
+			return nil, fmt.Errorf("storage: invalid intent qty %q: %w", qtyStr, pErr)
+		}
+		if it.LimitPrice, pErr = decimal.NewFromString(limStr); pErr != nil {
+			return nil, fmt.Errorf("storage: invalid intent limit_price %q: %w", limStr, pErr)
+		}
+		if it.SLPrice, pErr = decimal.NewFromString(slStr); pErr != nil {
+			return nil, fmt.Errorf("storage: invalid intent sl_price %q: %w", slStr, pErr)
+		}
+		if it.TPPrice, pErr = decimal.NewFromString(tpStr); pErr != nil {
+			return nil, fmt.Errorf("storage: invalid intent tp_price %q: %w", tpStr, pErr)
+		}
+		if it.ATRAtEntry, pErr = decimal.NewFromString(atrStr); pErr != nil {
+			return nil, fmt.Errorf("storage: invalid intent atr_at_entry %q: %w", atrStr, pErr)
+		}
+		it.CreatedAt, _ = time.Parse(sqliteTimeFormat, createdStr)
+		results = append(results, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: live entry intent rows error: %w", err)
+	}
+	return results, nil
 }
 
 // GetAllLivePositions mengambil seluruh posisi live terbuka yang tersimpan saat startup bot

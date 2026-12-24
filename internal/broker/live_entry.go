@@ -286,6 +286,15 @@ func (b *BinanceLiveBroker) submitReservedEntryWithParams(intent model.OrderInte
 		}
 		b.Mu.Unlock()
 
+		if b.OnEntryIntentPersistSyncFn != nil {
+			if pErr := b.OnEntryIntentPersistSyncFn(currIntent); pErr != nil {
+				b.Mu.Lock()
+				b.rollbackReservedEntryLocked(currIntent.Symbol, currIntent.ClientOrderID)
+				b.Mu.Unlock()
+				return false, fmt.Errorf("live: entry %s aborted because durable intent persist failed: %w", currIntent.ClientOrderID, pErr)
+			}
+		}
+
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		if !isLimit && b.PlaceMarketEntryWithResultFn != nil {
 			exchangeOrderID, marketAvgPrice, marketExecQty, marketStatus, err = b.PlaceMarketEntryWithResultFn(ctx, currIntent)
@@ -364,6 +373,11 @@ func (b *BinanceLiveBroker) submitReservedEntryWithParams(intent model.OrderInte
 		}
 		b.Mu.Unlock()
 
+		if b.OnEntryIntentDeleteFn != nil && oldClientID != "" && oldClientID != updated.ClientOrderID {
+			delFn := b.OnEntryIntentDeleteFn
+			oldCID := oldClientID
+			b.goAsync(func() { delFn(oldCID) })
+		}
 		slog.Info("live: entry order RE-PEGGED after GTX reject",
 			"symbol", updated.Symbol, "oldClientOrderID", oldClientID, "newClientOrderID", updated.ClientOrderID,
 			"oldLimit", currIntent.LimitPrice, "newLimit", updated.LimitPrice, "attempt", attempt+1)
@@ -425,17 +439,23 @@ func (b *BinanceLiveBroker) submitReservedEntryWithParams(intent model.OrderInte
 			}
 		}
 
-		// Jika placement maupun verifikasi query mengalami error ambigu (bukan penolakan bisnis 4xx atau konfirmasi order tidak ada),
+		// Jika placement maupun verifikasi query mengalami error ambigu (bukan penolakan bisnis 4xx atau, untuk LIMIT, konfirmasi -2013),
 		// pertahankan OrdersByClient & metadata SL/TP agar WS fill atau CheckPendingEntryTimeouts tidak kehilangan proteksi.
-		if b.QueryOrderFn != nil && queryErr != nil && !isDefinitivePlacementReject(err) && !isDefinitiveOrderNotFound(queryErr) {
+		// Untuk MARKET, Binance dapat mengembalikan -2013 sesaat ketika order sedang propagasi.
+		if b.QueryOrderFn != nil && queryErr != nil && !isDefinitivePlacementReject(err) && (!isDefinitiveOrderNotFound(queryErr) || !isLimit) {
 			slog.Warn("live: entry placement and verification both failed ambiguously; preserving local order metadata for reconciliation",
-				"symbol", currIntent.Symbol, "clientOrderID", currIntent.ClientOrderID, "placeErr", err, "queryErr", queryErr)
+				"symbol", currIntent.Symbol, "clientOrderID", currIntent.ClientOrderID, "orderType", effOrderType, "placeErr", err, "queryErr", queryErr)
 			return false, fmt.Errorf("entry placement ambiguous (verify error: %v): %w", queryErr, err)
 		}
 
 		b.Mu.Lock()
 		b.rollbackReservedEntryLocked(currIntent.Symbol, currIntent.ClientOrderID)
 		b.Mu.Unlock()
+		if b.OnEntryIntentDeleteFn != nil {
+			delFn := b.OnEntryIntentDeleteFn
+			cid := currIntent.ClientOrderID
+			b.goAsync(func() { delFn(cid) })
+		}
 		rejAt := currIntent.CreatedAt
 		if rejAt.IsZero() {
 			rejAt = time.Now().UTC()
@@ -494,6 +514,38 @@ func (b *BinanceLiveBroker) submitReservedEntryWithParams(intent model.OrderInte
 	b.Mu.Unlock()
 	if submitLife != nil {
 		b.emitOrderLifecycle(*submitLife)
+	}
+
+	// Untuk MARKET entry, jika balasan POST RESULT tidak memuat avgPrice atau executedQty (mis. perubahan respons Binance),
+	// tanyakan status order langsung agar SL & entryPrice terpasang sinkron tanpa menunggu WS.
+	if !isLimit && exchangeOrderID != 0 && (marketExecQty.LessThanOrEqual(decimal.Zero) || marketAvgPrice.LessThanOrEqual(decimal.Zero)) && b.QueryOrderFn != nil {
+		for qAttempt := 1; qAttempt <= 3; qAttempt++ {
+			if qAttempt == 2 {
+				time.Sleep(100 * time.Millisecond)
+			} else if qAttempt == 3 {
+				time.Sleep(250 * time.Millisecond)
+			}
+			ctxQ, cancelQ := context.WithTimeout(context.Background(), 5*time.Second)
+			qRec, qErr := b.QueryOrderFn(ctxQ, currIntent.Symbol, currIntent.ClientOrderID)
+			cancelQ()
+			if qErr != nil || qRec == nil {
+				continue
+			}
+			if qRec.CumulativeFilledQty.GreaterThan(decimal.Zero) {
+				marketExecQty = qRec.CumulativeFilledQty
+			}
+			if qRec.AvgPrice.GreaterThan(decimal.Zero) {
+				marketAvgPrice = qRec.AvgPrice
+			}
+			if qRec.Status != "" {
+				marketStatus = qRec.Status
+			}
+			isTermZero := marketExecQty.LessThanOrEqual(decimal.Zero) &&
+				(qRec.Status == model.StatusCanceled || qRec.Status == model.StatusExpired || qRec.Status == model.StatusRejected)
+			if (marketExecQty.GreaterThan(decimal.Zero) && marketAvgPrice.GreaterThan(decimal.Zero)) || isTermZero {
+				break
+			}
+		}
 	}
 
 	// Untuk MARKET entry dengan respons RESULT langsung dari Binance, proses fill & pasang SL/TP
@@ -624,6 +676,11 @@ func (b *BinanceLiveBroker) CheckPendingEntryTimeouts(now time.Time) {
 						b.rollbackReservedEntryLocked(ord.Symbol, ord.ClientOrderID)
 					}
 					b.Mu.Unlock()
+					if b.OnEntryIntentDeleteFn != nil {
+						delFn := b.OnEntryIntentDeleteFn
+						cid := ord.ClientOrderID
+						b.goAsync(func() { delFn(cid) })
+					}
 				} else {
 					slog.Warn("live: ambiguous MARKET entry verification failed; retaining reservation for retry",
 						"symbol", ord.Symbol, "clientOrderID", ord.ClientOrderID, "err", qErr)
@@ -706,6 +763,11 @@ func (b *BinanceLiveBroker) CheckPendingEntryTimeouts(now time.Time) {
 					timeoutLife = &lRec
 					delete(b.OrdersByExchangeID, rec.ExchangeOrderID)
 					b.rollbackReservedEntryLocked(ord.Symbol, ord.ClientOrderID)
+					if b.OnEntryIntentDeleteFn != nil {
+						delFn := b.OnEntryIntentDeleteFn
+						cid := ord.ClientOrderID
+						b.goAsync(func() { delFn(cid) })
+					}
 				} else {
 					rec.Status = model.StatusExpired
 					rec.CumulativeFilledQty = effectiveFilled

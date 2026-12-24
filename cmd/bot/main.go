@@ -267,6 +267,7 @@ func main() {
 	engine.recoverSessionDrawdownStates(ctx)
 
 	if engine.liveBroker != nil {
+		engine.preloadExchangeFiltersAtBoot(ctx)
 		engine.reconcileLivePositionsAtBoot(ctx, repo)
 	}
 	engine.hydrateLastBaseEntryTime(ctx, repo, stateMode)

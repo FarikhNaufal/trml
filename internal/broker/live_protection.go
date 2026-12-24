@@ -91,8 +91,8 @@ func (b *BinanceLiveBroker) planProtectionSyncLocked(entryRec *model.LiveOrderRe
 		}
 	}
 
-	slPrice := entryRec.SLPrice
-	if slPrice.IsZero() {
+	plannedSL := entryRec.SLPrice
+	if plannedSL.IsZero() {
 		// Fallback safe SL based on 1.5% distance jika order diadopsi tanpa parameter SL eksplisit
 		minDist := decimal.NewFromFloat(0.015)
 		refPrice := entryRec.LimitPrice
@@ -103,9 +103,23 @@ func (b *BinanceLiveBroker) planProtectionSyncLocked(entryRec *model.LiveOrderRe
 		}
 		if refPrice.GreaterThan(decimal.Zero) {
 			if entryRec.Side == model.SideLong {
-				slPrice = refPrice.Mul(decimal.NewFromInt(1).Sub(minDist))
+				plannedSL = refPrice.Mul(decimal.NewFromInt(1).Sub(minDist))
 			} else {
-				slPrice = refPrice.Mul(decimal.NewFromInt(1).Add(minDist))
+				plannedSL = refPrice.Mul(decimal.NewFromInt(1).Add(minDist))
+			}
+		}
+	}
+	slPrice := plannedSL
+	initialSL := plannedSL
+	if exists && prot != nil && prot.Side == entryRec.Side {
+		if prot.InitialSLPrice.GreaterThan(decimal.Zero) {
+			initialSL = prot.InitialSLPrice
+		}
+		if prot.SLPrice.GreaterThan(decimal.Zero) {
+			if entryRec.Side == model.SideLong && prot.SLPrice.GreaterThan(slPrice) {
+				slPrice = prot.SLPrice
+			} else if entryRec.Side == model.SideShort && prot.SLPrice.LessThan(slPrice) {
+				slPrice = prot.SLPrice
 			}
 		}
 	}
@@ -126,7 +140,7 @@ func (b *BinanceLiveBroker) planProtectionSyncLocked(entryRec *model.LiveOrderRe
 		SLStatus:         model.ProtectionPending,
 		SLClientAlgoID:   slAlgoClientID,
 		SLPrice:          slPrice,
-		InitialSLPrice:   slPrice,
+		InitialSLPrice:   initialSL,
 		TPOrderID:        oldTPID,
 		TPStatus:         tpStatus,
 		TPClientAlgoID:   tpAlgoClientID,
@@ -352,6 +366,10 @@ func (b *BinanceLiveBroker) executeProtectionPlan(action model.ProtectionPlanAct
 	prot.SLStatus = model.ProtectionAcked
 	prot.SLRetryCount = 0
 	prot.ProtectedQty = action.TargetQty
+	if b.LastSentSLPrices == nil {
+		b.LastSentSLPrices = make(map[string]decimal.Decimal)
+	}
+	b.LastSentSLPrices[action.Symbol] = action.SLPrice
 
 	if action.NeedNewTP {
 		if tpErr != nil || newTPOrderID == 0 {
@@ -536,37 +554,40 @@ func (b *BinanceLiveBroker) CheckMaxHoldingTimeouts(now time.Time) {
 	b.Mu.Unlock()
 
 	for _, tgt := range targets {
-		var closeErr error
-		for attempt := 1; attempt <= 3; attempt++ {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			closeErr = b.EmergencyMarketCloseFn(ctx, tgt.symbol, tgt.positionSide, tgt.qty, tgt.reason)
-			cancel()
+		t := tgt
+		b.goAsync(func() {
+			var closeErr error
+			for attempt := 1; attempt <= 3; attempt++ {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				closeErr = b.EmergencyMarketCloseFn(ctx, t.symbol, t.positionSide, t.qty, t.reason)
+				cancel()
+				if closeErr == nil {
+					slog.Info("time-stop emergency close executed successfully", "symbol", t.symbol, "reason", t.reason, "attempt", attempt)
+					break
+				}
+				slog.Warn("time-stop emergency close attempt failed", "symbol", t.symbol, "reason", t.reason, "attempt", attempt, "err", closeErr)
+				if attempt < 3 {
+					time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
+				}
+			}
+
+			// Reset flag in-flight; tahan retry berulang selama 10s jika sukses agar WS/REST sempat menyusul.
+			b.Mu.Lock()
+			delete(b.ClosingInFlight, t.symbol)
 			if closeErr == nil {
-				slog.Info("time-stop emergency close executed successfully", "symbol", tgt.symbol, "reason", tgt.reason, "attempt", attempt)
-				break
+				if b.LastClosingAttempt == nil {
+					b.LastClosingAttempt = make(map[string]time.Time)
+				}
+				b.LastClosingAttempt[t.symbol] = time.Now().UTC()
+			} else {
+				delete(b.ClosingReason, t.symbol)
 			}
-			slog.Warn("time-stop emergency close attempt failed", "symbol", tgt.symbol, "reason", tgt.reason, "attempt", attempt, "err", closeErr)
-			if attempt < 3 {
-				time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
-			}
-		}
+			b.Mu.Unlock()
 
-		// Reset flag in-flight; tahan retry berulang selama 10s jika sukses agar WS/REST sempat menyusul.
-		b.Mu.Lock()
-		delete(b.ClosingInFlight, tgt.symbol)
-		if closeErr == nil {
-			if b.LastClosingAttempt == nil {
-				b.LastClosingAttempt = make(map[string]time.Time)
+			if closeErr != nil {
+				slog.Error("time-stop emergency close failed after 3 attempts", "symbol", t.symbol, "reason", t.reason, "err", closeErr)
 			}
-			b.LastClosingAttempt[tgt.symbol] = time.Now().UTC()
-		} else {
-			delete(b.ClosingReason, tgt.symbol)
-		}
-		b.Mu.Unlock()
-
-		if closeErr != nil {
-			slog.Error("time-stop emergency close failed after 3 attempts", "symbol", tgt.symbol, "reason", tgt.reason, "err", closeErr)
-		}
+		})
 	}
 }
 
@@ -584,6 +605,7 @@ func (b *BinanceLiveBroker) RepairFailedProtections(now time.Time) {
 		qty            decimal.Decimal
 		slPrice        decimal.Decimal
 		clientSLAlgoID string
+		reusedClientID bool
 		oldSLID        int64
 		oldClientSLID  string
 		generation     uint64
@@ -659,13 +681,22 @@ func (b *BinanceLiveBroker) RepairFailedProtections(now time.Time) {
 		prot.SLRetryCount++
 		prot.LastAttemptTime = now
 
-		clientAlgoID := model.FormatClientID("ALGOSL_R", sym, now)
+		if b.ops.pendingRepairClientSL == nil {
+			b.ops.pendingRepairClientSL = make(map[string]string)
+		}
+		clientAlgoID := b.ops.pendingRepairClientSL[sym]
+		reusedClientID := clientAlgoID != ""
+		if !reusedClientID {
+			clientAlgoID = model.FormatClientID("ALGOSL_R", sym, now)
+			b.ops.pendingRepairClientSL[sym] = clientAlgoID
+		}
 		slTargets = append(slTargets, slRepairTarget{
 			symbol:         sym,
 			exitSide:       exitSide,
 			qty:            qty,
 			slPrice:        slTargetPrice,
 			clientSLAlgoID: clientAlgoID,
+			reusedClientID: reusedClientID,
 			oldSLID:        prot.SLOrderID,
 			oldClientSLID:  prot.SLClientAlgoID,
 			generation:     prot.PlanGeneration,
@@ -685,17 +716,50 @@ func (b *BinanceLiveBroker) RepairFailedProtections(now time.Time) {
 			}
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		newSLID, err := b.PlaceAlgoOrderFn(
-			ctx,
-			tgt.symbol,
-			tgt.exitSide,
-			"STOP_MARKET",
-			tgt.qty,
-			slPrice,
-			tgt.clientSLAlgoID,
-		)
-		cancel()
+		var newSLID int64
+		var err error
+		usedClientID := tgt.clientSLAlgoID
+		adoptedExisting := false
+		if tgt.reusedClientID && b.VerifyAlgoOrderDetailsFn != nil {
+			vCtx, vCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			res, vErr := b.VerifyAlgoOrderDetailsFn(vCtx, tgt.symbol, 0, 0, tgt.clientSLAlgoID, "")
+			vCancel()
+			if vErr == nil && res.SLAlive && res.SLAlgoID != 0 {
+				if res.SLClosePosition || res.SLQty.IsZero() || res.SLQty.GreaterThanOrEqual(tgt.qty) {
+					newSLID = res.SLAlgoID
+					adoptedExisting = true
+					slog.Info("SL repair adopted previously accepted stop order instead of placing duplicate",
+						"symbol", tgt.symbol, "slOrderID", newSLID, "clientAlgoID", usedClientID)
+				} else {
+					if b.CancelAlgoOrderFn != nil {
+						cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
+						_ = b.CancelAlgoOrderFn(cCtx, tgt.symbol, res.SLAlgoID)
+						cCancel()
+					}
+					usedClientID = model.FormatClientID("ALGOSL_R", tgt.symbol, time.Now().UTC())
+					b.Mu.Lock()
+					if b.ops.pendingRepairClientSL == nil {
+						b.ops.pendingRepairClientSL = make(map[string]string)
+					}
+					b.ops.pendingRepairClientSL[tgt.symbol] = usedClientID
+					b.Mu.Unlock()
+				}
+			}
+		}
+
+		if !adoptedExisting {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			newSLID, err = b.PlaceAlgoOrderFn(
+				ctx,
+				tgt.symbol,
+				tgt.exitSide,
+				"STOP_MARKET",
+				tgt.qty,
+				slPrice,
+				usedClientID,
+			)
+			cancel()
+		}
 
 		b.Mu.Lock()
 		delete(b.AlgoUpdateInFlight, tgt.symbol)
@@ -704,6 +768,9 @@ func (b *BinanceLiveBroker) RepairFailedProtections(now time.Time) {
 
 		if err != nil || newSLID == 0 {
 			immediateTrigger := isImmediateTriggerError(err)
+			if immediateTrigger || isDefinitivePlacementReject(err) {
+				delete(b.ops.pendingRepairClientSL, tgt.symbol)
+			}
 			if hasProt && prot.PlanGeneration == tgt.generation {
 				prot.LastError = fmt.Sprintf("SL repair attempt %d failed: %v", tgt.retryCount, err)
 				if immediateTrigger {
@@ -721,6 +788,7 @@ func (b *BinanceLiveBroker) RepairFailedProtections(now time.Time) {
 			continue
 		}
 
+		delete(b.ops.pendingRepairClientSL, tgt.symbol)
 		if !stillActive || !posQty.GreaterThan(decimal.Zero) || !hasProt || prot.PlanGeneration != tgt.generation ||
 			(prot.SLStatus == model.ProtectionAcked && prot.SLOrderID != 0) {
 			slog.Warn("position closed or protection already superseded while SL repair in flight; canceling orphan SL", "symbol", tgt.symbol, "slOrderID", newSLID)
@@ -734,7 +802,7 @@ func (b *BinanceLiveBroker) RepairFailedProtections(now time.Time) {
 		}
 
 		prot.SLOrderID = newSLID
-		prot.SLClientAlgoID = tgt.clientSLAlgoID
+		prot.SLClientAlgoID = usedClientID
 		prot.SLPrice = slPrice
 		prot.ProtectedQty = tgt.qty
 		prot.SLStatus = model.ProtectionAcked
@@ -745,8 +813,8 @@ func (b *BinanceLiveBroker) RepairFailedProtections(now time.Time) {
 		}
 		b.LastSentSLPrices[tgt.symbol] = slPrice
 
-		b.OrdersByClient[tgt.clientSLAlgoID] = &model.LiveOrderRecord{
-			ClientOrderID:      tgt.clientSLAlgoID,
+		b.OrdersByClient[usedClientID] = &model.LiveOrderRecord{
+			ClientOrderID:      usedClientID,
 			ExchangeOrderID:    newSLID,
 			Symbol:             tgt.symbol,
 			Side:               tgt.exitSide,
@@ -759,7 +827,7 @@ func (b *BinanceLiveBroker) RepairFailedProtections(now time.Time) {
 			PositionSide:       b.PositionSides[tgt.symbol],
 			CreatedAt:          now,
 		}
-		b.OrdersByExchangeID[newSLID] = b.OrdersByClient[tgt.clientSLAlgoID]
+		b.OrdersByExchangeID[newSLID] = b.OrdersByClient[usedClientID]
 		b.notifyPositionSavedLocked(tgt.symbol)
 		b.Mu.Unlock()
 
@@ -769,12 +837,12 @@ func (b *BinanceLiveBroker) RepairFailedProtections(now time.Time) {
 			_ = b.CancelAlgoOrderFn(cCtx, tgt.symbol, tgt.oldSLID)
 			cCancel()
 		}
-		if (tgt.oldSLID != 0 && tgt.oldSLID != newSLID) || (tgt.oldClientSLID != "" && tgt.oldClientSLID != tgt.clientSLAlgoID) {
+		if (tgt.oldSLID != 0 && tgt.oldSLID != newSLID) || (tgt.oldClientSLID != "" && tgt.oldClientSLID != usedClientID) {
 			b.Mu.Lock()
 			if tgt.oldSLID != 0 && tgt.oldSLID != newSLID {
 				delete(b.OrdersByExchangeID, tgt.oldSLID)
 			}
-			if tgt.oldClientSLID != "" && tgt.oldClientSLID != tgt.clientSLAlgoID {
+			if tgt.oldClientSLID != "" && tgt.oldClientSLID != usedClientID {
 				delete(b.OrdersByClient, tgt.oldClientSLID)
 			}
 			b.Mu.Unlock()

@@ -1143,3 +1143,45 @@ func TestStorage_SynchronousFullAndVacuumIntoAndAtomicDryRunClose(t *testing.T) 
 		t.Fatalf("expected backup DB to contain 1 ledger row, got %d err=%v", backupCount, err)
 	}
 }
+
+func TestStorage_LiveEntryIntentsRoundTrip(t *testing.T) {
+	db, err := OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	repo := NewRepository(db)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+
+	if err := repo.SaveLiveEntryIntent(ctx, StoredLiveEntryIntent{
+		ClientOrderID:  "INT_1",
+		Symbol:         "SOLUSDT",
+		Side:           "LONG",
+		StrategyID:     "SLV2_CTA4H_L_100M",
+		EntryOrderType: "LIMIT",
+		Qty:            decimal.NewFromFloat(1.5),
+		LimitPrice:     decimal.NewFromFloat(100),
+		SLPrice:        decimal.NewFromFloat(95),
+		TPPrice:        decimal.Zero,
+		ATRAtEntry:     decimal.NewFromFloat(2.5),
+		SignalAuditID:  99,
+		CreatedAt:      now,
+	}); err != nil {
+		t.Fatalf("SaveLiveEntryIntent failed: %v", err)
+	}
+	got, err := repo.GetAllLiveEntryIntents(ctx)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("expected 1 intent, got len=%d err=%v", len(got), err)
+	}
+	if got[0].ClientOrderID != "INT_1" || got[0].StrategyID != "SLV2_CTA4H_L_100M" || !got[0].SLPrice.Equal(decimal.NewFromFloat(95)) || !got[0].ATRAtEntry.Equal(decimal.NewFromFloat(2.5)) {
+		t.Fatalf("unexpected intent round-trip: %+v", got[0])
+	}
+	if err := repo.DeleteLiveEntryIntent(ctx, "INT_1"); err != nil {
+		t.Fatalf("DeleteLiveEntryIntent failed: %v", err)
+	}
+	got, err = repo.GetAllLiveEntryIntents(ctx)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("expected 0 intents after delete, got len=%d err=%v", len(got), err)
+	}
+}

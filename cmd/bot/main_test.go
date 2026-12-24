@@ -2914,3 +2914,130 @@ func TestEvaluateDuoCycleWithRetry_RetriesAndAlertsOnExhaustion(t *testing.T) {
 		t.Fatalf("expected critical alert webhook after retry exhaustion")
 	}
 }
+
+func TestReconcileLivePositionsAtBoot_RecoversIntentAndSweepsFlatOrphanAlgoOrders(t *testing.T) {
+	var canceledAlgoIDs []int64
+	var placedSLPrice string
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/fapi/v1/exchangeInfo":
+			_, _ = w.Write([]byte(`{"symbols":[{"symbol":"SOLUSDT","contractType":"PERPETUAL","status":"TRADING","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"0.1","minQty":"0.1"},{"filterType":"MIN_NOTIONAL","notional":"5"}]}]}`))
+		case r.URL.Path == "/fapi/v2/account":
+			_, _ = w.Write([]byte(`{"totalWalletBalance":"200","availableBalance":"180","totalUnrealizedProfit":"0","positions":[{"symbol":"SOLUSDT","positionAmt":"1.0","entryPrice":"100.0","unrealizedProfit":"0"}]}`))
+		case r.URL.Path == "/fapi/v2/positionRisk":
+			_, _ = w.Write([]byte(`[{"symbol":"SOLUSDT","positionAmt":"1.0","entryPrice":"100.0","unRealizedProfit":"0","liquidationPrice":"50.0"}]`))
+		case r.URL.Path == "/fapi/v1/openOrders":
+			_, _ = w.Write([]byte(`[]`))
+		case r.URL.Path == "/fapi/v1/openAlgoOrders" && r.Method == http.MethodGet:
+			if r.URL.Query().Get("symbol") == "SOLUSDT" {
+				_, _ = w.Write([]byte(`[]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[
+				{"algoId":701,"clientAlgoId":"ALGOSL_R_FLAT_1","symbol":"FLATUSDT","side":"SELL","orderType":"STOP_MARKET","triggerPrice":"10"},
+				{"algoId":702,"clientAlgoId":"MANUAL_FLAT_1","symbol":"FLATUSDT","side":"SELL","orderType":"STOP_MARKET","triggerPrice":"10"}
+			]`))
+		case r.URL.Path == "/fapi/v1/algoOrder" && r.Method == http.MethodDelete:
+			_ = r.ParseForm()
+			mu.Lock()
+			if r.URL.Query().Get("algoId") == "701" || r.Form.Get("algoId") == "701" {
+				canceledAlgoIDs = append(canceledAlgoIDs, 701)
+			} else {
+				canceledAlgoIDs = append(canceledAlgoIDs, 702)
+			}
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"algoId":701,"code":200}`))
+		case r.URL.Path == "/fapi/v1/algoOrder" && r.Method == http.MethodPost:
+			_ = r.ParseForm()
+			mu.Lock()
+			placedSLPrice = r.Form.Get("triggerPrice")
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"algoId":901,"clientAlgoId":"ALGOSL_R_SOLUSDT_1","algoStatus":"NEW"}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	db, err := storage.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	repo := storage.NewRepository(db)
+	ctx := context.Background()
+
+	if err := repo.SaveLiveEntryIntent(ctx, storage.StoredLiveEntryIntent{
+		ClientOrderID:  "BOOT_INT_1",
+		Symbol:         "SOLUSDT",
+		Side:           "LONG",
+		StrategyID:     "SLV2_CTA4H_L_100M",
+		EntryOrderType: "LIMIT",
+		Qty:            decimal.NewFromFloat(1.0),
+		LimitPrice:     decimal.NewFromFloat(100.0),
+		SLPrice:        decimal.NewFromFloat(94.23), // quantized down to 0.1 tick -> 94.2
+		ATRAtEntry:     decimal.NewFromFloat(2.0),
+		CreatedAt:      time.Now().UTC().Add(-2 * time.Minute),
+	}); err != nil {
+		t.Fatalf("SaveLiveEntryIntent failed: %v", err)
+	}
+
+	cfg := &config.Config{
+		Env:                  config.EnvTestnet,
+		DryRun:               false,
+		APIKey:               "k",
+		SecretKey:            "s",
+		RestBaseURL:          srv.URL,
+		InitialEquity:        decimal.NewFromFloat(200),
+		MaxSlots:             6,
+		MaxDailyDrawdown:     -0.03,
+		Leverage:             5,
+		OrphanPositionPolicy: "CLOSE_IMMEDIATELY",
+	}
+	client := exchange.NewClient(srv.URL, "k", "s")
+	e := &BotEngine{
+		cfg:                cfg,
+		repo:               repo,
+		client:             client,
+		slv2CooldownExits:  make(map[string]storage.RecentExitRecord),
+		slv3CooldownExits:  make(map[string]storage.RecentExitRecord),
+		slv4CooldownExits:  make(map[string]storage.RecentExitRecord),
+		slv5CooldownExits:  make(map[string]storage.RecentExitRecord),
+		slv6CooldownExits:  make(map[string]storage.RecentExitRecord),
+		activeStates:       make(map[string]*model.SymbolState),
+		exchangeFilters:    make(map[string]model.ExchangeFilter),
+	}
+	e.initLiveBroker(map[string]protection.StrategyExitProfile{})
+	defer e.liveBroker.Close()
+
+	e.preloadExchangeFiltersAtBoot(ctx)
+	e.reconcileLivePositionsAtBoot(ctx, repo)
+
+	e.liveBroker.Mu.Lock()
+	strat := e.liveBroker.PositionStrategyIDs["SOLUSDT"]
+	atr := e.liveBroker.ATRAtEntry["SOLUSDT"]
+	prot := e.liveBroker.Protections["SOLUSDT"]
+	e.liveBroker.Mu.Unlock()
+
+	if strat != "SLV2_CTA4H_L_100M" || !atr.Equal(decimal.NewFromFloat(2.0)) {
+		t.Fatalf("expected intent metadata recovered, got strat=%q atr=%s", strat, atr)
+	}
+	if prot == nil || prot.SLStatus != model.ProtectionAcked || prot.SLOrderID != 901 {
+		t.Fatalf("expected immediate quantized SL repair ACKED (901), got %+v", prot)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if placedSLPrice != "94.2" {
+		t.Fatalf("expected quantized planned SL triggerPrice=94.2 (NOT 1.5%% fallback), got %q", placedSLPrice)
+	}
+	if !slices.Equal(canceledAlgoIDs, []int64{701}) {
+		t.Fatalf("expected only bot-owned flat algo order 701 canceled (manual 702 untouched), got %v", canceledAlgoIDs)
+	}
+	remIntents, err := repo.GetAllLiveEntryIntents(ctx)
+	if err != nil || len(remIntents) != 0 {
+		t.Fatalf("expected consumed intent deleted after boot recovery, got len=%d err=%v", len(remIntents), err)
+	}
+}
