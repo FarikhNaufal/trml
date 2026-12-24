@@ -391,7 +391,6 @@ func (e *BotEngine) initLiveBroker(allExitProfiles map[string]protection.Strateg
 		MaxHoldingDuration:     cfg.MaxHoldingDuration,
 		StaleLossExitDuration:  cfg.StaleLossExitDuration,
 		MaxMarkStaleness:       cfg.MaxMarkStaleness,
-		PartialTPEnabled:       false,
 		Tier1BEEnabled:         false,
 		Tier2ProfitLockEnabled: false,
 		TrailingEnabled:        cfg.TrailingEnabled,

@@ -12,8 +12,7 @@ import (
 )
 
 func (b *BinanceLiveBroker) planProtectionSyncLocked(entryRec *model.LiveOrderRecord) (model.ProtectionPlanAction, bool) {
-	alreadyTP1 := b.TP1FilledQtys[entryRec.Symbol].Add(b.TP1CommittedQtys[entryRec.Symbol])
-	targetQty := entryRec.CumulativeFilledQty.Sub(alreadyTP1)
+	targetQty := entryRec.CumulativeFilledQty
 	if targetQty.LessThanOrEqual(decimal.Zero) {
 		if curPos := b.ActivePositions[entryRec.Symbol]; curPos.GreaterThan(decimal.Zero) {
 			targetQty = curPos
@@ -26,69 +25,36 @@ func (b *BinanceLiveBroker) planProtectionSyncLocked(entryRec *model.LiveOrderRe
 	if exists && prot.SLStatus == model.ProtectionAcked && prot.ProtectedQty.Equal(targetQty) {
 		return model.ProtectionPlanAction{}, false
 	}
-	if exists && prot.SLStatus == model.ProtectionPending && prot.InitialQty.Equal(entryRec.CumulativeFilledQty) && alreadyTP1.IsZero() {
+	if exists && prot.SLStatus == model.ProtectionPending && prot.InitialQty.Equal(entryRec.CumulativeFilledQty) {
 		return model.ProtectionPlanAction{}, false
 	}
 
 	var gen uint64 = 1
-	var oldSLID, oldTPID, oldTP1ID int64
-	var oldTP1ClientID string
+	var oldSLID, oldTPID int64
 	if exists {
 		gen = prot.PlanGeneration + 1
 		oldSLID = prot.SLOrderID
 		oldTPID = prot.TPOrderID
-		oldTP1ID = prot.TP1OrderID
-		oldTP1ClientID = prot.TP1ClientOrderID
 	}
 
 	now := time.Now().UTC()
 	slAlgoClientID := model.FormatClientID("ALGO_SL", entryRec.Symbol, now)
 	tpAlgoClientID := model.FormatClientID("ALGO_TP", entryRec.Symbol, now)
 
-	stratID := strings.TrimSpace(entryRec.StrategyID)
-	if stratID == "" {
-		stratID = b.PositionStrategyIDs[entryRec.Symbol]
-	}
-	protCfg := b.toProtectionConfigFor(stratID)
-
-	needTP := !protCfg.PartialTPEnabled || !protCfg.TrailingEnabled
-	if entryRec.TPPrice.LessThanOrEqual(decimal.Zero) {
-		needTP = false
-	}
+	needTP := entryRec.TPPrice.GreaterThan(decimal.Zero)
 	action := model.ProtectionPlanAction{
-		Symbol:            entryRec.Symbol,
-		Generation:        gen,
-		CancelSLID:        oldSLID,
-		CancelTPID:        oldTPID,
-		CancelTP1ID:       oldTP1ID,
-		CancelTP1ClientID: oldTP1ClientID,
-		NeedNewSL:         true,
-		NeedNewTP:         needTP,
-		ExitSide:          model.OppositeSide(entryRec.Side),
-		TargetQty:         targetQty,
-		SLPrice:           entryRec.SLPrice,
-		TPPrice:           entryRec.TPPrice,
-		ClientSLAlgoID:    slAlgoClientID,
-		ClientTPAlgoID:    tpAlgoClientID,
-	}
-
-	// Persiapan resting Limit Maker TP1 jika PartialTPEnabled dan TP1Price valid (SSOT protection.PlanPartialTP1Split)
-	if protCfg.PartialTPEnabled && !b.IsTP1Hits[entryRec.Symbol] && entryRec.TP1Price.GreaterThan(decimal.Zero) {
-		var ef model.ExchangeFilter
-		if b.GetExchangeFilterFn != nil {
-			ef, _ = b.GetExchangeFilterFn(entryRec.Symbol)
-		}
-		splitPlan := protection.PlanPartialTP1Split(
-			entryRec.CumulativeFilledQty, targetQty, alreadyTP1,
-			entryRec.TP1Price, b.Cfg.PartialTP1Ratio, ef,
-		)
-		if splitPlan.SplitPossible {
-			tp1ClientID := model.FormatClientID("ALGO_TP1", entryRec.Symbol, now)
-			action.NeedNewTP1Limit = true
-			action.TP1Qty = splitPlan.CloseQty
-			action.TP1Price = entryRec.TP1Price
-			action.ClientTP1ID = tp1ClientID
-		}
+		Symbol:         entryRec.Symbol,
+		Generation:     gen,
+		CancelSLID:     oldSLID,
+		CancelTPID:     oldTPID,
+		NeedNewSL:      true,
+		NeedNewTP:      needTP,
+		ExitSide:       model.OppositeSide(entryRec.Side),
+		TargetQty:      targetQty,
+		SLPrice:        entryRec.SLPrice,
+		TPPrice:        entryRec.TPPrice,
+		ClientSLAlgoID: slAlgoClientID,
+		ClientTPAlgoID: tpAlgoClientID,
 	}
 
 	plannedSL := entryRec.SLPrice
@@ -144,12 +110,8 @@ func (b *BinanceLiveBroker) planProtectionSyncLocked(entryRec *model.LiveOrderRe
 		TPOrderID:        oldTPID,
 		TPStatus:         tpStatus,
 		TPClientAlgoID:   tpAlgoClientID,
-		TPPrice:          entryRec.TPPrice,
-		TP1Price:         entryRec.TP1Price,
-		TP1OrderID:       oldTP1ID,
-		TP1ClientOrderID: oldTP1ClientID,
-		IsTP1Hit:         false,
-		LastAttemptTime:  now,
+		TPPrice:         entryRec.TPPrice,
+		LastAttemptTime: now,
 		SignalAuditID:    entryRec.SignalAuditID,
 	}
 
@@ -285,42 +247,9 @@ func (b *BinanceLiveBroker) executeProtectionPlan(action model.ProtectionPlanAct
 		}
 	}
 
-	// LANGKAH 2b: Pasang TP1 Limit Maker Order (Reduce-Only) jika didukung
-	var newTP1OrderID int64
-	actualTP1ClientID := action.ClientTP1ID
-	var tp1Err error
-	if action.NeedNewTP1Limit && b.PlaceLimitCloseFn != nil {
-		tp1Price := action.TP1Price
-		if b.GetExchangeFilterFn != nil {
-			if f, ok := b.GetExchangeFilterFn(action.Symbol); ok && f.TickSize.GreaterThan(decimal.Zero) {
-				roundUpTP := (action.ExitSide == model.SideShort)
-				if qTP, err := model.QuantizePrice(tp1Price, f.TickSize, roundUpTP); err == nil {
-					tp1Price = qTP
-				}
-			}
-		}
-		for attempt := 1; attempt <= 3; attempt++ {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			var usedCID string
-			newTP1OrderID, usedCID, tp1Err = b.PlaceLimitCloseFn(ctx, action.Symbol, action.ExitSide, action.TP1Qty, tp1Price, action.ClientTP1ID)
-			cancel()
-			if tp1Err == nil && newTP1OrderID != 0 {
-				if usedCID != "" {
-					actualTP1ClientID = usedCID
-				}
-				break
-			}
-			time.Sleep(time.Duration(attempt*250) * time.Millisecond)
-		}
-		if tp1Err != nil {
-			slog.Warn("live: resting TP1 limit placement failed; will rely on realtime tick market exit",
-				"symbol", action.Symbol, "err", tp1Err)
-		}
-	}
-
 	cancelNewlyPlacedOrphans := func() {
 		slog.Warn("live: protection plan superseded or position closed; canceling newly placed orphan orders",
-			"symbol", action.Symbol, "generation", action.Generation, "newSLID", newSLOrderID, "newTPID", newTPOrderID, "newTP1ID", newTP1OrderID)
+			"symbol", action.Symbol, "generation", action.Generation, "newSLID", newSLOrderID, "newTPID", newTPOrderID)
 		if newSLOrderID != 0 && b.CancelAlgoOrderFn != nil {
 			ctxC, cancelC := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = b.CancelAlgoOrderFn(ctxC, action.Symbol, newSLOrderID)
@@ -329,11 +258,6 @@ func (b *BinanceLiveBroker) executeProtectionPlan(action model.ProtectionPlanAct
 		if newTPOrderID != 0 && b.CancelAlgoOrderFn != nil {
 			ctxC, cancelC := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = b.CancelAlgoOrderFn(ctxC, action.Symbol, newTPOrderID)
-			cancelC()
-		}
-		if newTP1OrderID != 0 && b.CancelOrderFn != nil {
-			ctxC, cancelC := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = b.CancelOrderFn(ctxC, action.Symbol, newTP1OrderID, actualTP1ClientID)
 			cancelC()
 		}
 	}
@@ -423,33 +347,10 @@ func (b *BinanceLiveBroker) executeProtectionPlan(action model.ProtectionPlanAct
 		b.OrdersByExchangeID[newTPOrderID] = b.OrdersByClient[action.ClientTPAlgoID]
 	}
 
-	if newTP1OrderID != 0 {
-		prot.TP1OrderID = newTP1OrderID
-		prot.TP1ClientOrderID = actualTP1ClientID
-		b.OrdersByClient[actualTP1ClientID] = &model.LiveOrderRecord{
-			ClientOrderID:      actualTP1ClientID,
-			ExchangeOrderID:    newTP1OrderID,
-			Symbol:             action.Symbol,
-			Side:               action.ExitSide,
-			IsEntry:            false,
-			IsAlgo:             false,
-			Status:             model.StatusNew,
-			TargetQty:          action.TP1Qty,
-			LimitPrice:         action.TP1Price,
-			PositionGeneration: posGen,
-			PositionSide:       posSide,
-			CreatedAt:          time.Now().UTC(),
-		}
-		b.OrdersByExchangeID[newTP1OrderID] = b.OrdersByClient[actualTP1ClientID]
-	} else if action.CancelTP1ID != 0 && prot.TP1OrderID == action.CancelTP1ID {
-		prot.TP1OrderID = 0
-		prot.TP1ClientOrderID = ""
-	}
-
 	b.notifyPositionSavedLocked(action.Symbol)
 	b.Mu.Unlock()
 
-	// LANGKAH 4: Batalkan SL, TP, dan TP1 lama setelah ID baru aman ter-commit di prot
+	// LANGKAH 4: Batalkan SL dan TP lama setelah ID baru aman ter-commit di prot
 	if action.CancelSLID != 0 && action.CancelSLID != newSLOrderID && b.CancelAlgoOrderFn != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = b.CancelAlgoOrderFn(ctx, action.Symbol, action.CancelSLID)
@@ -460,16 +361,10 @@ func (b *BinanceLiveBroker) executeProtectionPlan(action model.ProtectionPlanAct
 		_ = b.CancelAlgoOrderFn(ctx, action.Symbol, action.CancelTPID)
 		cancel()
 	}
-	if action.CancelTP1ID != 0 && action.CancelTP1ID != newTP1OrderID && b.CancelOrderFn != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = b.CancelOrderFn(ctx, action.Symbol, action.CancelTP1ID, action.CancelTP1ClientID)
-		cancel()
-	}
 
 	// Bersihkan mapping lama setelah pembatalan selesai
 	if (action.CancelSLID != 0 && action.CancelSLID != newSLOrderID) ||
-		(action.CancelTPID != 0 && action.CancelTPID != newTPOrderID) ||
-		(action.CancelTP1ID != 0 && action.CancelTP1ID != newTP1OrderID) {
+		(action.CancelTPID != 0 && action.CancelTPID != newTPOrderID) {
 		b.Mu.Lock()
 		if action.CancelSLID != 0 && action.CancelSLID != newSLOrderID {
 			delete(b.OrdersByExchangeID, action.CancelSLID)
@@ -482,12 +377,6 @@ func (b *BinanceLiveBroker) executeProtectionPlan(action model.ProtectionPlanAct
 		}
 		if oldTPClientID != "" && oldTPClientID != action.ClientTPAlgoID {
 			delete(b.OrdersByClient, oldTPClientID)
-		}
-		if action.CancelTP1ID != 0 && action.CancelTP1ID != newTP1OrderID {
-			delete(b.OrdersByExchangeID, action.CancelTP1ID)
-		}
-		if action.CancelTP1ClientID != "" && action.CancelTP1ClientID != actualTP1ClientID {
-			delete(b.OrdersByClient, action.CancelTP1ClientID)
 		}
 		b.Mu.Unlock()
 	}

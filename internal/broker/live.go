@@ -34,9 +34,6 @@ type LiveBrokerConfig struct {
 	Tier2ProfitLockEnabled   bool
 	Tier2ProfitLockATR       float64
 	Tier2ProfitLockOffsetATR float64
-	PartialTPEnabled         bool
-	PartialTP1Ratio          float64
-	PartialTP1ATRMult        float64
 	RunnerBECushionATR       float64
 	TrailingEnabled          bool
 	ChandelierTrailing       bool
@@ -154,18 +151,12 @@ type BinanceLiveBroker struct {
 	ActivePositions     map[string]decimal.Decimal // symbol -> current position qty
 	InitialQtys         map[string]decimal.Decimal // symbol -> initial position qty
 	InitialSLPrices     map[string]decimal.Decimal // symbol -> initial SL price
-	TP1Prices           map[string]decimal.Decimal // symbol -> partial TP1 price
-	IsTP1Hits           map[string]bool            // symbol -> true if TP1 already hit
 	PositionOpenTimes   map[string]time.Time       // symbol -> time position was opened
 	PositionSides       map[string]model.Side      // symbol -> position side
 	PositionEntryPrices map[string]decimal.Decimal // symbol -> entry price
 	ClosingInFlight     map[string]bool            // symbol -> true if emergency market close in flight
 	TPRepairInFlight    map[string]bool            // symbol -> true if TP repair order in flight
 	AlgoUpdateInFlight  map[string]bool            // symbol -> true if algo order update goroutine in flight
-	TP1InFlight         map[string]bool            // symbol -> true if partial TP1 close in flight
-	TP1FilledQtys       map[string]decimal.Decimal // symbol -> cumulative filled qty on resting TP1 order before final StatusFilled
-	TP1LastFillPrices   map[string]decimal.Decimal // symbol -> last reported avg price for partially filled TP1 order
-	TP1CommittedQtys    map[string]decimal.Decimal // symbol -> partial TP1 qty already logged after a canceled/expired resting TP1 order
 	LastAlgoUpdateTimes map[string]time.Time       // symbol -> time of last algo order update
 	LastSentSLPrices    map[string]decimal.Decimal // symbol -> last stop loss price sent to exchange
 	ActiveMAE           map[string]float64         // symbol -> max adverse excursion pct
@@ -185,12 +176,9 @@ type BinanceLiveBroker struct {
 	EntryWasMaker               map[string]bool            // symbol -> true if entry filled as maker
 	ExitRealizedProfits         map[string]decimal.Decimal // symbol -> accumulated partial exit realizedProfit
 	ExitFeesUSDT                map[string]decimal.Decimal // symbol -> accumulated partial exit commissions in USD
-	TP1FeesUSDT                 map[string]decimal.Decimal // symbol -> accumulated partial TP1 commissions in USD
 	ReservedEntryMargins        map[string]decimal.Decimal // clientOrderID -> locally reserved initial margin pending REST sync
 	LastAlgoFailTimes           map[string]time.Time       // symbol -> last dynamic/BE SL placement failure timestamp
 	LastClosingAttempt          map[string]time.Time       // symbol -> last successful EmergencyMarketClose dispatch timestamp
-	TP1FallbackAttempts         map[string]int             // symbol -> count of TP1 market fallback attempts
-	LastTP1FallbackTime         map[string]time.Time       // symbol -> last TP1 market fallback attempt timestamp
 	LastAccountPosPrevQty       map[string]decimal.Decimal // symbol -> pre-reduction position qty observed in ACCOUNT_UPDATE
 	LastWSCloseDetectedAt       map[string]time.Time       // symbol -> timestamp ACCOUNT_UPDATE first observed pa=0
 	LastSLVerifiedAt            map[string]time.Time       // symbol -> last periodic VerifyAlgoOrderDetails check timestamp
@@ -398,18 +386,12 @@ func NewBinanceLiveBroker(cfg LiveBrokerConfig) *BinanceLiveBroker {
 		ActivePositions:         make(map[string]decimal.Decimal),
 		InitialQtys:             make(map[string]decimal.Decimal),
 		InitialSLPrices:         make(map[string]decimal.Decimal),
-		TP1Prices:               make(map[string]decimal.Decimal),
-		IsTP1Hits:               make(map[string]bool),
 		PositionOpenTimes:       make(map[string]time.Time),
 		PositionSides:           make(map[string]model.Side),
 		PositionEntryPrices:     make(map[string]decimal.Decimal),
 		ClosingInFlight:         make(map[string]bool),
 		TPRepairInFlight:        make(map[string]bool),
 		AlgoUpdateInFlight:      make(map[string]bool),
-		TP1InFlight:             make(map[string]bool),
-		TP1FilledQtys:           make(map[string]decimal.Decimal),
-		TP1LastFillPrices:       make(map[string]decimal.Decimal),
-		TP1CommittedQtys:        make(map[string]decimal.Decimal),
 		LastAlgoUpdateTimes:     make(map[string]time.Time),
 		LastSentSLPrices:        make(map[string]decimal.Decimal),
 		ActiveMAE:               make(map[string]float64),
@@ -428,12 +410,9 @@ func NewBinanceLiveBroker(cfg LiveBrokerConfig) *BinanceLiveBroker {
 		EntryWasMaker:           make(map[string]bool),
 		ExitRealizedProfits:     make(map[string]decimal.Decimal),
 		ExitFeesUSDT:            make(map[string]decimal.Decimal),
-		TP1FeesUSDT:             make(map[string]decimal.Decimal),
 		ReservedEntryMargins:    make(map[string]decimal.Decimal),
 		LastAlgoFailTimes:       make(map[string]time.Time),
 		LastClosingAttempt:      make(map[string]time.Time),
-		TP1FallbackAttempts:     make(map[string]int),
-		LastTP1FallbackTime:     make(map[string]time.Time),
 		LastAccountPosPrevQty:   make(map[string]decimal.Decimal),
 	}
 	b.eventCond = sync.NewCond(&b.eventMu)
@@ -577,10 +556,6 @@ func (b *BinanceLiveBroker) notifyPositionSavedLocked(symbol string) {
 		TPOrderID:        prot.TPOrderID,
 		TPClientAlgoID:   prot.TPClientAlgoID,
 		TPPrice:          prot.TPPrice,
-		TP1Price:         b.TP1Prices[symbol],
-		TP1OrderID:       prot.TP1OrderID,
-		TP1ClientOrderID: prot.TP1ClientOrderID,
-		IsTP1Hit:         b.IsTP1Hits[symbol],
 		ATRAtEntry:       b.ATRAtEntry[symbol],
 		ProtectionTier:   b.ProtectionTiers[symbol],
 		SignalAuditID:    prot.SignalAuditID,
@@ -723,7 +698,6 @@ func (b *BinanceLiveBroker) detachStaleExitOrdersForSymbolLocked(symbol string, 
 	if prot := b.Protections[symbol]; prot != nil {
 		b.markStaleExitOrderLocked(prot.SLClientAlgoID, prot.SLOrderID, now)
 		b.markStaleExitOrderLocked(prot.TPClientAlgoID, prot.TPOrderID, now)
-		b.markStaleExitOrderLocked(prot.TP1ClientOrderID, prot.TP1OrderID, now)
 	}
 	for cID, ord := range b.OrdersByClient {
 		if ord != nil && ord.Symbol == symbol && !ord.IsEntry {
@@ -762,8 +736,6 @@ func (b *BinanceLiveBroker) rollbackReservedEntryLocked(symbol, clientOrderID st
 		delete(b.ATRAtEntry, symbol)
 		delete(b.InitialSLPrices, symbol)
 		delete(b.InitialQtys, symbol)
-		delete(b.TP1Prices, symbol)
-		delete(b.IsTP1Hits, symbol)
 		if b.PositionClientOrderIDs[symbol] == clientOrderID {
 			delete(b.PositionClientOrderIDs, symbol)
 			delete(b.PositionStrategyIDs, symbol)
@@ -782,11 +754,6 @@ func (b *BinanceLiveBroker) clearSymbolTransientMetadataLocked(symbol string) {
 	delete(b.ActiveMFE, symbol)
 	delete(b.AlgoUpdateInFlight, symbol)
 	delete(b.TPRepairInFlight, symbol)
-	delete(b.TP1InFlight, symbol)
-	delete(b.TP1FilledQtys, symbol)
-	delete(b.TP1LastFillPrices, symbol)
-	delete(b.TP1CommittedQtys, symbol)
-	delete(b.TP1FeesUSDT, symbol)
 	delete(b.LastAlgoUpdateTimes, symbol)
 	delete(b.LastSentSLPrices, symbol)
 	delete(b.LastMarkPrices, symbol)
@@ -798,8 +765,6 @@ func (b *BinanceLiveBroker) clearSymbolTransientMetadataLocked(symbol string) {
 	delete(b.ExitFeesUSDT, symbol)
 	delete(b.LastAlgoFailTimes, symbol)
 	delete(b.LastClosingAttempt, symbol)
-	delete(b.TP1FallbackAttempts, symbol)
-	delete(b.LastTP1FallbackTime, symbol)
 	delete(b.LastAccountPosPrevQty, symbol)
 	delete(b.ops.pendingStrategyExits, symbol)
 	delete(b.ops.pendingRepairClientSL, symbol)
@@ -840,8 +805,6 @@ func (b *BinanceLiveBroker) resetForPositionSideFlipLocked(symbol string, newSid
 	delete(b.PositionEntryOrderTypes, symbol)
 	delete(b.InitialQtys, symbol)
 	delete(b.InitialSLPrices, symbol)
-	delete(b.TP1Prices, symbol)
-	delete(b.IsTP1Hits, symbol)
 	delete(b.ATRAtEntry, symbol)
 	delete(b.LastSLVerifiedAt, symbol)
 	delete(b.ops.emergencyFailBackoff, symbol)
@@ -865,8 +828,6 @@ func (b *BinanceLiveBroker) clearSymbolStateLocked(symbol string) {
 	delete(b.Protections, symbol)
 	delete(b.InitialQtys, symbol)
 	delete(b.InitialSLPrices, symbol)
-	delete(b.TP1Prices, symbol)
-	delete(b.IsTP1Hits, symbol)
 	delete(b.ATRAtEntry, symbol)
 	delete(b.LastWSCloseDetectedAt, symbol)
 	delete(b.LastSLVerifiedAt, symbol)
@@ -1415,7 +1376,7 @@ func (b *BinanceLiveBroker) toProtectionConfig() protection.ProtectionConfig {
 		ChandelierTrailing:       b.Cfg.ChandelierTrailing,
 		TrailingActivateATR:      b.Cfg.TrailingActivateATR,
 		TrailingDistanceATR:      b.Cfg.TrailingDistanceATR,
-		PartialTPEnabled:         b.Cfg.PartialTPEnabled,
+		PartialTPEnabled:         false,
 		MinBreakEvenOffsetPct:    b.Cfg.MinBreakEvenOffsetPct,
 		RunnerBECushionATR:       b.Cfg.RunnerBECushionATR,
 		TakerFeeRate:             decimal.NewFromFloat(takerFee),

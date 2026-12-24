@@ -19,9 +19,6 @@ func (b *BinanceLiveBroker) RestoreOpenPosition(pos *LiveOpenPosition) {
 	}
 
 	b.Mu.Lock()
-	protCfg := b.toProtectionConfigFor(pos.StrategyID)
-	partialTPEnabled := protCfg.PartialTPEnabled
-	trailingEnabled := protCfg.TrailingEnabled
 	verifyFn := b.VerifyAlgoOrderFn
 	verifyDetailsFn := b.VerifyAlgoOrderDetailsFn
 	b.Mu.Unlock()
@@ -32,7 +29,7 @@ func (b *BinanceLiveBroker) RestoreOpenPosition(pos *LiveOpenPosition) {
 	}
 	tpStatus := model.ProtectionAcked
 	needTP := pos.TPPrice.GreaterThan(decimal.Zero)
-	if needTP && (!partialTPEnabled || !trailingEnabled) && pos.TPOrderID == 0 {
+	if needTP && pos.TPOrderID == 0 {
 		tpStatus = model.ProtectionFailed
 	}
 
@@ -159,12 +156,6 @@ func (b *BinanceLiveBroker) RestoreOpenPosition(pos *LiveOpenPosition) {
 	} else {
 		delete(b.InitialSLPrices, pos.Symbol)
 	}
-	if pos.TP1Price.GreaterThan(decimal.Zero) {
-		b.TP1Prices[pos.Symbol] = pos.TP1Price
-	} else {
-		delete(b.TP1Prices, pos.Symbol)
-	}
-	b.IsTP1Hits[pos.Symbol] = pos.IsTP1Hit
 	if pos.ATRAtEntry.GreaterThan(decimal.Zero) {
 		b.ATRAtEntry[pos.Symbol] = pos.ATRAtEntry
 	} else {
@@ -172,26 +163,22 @@ func (b *BinanceLiveBroker) RestoreOpenPosition(pos *LiveOpenPosition) {
 	}
 
 	b.Protections[pos.Symbol] = &model.LivePositionProtection{
-		Symbol:           pos.Symbol,
-		Side:             pos.Side,
-		PlanGeneration:   1,
-		ProtectedQty:     protectedQty,
-		InitialQty:       pos.InitialQty,
-		SLOrderID:        slOrderID,
-		SLClientAlgoID:   slClientAlgoID,
-		SLStatus:         slStatus,
-		SLPrice:          pos.SLPrice,
-		InitialSLPrice:   pos.InitialSLPrice,
-		TPOrderID:        tpOrderID,
-		TPClientAlgoID:   tpClientAlgoID,
-		TPStatus:         tpStatus,
-		TPPrice:          pos.TPPrice,
-		TP1Price:         pos.TP1Price,
-		TP1OrderID:       pos.TP1OrderID,
-		TP1ClientOrderID: pos.TP1ClientOrderID,
-		IsTP1Hit:         pos.IsTP1Hit,
-		LastAttemptTime:  pos.UpdatedAt,
-		SignalAuditID:    pos.SignalAuditID,
+		Symbol:          pos.Symbol,
+		Side:            pos.Side,
+		PlanGeneration:  1,
+		ProtectedQty:    protectedQty,
+		InitialQty:      pos.InitialQty,
+		SLOrderID:       slOrderID,
+		SLClientAlgoID:  slClientAlgoID,
+		SLStatus:        slStatus,
+		SLPrice:         pos.SLPrice,
+		InitialSLPrice:  pos.InitialSLPrice,
+		TPOrderID:       tpOrderID,
+		TPClientAlgoID:  tpClientAlgoID,
+		TPStatus:        tpStatus,
+		TPPrice:         pos.TPPrice,
+		LastAttemptTime: pos.UpdatedAt,
+		SignalAuditID:   pos.SignalAuditID,
 	}
 
 	if pendReason := strings.TrimSpace(pos.PendingExitReason); pendReason != "" &&
@@ -270,25 +257,6 @@ func (b *BinanceLiveBroker) RestoreOpenPosition(pos *LiveOpenPosition) {
 			b.OrdersByExchangeID[tpOrderID] = b.OrdersByClient[tpClientAlgoID]
 		}
 	}
-
-	if pos.TP1ClientOrderID != "" {
-		b.OrdersByClient[pos.TP1ClientOrderID] = &model.LiveOrderRecord{
-			ClientOrderID:      pos.TP1ClientOrderID,
-			ExchangeOrderID:    pos.TP1OrderID,
-			Symbol:             pos.Symbol,
-			Side:               model.OppositeSide(pos.Side),
-			IsEntry:            false,
-			IsAlgo:             false,
-			Status:             model.StatusNew,
-			LimitPrice:         pos.TP1Price,
-			PositionGeneration: posGen,
-			PositionSide:       pos.Side,
-			CreatedAt:          pos.OpenTime,
-		}
-		if pos.TP1OrderID != 0 {
-			b.OrdersByExchangeID[pos.TP1OrderID] = b.OrdersByClient[pos.TP1ClientOrderID]
-		}
-	}
 }
 
 // RefreshAccount mengambil data saldo dompet dan posisi aktif terkini via REST API Binance (FetchAccountFn)
@@ -342,18 +310,16 @@ type offlineCloseCleanup struct {
 	exitFees      decimal.Decimal
 	slAlgoID      int64
 	tpAlgoID      int64
-	tp1OrderID    int64
 	entryOrders   []model.LiveOrderRecord
 }
 
 func (b *BinanceLiveBroker) buildOfflineCloseCleanupLocked(sym string) offlineCloseCleanup {
-	var slAlgoID, tpAlgoID, tp1OrderID int64
+	var slAlgoID, tpAlgoID int64
 	var slPrice, tpPrice decimal.Decimal
 	var sigAuditID int64
 	if prot := b.Protections[sym]; prot != nil {
 		slAlgoID = prot.SLOrderID
 		tpAlgoID = prot.TPOrderID
-		tp1OrderID = prot.TP1OrderID
 		slPrice = prot.SLPrice
 		tpPrice = prot.TPPrice
 		sigAuditID = prot.SignalAuditID
@@ -380,7 +346,6 @@ func (b *BinanceLiveBroker) buildOfflineCloseCleanupLocked(sym string) offlineCl
 		exitFees:      b.ExitFeesUSDT[sym],
 		slAlgoID:      slAlgoID,
 		tpAlgoID:      tpAlgoID,
-		tp1OrderID:    tp1OrderID,
 	}
 	cl.entryOrders = b.cleanupClosedPositionLocked(sym)
 	return cl
@@ -568,9 +533,6 @@ func (b *BinanceLiveBroker) reconcileAfterAccountSnapshot(positions map[string]m
 	// 1. Posisi terbuka di Binance yang belum punya SL/TP lokal (miss ORDER_TRADE_UPDATE saat WS/internet mati)
 	for sym, pos := range positions {
 		if !pos.Qty.GreaterThan(decimal.Zero) || b.ops.ignoredOrphanSymbols[sym] {
-			continue
-		}
-		if b.IsTP1Hits[sym] {
 			continue
 		}
 		if prot, hasProt := b.Protections[sym]; hasProt && prot != nil {
@@ -803,11 +765,6 @@ func (b *BinanceLiveBroker) reconcileAfterAccountSnapshot(positions map[string]m
 				cancel()
 			}
 		}
-		if cl.tp1OrderID != 0 && b.CancelOrderFn != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = b.CancelOrderFn(ctx, cl.symbol, cl.tp1OrderID, "")
-			cancel()
-		}
 		if b.CancelOrderFn != nil {
 			for _, eOrd := range cl.entryOrders {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -833,12 +790,7 @@ func (b *BinanceLiveBroker) applyEntryFillLocked(
 		delete(b.ops.pendingStrategyExits, symbol)
 		b.bumpPositionGenerationLocked(symbol)
 	}
-	alreadyTP1 := b.TP1FilledQtys[symbol].Add(b.TP1CommittedQtys[symbol])
-	netQty := filledQty.Sub(alreadyTP1)
-	if netQty.IsNegative() {
-		netQty = decimal.Zero
-	}
-	b.ActivePositions[symbol] = netQty
+	b.ActivePositions[symbol] = filledQty
 	b.PositionSides[symbol] = rec.Side
 	if b.PositionStrategyIDs == nil {
 		b.PositionStrategyIDs = make(map[string]string)
@@ -855,9 +807,7 @@ func (b *BinanceLiveBroker) applyEntryFillLocked(
 		b.PositionOpenTimes[symbol] = openTime
 	}
 	b.recordBaseEntryFillLocked(b.PositionStrategyIDs[symbol], openTime)
-	if !b.IsTP1Hits[symbol] && filledQty.GreaterThan(b.InitialQtys[symbol]) {
-		b.InitialQtys[symbol] = filledQty
-	} else if b.InitialQtys[symbol].IsZero() {
+	if filledQty.GreaterThan(b.InitialQtys[symbol]) {
 		b.InitialQtys[symbol] = filledQty
 	}
 	if b.InitialSLPrices[symbol].IsZero() {
@@ -866,9 +816,6 @@ func (b *BinanceLiveBroker) applyEntryFillLocked(
 		} else {
 			b.InitialSLPrices[symbol] = rec.SLPrice
 		}
-	}
-	if b.TP1Prices[symbol].IsZero() {
-		b.TP1Prices[symbol] = rec.TP1Price
 	}
 	if b.ATRAtEntry[symbol].IsZero() {
 		b.ATRAtEntry[symbol] = rec.ATRAtEntry

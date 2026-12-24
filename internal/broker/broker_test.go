@@ -1888,175 +1888,6 @@ func TestDryRunBrokerRunnerTrailingStop_Short(t *testing.T) {
 	broker.Mu.Unlock()
 }
 
-func TestLiveBrokerPartialTP1AndBE(t *testing.T) {
-	cfg := LiveBrokerConfig{
-		MaxSlots:              3,
-		MaxDailyDrawdownPct:   -0.05,
-		MaxAccountStaleness:   60 * time.Second,
-		PartialTPEnabled:      true,
-		PartialTP1Ratio:       0.50,
-		Tier1BEEnabled:        true,
-		MinBreakEvenOffsetPct: 0.0010,
-	}
-	b := NewBinanceLiveBroker(cfg)
-	now := time.Now().UTC()
-
-	b.HandleAccountUpdate(
-		decimal.NewFromFloat(10000.0),
-		decimal.Zero,
-		decimal.NewFromFloat(10000.0),
-		nil,
-		now,
-	)
-
-	filter := model.ExchangeFilter{
-		TickSize: decimal.NewFromFloat(0.01),
-		StepSize: decimal.NewFromFloat(0.1),
-	}
-	b.GetExchangeFilterFn = func(symbol string) (model.ExchangeFilter, bool) {
-		return filter, true
-	}
-
-	var marketCloseQty decimal.Decimal
-	var marketCloseSide model.Side
-	var marketCloseCount int32
-	b.MarketCloseFn = func(ctx context.Context, symbol string, side model.Side, qty decimal.Decimal, clientOrderID string) (int64, decimal.Decimal, decimal.Decimal, error) {
-		atomic.AddInt32(&marketCloseCount, 1)
-		marketCloseSide = side
-		marketCloseQty = qty
-		return 777001, decimal.Zero, qty, nil
-	}
-
-	var slMu sync.Mutex
-	var slTriggerPrice decimal.Decimal
-	var slOrderQty decimal.Decimal
-	var slAlgoCount int32
-	b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
-		if orderType == "STOP_MARKET" {
-			slMu.Lock()
-			atomic.AddInt32(&slAlgoCount, 1)
-			slTriggerPrice = triggerPrice
-			slOrderQty = qty
-			slMu.Unlock()
-			return 888001, nil
-		}
-		return 0, nil
-	}
-
-	closedTrades := make(chan TradeClosedRecord, 5)
-	b.OnTradeClosedFn = func(rec TradeClosedRecord) {
-		closedTrades <- rec
-	}
-
-	intent := model.OrderIntent{
-		ClientOrderID: "TEST_LIVE_TP1_LONG",
-		Symbol:        "BTCUSDT",
-		Side:          model.SideLong,
-		Qty:           decimal.NewFromFloat(2.0),
-		LimitPrice:    decimal.NewFromFloat(100.0),
-		SLPrice:       decimal.NewFromFloat(95.0),
-		TPPrice:       decimal.NewFromFloat(110.0),
-		TP1Price:      decimal.NewFromFloat(103.0),
-		ATRAtEntry:    decimal.NewFromFloat(2.0),
-		CreatedAt:     now,
-	}
-
-	ok, err := b.ReserveEntryIntent(intent)
-	if !ok || err != nil {
-		t.Fatalf("failed to reserve intent: %v", err)
-	}
-
-	// Simulasi fill entry
-	b.HandleUserDataOrderUpdate("TEST_LIVE_TP1_LONG", 111001, "BTCUSDT", model.StatusFilled, decimal.NewFromFloat(2.0), decimal.NewFromFloat(100.0), decimal.Zero)
-
-	// Wait for initial entry SL placement to complete and be acked
-	for i := 0; i < 50; i++ {
-		if atomic.LoadInt32(&slAlgoCount) >= 1 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if atomic.LoadInt32(&slAlgoCount) != 1 {
-		t.Fatalf("expected initial SL placement count 1, got %d", atomic.LoadInt32(&slAlgoCount))
-	}
-
-	// Price ticks below TP1 -> TP1 should NOT trigger
-	b.OnRealtimeTick("BTCUSDT", 101.0, 101.1, 101.0, 101.0, 1.0, true, now)
-	if atomic.LoadInt32(&marketCloseCount) != 0 {
-		t.Fatalf("expected no market close at price 101")
-	}
-
-	// Price ticks at or above TP1 (103.0) -> TP1 should trigger!
-	b.OnRealtimeTick("BTCUSDT", 103.0, 103.1, 103.0, 103.0, 1.0, true, now)
-
-	// Wait for async market close goroutine
-	for i := 0; i < 50; i++ {
-		if atomic.LoadInt32(&marketCloseCount) > 0 && atomic.LoadInt32(&slAlgoCount) >= 2 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	if atomic.LoadInt32(&marketCloseCount) != 1 {
-		t.Fatalf("expected 1 market close call, got %d", atomic.LoadInt32(&marketCloseCount))
-	}
-	if !marketCloseQty.Equal(decimal.NewFromFloat(1.0)) {
-		t.Errorf("expected 1.0 close qty (50%% of 2.0), got %s", marketCloseQty)
-	}
-	if marketCloseSide != model.SideShort {
-		t.Errorf("expected close side SHORT for long position, got %s", marketCloseSide)
-	}
-
-	select {
-	case rec := <-closedTrades:
-		if rec.ExitReason != "PARTIAL_TAKE_PROFIT" {
-			t.Errorf("expected exit reason PARTIAL_TAKE_PROFIT, got %s", rec.ExitReason)
-		}
-		if !rec.Qty.Equal(decimal.NewFromFloat(1.0)) {
-			t.Errorf("expected 1.0 qty, got %s", rec.Qty)
-		}
-		if !rec.SLPrice.Equal(decimal.NewFromFloat(95.0)) {
-			t.Errorf("expected initial SL price 95.0, got %s", rec.SLPrice)
-		}
-	case <-time.After(1 * time.Second):
-		t.Fatalf("timeout waiting for partial TP1 trade record")
-	}
-
-	// Wait for the asynchronous BE SL order placement to complete
-	deadline := time.Now().Add(1 * time.Second)
-	for time.Now().Before(deadline) {
-		if atomic.LoadInt32(&slAlgoCount) >= 2 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if atomic.LoadInt32(&slAlgoCount) < 2 {
-		t.Fatalf("timeout waiting for BE SL algo order placement, count=%d", atomic.LoadInt32(&slAlgoCount))
-	}
-
-	// Verify that remaining qty is 1.0, tier is 1 (BE), and BE SL was placed
-	b.Mu.Lock()
-	if !b.ActivePositions["BTCUSDT"].Equal(decimal.NewFromFloat(1.0)) {
-		t.Errorf("expected remaining active position 1.0, got %s", b.ActivePositions["BTCUSDT"])
-	}
-	if b.ProtectionTiers["BTCUSDT"] != 1 {
-		t.Errorf("expected protection tier 1, got %d", b.ProtectionTiers["BTCUSDT"])
-	}
-	b.Mu.Unlock()
-
-	slMu.Lock()
-	finalSLQty := slOrderQty
-	finalSLPrice := slTriggerPrice
-	slMu.Unlock()
-
-	if !finalSLQty.Equal(decimal.NewFromFloat(1.0)) {
-		t.Errorf("expected BE SL order for remaining 1.0 qty, got %s", finalSLQty)
-	}
-	if finalSLPrice.LessThan(decimal.NewFromFloat(100.0)) {
-		t.Errorf("expected BE SL >= entry price (100.0), got %s", finalSLPrice)
-	}
-}
-
 func TestLiveBrokerTickSizeQuantization(t *testing.T) {
 	cfg := LiveBrokerConfig{
 		MaxSlots:            3,
@@ -2405,12 +2236,6 @@ func TestLiveBrokerRestorePositionWithATR(t *testing.T) {
 	if !b.InitialSLPrices["AVAXUSDT"].Equal(decimal.NewFromFloat(32.0)) {
 		t.Errorf("expected InitialSLPrices 32.0, got %s", b.InitialSLPrices["AVAXUSDT"])
 	}
-	if !b.TP1Prices["AVAXUSDT"].Equal(decimal.NewFromFloat(28.5)) {
-		t.Errorf("expected TP1Prices 28.5, got %s", b.TP1Prices["AVAXUSDT"])
-	}
-	if !b.IsTP1Hits["AVAXUSDT"] {
-		t.Errorf("expected IsTP1Hit true")
-	}
 }
 
 func TestDryRunBroker_PartialTP1_CushionedBE(t *testing.T) {
@@ -2465,107 +2290,6 @@ func TestDryRunBroker_PartialTP1_CushionedBE(t *testing.T) {
 	if !pos.CurrentSLPrice.Equal(expectedSL) {
 		t.Errorf("expected Cushioned SL %s, got %s", expectedSL, pos.CurrentSLPrice)
 	}
-}
-
-func TestLiveBrokerPartialTP1AndCushionedBE(t *testing.T) {
-	cfg := LiveBrokerConfig{
-		MaxSlots:              3,
-		MaxDailyDrawdownPct:   -0.05,
-		MaxAccountStaleness:   60 * time.Second,
-		PartialTPEnabled:      true,
-		PartialTP1Ratio:       0.50,
-		RunnerBECushionATR:    0.35,
-		MinBreakEvenOffsetPct: 0.0010,
-	}
-	b := NewBinanceLiveBroker(cfg)
-	now := time.Now().UTC()
-
-	b.HandleAccountUpdate(
-		decimal.NewFromFloat(10000.0),
-		decimal.Zero,
-		decimal.NewFromFloat(10000.0),
-		nil,
-		now,
-	)
-
-	filter := model.ExchangeFilter{
-		TickSize: decimal.NewFromFloat(0.01),
-		StepSize: decimal.NewFromFloat(0.1),
-	}
-	b.GetExchangeFilterFn = func(symbol string) (model.ExchangeFilter, bool) {
-		return filter, true
-	}
-
-	b.MarketCloseFn = func(ctx context.Context, symbol string, side model.Side, qty decimal.Decimal, clientOrderID string) (int64, decimal.Decimal, decimal.Decimal, error) {
-		return 777002, decimal.Zero, qty, nil
-	}
-
-	var slMu sync.Mutex
-	var placedAlgoSL decimal.Decimal
-	var slOrderCount int32
-	b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
-		if orderType == "STOP_MARKET" {
-			slMu.Lock()
-			placedAlgoSL = triggerPrice
-			atomic.AddInt32(&slOrderCount, 1)
-			slMu.Unlock()
-			return 888002, nil
-		}
-		return 0, nil
-	}
-
-	intent := model.OrderIntent{
-		ClientOrderID: "TEST_LIVE_CUSHION_SHORT",
-		Symbol:        "ETHUSDT",
-		Side:          model.SideShort,
-		Qty:           decimal.NewFromFloat(2.0),
-		LimitPrice:    decimal.NewFromFloat(2000.0),
-		SLPrice:       decimal.NewFromFloat(2070.0),
-		TPPrice:       decimal.NewFromFloat(1900.0),
-		TP1Price:      decimal.NewFromFloat(1960.0),
-		ATRAtEntry:    decimal.NewFromFloat(40.0), // 40 * 0.35 = 14.0 cushion
-		CreatedAt:     now,
-	}
-
-	ok, err := b.ReserveEntryIntent(intent)
-	if !ok || err != nil {
-		t.Fatalf("failed to reserve intent: %v", err)
-	}
-
-	b.HandleUserDataOrderUpdate("TEST_LIVE_CUSHION_SHORT", 111002, "ETHUSDT", model.StatusFilled, decimal.NewFromFloat(2.0), decimal.NewFromFloat(2000.0), decimal.Zero)
-
-	// Wait for initial SL
-	for i := 0; i < 50; i++ {
-		if atomic.LoadInt32(&slOrderCount) >= 1 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	// Trigger TP1 at 1960.0 (Short hits markPrice <= 1960.0)
-	b.OnRealtimeTick("ETHUSDT", 1959.0, 1960.0, 1959.5, 1959.5, 1.0, true, now)
-
-	// Wait for async runner SL placement
-	for i := 0; i < 50; i++ {
-		if atomic.LoadInt32(&slOrderCount) >= 2 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	slMu.Lock()
-	finalSL := placedAlgoSL
-	slMu.Unlock()
-
-	// Short Cushioned SL = Entry (2000.0) + Cushion (40.0 * 0.35 = 14.0) = 2014.0
-	expectedLiveSL := decimal.NewFromFloat(2014.0)
-	if !finalLiveSLMatches(finalSL, expectedLiveSL) {
-		t.Errorf("expected Live Cushioned SL %s, got %s", expectedLiveSL, finalSL)
-	}
-}
-
-func finalLiveSLMatches(actual, expected decimal.Decimal) bool {
-	return actual.Equal(expected)
 }
 
 func TestLiveBrokerAccountAntiStalenessAndRefresh(t *testing.T) {
@@ -3134,463 +2858,6 @@ func TestLiveBrokerRepairProtectionsTickSizeQuantization(t *testing.T) {
 	}
 }
 
-func TestLiveBrokerTP1FormattingAndReaderStats(t *testing.T) {
-	b := NewBinanceLiveBroker(LiveBrokerConfig{
-		MaxSlots:            3,
-		MaxDailyDrawdownPct: -0.05,
-		MaxAccountStaleness: 60 * time.Second,
-		TakerFeeRate:        0.0005,
-		PartialTPEnabled:    true,
-		PartialTP1Ratio:     0.50,
-	})
-	defer b.Close()
-	now := time.Now().UTC()
-
-	b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
-		return 112233, nil
-	}
-
-	b.GetExchangeFilterFn = func(symbol string) (model.ExchangeFilter, bool) {
-		return model.ExchangeFilter{
-			TickSize:    decimal.NewFromFloat(0.01),
-			StepSize:    decimal.NewFromFloat(0.1),
-			MinNotional: decimal.NewFromFloat(5.0),
-		}, true
-	}
-
-	b.HandleAccountUpdate(decimal.NewFromFloat(10000.0), decimal.Zero, decimal.NewFromFloat(10000.0), nil, now)
-
-	origCID := "BOT_ETHUSDT_LONG_1700000000_001"
-	intent := model.OrderIntent{
-		ClientOrderID: origCID,
-		Symbol:        "ETHUSDT",
-		Side:          model.SideLong,
-		Qty:           decimal.NewFromFloat(2.0),
-		LimitPrice:    decimal.NewFromFloat(3000.0),
-		SLPrice:       decimal.NewFromFloat(2900.0),
-		TPPrice:       decimal.NewFromFloat(3300.0),
-		TP1Price:      decimal.NewFromFloat(3100.0),
-		CreatedAt:     now,
-	}
-	_, _ = b.ReserveEntryIntent(intent)
-	b.HandleUserDataOrderUpdate(origCID, 1001, "ETHUSDT", model.StatusFilled, decimal.NewFromFloat(2.0), decimal.NewFromFloat(3000.0), decimal.Zero)
-
-	var closedClientOrderID string
-	var closeMu sync.Mutex
-	b.OnTradeClosedFn = func(rec TradeClosedRecord) {
-		closeMu.Lock()
-		closedClientOrderID = rec.ClientOrderID
-		closeMu.Unlock()
-	}
-
-	b.MarketCloseFn = func(ctx context.Context, symbol string, side model.Side, qty decimal.Decimal, clientOrderID string) (int64, decimal.Decimal, decimal.Decimal, error) {
-		return 555666, decimal.NewFromFloat(3100.0), decimal.NewFromFloat(1.0), nil
-	}
-
-	// Trigger tick to hit TP1 (price >= 3100)
-	b.OnRealtimeTick("ETHUSDT", 3105.0, 3105.0, 3105.0, 3105.0, 10.0, true, now)
-
-	time.Sleep(50 * time.Millisecond)
-
-	closeMu.Lock()
-	tp1CID := closedClientOrderID
-	closeMu.Unlock()
-
-	expectedTP1CID := origCID + "_TP1"
-	if tp1CID != expectedTP1CID {
-		t.Errorf("expected TP1 client order ID '%s', got '%s'", expectedTP1CID, tp1CID)
-	}
-}
-
-func TestLiveBrokerLimitMakerTP1AndGhostCancellation(t *testing.T) {
-	b := NewBinanceLiveBroker(LiveBrokerConfig{
-		MaxSlots:            3,
-		MaxDailyDrawdownPct: -0.05,
-		MaxAccountStaleness: 60 * time.Second,
-		PartialTPEnabled:    true,
-		PartialTP1Ratio:     0.50,
-		MakerFeeRate:        0.0002,
-		TakerFeeRate:        0.0005,
-	})
-	defer b.Close()
-	now := time.Now().UTC()
-
-	var placedLimitCloseSymbol string
-	var placedLimitCloseSide model.Side
-	var placedLimitCloseQty decimal.Decimal
-	var placedLimitClosePrice decimal.Decimal
-	var placedLimitCloseCID string
-	var limitCloseMu sync.Mutex
-
-	b.PlaceLimitCloseFn = func(ctx context.Context, symbol string, side model.Side, qty, price decimal.Decimal, clientOrderID string) (int64, string, error) {
-		limitCloseMu.Lock()
-		placedLimitCloseSymbol = symbol
-		placedLimitCloseSide = side
-		placedLimitCloseQty = qty
-		placedLimitClosePrice = price
-		placedLimitCloseCID = clientOrderID
-		limitCloseMu.Unlock()
-		return 888777, clientOrderID, nil
-	}
-
-	var placedSLAlgoSide model.Side
-	var placedSLAlgoPrice decimal.Decimal
-	var placedSLAlgoQty decimal.Decimal
-	var slMu sync.Mutex
-	b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
-		slMu.Lock()
-		placedSLAlgoSide = side
-		placedSLAlgoPrice = triggerPrice
-		placedSLAlgoQty = qty
-		slMu.Unlock()
-		return 112233, nil
-	}
-
-	var canceledExchangeOrderID int64
-	var canceledClientOrderID string
-	var cancelMu sync.Mutex
-	b.CancelOrderFn = func(ctx context.Context, symbol string, exchangeOrderID int64, clientOrderID string) error {
-		cancelMu.Lock()
-		canceledExchangeOrderID = exchangeOrderID
-		canceledClientOrderID = clientOrderID
-		cancelMu.Unlock()
-		return nil
-	}
-
-	b.GetExchangeFilterFn = func(symbol string) (model.ExchangeFilter, bool) {
-		return model.ExchangeFilter{
-			TickSize:    decimal.NewFromFloat(0.1),
-			StepSize:    decimal.NewFromFloat(0.001),
-			MinNotional: decimal.NewFromFloat(5.0),
-		}, true
-	}
-
-	b.HandleAccountUpdate(decimal.NewFromFloat(10000.0), decimal.Zero, decimal.NewFromFloat(10000.0), nil, now)
-
-	// Step 1: Entry SHORT 1.0 BTC @ 50,000, SL @ 51,000, TP1 @ 49,000
-	origCID := "BOT_SHORT_BTC_001"
-	intent := model.OrderIntent{
-		ClientOrderID: origCID,
-		Symbol:        "BTCUSDT",
-		Side:          model.SideShort,
-		Qty:           decimal.NewFromFloat(1.0),
-		LimitPrice:    decimal.NewFromFloat(50000.0),
-		SLPrice:       decimal.NewFromFloat(51000.0),
-		TPPrice:       decimal.NewFromFloat(48000.0),
-		TP1Price:      decimal.NewFromFloat(49000.0),
-		ATRAtEntry:    decimal.NewFromFloat(500.0),
-		CreatedAt:     now,
-	}
-	reserved, err := b.ReserveEntryIntent(intent)
-	if !reserved || err != nil {
-		t.Fatalf("failed to reserve intent: %v", err)
-	}
-
-	// Trigger Entry Fill
-	b.HandleUserDataOrderUpdate(origCID, 1001, "BTCUSDT", model.StatusFilled, decimal.NewFromFloat(1.0), decimal.NewFromFloat(50000.0), decimal.Zero)
-
-	time.Sleep(100 * time.Millisecond)
-
-	// Verifikasi resting Limit Maker TP1 terpasang via PlaceLimitCloseFn
-	limitCloseMu.Lock()
-	if placedLimitCloseSymbol != "BTCUSDT" {
-		t.Errorf("expected placedLimitCloseSymbol BTCUSDT, got %s", placedLimitCloseSymbol)
-	}
-	if placedLimitCloseSide != model.SideLong {
-		t.Errorf("expected exit side LONG to close SHORT, got %s", placedLimitCloseSide)
-	}
-	if !placedLimitCloseQty.Equal(decimal.NewFromFloat(0.5)) {
-		t.Errorf("expected TP1 qty 0.5, got %s", placedLimitCloseQty)
-	}
-	if !placedLimitClosePrice.Equal(decimal.NewFromFloat(49000.0)) {
-		t.Errorf("expected TP1 price 49000.0, got %s", placedLimitClosePrice)
-	}
-	tp1CID := placedLimitCloseCID
-	limitCloseMu.Unlock()
-
-	b.Mu.Lock()
-	prot, hasProt := b.Protections["BTCUSDT"]
-	if !hasProt || prot.TP1OrderID != 888777 {
-		t.Fatalf("expected TP1OrderID 888777 stored in protection, got %v", prot)
-	}
-	b.Mu.Unlock()
-
-	// Step 2: Simulasikan fill resting Limit Maker TP1 di bursa via WebSocket ORDER_TRADE_UPDATE
-	var tradeRec TradeClosedRecord
-	var tradeClosedMu sync.Mutex
-	b.OnTradeClosedFn = func(rec TradeClosedRecord) {
-		tradeClosedMu.Lock()
-		tradeRec = rec
-		tradeClosedMu.Unlock()
-	}
-
-	b.HandleUserDataOrderUpdate(tp1CID, 888777, "BTCUSDT", model.StatusFilled, decimal.NewFromFloat(0.5), decimal.NewFromFloat(49000.0), decimal.Zero)
-
-	time.Sleep(150 * time.Millisecond)
-
-	// Verifikasi record trade parsial
-	tradeClosedMu.Lock()
-	if tradeRec.ExitReason != "PARTIAL_TAKE_PROFIT" {
-		t.Errorf("expected exit reason PARTIAL_TAKE_PROFIT, got %s", tradeRec.ExitReason)
-	}
-	if !tradeRec.Qty.Equal(decimal.NewFromFloat(0.5)) {
-		t.Errorf("expected closed qty 0.5, got %s", tradeRec.Qty)
-	}
-	// Periksa PnL: Gross = (50000 - 49000) * 0.5 = 500. Entry fee = 50000*0.5*0.0005 = 12.5. Exit fee (Maker) = 49000*0.5*0.0002 = 4.9. Net PnL = 500 - 12.5 - 4.9 = 482.6
-	expectedNetPnL := decimal.NewFromFloat(482.6)
-	if !tradeRec.NetPnL.Equal(expectedNetPnL) {
-		t.Errorf("expected NetPnL %s with Maker fee, got %s", expectedNetPnL, tradeRec.NetPnL)
-	}
-	tradeClosedMu.Unlock()
-
-	// Verifikasi posisi berkurang menjadi 0.5 dan SL dipindahkan ke BE
-	b.Mu.Lock()
-	remQty := b.ActivePositions["BTCUSDT"]
-	if !remQty.Equal(decimal.NewFromFloat(0.5)) {
-		t.Errorf("expected active position remaining 0.5, got %s", remQty)
-	}
-	if !b.IsTP1Hits["BTCUSDT"] {
-		t.Errorf("expected IsTP1Hits true")
-	}
-	b.Mu.Unlock()
-
-	slMu.Lock()
-	if placedSLAlgoSide != model.SideLong {
-		t.Errorf("expected new SL exit side LONG, got %s", placedSLAlgoSide)
-	}
-	if !placedSLAlgoQty.Equal(decimal.NewFromFloat(0.5)) {
-		t.Errorf("expected new SL qty 0.5, got %s", placedSLAlgoQty)
-	}
-	if !placedSLAlgoPrice.LessThan(decimal.NewFromFloat(50000.0)) {
-		t.Errorf("expected new BE SL price < 50000.0, got %s", placedSLAlgoPrice)
-	}
-	slMu.Unlock()
-
-	// Step 3: Test skenario ghost order cancellation bila SL tersentuh sebelum TP1 terisi pada posisi lain
-	origCID2 := "BOT_SHORT_ETH_002"
-	intent2 := model.OrderIntent{
-		ClientOrderID: origCID2,
-		Symbol:        "ETHUSDT",
-		Side:          model.SideShort,
-		Qty:           decimal.NewFromFloat(10.0),
-		LimitPrice:    decimal.NewFromFloat(3000.0),
-		SLPrice:       decimal.NewFromFloat(3100.0),
-		TPPrice:       decimal.NewFromFloat(2800.0),
-		TP1Price:      decimal.NewFromFloat(2900.0),
-		ATRAtEntry:    decimal.NewFromFloat(50.0),
-		CreatedAt:     now,
-	}
-	_, _ = b.ReserveEntryIntent(intent2)
-	b.HandleUserDataOrderUpdate(origCID2, 2002, "ETHUSDT", model.StatusFilled, decimal.NewFromFloat(10.0), decimal.NewFromFloat(3000.0), decimal.Zero)
-	time.Sleep(100 * time.Millisecond)
-
-	b.Mu.Lock()
-	ethProt := b.Protections["ETHUSDT"]
-	if ethProt == nil || ethProt.TP1OrderID == 0 {
-		t.Fatalf("expected ETH TP1 order to be active")
-	}
-	ethTP1ID := ethProt.TP1OrderID
-	ethTP1CID := ethProt.TP1ClientOrderID
-	ethSLID := ethProt.SLOrderID
-	b.Mu.Unlock()
-
-	// Simulasikan SL terisi penuh sebelum TP1 tercapai
-	cancelMu.Lock()
-	canceledExchangeOrderID = 0
-	cancelMu.Unlock()
-
-	b.HandleUserDataOrderUpdate("ALGOSL_ETH", ethSLID, "ETHUSDT", model.StatusFilled, decimal.NewFromFloat(10.0), decimal.NewFromFloat(3100.0), decimal.NewFromFloat(-1000.0))
-	time.Sleep(100 * time.Millisecond)
-
-	// Verifikasi resting Limit Maker order di ETHUSDT dibatalkan via CancelOrderFn agar tidak jadi ghost order
-	cancelMu.Lock()
-	if canceledExchangeOrderID != ethTP1ID || canceledClientOrderID != ethTP1CID {
-		t.Errorf("expected resting TP1 order %d (%s) canceled on SL hit, got %d (%s)", ethTP1ID, ethTP1CID, canceledExchangeOrderID, canceledClientOrderID)
-	}
-	cancelMu.Unlock()
-}
-
-func TestLiveBrokerHandleUserDataOrderUpdate_EntryAfterTP1NoDeadlock(t *testing.T) {
-	b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3})
-	now := time.Now().UTC()
-	b.HandleAccountUpdate(decimal.NewFromFloat(1000.0), decimal.Zero, decimal.NewFromFloat(1000.0), nil, now)
-
-	b.Mu.Lock()
-	b.OrdersByClient["ENTRY_LATE_1"] = &model.LiveOrderRecord{
-		ClientOrderID: "ENTRY_LATE_1",
-		Symbol:        "SOLUSDT",
-		Side:          model.SideShort,
-		IsEntry:       true,
-		Status:        model.StatusNew,
-	}
-	b.ActivePositions["SOLUSDT"] = decimal.NewFromFloat(5.0)
-	b.PositionSides["SOLUSDT"] = model.SideShort
-	b.PositionEntryPrices["SOLUSDT"] = decimal.NewFromFloat(100.0)
-	b.IsTP1Hits["SOLUSDT"] = true
-	b.Mu.Unlock()
-
-	// Panggil update entry terlambat pasca-TP1: sebelumnya memicu return tanpa Unlock (deadlock)
-	b.HandleUserDataOrderUpdate("ENTRY_LATE_1", 999111, "SOLUSDT", model.StatusFilled, decimal.NewFromFloat(5.0), decimal.NewFromFloat(100.0), decimal.Zero)
-
-	done := make(chan struct{})
-	go func() {
-		b.OnRealtimeTick("SOLUSDT", 99.0, 99.1, 99.0, 99.0, 1.0, false, now)
-		_ = b.GetActiveSlotCount()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(1 * time.Second):
-		t.Fatalf("deadlock detected after post-TP1 entry update")
-	}
-}
-
-func TestLiveBrokerHandleUserDataOrderUpdate_TP1_PartialFillsThenFilled(t *testing.T) {
-	var slMu sync.Mutex
-	var beSLQty decimal.Decimal
-	var closedTradesMu sync.Mutex
-	var closed []TradeClosedRecord
-
-	b := NewBinanceLiveBroker(LiveBrokerConfig{
-		MaxSlots:         3,
-		PartialTPEnabled: true,
-		PartialTP1Ratio:  0.50,
-		MakerFeeRate:     0.0002,
-		TakerFeeRate:     0.0005,
-	})
-	b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
-		if len(clientAlgoID) > model.MaxBinanceClientOrderIDLen {
-			return 0, fmt.Errorf("clientAlgoId too long: %d", len(clientAlgoID))
-		}
-		slMu.Lock()
-		beSLQty = qty
-		slMu.Unlock()
-		return 556677, nil
-	}
-	b.OnTradeClosedFn = func(rec TradeClosedRecord) {
-		closedTradesMu.Lock()
-		closed = append(closed, rec)
-		closedTradesMu.Unlock()
-	}
-
-	now := time.Now().UTC()
-	b.HandleAccountUpdate(decimal.NewFromFloat(1000.0), decimal.Zero, decimal.NewFromFloat(1000.0), nil, now)
-
-	b.Mu.Lock()
-	b.ActivePositions["1000PEPEUSDT"] = decimal.NewFromFloat(10.0)
-	b.InitialQtys["1000PEPEUSDT"] = decimal.NewFromFloat(10.0)
-	b.PositionSides["1000PEPEUSDT"] = model.SideShort
-	b.PositionEntryPrices["1000PEPEUSDT"] = decimal.NewFromFloat(1.0)
-	b.InitialSLPrices["1000PEPEUSDT"] = decimal.NewFromFloat(1.05)
-	b.TP1Prices["1000PEPEUSDT"] = decimal.NewFromFloat(0.95)
-	b.ATRAtEntry["1000PEPEUSDT"] = decimal.NewFromFloat(0.02)
-	b.Protections["1000PEPEUSDT"] = &model.LivePositionProtection{
-		Symbol:           "1000PEPEUSDT",
-		Side:             model.SideShort,
-		PlanGeneration:   1,
-		ProtectedQty:     decimal.NewFromFloat(10.0),
-		SLOrderID:        111,
-		SLPrice:          decimal.NewFromFloat(1.05),
-		SLStatus:         model.ProtectionAcked,
-		TP1OrderID:       222,
-		TP1ClientOrderID: "ALGO_TP1_1000PEPE_1",
-	}
-	b.Mu.Unlock()
-
-	// Chunk 1: PARTIALLY_FILLED 2.0 dari 5.0
-	b.HandleUserDataOrderUpdate("ALGO_TP1_1000PEPE_1", 222, "1000PEPEUSDT", model.StatusPartiallyFilled, decimal.NewFromFloat(2.0), decimal.NewFromFloat(0.95), decimal.Zero)
-
-	b.Mu.Lock()
-	if !b.ActivePositions["1000PEPEUSDT"].Equal(decimal.NewFromFloat(8.0)) {
-		t.Fatalf("expected active qty 8.0 after TP1 chunk 1, got %s", b.ActivePositions["1000PEPEUSDT"])
-	}
-	if b.IsTP1Hits["1000PEPEUSDT"] {
-		t.Fatalf("expected IsTP1Hits false before final StatusFilled")
-	}
-	b.Mu.Unlock()
-
-	// Chunk 2 (Final): FILLED kumulatif 5.0 -> sisa runner harus 5.0 (bukan 8.0 - 5.0 = 3.0!)
-	b.HandleUserDataOrderUpdate("ALGO_TP1_1000PEPE_1", 222, "1000PEPEUSDT", model.StatusFilled, decimal.NewFromFloat(5.0), decimal.NewFromFloat(0.95), decimal.Zero)
-
-	b.Mu.Lock()
-	if !b.ActivePositions["1000PEPEUSDT"].Equal(decimal.NewFromFloat(5.0)) {
-		t.Fatalf("expected final runner qty 5.0 after full TP1 fill, got %s", b.ActivePositions["1000PEPEUSDT"])
-	}
-	if !b.IsTP1Hits["1000PEPEUSDT"] {
-		t.Fatalf("expected IsTP1Hits true after StatusFilled")
-	}
-	b.Mu.Unlock()
-
-	deadline := time.Now().Add(1 * time.Second)
-	for time.Now().Before(deadline) {
-		slMu.Lock()
-		gotSLQty := beSLQty
-		slMu.Unlock()
-		closedTradesMu.Lock()
-		nClosed := len(closed)
-		closedTradesMu.Unlock()
-		if nClosed == 1 && !gotSLQty.IsZero() {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	closedTradesMu.Lock()
-	if len(closed) != 1 || !closed[0].Qty.Equal(decimal.NewFromFloat(5.0)) {
-		t.Fatalf("expected 1 TP1 TradeClosedRecord with Qty 5.0, got %+v", closed)
-	}
-	closedTradesMu.Unlock()
-
-	slMu.Lock()
-	if !beSLQty.Equal(decimal.NewFromFloat(5.0)) {
-		t.Fatalf("expected BE SL placed for remaining 5.0 qty, got %s", beSLQty)
-	}
-	slMu.Unlock()
-}
-
-func TestLiveBrokerRestoreOpenPosition_PartialTPEnabledSkipsTPRepair(t *testing.T) {
-	var tpRepairCalls atomic.Int32
-	b := NewBinanceLiveBroker(LiveBrokerConfig{
-		MaxSlots:         3,
-		PartialTPEnabled: true,
-		TrailingEnabled:  true,
-	})
-	b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
-		if orderType == "TAKE_PROFIT_MARKET" {
-			tpRepairCalls.Add(1)
-		}
-		return 99123, nil
-	}
-
-	pos := &LiveOpenPosition{
-		Symbol:         "1000SHIBUSDT",
-		Side:           model.SideShort,
-		Qty:            decimal.NewFromFloat(100.0),
-		InitialQty:     decimal.NewFromFloat(100.0),
-		EntryPrice:     decimal.NewFromFloat(0.020),
-		SLOrderID:      12345,
-		SLClientAlgoID: "ALGO_SL_1000SHIB_1",
-		SLPrice:        decimal.NewFromFloat(0.021),
-		TPOrderID:      0, // Sengaja 0 saat PartialTPEnabled=true
-		TPPrice:        decimal.NewFromFloat(0.018),
-		TP1Price:       decimal.NewFromFloat(0.019),
-	}
-	b.RestoreOpenPosition(pos)
-
-	b.Mu.Lock()
-	prot := b.Protections["1000SHIBUSDT"]
-	if prot == nil || prot.TPStatus != model.ProtectionAcked {
-		t.Fatalf("expected TPStatus ProtectionAcked under PartialTPEnabled=true, got %+v", prot)
-	}
-	b.Mu.Unlock()
-
-	b.RepairFailedProtections(time.Now().UTC())
-	if tpRepairCalls.Load() != 0 {
-		t.Fatalf("expected 0 TAKE_PROFIT_MARKET repair calls under PartialTPEnabled=true, got %d", tpRepairCalls.Load())
-	}
-}
-
 func TestDryRunBroker_RestingOrderNotCancelledOnLaterBookTick_AndFills(t *testing.T) {
 	cfg := DryRunConfig{
 		MaxSlots:          3,
@@ -4125,9 +3392,10 @@ func TestLiveBroker_OfflineReconciliation_MissedFill_And_OfflineClose(t *testing
 		mu.Lock()
 		gotAlgos := append([]int64(nil), canceledAlgos...)
 		mu.Unlock()
-		if len(gotAlgos) != 2 || canceledTP1 != 703 {
-			t.Fatalf("expected orphan SL/TP algos (701,702) and TP1 (703) canceled, got algos=%v tp1=%d", gotAlgos, canceledTP1)
+		if len(gotAlgos) != 2 {
+			t.Fatalf("expected orphan SL/TP algos (701,702) canceled, got algos=%v", gotAlgos)
 		}
+		_ = canceledTP1
 	})
 
 	t.Run("timeout -2011 checks QueryOrderFn alone even when FetchAccountFn nil", func(t *testing.T) {
@@ -4466,97 +3734,6 @@ func TestLiveBroker_ToProtectionConfigUsesConfiguredFeesAndSlippage(t *testing.T
 	}
 }
 
-func TestLiveBroker_ProcessTP1Executed_FullCloseCleansUpAndCancelsSiblings(t *testing.T) {
-	b := NewBinanceLiveBroker(LiveBrokerConfig{
-		MaxSlots:            3,
-		MaxDailyDrawdownPct: -0.05,
-		PartialTPEnabled:    true,
-		PartialTP1Ratio:     0.50,
-	})
-	defer b.Close()
-
-	var mu sync.Mutex
-	var canceledAlgos []int64
-	var canceledOrders []string
-	var closedRec TradeClosedRecord
-	var cooldownSym, cooldownReason string
-	closedCh := make(chan struct{}, 1)
-
-	b.CancelAlgoOrderFn = func(ctx context.Context, symbol string, algoID int64) error {
-		mu.Lock()
-		canceledAlgos = append(canceledAlgos, algoID)
-		mu.Unlock()
-		return nil
-	}
-	b.CancelOrderFn = func(ctx context.Context, symbol string, orderID int64, clientOrderID string) error {
-		mu.Lock()
-		canceledOrders = append(canceledOrders, clientOrderID)
-		mu.Unlock()
-		return nil
-	}
-	b.OnCooldownRecordedFn = func(symbol string, closedAt time.Time, exitReason string) {
-		mu.Lock()
-		cooldownSym = symbol
-		cooldownReason = exitReason
-		mu.Unlock()
-	}
-	b.OnTradeClosedFn = func(rec TradeClosedRecord) {
-		mu.Lock()
-		closedRec = rec
-		mu.Unlock()
-		closedCh <- struct{}{}
-	}
-
-	b.Mu.Lock()
-	b.ActivePositions["DOGEUSDT"] = decimal.NewFromFloat(100)
-	b.PositionSides["DOGEUSDT"] = model.SideShort
-	b.PositionEntryPrices["DOGEUSDT"] = decimal.NewFromFloat(0.20)
-	b.PositionOpenTimes["DOGEUSDT"] = time.Now().UTC().Add(-10 * time.Minute)
-	b.Protections["DOGEUSDT"] = &model.LivePositionProtection{
-		Symbol:    "DOGEUSDT",
-		Side:      model.SideShort,
-		SLOrderID: 5501,
-		TPOrderID: 5502,
-		SLPrice:   decimal.NewFromFloat(0.21),
-		TPPrice:   decimal.NewFromFloat(0.18),
-	}
-	b.OrdersByClient["DOGE_PENDING_ENTRY"] = &model.LiveOrderRecord{
-		ClientOrderID:   "DOGE_PENDING_ENTRY",
-		ExchangeOrderID: 5509,
-		Symbol:          "DOGEUSDT",
-		IsEntry:         true,
-		Status:          model.StatusNew,
-	}
-	b.Mu.Unlock()
-
-	// TP1 menutup 100% sisa posisi (100 qty) -> wajib bersihkan semua map & batalkan sibling SL/TP & pending entry
-	b.processTP1Executed("DOGEUSDT", decimal.NewFromFloat(100), decimal.NewFromFloat(0.19), "ALGO_TP1_DOGE", true)
-
-	select {
-	case <-closedCh:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for OnTradeClosedFn")
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if cooldownSym != "DOGEUSDT" || cooldownReason != "TAKE_PROFIT" {
-		t.Fatalf("expected TAKE_PROFIT cooldown recorded synchronously, got sym=%s reason=%s", cooldownSym, cooldownReason)
-	}
-	if closedRec.ExitReason != "TAKE_PROFIT" || !closedRec.Qty.Equal(decimal.NewFromFloat(100)) {
-		t.Fatalf("unexpected trade closed record: %+v", closedRec)
-	}
-	if len(canceledAlgos) != 2 {
-		t.Fatalf("expected both sibling SL & TP algo orders canceled, got %v", canceledAlgos)
-	}
-	if len(canceledOrders) != 1 || canceledOrders[0] != "DOGE_PENDING_ENTRY" {
-		t.Fatalf("expected pending entry order canceled, got %v", canceledOrders)
-	}
-	if b.HasActiveOrderOrPosition("DOGEUSDT") {
-		t.Fatalf("expected DOGEUSDT completely cleared from active positions/orders")
-	}
-}
-
 func TestLiveBroker_ReconcileAfterAccountSnapshot_PartialFillStaysPartiallyFilled(t *testing.T) {
 	b := NewBinanceLiveBroker(LiveBrokerConfig{
 		MaxSlots:            3,
@@ -4751,174 +3928,6 @@ func TestLiveBroker_WSAccountUpdatePartialDoesNotClobberUPnLOrAvailBal(t *testin
 	b.Close()
 	if restCalls.Load() != 1 {
 		t.Fatalf("expected 1 debounced background RefreshAccount call, got %d", restCalls.Load())
-	}
-}
-
-func TestLiveBroker_ExactNetPnLWithCommissionsAndMakerTP1(t *testing.T) {
-	b := NewBinanceLiveBroker(LiveBrokerConfig{
-		MaxSlots:         3,
-		AccountLeverage:  8.0,
-		EntryOrderType:   "LIMIT",
-		PartialTPEnabled: true,
-		PartialTP1Ratio:  0.5,
-		MakerFeeRate:     0.0002,
-		TakerFeeRate:     0.0005,
-	})
-	b.GetExchangeFilterFn = func(symbol string) (model.ExchangeFilter, bool) {
-		return model.ExchangeFilter{
-			TickSize:    decimal.NewFromFloat(0.01),
-			StepSize:    decimal.NewFromFloat(0.01),
-			MinNotional: decimal.NewFromFloat(5.0),
-		}, true
-	}
-
-	b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
-		WalletBalance:    decimal.NewFromFloat(1000.0),
-		AvailableBalance: decimal.NewFromFloat(1000.0),
-		EventTime:        time.Now().UTC(),
-		IsFullSnapshot:   true,
-	})
-
-	b.PlaceEntryFn = func(ctx context.Context, intent model.OrderIntent) (int64, error) {
-		return 1001, nil
-	}
-	tp1ClientCh := make(chan string, 1)
-	var tpAlgoClientID string
-	var protMu sync.Mutex
-	b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
-		protMu.Lock()
-		defer protMu.Unlock()
-		if orderType == "STOP_MARKET" {
-			return 2001, nil
-		}
-		tpAlgoClientID = clientAlgoID
-		return 2002, nil
-	}
-	b.PlaceLimitCloseFn = func(ctx context.Context, symbol string, side model.Side, qty, price decimal.Decimal, clientOrderID string) (int64, string, error) {
-		tp1ClientCh <- clientOrderID
-		return 3001, clientOrderID, nil
-	}
-	b.CancelAlgoOrderFn = func(ctx context.Context, symbol string, algoID int64) error { return nil }
-	b.CancelOrderFn = func(ctx context.Context, symbol string, exchangeOrderID int64, clientOrderID string) error {
-		return nil
-	}
-
-	var recMu sync.Mutex
-	var closed []TradeClosedRecord
-	b.OnTradeClosedFn = func(rec TradeClosedRecord) {
-		recMu.Lock()
-		closed = append(closed, rec)
-		recMu.Unlock()
-	}
-
-	intent := model.OrderIntent{
-		ClientOrderID: "COMM_ENTRY_1",
-		Symbol:        "ETHUSDT",
-		Side:          model.SideLong,
-		Qty:           decimal.NewFromFloat(2.0),
-		LimitPrice:    decimal.NewFromFloat(100.0),
-		SLPrice:       decimal.NewFromFloat(90.0),
-		TPPrice:       decimal.NewFromFloat(120.0),
-		TP1Price:      decimal.NewFromFloat(110.0),
-		ATRAtEntry:    decimal.NewFromFloat(5.0),
-		CreatedAt:     time.Now().UTC(),
-	}
-	ok, err := b.SubmitLimitEntry(intent)
-	if !ok || err != nil {
-		t.Fatalf("SubmitLimitEntry failed: ok=%v err=%v", ok, err)
-	}
-
-	// Maker LIMIT entry filled: actual commission = 0.40 USDT
-	b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
-		ClientOrderID:   "COMM_ENTRY_1",
-		ExchangeOrderID: 1001,
-		Symbol:          "ETHUSDT",
-		Status:          model.StatusFilled,
-		CumFilledQty:    decimal.NewFromFloat(2.0),
-		LastFilledQty:   decimal.NewFromFloat(2.0),
-		AvgPrice:        decimal.NewFromFloat(100.0),
-		Commission:      decimal.NewFromFloat(0.40),
-		CommissionAsset: "USDT",
-		IsMaker:         true,
-		HasFillMeta:     true,
-	})
-
-	var tp1ClientID string
-	select {
-	case tp1ClientID = <-tp1ClientCh:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for TP1 limit order placement")
-	}
-
-	// Wait briefly until TP algo order ID is also registered
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		protMu.Lock()
-		gotTP := tpAlgoClientID
-		protMu.Unlock()
-		b.Mu.Lock()
-		p := b.Protections["ETHUSDT"]
-		hasBoth := p != nil && p.TPOrderID == 2002 && p.TP1OrderID == 3001
-		b.Mu.Unlock()
-		if gotTP != "" && hasBoth {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-
-	// Maker TP1 fill (1.0 of 2.0): gross = (110-100)*1 = 10.0, pro-rated entryFee = 0.20, exitFee = 0.25 -> Net = 9.55
-	b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
-		ClientOrderID:   tp1ClientID,
-		ExchangeOrderID: 3001,
-		Symbol:          "ETHUSDT",
-		Status:          model.StatusFilled,
-		CumFilledQty:    decimal.NewFromFloat(1.0),
-		LastFilledQty:   decimal.NewFromFloat(1.0),
-		AvgPrice:        decimal.NewFromFloat(110.0),
-		Commission:      decimal.NewFromFloat(0.25),
-		CommissionAsset: "USDT",
-		IsMaker:         true,
-		HasFillMeta:     true,
-	})
-
-	// Runner TP full close (1.0 of 2.0): RealizedProfit = 20.0, pro-rated entryFee = 0.20, exitFee = 0.50 -> Net = 19.30
-	protMu.Lock()
-	tpClient := tpAlgoClientID
-	protMu.Unlock()
-	b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
-		ClientOrderID:   tpClient,
-		ExchangeOrderID: 2002,
-		Symbol:          "ETHUSDT",
-		Status:          model.StatusFilled,
-		CumFilledQty:    decimal.NewFromFloat(1.0),
-		LastFilledQty:   decimal.NewFromFloat(1.0),
-		AvgPrice:        decimal.NewFromFloat(120.0),
-		RealizedProfit:  decimal.NewFromFloat(20.0),
-		Commission:      decimal.NewFromFloat(0.50),
-		CommissionAsset: "USDT",
-		IsMaker:         false,
-		HasFillMeta:     true,
-	})
-
-	b.Close()
-	recMu.Lock()
-	defer recMu.Unlock()
-	if len(closed) != 2 {
-		t.Fatalf("expected 2 closed trade records (TP1 + runner), got %d: %+v", len(closed), closed)
-	}
-	var gotTP1, gotRunner *TradeClosedRecord
-	for i := range closed {
-		if closed[i].ExitReason == "PARTIAL_TAKE_PROFIT" {
-			gotTP1 = &closed[i]
-		} else if closed[i].ExitReason == "TAKE_PROFIT" {
-			gotRunner = &closed[i]
-		}
-	}
-	if gotTP1 == nil || !gotTP1.NetPnL.Equal(decimal.NewFromFloat(9.55)) {
-		t.Fatalf("expected TP1 NetPnL 9.55, got %+v", gotTP1)
-	}
-	if gotRunner == nil || !gotRunner.NetPnL.Equal(decimal.NewFromFloat(19.30)) {
-		t.Fatalf("expected Runner NetPnL 19.30, got %+v", gotRunner)
 	}
 }
 
@@ -5324,182 +4333,6 @@ func TestBroker_GracefulCloseDrainsAsyncGoroutines(t *testing.T) {
 	}
 }
 
-func TestLiveBroker_TP1AccountUpdateBeforeOrderUpdateDoesNotCancelSL(t *testing.T) {
-	b := NewBinanceLiveBroker(LiveBrokerConfig{
-		MaxSlots:         3,
-		AccountLeverage:  8.0,
-		EntryOrderType:   "LIMIT",
-		PartialTPEnabled: true,
-		PartialTP1Ratio:  0.50,
-	})
-	b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
-		WalletBalance: decimal.NewFromFloat(1000.0), AvailableBalance: decimal.NewFromFloat(1000.0),
-		EventTime: time.Now().UTC(), IsFullSnapshot: true,
-	})
-
-	var mu sync.Mutex
-	var canceledAlgos []int64
-	var placedSLQtys []decimal.Decimal
-	tp1ClientCh := make(chan string, 1)
-	b.PlaceEntryFn = func(ctx context.Context, intent model.OrderIntent) (int64, error) { return 1001, nil }
-	b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
-		if orderType == "STOP_MARKET" {
-			mu.Lock()
-			placedSLQtys = append(placedSLQtys, qty)
-			idx := len(placedSLQtys)
-			mu.Unlock()
-			return int64(2000 + idx), nil
-		}
-		return 2099, nil
-	}
-	b.PlaceLimitCloseFn = func(ctx context.Context, symbol string, side model.Side, qty, price decimal.Decimal, clientOrderID string) (int64, string, error) {
-		tp1ClientCh <- clientOrderID
-		return 3001, clientOrderID, nil
-	}
-	b.CancelAlgoOrderFn = func(ctx context.Context, symbol string, algoID int64) error {
-		mu.Lock()
-		canceledAlgos = append(canceledAlgos, algoID)
-		mu.Unlock()
-		return nil
-	}
-	b.CancelOrderFn = func(ctx context.Context, symbol string, exchangeOrderID int64, clientOrderID string) error {
-		return nil
-	}
-
-	_, err := b.SubmitLimitEntry(model.OrderIntent{
-		ClientOrderID: "TP1_RACE_ENTRY", Symbol: "ETHUSDT", Side: model.SideLong,
-		Qty: decimal.NewFromFloat(1.0), LimitPrice: decimal.NewFromFloat(100.0),
-		SLPrice: decimal.NewFromFloat(95.0), TPPrice: decimal.NewFromFloat(120.0),
-		TP1Price: decimal.NewFromFloat(110.0), ATRAtEntry: decimal.NewFromFloat(5.0),
-		CreatedAt: time.Now().UTC(),
-	})
-	if err != nil {
-		t.Fatalf("SubmitLimitEntry failed: %v", err)
-	}
-	b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
-		ClientOrderID: "TP1_RACE_ENTRY", ExchangeOrderID: 1001, Symbol: "ETHUSDT",
-		Status: model.StatusFilled, CumFilledQty: decimal.NewFromFloat(1.0), LastFilledQty: decimal.NewFromFloat(1.0),
-		AvgPrice: decimal.NewFromFloat(100.0), HasFillMeta: true, IsMaker: true,
-	})
-	tp1ClientID := <-tp1ClientCh
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		b.Mu.Lock()
-		p := b.Protections["ETHUSDT"]
-		ready := p != nil && p.SLOrderID != 0 && p.TP1OrderID == 3001
-		b.Mu.Unlock()
-		if ready {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-
-	// Binance delivers ACCOUNT_UPDATE (qty reduced to 0.50) BEFORE ORDER_TRADE_UPDATE (FILLED 0.50)
-	b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
-		WalletBalance: decimal.NewFromFloat(1005.0), EventTime: time.Now().UTC(), IsFullSnapshot: false,
-		Positions: map[string]model.LivePosition{
-			"ETHUSDT": {Symbol: "ETHUSDT", Side: model.SideLong, Qty: decimal.NewFromFloat(0.5), EntryPrice: decimal.NewFromFloat(100.0), UnrealizedPnL: decimal.NewFromFloat(5.0)},
-		},
-	})
-	// Deliver as 2-chunk taker TP1 fill (0.25 + 0.50) to verify both C3 & H6
-	b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
-		ClientOrderID: tp1ClientID, ExchangeOrderID: 3001, Symbol: "ETHUSDT",
-		Status: model.StatusPartiallyFilled, CumFilledQty: decimal.NewFromFloat(0.25), LastFilledQty: decimal.NewFromFloat(0.25),
-		AvgPrice: decimal.NewFromFloat(110.0), HasFillMeta: true, IsMaker: false,
-	})
-	b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
-		ClientOrderID: tp1ClientID, ExchangeOrderID: 3001, Symbol: "ETHUSDT",
-		Status: model.StatusFilled, CumFilledQty: decimal.NewFromFloat(0.50), LastFilledQty: decimal.NewFromFloat(0.25),
-		AvgPrice: decimal.NewFromFloat(110.0), HasFillMeta: true, IsMaker: false,
-	})
-	b.Close()
-
-	b.Mu.Lock()
-	remQty := b.ActivePositions["ETHUSDT"]
-	prot := b.Protections["ETHUSDT"]
-	b.Mu.Unlock()
-
-	if !remQty.Equal(decimal.NewFromFloat(0.50)) || prot == nil || !prot.ProtectedQty.Equal(decimal.NewFromFloat(0.50)) {
-		t.Fatalf("expected runner qty 0.50 preserved with active SL protection, got remQty=%s prot=%+v", remQty, prot)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(placedSLQtys) < 2 || !placedSLQtys[len(placedSLQtys)-1].Equal(decimal.NewFromFloat(0.50)) {
-		t.Fatalf("expected BE SL placed for remaining 0.50 qty, got placedSLQtys=%v", placedSLQtys)
-	}
-	for _, cid := range canceledAlgos {
-		if cid == placedSLQtys[len(placedSLQtys)-1].IntPart() {
-			t.Fatalf("unexpected cancellation of active runner SL")
-		}
-	}
-}
-
-func TestLiveBroker_TP1MarketFallbackAbortsWhenCancelSaysAlreadyFilled(t *testing.T) {
-	b := NewBinanceLiveBroker(LiveBrokerConfig{
-		MaxSlots:         3,
-		AccountLeverage:  8.0,
-		PartialTPEnabled: true,
-		PartialTP1Ratio:  0.50,
-	})
-	now := time.Now().UTC()
-	b.Mu.Lock()
-	b.ActivePositions["SOLUSDT"] = decimal.NewFromFloat(2.0)
-	b.InitialQtys["SOLUSDT"] = decimal.NewFromFloat(2.0)
-	b.PositionSides["SOLUSDT"] = model.SideLong
-	b.PositionEntryPrices["SOLUSDT"] = decimal.NewFromFloat(100.0)
-	b.PositionOpenTimes["SOLUSDT"] = now.Add(-5 * time.Minute)
-	b.ATRAtEntry["SOLUSDT"] = decimal.NewFromFloat(2.0)
-	b.TP1Prices["SOLUSDT"] = decimal.NewFromFloat(105.0)
-	b.Protections["SOLUSDT"] = &model.LivePositionProtection{
-		Symbol:           "SOLUSDT",
-		Side:             model.SideLong,
-		PlanGeneration:   1,
-		ProtectedQty:     decimal.NewFromFloat(2.0),
-		SLOrderID:        2001,
-		SLStatus:         model.ProtectionAcked,
-		SLPrice:          decimal.NewFromFloat(95.0),
-		TP1OrderID:       3001,
-		TP1ClientOrderID: "ALGO_TP1_SOL",
-		TP1Price:         decimal.NewFromFloat(105.0),
-	}
-	b.Mu.Unlock()
-
-	var marketCloseCalls atomic.Int32
-	b.CancelOrderFn = func(ctx context.Context, symbol string, exchangeOrderID int64, clientOrderID string) error {
-		return fmt.Errorf("exchange: API returned HTTP 400 (code=-2011, msg=Unknown order sent.)")
-	}
-	b.QueryOrderFn = func(ctx context.Context, symbol, clientOrderID string) (*model.LiveOrderRecord, error) {
-		return &model.LiveOrderRecord{
-			ClientOrderID:       clientOrderID,
-			ExchangeOrderID:     3001,
-			Symbol:              symbol,
-			Status:              model.StatusFilled,
-			CumulativeFilledQty: decimal.NewFromFloat(1.0),
-			AvgPrice:            decimal.NewFromFloat(105.0),
-		}, nil
-	}
-	b.MarketCloseFn = func(ctx context.Context, symbol string, side model.Side, qty decimal.Decimal, clientOrderID string) (int64, decimal.Decimal, decimal.Decimal, error) {
-		marketCloseCalls.Add(1)
-		return 4001, decimal.NewFromFloat(106.5), qty, nil
-	}
-	b.CancelAlgoOrderFn = func(ctx context.Context, symbol string, algoID int64) error { return nil }
-
-	// Tick crosses tp1Price + 0.5*ATR (105 + 1.0 = 106.0)
-	b.OnRealtimeTick("SOLUSDT", 106.4, 106.6, 106.5, 0, 0, false, now)
-	b.Close()
-
-	if marketCloseCalls.Load() != 0 {
-		t.Fatalf("expected MarketCloseFn aborted when resting TP1 cancel failed as already filled, got calls=%d", marketCloseCalls.Load())
-	}
-	b.Mu.Lock()
-	rem := b.ActivePositions["SOLUSDT"]
-	hit := b.IsTP1Hits["SOLUSDT"]
-	b.Mu.Unlock()
-	if !rem.Equal(decimal.NewFromFloat(1.0)) || !hit {
-		t.Fatalf("expected remaining qty 1.0 and IsTP1Hits=true reconciled from QueryOrder, got rem=%s hit=%v", rem, hit)
-	}
-}
-
 func TestLiveBroker_AlgoUpdateCanceledMarksSLFailedForRepair(t *testing.T) {
 	b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 8.0})
 	now := time.Now().UTC()
@@ -5651,8 +4484,6 @@ func TestLiveBroker_DynamicSLFailThrottleAndImmediateTrigger2021(t *testing.T) {
 	b2 := NewBinanceLiveBroker(LiveBrokerConfig{
 		MaxSlots:              3,
 		AccountLeverage:       8.0,
-		PartialTPEnabled:      true,
-		PartialTP1Ratio:       0.50,
 		MinBreakEvenOffsetPct: 0.0010,
 	})
 	b2.Mu.Lock()
@@ -5662,7 +4493,6 @@ func TestLiveBroker_DynamicSLFailThrottleAndImmediateTrigger2021(t *testing.T) {
 	b2.PositionEntryPrices["ETHUSDT"] = decimal.NewFromFloat(100.0)
 	b2.PositionOpenTimes["ETHUSDT"] = now.Add(-1 * time.Minute)
 	b2.ATRAtEntry["ETHUSDT"] = decimal.NewFromFloat(2.0)
-	b2.TP1Prices["ETHUSDT"] = decimal.NewFromFloat(105.0)
 	b2.Protections["ETHUSDT"] = &model.LivePositionProtection{
 		Symbol: "ETHUSDT", Side: model.SideLong, PlanGeneration: 1,
 		ProtectedQty: decimal.NewFromFloat(2.0), SLOrderID: 9001, SLClientAlgoID: "SL_INIT_ETH",
@@ -5675,7 +4505,12 @@ func TestLiveBroker_DynamicSLFailThrottleAndImmediateTrigger2021(t *testing.T) {
 		slCalls2.Add(1)
 		return 0, fmt.Errorf("exchange: API returned HTTP 400 (code=-2021, msg=Order would immediately trigger.)")
 	}
-	b2.processTP1Executed("ETHUSDT", decimal.NewFromFloat(1.0), decimal.NewFromFloat(105.0), "ALGO_TP1_ETH", true)
+	b2.replaceStopLossAsync(slReplaceRequest{
+		symbol: "ETHUSDT", exitSide: model.SideShort, targetQty: decimal.NewFromFloat(2.0),
+		targetSL: decimal.NewFromFloat(100.1), clientSLAlgoID: "live_sl_be_eth",
+		oldSLID: 9001, oldClientSLID: "SL_INIT_ETH", generation: 1,
+		targetTier: 1, maxAttempts: 3, markFailedOnErr: true, contextLabel: "test_be_2021",
+	})
 	b2.Close()
 
 	if slCalls2.Load() != 1 {
@@ -5996,145 +4831,8 @@ func TestBinanceLiveBroker_StaleLossExit_And_PeakDrawdown(t *testing.T) {
 	}
 }
 
-func TestLiveBroker_RestingTP1AndPartialEntrySafety(t *testing.T) {
-	b := NewBinanceLiveBroker(LiveBrokerConfig{
-		MaxSlots:         3,
-		AccountLeverage:  8.0,
-		EntryOrderType:   "LIMIT",
-		PartialTPEnabled: true,
-		PartialTP1Ratio:  0.50,
-		TrailingEnabled:  true,
-	})
-	defer b.Close()
-
-	var canceledEntries []string
-	var mu sync.Mutex
-	tp1PlacedCh := make(chan struct{}, 2)
-	b.PlaceEntryFn = func(ctx context.Context, intent model.OrderIntent) (int64, error) { return 1001, nil }
-	b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
-		return time.Now().UnixNano(), nil
-	}
-	b.PlaceLimitCloseFn = func(ctx context.Context, symbol string, side model.Side, qty, price decimal.Decimal, clientOrderID string) (int64, string, error) {
-		select {
-		case tp1PlacedCh <- struct{}{}:
-		default:
-		}
-		return 3001, clientOrderID, nil
-	}
-	b.CancelOrderFn = func(ctx context.Context, symbol string, exchangeOrderID int64, clientOrderID string) error {
-		mu.Lock()
-		canceledEntries = append(canceledEntries, clientOrderID)
-		mu.Unlock()
-		return nil
-	}
-	b.CancelAlgoOrderFn = func(ctx context.Context, symbol string, algoID int64) error { return nil }
-	b.HandleAccountUpdate(decimal.NewFromInt(1000), decimal.Zero, decimal.NewFromInt(1000), nil, time.Now().UTC())
-
-	ok, err := b.SubmitLimitEntry(model.OrderIntent{
-		ClientOrderID: "ENTRY_PART_1", Symbol: "SOLUSDT", Side: model.SideLong,
-		Qty: decimal.NewFromFloat(10.0), LimitPrice: decimal.NewFromFloat(100.0),
-		SLPrice: decimal.NewFromFloat(98.0), TPPrice: decimal.NewFromFloat(106.0), TP1Price: decimal.NewFromFloat(102.0),
-		ATRAtEntry: decimal.NewFromFloat(1.0),
-	})
-	if !ok || err != nil {
-		t.Fatalf("SubmitLimitEntry failed: ok=%v err=%v", ok, err)
-	}
-
-	// Verify ReserveEntryIntent did NOT pre-populate InitialQtys with 10.0
-	b.Mu.Lock()
-	initPreFill := b.InitialQtys["SOLUSDT"]
-	b.Mu.Unlock()
-	if !initPreFill.IsZero() {
-		t.Fatalf("expected InitialQtys zero before first fill, got %s", initPreFill)
-	}
-
-	// Partial entry fill: 6 of 10 filled
-	b.HandleUserDataOrderUpdate("ENTRY_PART_1", 1001, "SOLUSDT", model.StatusPartiallyFilled, decimal.NewFromFloat(6.0), decimal.NewFromFloat(100.0), decimal.Zero)
-	<-tp1PlacedCh // Wait for gen=1 protection & resting TP1 placement to finish cleanly
-	b.Mu.Lock()
-	initAfterPart := b.InitialQtys["SOLUSDT"]
-	b.Mu.Unlock()
-	if !initAfterPart.Equal(decimal.NewFromFloat(6.0)) {
-		t.Fatalf("expected InitialQtys=6.0 after partial entry fill, got %s", initAfterPart)
-	}
-
-	// Wait briefly for replaceStopLossAsync inside processTP1ExecutedWithFee too if needed, and verify ENTRY_PART_1 canceled
-	b.processTP1ExecutedWithFee("SOLUSDT", decimal.NewFromFloat(3.0), decimal.NewFromFloat(102.0), "ALGO_TP1_SOL", true, decimal.Zero, "USDT")
-
-	b.Mu.Lock()
-	remQty := b.ActivePositions["SOLUSDT"]
-	_, stillPending := b.OrdersByClient["ENTRY_PART_1"]
-	b.Mu.Unlock()
-	if !remQty.Equal(decimal.NewFromFloat(3.0)) {
-		t.Fatalf("expected ActivePositions=3.0 after TP1 on partial fill, got %s", remQty)
-	}
-	if stillPending {
-		t.Fatalf("expected partially filled entry removed on resting TP1 fill")
-	}
-
-	// Wait briefly for async cancel call
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		n := len(canceledEntries)
-		mu.Unlock()
-		if n > 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	mu.Lock()
-	if len(canceledEntries) != 1 || canceledEntries[0] != "ENTRY_PART_1" {
-		t.Fatalf("expected ENTRY_PART_1 canceled upon resting TP1 fill, got %v", canceledEntries)
-	}
-	mu.Unlock()
-}
-
-func TestLiveBroker_TP1CanceledAfterAccountUpdate_NoDoubleDeductionOrFalseClose(t *testing.T) {
-	b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, PartialTPEnabled: true, PartialTP1Ratio: 0.50})
-	defer b.Close()
-
-	var slCanceled atomic.Int32
-	b.CancelAlgoOrderFn = func(ctx context.Context, symbol string, algoID int64) error {
-		slCanceled.Add(1)
-		return nil
-	}
-
-	t0 := time.Now().UTC()
-	b.Mu.Lock()
-	b.ActivePositions["ETHUSDT"] = decimal.NewFromFloat(5.0) // Already reduced from 10->5 by ACCOUNT_UPDATE!
-	b.InitialQtys["ETHUSDT"] = decimal.NewFromFloat(10.0)
-	b.PositionSides["ETHUSDT"] = model.SideLong
-	b.PositionEntryPrices["ETHUSDT"] = decimal.NewFromFloat(2000.0)
-	b.PositionOpenTimes["ETHUSDT"] = t0
-	b.Protections["ETHUSDT"] = &model.LivePositionProtection{
-		Symbol: "ETHUSDT", Side: model.SideLong, SLOrderID: 9991, SLClientAlgoID: "ALGO_SL_ETH",
-		SLPrice: decimal.NewFromFloat(1950), SLStatus: model.ProtectionAcked, ProtectedQty: decimal.NewFromFloat(10.0),
-		TP1OrderID: 3331, TP1ClientOrderID: "ALGO_TP1_ETH",
-	}
-	b.Mu.Unlock()
-
-	// Resting TP1 CANCELED with CumFilledQty=5.0 after ACCOUNT_UPDATE already updated ActivePositions=5.0
-	b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
-		ClientOrderID: "ALGO_TP1_ETH", ExchangeOrderID: 3331, Symbol: "ETHUSDT",
-		Status: model.StatusCanceled, CumFilledQty: decimal.NewFromFloat(5.0), AvgPrice: decimal.NewFromFloat(2050.0),
-	})
-
-	b.Mu.Lock()
-	rem := b.ActivePositions["ETHUSDT"]
-	_, hasProt := b.Protections["ETHUSDT"]
-	committed := b.TP1CommittedQtys["ETHUSDT"]
-	b.Mu.Unlock()
-	if !rem.Equal(decimal.NewFromFloat(5.0)) || !hasProt || !committed.Equal(decimal.NewFromFloat(5.0)) {
-		t.Fatalf("expected 5.0 runner and SL intact without double deduction, rem=%s hasProt=%v committed=%s", rem, hasProt, committed)
-	}
-	if slCanceled.Load() != 0 {
-		t.Fatalf("expected live SL NOT canceled when runner remains open")
-	}
-}
-
 func TestLiveBroker_ExecuteProtectionPlan_CommitsNewIDsBeforeCancel_AndRepairFixes(t *testing.T) {
-	b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, PartialTPEnabled: false, TrailingEnabled: false})
+	b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, TrailingEnabled: false})
 	defer b.Close()
 
 	var slCancelCh = make(chan struct{})
@@ -6191,7 +4889,7 @@ func TestLiveBroker_ExecuteProtectionPlan_CommitsNewIDsBeforeCancel_AndRepairFix
 	// Verify RepairFailedProtections cancels old SL, sets ProtectedQty, resets retries, and updates TPClientAlgoID
 	var canceledOlds []int64
 	var mu sync.Mutex
-	b2 := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, PartialTPEnabled: false, TrailingEnabled: false})
+	b2 := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, TrailingEnabled: false})
 	defer b2.Close()
 	b2.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
 		if orderType == "STOP_MARKET" {
@@ -6276,140 +4974,6 @@ func TestLiveAndDryRunBroker_CloseDrainsAsyncAndFIFOWithoutResurrection(t *testi
 	})
 	if !d2.GetRealizedEquityUSDT().Equal(decimal.NewFromInt(1038)) {
 		t.Fatalf("expected prorated entryFeeRem=5 subtracted (1043-5=1038), got %s", d2.GetRealizedEquityUSDT())
-	}
-}
-
-func TestLiveBroker_TP1MarketFallback_AmbiguousError_IsTrackedGuards_AndTierNeverDowngrades(t *testing.T) {
-	// 1. TP1 Market Fallback: when cancel fails and resting TP1 is still PARTIALLY_FILLED, do NOT double subtract or send MarketClose
-	b := NewBinanceLiveBroker(LiveBrokerConfig{
-		MaxSlots:         3,
-		PartialTPEnabled: true,
-		PartialTP1Ratio:  0.50,
-		TrailingEnabled:  true,
-	})
-	defer b.Close()
-
-	var marketCloseCalls atomic.Int32
-	doneQuery := make(chan struct{})
-	b.CancelOrderFn = func(ctx context.Context, symbol string, exchangeOrderID int64, clientOrderID string) error {
-		return fmt.Errorf("transient cancel error")
-	}
-	b.QueryOrderFn = func(ctx context.Context, symbol, clientOrderID string) (*model.LiveOrderRecord, error) {
-		defer close(doneQuery)
-		return &model.LiveOrderRecord{
-			ClientOrderID: clientOrderID, ExchangeOrderID: 8801, Symbol: symbol,
-			Status: model.StatusPartiallyFilled, CumulativeFilledQty: decimal.NewFromFloat(3.0),
-			AvgPrice: decimal.NewFromFloat(102.0),
-		}, nil
-	}
-	b.MarketCloseFn = func(ctx context.Context, symbol string, side model.Side, qty decimal.Decimal, clientOrderID string) (int64, decimal.Decimal, decimal.Decimal, error) {
-		marketCloseCalls.Add(1)
-		return 9901, decimal.NewFromFloat(103), qty, nil
-	}
-
-	t0 := time.Now().UTC()
-	b.Mu.Lock()
-	b.ActivePositions["SOLUSDT"] = decimal.NewFromFloat(8.0) // 10 - 2 already filled
-	b.InitialQtys["SOLUSDT"] = decimal.NewFromFloat(10.0)
-	b.TP1FilledQtys["SOLUSDT"] = decimal.NewFromFloat(2.0)
-	b.PositionSides["SOLUSDT"] = model.SideLong
-	b.PositionEntryPrices["SOLUSDT"] = decimal.NewFromFloat(100.0)
-	b.PositionOpenTimes["SOLUSDT"] = t0
-	b.ATRAtEntry["SOLUSDT"] = decimal.NewFromFloat(1.0)
-	b.TP1Prices["SOLUSDT"] = decimal.NewFromFloat(102.0)
-	b.Protections["SOLUSDT"] = &model.LivePositionProtection{
-		Symbol: "SOLUSDT", Side: model.SideLong, PlanGeneration: 1,
-		TP1OrderID: 8801, TP1ClientOrderID: "ALGO_TP1_SOL",
-	}
-	b.Mu.Unlock()
-
-	b.OnRealtimeTick("SOLUSDT", 103.0, 103.1, 103.0, 103.0, 1.0, false, t0.Add(time.Second))
-	<-doneQuery
-	b.Close() // Wait async goroutine finish
-
-	if marketCloseCalls.Load() != 0 {
-		t.Fatalf("expected 0 MarketClose calls while resting TP1 is still PARTIALLY_FILLED, got %d", marketCloseCalls.Load())
-	}
-	b.Mu.Lock()
-	if b.IsTP1Hits["SOLUSDT"] || b.Protections["SOLUSDT"].TP1OrderID != 8801 || !b.ActivePositions["SOLUSDT"].Equal(decimal.NewFromFloat(7.0)) {
-		t.Fatalf("expected resting TP1 ID restored and 1.0 delta applied (8->7), hit=%v prot=%+v qty=%s",
-			b.IsTP1Hits["SOLUSDT"], b.Protections["SOLUSDT"], b.ActivePositions["SOLUSDT"])
-	}
-	b.Mu.Unlock()
-
-	// 2. Ambiguous PlaceEntry + QueryOrder failure preserves OrdersByClient & SL metadata
-	b2 := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 8.0, EntryOrderType: "LIMIT"})
-	defer b2.Close()
-	b2.PlaceEntryFn = func(ctx context.Context, intent model.OrderIntent) (int64, error) {
-		return 0, fmt.Errorf("context deadline exceeded")
-	}
-	b2.QueryOrderFn = func(ctx context.Context, symbol, clientOrderID string) (*model.LiveOrderRecord, error) {
-		return nil, fmt.Errorf("i/o timeout")
-	}
-	b2.HandleAccountUpdate(decimal.NewFromInt(1000), decimal.Zero, decimal.NewFromInt(1000), nil, t0)
-	_, _ = b2.SubmitLimitEntry(model.OrderIntent{
-		ClientOrderID: "AMB_1", Symbol: "ADAUSDT", Side: model.SideLong,
-		Qty: decimal.NewFromFloat(100), LimitPrice: decimal.NewFromFloat(1.0),
-		SLPrice: decimal.NewFromFloat(0.95), TPPrice: decimal.NewFromFloat(1.10), ATRAtEntry: decimal.NewFromFloat(0.02),
-	})
-	b2.Mu.Lock()
-	ambRec := b2.OrdersByClient["AMB_1"]
-	b2.Mu.Unlock()
-	if ambRec == nil || !ambRec.SLPrice.Equal(decimal.NewFromFloat(0.95)) {
-		t.Fatalf("expected ambiguous failure to preserve OrdersByClient & SLPrice, got %+v", ambRec)
-	}
-
-	// 3. Empty/zero isTrackedSL/isTrackedTP must NOT match MANUAL_CLOSE as STOP_LOSS or TAKE_PROFIT
-	b3 := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3})
-	defer b3.Close()
-	var closedReason string
-	doneTrade := make(chan struct{})
-	b3.OnTradeClosedFn = func(rec TradeClosedRecord) {
-		closedReason = rec.ExitReason
-		close(doneTrade)
-	}
-	b3.Mu.Lock()
-	b3.ActivePositions["DOGEUSDT"] = decimal.NewFromFloat(100)
-	b3.PositionSides["DOGEUSDT"] = model.SideLong
-	b3.PositionEntryPrices["DOGEUSDT"] = decimal.NewFromFloat(0.10)
-	b3.PositionOpenTimes["DOGEUSDT"] = t0
-	b3.Protections["DOGEUSDT"] = &model.LivePositionProtection{
-		Symbol: "DOGEUSDT", Side: model.SideLong,
-		SLOrderID: 12345, SLClientAlgoID: "REAL_SL",
-		TPOrderID: 0, TPClientAlgoID: "", // Empty TP tracking (e.g. Partial+Trailing)
-	}
-	b3.Mu.Unlock()
-	b3.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
-		ClientOrderID: "", ExchangeOrderID: 0, Symbol: "DOGEUSDT",
-		Status: model.StatusFilled, CumFilledQty: decimal.NewFromFloat(100), AvgPrice: decimal.NewFromFloat(0.11),
-	})
-	<-doneTrade
-	if closedReason != "MANUAL_CLOSE" {
-		t.Fatalf("expected MANUAL_CLOSE when clientOrderID=='' and exchangeOrderID==0, got %q", closedReason)
-	}
-
-	// 4. replaceStopLossAsync must NOT downgrade ProtectionTier from 2 to 1
-	b4 := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3})
-	b4.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
-		return 77701, nil
-	}
-	b4.Mu.Lock()
-	b4.Protections["AVAXUSDT"] = &model.LivePositionProtection{Symbol: "AVAXUSDT", PlanGeneration: 1}
-	b4.ProtectionTiers["AVAXUSDT"] = 2
-	b4.Mu.Unlock()
-	doneReplace := make(chan struct{})
-	b4.replaceStopLossAsync(slReplaceRequest{
-		symbol: "AVAXUSDT", exitSide: model.SideShort, targetQty: decimal.NewFromFloat(1),
-		targetSL: decimal.NewFromFloat(20), clientSLAlgoID: "SL_TIER1", generation: 1,
-		targetTier: 1, maxAttempts: 1, onDone: func() { close(doneReplace) },
-	})
-	<-doneReplace
-	b4.Close()
-	b4.Mu.Lock()
-	tier := b4.ProtectionTiers["AVAXUSDT"]
-	b4.Mu.Unlock()
-	if tier != 2 {
-		t.Fatalf("expected ProtectionTier NOT downgraded from 2 to 1, got %d", tier)
 	}
 }
 
@@ -6613,9 +5177,8 @@ func TestLiveBroker_ReconcileOfflineCloseAbortedWhenPositionRiskNonZeroOrErrored
 	now := time.Now().UTC()
 	setup := func() (*BinanceLiveBroker, *atomic.Int32) {
 		b := NewBinanceLiveBroker(LiveBrokerConfig{
-			MaxSlots:         3,
-			PartialTPEnabled: true,
-			TrailingEnabled:  true,
+			MaxSlots:        3,
+			TrailingEnabled: true,
 		})
 		var canceledAlgos atomic.Int32
 		b.CancelAlgoOrderFn = func(ctx context.Context, symbol string, algoID int64) error {
@@ -6675,9 +5238,8 @@ func TestLiveBroker_ReconcileOfflineCloseAbortedWhenPositionRiskNonZeroOrErrored
 func TestLiveBroker_RestoreOpenPosition_UndersizedSLTriggersUpgradeWithoutNakedWindow(t *testing.T) {
 	now := time.Now().UTC()
 	b := NewBinanceLiveBroker(LiveBrokerConfig{
-		MaxSlots:         3,
-		PartialTPEnabled: true,
-		TrailingEnabled:  true,
+		MaxSlots:        3,
+		TrailingEnabled: true,
 	})
 	defer b.Close()
 
@@ -6750,7 +5312,6 @@ func TestLiveBroker_CheckPendingEntryTimeouts_CancelWithMissedPartialFillArmsSL(
 	b := NewBinanceLiveBroker(LiveBrokerConfig{
 		MaxSlots:          3,
 		LimitOrderTimeout: 30 * time.Second,
-		PartialTPEnabled:  true,
 		TrailingEnabled:   true,
 	})
 	defer b.Close()
@@ -6823,7 +5384,6 @@ func TestLiveBroker_CheckPendingEntryTimeouts_2011RefreshFailureRetainsOrderForR
 	b := NewBinanceLiveBroker(LiveBrokerConfig{
 		MaxSlots:          3,
 		LimitOrderTimeout: 30 * time.Second,
-		PartialTPEnabled:  true,
 		TrailingEnabled:   true,
 	})
 	defer b.Close()
@@ -6907,9 +5467,8 @@ func TestLiveBroker_ManualPartialCloseOver50PctAccountUpdateFirstPreservesSL(t *
 
 	// Case 1: Manual partial close >50% (close 6 of 10), ACCOUNT_UPDATE arrives BEFORE ORDER_TRADE_UPDATE.
 	b := NewBinanceLiveBroker(LiveBrokerConfig{
-		MaxSlots:         3,
-		PartialTPEnabled: true,
-		TrailingEnabled:  true,
+		MaxSlots:        3,
+		TrailingEnabled: true,
 	})
 	var slCanceled atomic.Int32
 	b.CancelAlgoOrderFn = func(ctx context.Context, symbol string, algoID int64) error {
@@ -6950,7 +5509,7 @@ func TestLiveBroker_ManualPartialCloseOver50PctAccountUpdateFirstPreservesSL(t *
 	}
 
 	// Case 2: Manual partial close <=50% (close 4 of 10), ACCOUNT_UPDATE(6) arrives BEFORE ORDER_TRADE_UPDATE(4) -> NO double deduction!
-	b2 := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, PartialTPEnabled: true, TrailingEnabled: true})
+	b2 := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, TrailingEnabled: true})
 	var slCanceled2 atomic.Int32
 	b2.CancelAlgoOrderFn = func(ctx context.Context, symbol string, algoID int64) error {
 		slCanceled2.Add(1)
@@ -6989,7 +5548,7 @@ func TestLiveBroker_ManualPartialCloseOver50PctAccountUpdateFirstPreservesSL(t *
 	}
 
 	// Case 3: Full manual close (ACCOUNT_UPDATE(0) arrives BEFORE ORDER_TRADE_UPDATE(10)) still cancels SL cleanly!
-	b3 := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, PartialTPEnabled: true, TrailingEnabled: true})
+	b3 := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, TrailingEnabled: true})
 	var slCanceled3 atomic.Int32
 	b3.CancelAlgoOrderFn = func(ctx context.Context, symbol string, algoID int64) error {
 		slCanceled3.Add(1)
@@ -10419,128 +8978,6 @@ func TestLiveBroker_PendingStrategyExitPersistAndRestore(t *testing.T) {
 	}
 }
 
-func TestLiveBroker_HandleOrderUpdate_TP1OrderIDAndCanceledPartialPaths(t *testing.T) {
-	t.Run("tp1_matched_by_order_id_canceled_partial_runner", func(t *testing.T) {
-		b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5.0})
-		defer b.Close()
-
-		closedCh := make(chan TradeClosedRecord, 2)
-		b.OnTradeClosedFn = func(rec TradeClosedRecord) {
-			closedCh <- rec
-		}
-
-		b.Mu.Lock()
-		b.ActivePositions["BTCUSDT"] = decimal.NewFromFloat(1.0)
-		b.InitialQtys["BTCUSDT"] = decimal.NewFromFloat(1.0)
-		b.PositionSides["BTCUSDT"] = model.SideLong
-		b.PositionEntryPrices["BTCUSDT"] = decimal.NewFromFloat(100.0)
-		b.PositionStrategyIDs["BTCUSDT"] = strategy.StrategyIDSLV2CTA4hLong
-		b.TP1Prices["BTCUSDT"] = decimal.NewFromFloat(110.0)
-		b.Protections["BTCUSDT"] = &model.LivePositionProtection{
-			Symbol:       "BTCUSDT",
-			Side:         model.SideLong,
-			SLOrderID:    111,
-			SLPrice:      decimal.NewFromFloat(90.0),
-			TP1OrderID:   55501,
-			TPPrice:      decimal.NewFromFloat(120.0),
-			SLStatus:     model.ProtectionAcked,
-			ProtectedQty: decimal.NewFromFloat(1.0),
-		}
-		b.Mu.Unlock()
-
-		b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
-			ClientOrderID:   "CUSTOM_TP1_ID",
-			ExchangeOrderID: 55501,
-			Symbol:          "BTCUSDT",
-			Status:          model.StatusCanceled,
-			CumFilledQty:    decimal.NewFromFloat(0.4),
-			AvgPrice:        decimal.Zero,
-			HasFillMeta:     true,
-			IsMaker:         true,
-			Commission:      decimal.NewFromFloat(0.02),
-			CommissionAsset: "USDT",
-		})
-
-		select {
-		case rec := <-closedCh:
-			wantPnL := decimal.NewFromFloat(3.96) // (110-100)*0.4 - 0.02 est entry taker fee - 0.02 USD exit commission
-			if !rec.ExitPrice.Equal(decimal.NewFromFloat(110.0)) || !rec.Qty.Equal(decimal.NewFromFloat(0.4)) || !rec.NetPnL.Equal(wantPnL) {
-				t.Fatalf("expected TP1 canceled partial close qty=0.4 price=110 netPnL=3.96, got %+v", rec)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("timed out waiting for TP1 partial close callback")
-		}
-
-		b.Mu.Lock()
-		rem := b.ActivePositions["BTCUSDT"]
-		committed := b.TP1CommittedQtys["BTCUSDT"]
-		_, feeLeft := b.TP1FeesUSDT["BTCUSDT"]
-		tp1ID := b.Protections["BTCUSDT"].TP1OrderID
-		b.Mu.Unlock()
-		if !rem.Equal(decimal.NewFromFloat(0.6)) || !committed.Equal(decimal.NewFromFloat(0.4)) || feeLeft || tp1ID != 0 {
-			t.Fatalf("unexpected TP1 partial state: rem=%s committed=%s feeLeft=%v tp1ID=%d", rem, committed, feeLeft, tp1ID)
-		}
-	})
-
-	t.Run("tp1_canceled_full_close_drains_runner", func(t *testing.T) {
-		b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5.0})
-		defer b.Close()
-
-		closedCh := make(chan TradeClosedRecord, 2)
-		b.OnTradeClosedFn = func(rec TradeClosedRecord) {
-			closedCh <- rec
-		}
-		var canceledAlgo atomic.Int64
-		b.CancelAlgoOrderFn = func(ctx context.Context, symbol string, algoID int64) error {
-			canceledAlgo.Store(algoID)
-			return nil
-		}
-
-		b.Mu.Lock()
-		b.ActivePositions["BTCUSDT"] = decimal.NewFromFloat(0.5)
-		b.InitialQtys["BTCUSDT"] = decimal.NewFromFloat(0.5)
-		b.PositionSides["BTCUSDT"] = model.SideLong
-		b.PositionEntryPrices["BTCUSDT"] = decimal.NewFromFloat(100.0)
-		b.PositionStrategyIDs["BTCUSDT"] = strategy.StrategyIDSLV2CTA4hLong
-		b.TP1LastFillPrices["BTCUSDT"] = decimal.NewFromFloat(112.0)
-		b.Protections["BTCUSDT"] = &model.LivePositionProtection{
-			Symbol:           "BTCUSDT",
-			Side:             model.SideLong,
-			SLOrderID:        222,
-			SLPrice:          decimal.NewFromFloat(90.0),
-			TP1OrderID:       55502,
-			TP1ClientOrderID: "ALGO_TP1_FULL",
-			SLStatus:         model.ProtectionAcked,
-			ProtectedQty:     decimal.NewFromFloat(0.5),
-		}
-		b.Mu.Unlock()
-
-		b.HandleUserDataOrderUpdateDetailed(model.OrderTradeUpdateEvent{
-			ClientOrderID:   "ALGO_TP1_FULL",
-			ExchangeOrderID: 55502,
-			Symbol:          "BTCUSDT",
-			Status:          model.StatusCanceled,
-			CumFilledQty:    decimal.NewFromFloat(0.5),
-			AvgPrice:        decimal.Zero,
-			HasFillMeta:     true,
-			IsMaker:         true,
-		})
-
-		select {
-		case rec := <-closedCh:
-			if !rec.ExitPrice.Equal(decimal.NewFromFloat(112.0)) || !rec.Qty.Equal(decimal.NewFromFloat(0.5)) {
-				t.Fatalf("expected TP1 canceled full close qty=0.5 price=112, got %+v", rec)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("timed out waiting for TP1 full close callback")
-		}
-		waitLiveBrokerAsync(b)
-		if canceledAlgo.Load() != 222 {
-			t.Fatalf("expected sibling SL algo 222 canceled on TP1 full close, got %d", canceledAlgo.Load())
-		}
-	})
-}
-
 func TestLiveBroker_HandleOrderUpdate_MissingOrderHydrationAndEntryEdgeCases(t *testing.T) {
 	t.Run("missing_order_rest_recovery_hydrates_entry_meta_and_noop", func(t *testing.T) {
 		b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5.0})
@@ -10577,7 +9014,6 @@ func TestLiveBroker_HandleOrderUpdate_MissingOrderHydrationAndEntryEdgeCases(t *
 
 		b.Mu.Lock()
 		b.InitialSLPrices["ETHUSDT"] = decimal.NewFromFloat(1900.0)
-		b.TP1Prices["ETHUSDT"] = decimal.NewFromFloat(2100.0)
 		b.ATRAtEntry["ETHUSDT"] = decimal.NewFromFloat(50.0)
 		b.PositionStrategyIDs["ETHUSDT"] = strategy.StrategyIDSLV2CTA4hLong
 		b.Protections["ETHUSDT"] = &model.LivePositionProtection{
@@ -10603,7 +9039,7 @@ func TestLiveBroker_HandleOrderUpdate_MissingOrderHydrationAndEntryEdgeCases(t *
 		posQty := b.ActivePositions["ETHUSDT"]
 		b.Mu.Unlock()
 		if rec == nil || !rec.SLPrice.Equal(decimal.NewFromFloat(1900.0)) || !rec.TPPrice.Equal(decimal.NewFromFloat(2200.0)) ||
-			!rec.TP1Price.Equal(decimal.NewFromFloat(2100.0)) || !rec.ATRAtEntry.Equal(decimal.NewFromFloat(50.0)) ||
+			!rec.ATRAtEntry.Equal(decimal.NewFromFloat(50.0)) ||
 			rec.SignalAuditID != 99 || rec.StrategyID != strategy.StrategyIDSLV2CTA4hLong || !posQty.Equal(decimal.NewFromFloat(0.2)) {
 			t.Fatalf("expected hydrated entry record and active qty=0.2, got rec=%+v posQty=%s", rec, posQty)
 		}
@@ -12506,43 +10942,6 @@ func TestLiveBroker_AsyncTimeStopDoesNotBlockSLRepair(t *testing.T) {
 	if prot == nil || prot.SLStatus != model.ProtectionAcked || prot.SLOrderID != 888 {
 		t.Fatalf("expected UNPROTUSDT SL repaired while SLOWUSDT close still blocked, got %+v", prot)
 	}
-}
-
-func TestLiveBroker_NonSplitTP1DoesNotDoubleUnlock(t *testing.T) {
-	d := decimal.NewFromFloat
-	b := NewBinanceLiveBroker(LiveBrokerConfig{PartialTPEnabled: true, PartialTP1Ratio: 0.5})
-	defer b.Close()
-
-	placed := make(chan int64, 1)
-	b.PlaceAlgoOrderFn = func(ctx context.Context, s string, side model.Side, typ string, q, p decimal.Decimal, c string) (int64, error) {
-		placed <- 77
-		return 77, nil
-	}
-	sym := "AAAUSDT"
-	now := time.Now().UTC()
-	b.Mu.Lock()
-	b.ActivePositions[sym] = d(1)
-	b.InitialQtys[sym] = d(1)
-	b.PositionSides[sym] = model.SideLong
-	b.PositionEntryPrices[sym] = d(5)
-	b.PositionOpenTimes[sym] = now
-	b.TP1Prices[sym] = d(5.5)
-	b.ATRAtEntry[sym] = d(0.2)
-	b.Protections[sym] = &model.LivePositionProtection{
-		Symbol: sym, Side: model.SideLong, SLOrderID: 1, SLPrice: d(4.8), SLStatus: model.ProtectionAcked, ProtectedQty: d(1),
-	}
-	b.Mu.Unlock()
-
-	b.OnRealtimeTick(sym, 5.6, 5.61, 5.6, 0, 0, false, now)
-	select {
-	case id := <-placed:
-		if id != 77 {
-			t.Fatalf("unexpected algo ID %d", id)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("expected BE SL placement after non-split TP1")
-	}
-	waitLiveBrokerAsync(b)
 }
 
 func TestLiveBroker_FundingEnrichment_WSAndOfflineAndError(t *testing.T) {

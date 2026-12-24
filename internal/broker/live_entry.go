@@ -114,8 +114,6 @@ func (b *BinanceLiveBroker) ReserveEntryIntent(intent model.OrderIntent) (bool, 
 	}
 	b.ATRAtEntry[intent.Symbol] = intent.ATRAtEntry
 	b.InitialSLPrices[intent.Symbol] = intent.SLPrice
-	b.TP1Prices[intent.Symbol] = intent.TP1Price
-	b.IsTP1Hits[intent.Symbol] = false
 	b.PositionClientOrderIDs[intent.Symbol] = intent.ClientOrderID
 	b.PositionStrategyIDs[intent.Symbol] = normalizeBrokerStrategyID(intent.StrategyID)
 	if b.PositionEntryOrderTypes == nil {
@@ -362,7 +360,6 @@ func (b *BinanceLiveBroker) submitReservedEntryWithParams(intent model.OrderInte
 			rec.TP1Price = updated.TP1Price
 			b.OrdersByClient[updated.ClientOrderID] = rec
 			b.InitialSLPrices[updated.Symbol] = updated.SLPrice
-			b.TP1Prices[updated.Symbol] = updated.TP1Price
 			b.PositionClientOrderIDs[updated.Symbol] = updated.ClientOrderID
 		}
 		if b.ReservedEntryMargins != nil {
@@ -614,10 +611,7 @@ func (b *BinanceLiveBroker) collectAndDetachPendingEntriesLocked(symbol string) 
 	}
 	if len(entries) > 0 {
 		if curPos := b.ActivePositions[symbol]; curPos.GreaterThan(decimal.Zero) {
-			actualTotalEntry := curPos.Add(b.TP1FilledQtys[symbol]).Add(b.TP1CommittedQtys[symbol])
-			if actualTotalEntry.GreaterThan(decimal.Zero) {
-				b.InitialQtys[symbol] = actualTotalEntry
-			}
+			b.InitialQtys[symbol] = curPos
 		}
 	}
 	return entries
