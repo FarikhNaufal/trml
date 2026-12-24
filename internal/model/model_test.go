@@ -548,16 +548,16 @@ func TestValidateAndFilterCandles_RejectsGapStraddling24hWindow(t *testing.T) {
 
 	// prev at -25h (outside 24h), c at now-5m (inside 24h): gap ends inside 24h window and MUST fail.
 	cPrev := Candle{
-		OpenTime:        now.Add(-25 * time.Hour),
-		CloseTime:       now.Add(-25*time.Hour + step - time.Millisecond),
-		Open:            100, High: 101, Low: 99, Close: 100.5,
-		VolumeBase:      10, QuoteVolumeUSDT: 1000,
+		OpenTime:  now.Add(-25 * time.Hour),
+		CloseTime: now.Add(-25*time.Hour + step - time.Millisecond),
+		Open:      100, High: 101, Low: 99, Close: 100.5,
+		VolumeBase: 10, QuoteVolumeUSDT: 1000,
 	}
 	cCur := Candle{
-		OpenTime:        now.Add(-step),
-		CloseTime:       now.Add(-time.Millisecond),
-		Open:            100.5, High: 102, Low: 100, Close: 101,
-		VolumeBase:      12, QuoteVolumeUSDT: 1200,
+		OpenTime:  now.Add(-step),
+		CloseTime: now.Add(-time.Millisecond),
+		Open:      100.5, High: 102, Low: 100, Close: 101,
+		VolumeBase: 12, QuoteVolumeUSDT: 1200,
 	}
 	if _, err := ValidateAndFilterCandles([]Candle{cPrev, cCur}, now, step); err == nil {
 		t.Fatalf("expected straddling gap entering 24h strict window to fail")

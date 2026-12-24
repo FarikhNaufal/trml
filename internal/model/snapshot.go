@@ -342,27 +342,27 @@ func (s *SymbolState) ResetAndApplyCandlesLocked(candles []Candle, bootstrapCap,
 }
 
 type MarketSnapshot struct {
-	Symbol              string
-	Filter              ExchangeFilter
-	Now                 time.Time
-	BestBid             float64
-	BestAsk             float64
-	BookUpdatedAt       time.Time
-	MarkPrice           float64
+	Symbol               string
+	Filter               ExchangeFilter
+	Now                  time.Time
+	BestBid              float64
+	BestAsk              float64
+	BookUpdatedAt        time.Time
+	MarkPrice            float64
 	MarkPriceUpdatedAt   time.Time
 	FundingRate          float64
 	FundingIntervalHours float64
 	FundingUpdatedAt     time.Time
-	PrevOpenInterest    float64
-	CurrOpenInterest    float64
-	PrevOIUpdatedAt     time.Time
-	CurrOIUpdatedAt     time.Time
-	IsOIBootstrapped    bool
-	CurrentSessionVWAP  float64
-	ClosedCandles       []Candle
-	ClosedHourlyCandles []Candle
-	ClosedBarDeltasUSDT []float64
-	LastExitTime        time.Time
+	PrevOpenInterest     float64
+	CurrOpenInterest     float64
+	PrevOIUpdatedAt      time.Time
+	CurrOIUpdatedAt      time.Time
+	IsOIBootstrapped     bool
+	CurrentSessionVWAP   float64
+	ClosedCandles        []Candle
+	ClosedHourlyCandles  []Candle
+	ClosedBarDeltasUSDT  []float64
+	LastExitTime         time.Time
 	LastExitReason       string
 	MarketBreadthPct     float64
 	MarketBreadthValid   bool

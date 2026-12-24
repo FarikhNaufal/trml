@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/shopspring/decimal"
-	"trml/internal/model"
 	_ "modernc.org/sqlite"
+	"trml/internal/model"
 )
 
 const backtestSchemaDDL = `
@@ -419,20 +419,20 @@ func (s *BacktestStore) UpsertCacheManifest(ctx context.Context, key string, row
 
 // BacktestRunRecord represents a persisted backtest execution header in backtest.db.
 type BacktestRunRecord struct {
-	RunID         string
-	CommitHash    string
-	Mode          string
-	FromUTC       string
-	ToUTC         string
-	ExecTF        string
-	OIMode        string
-	UniverseMode  string
-	TotalTrades   int
-	WinRatePct    float64
-	NetPnLUSDT    float64
-	ProfitFactor  float64
-	MTMMaxDDPct   float64
-	ExpectancyUSD float64
+	RunID           string
+	CommitHash      string
+	Mode            string
+	FromUTC         string
+	ToUTC           string
+	ExecTF          string
+	OIMode          string
+	UniverseMode    string
+	TotalTrades     int
+	WinRatePct      float64
+	NetPnLUSDT      float64
+	ProfitFactor    float64
+	MTMMaxDDPct     float64
+	ExpectancyUSD   float64
 	OICoveragePct   float64
 	ConfigJSON      string
 	ConfigHash      string
@@ -779,4 +779,3 @@ func (s *BacktestStore) ListExperimentTrials(ctx context.Context, limit int) ([]
 	}
 	return out, rows.Err()
 }
-

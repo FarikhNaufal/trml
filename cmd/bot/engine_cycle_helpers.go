@@ -25,15 +25,15 @@ type duoCycleBarData struct {
 	data8h                map[string][]model.Candle
 	pendingSLV6ManageSyms []string
 	btcRegime             strategy.BTC4hRegime
-	btcRegimeValid     bool
-	btc1dBull          bool
-	btc1dValid         bool
-	btc1dEMA50         float64
-	okStandbyEval      bool
-	slv5EvaluatedCount int
-	slv5GateLabel      string
-	slv4SettledMap     map[string]exchange.SettledFundingRate
-	useSettledSLV4     bool
+	btcRegimeValid        bool
+	btc1dBull             bool
+	btc1dValid            bool
+	btc1dEMA50            float64
+	okStandbyEval         bool
+	slv5EvaluatedCount    int
+	slv5GateLabel         string
+	slv4SettledMap        map[string]exchange.SettledFundingRate
+	useSettledSLV4        bool
 }
 
 type strategyPositionManager interface {

@@ -189,5 +189,3 @@ func TestReportV2_MarkdownSectionsAndCSVJSONExporters(t *testing.T) {
 		}
 	}
 }
-
-

@@ -463,5 +463,3 @@ func TestBacktestStore_MigrationsAndExperimentLedger(t *testing.T) {
 		t.Fatalf("unexpected ledger list: %+v err=%v", entries, err)
 	}
 }
-
-

@@ -266,7 +266,7 @@ func TestClassifyBTCRegimes_4hEMAAndER20(t *testing.T) {
 		bearBars[i] = data.HistoricalCandle{
 			Symbol: "BTCUSDT", OpenTime: t0.Add(time.Duration(i) * 4 * time.Hour),
 			CloseTime: t0.Add(time.Duration(i+1)*4*time.Hour - time.Millisecond),
-			Open: p + 20, High: p + 40, Low: p - 40, Close: p, Volume: 100,
+			Open:      p + 20, High: p + 40, Low: p - 40, Close: p, Volume: 100,
 		}
 	}
 	trades := []AggregatedTrade{
@@ -295,7 +295,7 @@ func TestClassifyBTCRegimes_4hEMAAndER20(t *testing.T) {
 		chop15m[i] = data.HistoricalCandle{
 			Symbol: "BTCUSDT", OpenTime: t0.Add(time.Duration(i) * 15 * time.Minute),
 			CloseTime: t0.Add(time.Duration(i+1)*15*time.Minute - time.Millisecond),
-			Open: cp, High: cp + 50, Low: cp - 50, Close: cp, Volume: 50,
+			Open:      cp, High: cp + 50, Low: cp - 50, Close: cp, Volume: 50,
 		}
 	}
 	chopTrades := []AggregatedTrade{
@@ -352,7 +352,7 @@ func TestCalculateMetricsV2_TradeKeySleeveRegime(t *testing.T) {
 		bars[i] = data.HistoricalCandle{
 			Symbol: "BTCUSDT", OpenTime: t0.Add(time.Duration(i) * 4 * time.Hour),
 			CloseTime: t0.Add(time.Duration(i+1)*4*time.Hour - time.Millisecond),
-			Open: p + 20, High: p + 40, Low: p - 40, Close: p, Volume: 100,
+			Open:      p + 20, High: p + 40, Low: p - 40, Close: p, Volume: 100,
 		}
 	}
 	sigTime := bars[215].OpenTime
@@ -408,6 +408,3 @@ func TestCalculateMetricsV2_TradeKeySleeveRegime(t *testing.T) {
 		t.Fatalf("Regime = %q, want %s", tr.Regime, RegimeBTCBear)
 	}
 }
-
-
-

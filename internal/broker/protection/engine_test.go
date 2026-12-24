@@ -461,6 +461,3 @@ func TestResolveStrategyExitProfiles_CaseInsensitive(t *testing.T) {
 		t.Fatalf("expected blank strategy ID to fall back to base 168h, got %v", d)
 	}
 }
-
-
-

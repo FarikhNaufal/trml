@@ -284,4 +284,3 @@ func (s *segmentAccumulator) finalize() SegmentStats {
 	}
 	return s.stat
 }
-

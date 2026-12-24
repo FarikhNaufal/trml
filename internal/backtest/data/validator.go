@@ -169,5 +169,3 @@ func ValidateCandleMap(candleMap map[string][]HistoricalCandle, expectedStep tim
 	}
 	return out
 }
-
-

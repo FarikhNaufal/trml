@@ -99,14 +99,14 @@ type ClusterTailStats struct {
 
 // TradePairDelta captures a single trade key where both A and B traded but R outcome differed.
 type TradePairDelta struct {
-	TradeKey   string  `json:"trade_key"`
-	Sleeve     string  `json:"sleeve"`
-	Regime     string  `json:"regime"`
-	RA         float64 `json:"r_a"`
-	RB         float64 `json:"r_b"`
-	DeltaR     float64 `json:"delta_r"`
-	ExitA      string  `json:"exit_a"`
-	ExitB      string  `json:"exit_b"`
+	TradeKey string  `json:"trade_key"`
+	Sleeve   string  `json:"sleeve"`
+	Regime   string  `json:"regime"`
+	RA       float64 `json:"r_a"`
+	RB       float64 `json:"r_b"`
+	DeltaR   float64 `json:"delta_r"`
+	ExitA    string  `json:"exit_a"`
+	ExitB    string  `json:"exit_b"`
 }
 
 // CompareResult holds complete structured comparison output between run A and run B.
