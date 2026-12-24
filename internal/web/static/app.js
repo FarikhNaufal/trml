@@ -15,7 +15,7 @@ const state = {
   storedPin: '',
   pinSubmitting: false,
 
-  activeTab: 'desk', // 'desk' | 'signals' | 'ledger' | 'copilot'
+  activeTab: 'desk', // 'desk' | 'signals' | 'ledger'
   activeSlotsCount: 0,
   maxSlots: 6,
   selectedPosSymbol: '',
@@ -52,11 +52,7 @@ const state = {
   scannerInFlight: false,
   signalsReqSeq: 0,
   tradesReqSeq: 0,
-  autopsyRequestSeq: 0,
-  consecutiveErrors: 0,
-
-  aiRequestSeq: 0,
-  aiRawMarkdown: ''
+  consecutiveErrors: 0
 };
 
 // -------------------------------------------------------------------------
@@ -796,16 +792,9 @@ function renderSummary(data) {
   }
   renderWatchlistTable();
 
-  // Active Positions Table & Copilot Selector
+  // Active Positions Table
   const positions = Array.isArray(data.positions) ? data.positions : [];
   renderActivePositions(positions, telem.scanner_interval || '15m');
-  syncCopilotPositionSelector(positions);
-
-  // Copilot Model Pill
-  const modelPill = document.getElementById('copilot-model-pill');
-  if (modelPill && data.gemini_model) {
-    modelPill.textContent = `MODEL: ${String(data.gemini_model).toUpperCase()}`;
-  }
 
   // Ledger Strip KPIs & Strategy Breakdown
   renderLedgerStrip(stats, Array.isArray(data.strategy_stats) ? data.strategy_stats : []);
@@ -1033,7 +1022,6 @@ function renderActivePositions(positions, scanInterval) {
       <td class="num ${pnlCls}">${fmtMoney(pnl, true)}</td>
       <td class="num ${pnlCls}">${fmtPct(roe, 1, true)}</td>
       <td class="num tui-muted">${fmtDuration(pos.duration_sec)}</td>
-      <td class="act"><button type="button" class="tui-btn tui-btn-ghost" data-ai-health="${sym}">AI HEALTH</button></td>
     </tr>`;
   }).join('');
 
@@ -1048,23 +1036,6 @@ function renderActivePositions(positions, scanInterval) {
         row.classList.remove('pos-tick-up', 'pos-tick-down');
       });
     }, 650);
-  }
-}
-
-function syncCopilotPositionSelector(positions) {
-  const sel = document.getElementById('copilot-pos-select');
-  if (!sel) return;
-  if (!positions || positions.length === 0) {
-    sel.innerHTML = '<option value="">NO OPEN POS</option>';
-    return;
-  }
-  const prev = sel.value || state.selectedPosSymbol;
-  sel.innerHTML = positions.map((p) => {
-    const s = escapeHtml(p.symbol);
-    return `<option value="${s}">${s} (${escapeHtml(String(p.side || '').toUpperCase())})</option>`;
-  }).join('');
-  if (positions.some((p) => p.symbol === prev)) {
-    sel.value = prev;
   }
 }
 
@@ -1434,13 +1405,12 @@ function renderLedgerTable(data) {
       <td class="num tui-muted">-${Number(t.mae_pct || 0).toFixed(2)}% / +${Number(t.mfe_pct || 0).toFixed(2)}%</td>
       <td title="${escapeHtml(t.exit_reason)}"><span class="tui-tag ${exitTag.cls}">${escapeHtml(exitTag.label)}</span></td>
       <td class="num tui-muted">${fmtDuration(t.duration_sec)}</td>
-      <td class="act"><button type="button" class="tui-btn tui-btn-ghost" data-autopsy-cid="${cidEsc}">AUTOPSY</button></td>
     </tr>`;
   }).join('');
 }
 
 // -------------------------------------------------------------------------
-// Modal Inspectors (Signal Detail & AI Trade Autopsy)
+// Modal Inspectors (Signal Detail)
 // -------------------------------------------------------------------------
 function openSignalDialog(signalId) {
   const sig = state.signalRecordsById.get(String(signalId));
@@ -1448,10 +1418,8 @@ function openSignalDialog(signalId) {
   const dlg = document.getElementById('detail-dialog');
   const titleEl = document.getElementById('dialog-title');
   const bodyEl = document.getElementById('dialog-body');
-  const refreshBtn = document.getElementById('dialog-refresh-btn');
   if (!dlg || !bodyEl) return;
 
-  if (refreshBtn) refreshBtn.classList.add('hidden');
   if (titleEl) titleEl.textContent = `SIGNAL_AUDIT // ${sig.symbol} (${sig.decision})`;
 
   const isAppr = isDecisionApproved(sig.decision);
@@ -1489,110 +1457,6 @@ function openSignalDialog(signalId) {
     ${sig.reject_sub_reason ? `<div class="scan-diag-box"><div class="tui-muted-xs">SUB-REASON DETAIL</div><div>${escapeHtml(sig.reject_sub_reason)}</div></div>` : ''}
   `;
   if (!dlg.open) dlg.showModal();
-}
-
-async function openTradeAutopsyDialog(cid, forceRefresh = false) {
-  const trade = state.tradesByClientId.get(cid);
-  const dlg = document.getElementById('detail-dialog');
-  const titleEl = document.getElementById('dialog-title');
-  const bodyEl = document.getElementById('dialog-body');
-  const refreshBtn = document.getElementById('dialog-refresh-btn');
-  if (!dlg || !bodyEl) return;
-
-  if (titleEl) titleEl.textContent = `TRADE_AUTOPSY // ${trade ? trade.symbol : cid}`;
-  if (refreshBtn) {
-    refreshBtn.classList.remove('hidden');
-    refreshBtn.dataset.cid = cid;
-    refreshBtn.disabled = true;
-  }
-
-  const pnl = trade ? Number(trade.net_pnl_usdt || 0) : 0;
-  const summaryHtml = trade ? `
-    <div class="detail-kv-grid">
-      <div class="detail-kv"><span class="k">SYMBOL / SIDE</span><span class="v">${escapeHtml(trade.symbol)} · ${escapeHtml(trade.side)}</span></div>
-      <div class="detail-kv"><span class="k">STRATEGY</span><span class="v">${escapeHtml(trade.strategy_id)}</span></div>
-      <div class="detail-kv"><span class="k">NET PNL / ROE</span><span class="v ${pnl >= 0 ? 'c-green' : 'c-red'}">${fmtMoney(pnl, true)} (${fmtPct(trade.roe_pct || 0, 1, true)})</span></div>
-      <div class="detail-kv"><span class="k">ENTRY → EXIT</span><span class="v">${fmtPrice(trade.entry_price)} → ${fmtPrice(trade.exit_price)}</span></div>
-      <div class="detail-kv"><span class="k">MAE / MFE</span><span class="v">-${Number(trade.mae_pct || 0).toFixed(2)}% / +${Number(trade.mfe_pct || 0).toFixed(2)}%</span></div>
-      <div class="detail-kv"><span class="k">EXIT REASON</span><span class="v">${escapeHtml(trade.exit_reason)} (${fmtDuration(trade.duration_sec)})</span></div>
-    </div>
-  ` : '';
-
-  bodyEl.innerHTML = `${summaryHtml}<div class="tui-copilot-scroll" id="autopsy-markdown"><p class="c-cyan">$ analyzing trade ${escapeHtml(cid)}...</p></div>`;
-  if (!dlg.open) dlg.showModal();
-
-  const autopsySeq = ++state.autopsyRequestSeq;
-  try {
-    const url = `/api/ai/trade-autopsy?client_order_id=${encodeURIComponent(cid)}${forceRefresh ? '&refresh=true' : ''}`;
-    const res = await apiFetch(url);
-    if (autopsySeq !== state.autopsyRequestSeq) return;
-    const mdEl = document.getElementById('autopsy-markdown');
-    if (mdEl) {
-      if (res && res.text) {
-        mdEl.innerHTML = `<div class="tui-muted-xs">SOURCE: ${escapeHtml(String(res.source || 'gemini').toUpperCase())}</div>${sanitizeMarkdown(res.text)}`;
-      } else {
-        mdEl.innerHTML = `<p class="c-red">${escapeHtml((res && res.error) || 'No AI autopsy output returned.')}</p>`;
-      }
-    }
-  } catch (err) {
-    if (autopsySeq !== state.autopsyRequestSeq) return;
-    const mdEl = document.getElementById('autopsy-markdown');
-    if (mdEl) mdEl.innerHTML = `<p class="c-red">AUTOPSY ERROR: ${escapeHtml(err.message)}</p>`;
-  } finally {
-    if (autopsySeq === state.autopsyRequestSeq && refreshBtn) {
-      refreshBtn.disabled = false;
-    }
-  }
-}
-
-// -------------------------------------------------------------------------
-// AI Copilot Console (TAB 4)
-// -------------------------------------------------------------------------
-async function runCopilotCommand(label, url) {
-  switchTab('copilot');
-  const seq = ++state.aiRequestSeq;
-  const titleEl = document.getElementById('copilot-pane-title');
-  const tsEl = document.getElementById('copilot-pane-ts');
-  const srcPill = document.getElementById('copilot-source-pill');
-  const outEl = document.getElementById('copilot-output');
-
-  if (titleEl) titleEl.textContent = `COPILOT_OUTPUT // ${label}`;
-  if (srcPill) {
-    srcPill.textContent = 'RUNNING';
-    srcPill.className = 'tui-pill pill-amber';
-  }
-  if (outEl) {
-    outEl.innerHTML = `<p class="c-cyan">$ trml ${escapeHtml(label)} ...</p><p class="tui-muted">Querying Gemini analysis engine (timeout 30s)...</p>`;
-  }
-
-  try {
-    const res = await apiFetch(url);
-    if (seq !== state.aiRequestSeq) return;
-    if (res && res.text) {
-      state.aiRawMarkdown = res.text;
-      if (outEl) outEl.innerHTML = sanitizeMarkdown(res.text);
-      if (srcPill) {
-        srcPill.textContent = String(res.source || 'GEMINI').toUpperCase();
-        srcPill.className = 'tui-pill pill-green';
-      }
-      if (tsEl) tsEl.textContent = `${fmtShortTimeUTC(new Date().toISOString())} UTC`;
-    } else {
-      const msg = (res && (res.error || res.message)) || 'Empty AI response';
-      if (outEl) outEl.innerHTML = `<p class="c-red">AI ERROR: ${escapeHtml(msg)}</p>`;
-      if (srcPill) {
-        srcPill.textContent = 'ERROR';
-        srcPill.className = 'tui-pill pill-red';
-      }
-    }
-  } catch (err) {
-    if (seq !== state.aiRequestSeq) return;
-    if (outEl) outEl.innerHTML = `<p class="c-red">REQUEST FAILED: ${escapeHtml(err.message)}</p>`;
-    if (srcPill) {
-      srcPill.textContent = err.status === 429 ? 'RATE_LIMIT' : 'FAILED';
-      srcPill.className = 'tui-pill pill-red';
-    }
-    showToast('error', 'COPILOT ERROR', err.message);
-  }
 }
 
 // -------------------------------------------------------------------------
@@ -1735,7 +1599,7 @@ async function refreshActiveView() {
 // Tabs & Event Wiring
 // -------------------------------------------------------------------------
 function switchTab(tabName) {
-  if (!['desk', 'signals', 'ledger', 'copilot'].includes(tabName)) return;
+  if (!['desk', 'signals', 'ledger'].includes(tabName)) return;
   state.activeTab = tabName;
 
   document.querySelectorAll('.tui-tab').forEach((btn) => {
@@ -1820,22 +1684,10 @@ function wireEvents() {
   const posTbody = document.getElementById('positions-tbody');
   if (posTbody) {
     posTbody.addEventListener('click', (e) => {
-      const healthBtn = e.target.closest('[data-ai-health]');
-      if (healthBtn) {
-        e.stopPropagation();
-        const sym = healthBtn.dataset.aiHealth;
-        if (sym) {
-          state.selectedPosSymbol = sym;
-          runCopilotCommand(`position-health ${sym}`, `/api/ai/position-health?symbol=${encodeURIComponent(sym)}`);
-        }
-        return;
-      }
       const row = e.target.closest('tr[data-pos-symbol]');
       if (row) {
         state.selectedPosSymbol = row.dataset.posSymbol;
         posTbody.querySelectorAll('tr').forEach((tr) => tr.classList.toggle('is-selected', tr === row));
-        const sel = document.getElementById('copilot-pos-select');
-        if (sel) sel.value = state.selectedPosSymbol;
       }
     });
   }
@@ -1865,25 +1717,6 @@ function wireEvents() {
       if (item) openSignalDialog(item.dataset.signalId);
     });
   }
-
-  // DESK Quick Copilot Buttons
-  const qcExec = document.getElementById('btn-qc-exec');
-  if (qcExec) qcExec.addEventListener('click', () => runCopilotCommand('executive-summary', '/api/ai/executive-summary'));
-
-  const qcHealth = document.getElementById('btn-qc-health');
-  if (qcHealth) {
-    qcHealth.addEventListener('click', () => {
-      const sym = state.selectedPosSymbol || (document.getElementById('copilot-pos-select')?.value || '');
-      if (!sym) {
-        showToast('warn', 'NO ACTIVE POSITION', 'Open a position first or switch to Copilot.');
-        return;
-      }
-      runCopilotCommand(`position-health ${sym}`, `/api/ai/position-health?symbol=${encodeURIComponent(sym)}`);
-    });
-  }
-
-  const qcPattern = document.getElementById('btn-qc-pattern');
-  if (qcPattern) qcPattern.addEventListener('click', () => runCopilotCommand('pattern-miner', '/api/ai/pattern-miner'));
 
   // Signals Tab Filters, Click & Pagination
   document.querySelectorAll('[data-sig-dec]').forEach((btn) => {
@@ -1955,20 +1788,6 @@ function wireEvents() {
     });
   }
 
-  const ledTbody = document.getElementById('ledger-tbody');
-  if (ledTbody) {
-    ledTbody.addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-autopsy-cid]');
-      if (btn) {
-        e.stopPropagation();
-        openTradeAutopsyDialog(btn.dataset.autopsyCid, false);
-        return;
-      }
-      const row = e.target.closest('tr[data-trade-cid]');
-      if (row) openTradeAutopsyDialog(row.dataset.tradeCid, false);
-    });
-  }
-
   document.getElementById('led-prev')?.addEventListener('click', () => {
     if (state.tradesPage > 1) {
       state.tradesPage -= 1;
@@ -1982,38 +1801,9 @@ function wireEvents() {
     }
   });
 
-  // Copilot Tab Buttons
-  document.getElementById('cmd-exec-summary')?.addEventListener('click', () =>
-    runCopilotCommand('executive-summary', '/api/ai/executive-summary')
-  );
-  document.getElementById('cmd-pos-health')?.addEventListener('click', () => {
-    const sym = document.getElementById('copilot-pos-select')?.value || state.selectedPosSymbol;
-    if (!sym) {
-      showToast('warn', 'NO ACTIVE POSITION', 'Select an open position to analyze.');
-      return;
-    }
-    runCopilotCommand(`position-health ${sym}`, `/api/ai/position-health?symbol=${encodeURIComponent(sym)}`);
-  });
-  document.getElementById('cmd-pattern-miner')?.addEventListener('click', () =>
-    runCopilotCommand('pattern-miner', '/api/ai/pattern-miner')
-  );
-  document.getElementById('cmd-copy-ai')?.addEventListener('click', async () => {
-    if (!state.aiRawMarkdown) return;
-    try {
-      await navigator.clipboard.writeText(state.aiRawMarkdown);
-      showToast('info', 'COPIED', 'Copilot output copied to clipboard.');
-    } catch (_) {
-      showToast('warn', 'COPY FAILED', 'Clipboard permission unavailable.');
-    }
-  });
-
   // Dialog Modal Controls
   const dlg = document.getElementById('detail-dialog');
   document.getElementById('dialog-close-btn')?.addEventListener('click', () => dlg?.close());
-  document.getElementById('dialog-refresh-btn')?.addEventListener('click', (e) => {
-    const cid = e.target.dataset.cid;
-    if (cid) openTradeAutopsyDialog(cid, true);
-  });
   dlg?.addEventListener('click', (e) => {
     if (e.target === dlg) dlg.close();
   });
@@ -2037,7 +1827,6 @@ function wireEvents() {
     if (e.key === '1') switchTab('desk');
     else if (e.key === '2') switchTab('signals');
     else if (e.key === '3') switchTab('ledger');
-    else if (e.key === '4') switchTab('copilot');
     else if (e.key === 'r' || e.key === 'R') refreshActiveView();
     else if (e.key === 't' || e.key === 'T') cycleTheme();
     else if (e.key === '/') {

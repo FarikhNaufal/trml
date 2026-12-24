@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -15,7 +14,6 @@ import (
 	"time"
 
 	"github.com/shopspring/decimal"
-	"trml/internal/ai"
 	"trml/internal/broker"
 	"trml/internal/model"
 	"trml/internal/storage"
@@ -427,33 +425,7 @@ func TestAuthAndAIEndpoints(t *testing.T) {
 		t.Errorf("expected 200 with X-TRML-PIN header, got %d", rec.Code)
 	}
 
-	// 6. Test Trade Autopsy reading from cache
-	req = httptest.NewRequest("GET", "/api/ai/trade-autopsy?client_order_id=TRML_TEST_123", nil)
-	req.Header.Set("X-TRML-PIN", "123456")
-	rec = httptest.NewRecorder()
-	server.httpServer.Handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Errorf("expected 200 for trade autopsy, got %d", rec.Code)
-	}
-	var autopsyResp map[string]any
-	_ = json.Unmarshal(rec.Body.Bytes(), &autopsyResp)
-	if autopsyResp["source"] != "cache" {
-		t.Errorf("expected source = cache, got %v", autopsyResp["source"])
-	}
-	if autopsyResp["text"] != "Cached autopsy text from DB" {
-		t.Errorf("expected cached autopsy text, got %v", autopsyResp["text"])
-	}
-
-	// 6b. Test Pattern Miner endpoint (with PIN auth, fallback client)
-	req = httptest.NewRequest("GET", "/api/ai/pattern-miner", nil)
-	req.Header.Set("X-TRML-PIN", "123456")
-	rec = httptest.NewRecorder()
-	server.httpServer.Handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Errorf("expected 200 for pattern miner, got %d", rec.Code)
-	}
-
-	// 7. Test PIN lockout after 5 consecutive failed attempts
+	// 6. Test PIN lockout after 5 consecutive failed attempts
 	testIP := "192.168.1.200:54321"
 	for i := 0; i < 4; i++ {
 		req = httptest.NewRequest("POST", "/api/auth/verify", strings.NewReader(`{"pin":"000000"}`))
@@ -928,13 +900,12 @@ func TestWebReader_ModeIsolation(t *testing.T) {
 	}
 }
 
-func TestServer_NilReaderClampedPageAndCachedAutopsyNoRateLimit(t *testing.T) {
+func TestServer_NilReaderAndClampedPage(t *testing.T) {
 	// 1. Nil Reader does not panic on /api/summary, /api/trades, /api/signals
 	srvNil, err := NewServer(ServerConfig{
-		Port:        "8080",
-		Env:         "DRY-RUN",
-		Broker:      &mockBroker{},
-		GeminiModel: "gemini-2.5-pro",
+		Port:   "8080",
+		Env:    "DRY-RUN",
+		Broker: &mockBroker{},
 	})
 	if err != nil {
 		t.Fatalf("NewServer nil reader: %v", err)
@@ -944,11 +915,6 @@ func TestServer_NilReaderClampedPageAndCachedAutopsyNoRateLimit(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 /api/summary with nil Reader, got %d", rec.Code)
 	}
-	var sumBody map[string]any
-	_ = json.Unmarshal(rec.Body.Bytes(), &sumBody)
-	if sumBody["gemini_model"] != "gemini-2.5-pro" {
-		t.Fatalf("expected gemini_model gemini-2.5-pro in /api/summary, got %v", sumBody["gemini_model"])
-	}
 
 	rec = httptest.NewRecorder()
 	srvNil.httpServer.Handler.ServeHTTP(rec, httptest.NewRequest("GET", "/api/trades", nil))
@@ -956,24 +922,14 @@ func TestServer_NilReaderClampedPageAndCachedAutopsyNoRateLimit(t *testing.T) {
 		t.Fatalf("expected 503 /api/trades with nil Reader, got %d", rec.Code)
 	}
 
-	// 2. Clamped page=0 -> page=1 & cached trade autopsy bypasses AI RPM limit
+	// 2. Clamped page=-2 -> page=1
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
-	_, _ = db.Exec(`
-		INSERT INTO trade_ledger (
-			client_order_id, symbol, side, qty, entry_price, exit_price, sl_price_initial, tp_price_initial,
-			net_pnl_usdt, exit_reason, opened_at_utc, closed_at_utc, mae_pct, mfe_pct, signal_audit_id, ai_autopsy, created_at_utc
-		) VALUES (
-			'CACHED_AUTOPSY_1', 'BTCUSDT', 'LONG', '0.05', '65000', '67000', '64000', '67000',
-			'100.0', 'TAKE_PROFIT', '2026-10-25T10:00:00Z', '2026-10-25T10:30:00Z', 0.5, 3.2, 1, 'Precomputed cache', '2026-10-25T10:30:00Z'
-		);
-	`)
 	srv, err := NewServer(ServerConfig{
-		Port:           "8080",
-		Env:            "DRY-RUN",
-		Reader:         &WebReader{db: db, leverage: 8.0},
-		Broker:         &mockBroker{},
-		AIRateLimitRPM: 1, // burst=3
+		Port:   "8080",
+		Env:    "DRY-RUN",
+		Reader: &WebReader{db: db, leverage: 8.0},
+		Broker: &mockBroker{},
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
@@ -984,22 +940,6 @@ func TestServer_NilReaderClampedPageAndCachedAutopsyNoRateLimit(t *testing.T) {
 	_ = json.Unmarshal(recPage.Body.Bytes(), &pageResp)
 	if pageResp["page"] != float64(1) {
 		t.Fatalf("expected clamped page=1 for ?page=-2, got %v", pageResp["page"])
-	}
-
-	// Exhaust AI rate limit tokens (burst=3) on non-cached endpoint
-	for i := 0; i < 4; i++ {
-		r := httptest.NewRequest("GET", "/api/ai/executive-summary", nil)
-		r.RemoteAddr = "198.51.100.10:1234"
-		srv.httpServer.Handler.ServeHTTP(httptest.NewRecorder(), r)
-	}
-
-	// Cached trade-autopsy must still succeed with 200 (cache hits do NOT consume AI quota)
-	rCache := httptest.NewRequest("GET", "/api/ai/trade-autopsy?client_order_id=CACHED_AUTOPSY_1", nil)
-	rCache.RemoteAddr = "198.51.100.10:1234"
-	recCache := httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(recCache, rCache)
-	if recCache.Code != http.StatusOK {
-		t.Fatalf("expected cached trade autopsy to bypass AI rate limit, got HTTP %d: %s", recCache.Code, recCache.Body.String())
 	}
 }
 
@@ -1330,77 +1270,18 @@ func TestWeb_SignalAllowlist_OutcomeFilters_Tier3Trailing_AndDynamicRateLimit(t 
 
 	// 3. handleAIPositionHealth uses ProtectionTier >= 3 + btc_4h_regime; handleAIExecutiveSummary includes strategy_stats;
 	// dynamic rate limiter reports configured RPM.
-	tier2Pos := broker.ActivePositionDTO{Symbol: "ETHUSDT", Side: "LONG", StrategyID: "SLV2_CTA4H_L_100M", ProtectionTier: 2, EntryPrice: 2000, MarkPrice: 2050, SLPrice: 1980}
-	tier3Pos := broker.ActivePositionDTO{Symbol: "SOLUSDT", Side: "SHORT", StrategyID: "SLV3_TREND2H_S", ProtectionTier: 3, EntryPrice: 150, MarkPrice: 140, SLPrice: 145}
-	mb := &mockBroker{positions: []broker.ActivePositionDTO{tier2Pos, tier3Pos}}
-
-	var capturedPrompts []string
-	aiMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		capturedPrompts = append(capturedPrompts, string(raw))
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"OK"}]},"finishReason":"STOP"}]}`))
-	}))
-	defer aiMock.Close()
-
 	srv, err := NewServer(ServerConfig{
-		Port:           "0",
-		Env:            "DRY-RUN",
-		MaxSlots:       6,
-		Reader:         reader,
-		Broker:         mb,
-		GeminiAPIKey:   "test-key",
-		AIRateLimitRPM: 4,
+		Port:     "0",
+		Env:      "DRY-RUN",
+		MaxSlots: 6,
+		Reader:   reader,
+		Broker:   &mockBroker{},
 		GetTelemetryFn: func() *TelemetryDTO {
 			return &TelemetryDTO{MacroRegime: "BULL", SLV2Enabled: true, SLV3Enabled: true}
 		},
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
-	}
-	srv.gemini.SetHTTPClient(&http.Client{
-		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			mockReq, _ := http.NewRequestWithContext(req.Context(), req.Method, aiMock.URL, req.Body)
-			mockReq.Header = req.Header
-			return http.DefaultClient.Do(mockReq)
-		}),
-	})
-
-	// Tier 2 position -> trailing_active must be false and btc_4h_regime BULL must be included
-	recTier2 := httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(recTier2, httptest.NewRequest("GET", "/api/ai/position-health?symbol=ETHUSDT", nil))
-	if recTier2.Code != http.StatusOK || len(capturedPrompts) != 1 {
-		t.Fatalf("expected Tier 2 AI call 200, got code=%d prompts=%d", recTier2.Code, len(capturedPrompts))
-	}
-	if !strings.Contains(capturedPrompts[0], `\"trailing_active\": false`) || !strings.Contains(capturedPrompts[0], `\"btc_4h_regime\": \"BULL\"`) {
-		t.Fatalf("expected trailing_active:false and btc_4h_regime:BULL in Tier 2 payload, got %s", capturedPrompts[0])
-	}
-
-	// Tier 3 position -> trailing_active must be true
-	recTier3 := httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(recTier3, httptest.NewRequest("GET", "/api/ai/position-health?symbol=SOLUSDT", nil))
-	if recTier3.Code != http.StatusOK || len(capturedPrompts) != 2 {
-		t.Fatalf("expected Tier 3 AI call 200, got code=%d prompts=%d", recTier3.Code, len(capturedPrompts))
-	}
-	if !strings.Contains(capturedPrompts[1], `\"trailing_active\": true`) {
-		t.Fatalf("expected trailing_active:true in Tier 3 payload, got %s", capturedPrompts[1])
-	}
-
-	// Executive summary includes strategy_stats and btc_4h_regime
-	recExec := httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(recExec, httptest.NewRequest("GET", "/api/ai/executive-summary", nil))
-	if recExec.Code != http.StatusOK || len(capturedPrompts) != 3 {
-		t.Fatalf("expected executive-summary AI call 200, got code=%d prompts=%d", recExec.Code, len(capturedPrompts))
-	}
-	if !strings.Contains(capturedPrompts[2], `\"strategy_stats\"`) || !strings.Contains(capturedPrompts[2], `\"btc_4h_regime\": \"BULL\"`) {
-		t.Fatalf("expected strategy_stats and btc_4h_regime in executive-summary payload, got %s", capturedPrompts[2])
-	}
-
-	// Next call exceeds burst=3 -> HTTP 429 with dynamic "4 req/menit" message
-	rec429 := httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(rec429, httptest.NewRequest("GET", "/api/ai/position-health?symbol=SOLUSDT", nil))
-	if rec429.Code != http.StatusTooManyRequests || !strings.Contains(rec429.Body.String(), "4 req/menit") {
-		t.Fatalf("expected 429 with dynamic '4 req/menit', got code=%d body=%s", rec429.Code, rec429.Body.String())
 	}
 
 	// Verify static UI contains updated cache version v30 without /index.html precache, plus S5A & SLV5/SLV6 UI wiring
@@ -1435,7 +1316,6 @@ func TestWeb_SignalAllowlist_OutcomeFilters_Tier3Trailing_AndDynamicRateLimit(t 
 		!strings.Contains(appJS, "ER20 (8H) / SCORE") {
 		t.Fatalf("expected SLV5/SLV6 metadata, slv6_eligible diagnostics, H8 exit tags, seg-bo, EXECUTED decision helper, and EMA50/ER20 labels in app.js, code=%d", appRec.Code)
 	}
-	_ = ai.AIResponse{}
 }
 
 func TestWebReader_ModeSignalIsolation_OutcomeAndFilterEdgeCases(t *testing.T) {

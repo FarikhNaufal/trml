@@ -3,7 +3,6 @@ package web
 import (
 	"crypto/subtle"
 	"encoding/json"
-	"fmt"
 	"math"
 	"net"
 	"net/http"
@@ -267,44 +266,5 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			"error":   "UNAUTHORIZED",
 			"message": "PIN otentikasi diperlukan atau tidak valid.",
 		})
-	}
-}
-
-// checkAIRateLimit enforces per-IP AI token bucket limits, writing a 429 JSON error if rejected.
-func (s *Server) checkAIRateLimit(w http.ResponseWriter, r *http.Request) bool {
-	if s.rateLimiter == nil {
-		return true
-	}
-
-	ip := s.rateLimiter.getClientIP(r)
-	allowed, waitDuration := s.rateLimiter.Allow(ip)
-	if !allowed {
-		seconds := int(waitDuration.Seconds())
-		if seconds < 1 {
-			seconds = 1
-		}
-		rpm := int(s.rateLimiter.rateRPM)
-		if rpm <= 0 {
-			rpm = 10
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Retry-After", strconv.Itoa(seconds))
-		w.WriteHeader(http.StatusTooManyRequests)
-		_ = json.NewEncoder(w).Encode(map[string]string{
-			"error":   "RATE_LIMITED",
-			"message": fmt.Sprintf("Batas panggilan AI Copilot tercapai (%d req/menit). Silakan tunggu %d detik.", rpm, seconds),
-		})
-		return false
-	}
-	return true
-}
-
-// aiRateLimit middleware membatasi jumlah panggilan ke endpoint AI per IP
-func (s *Server) aiRateLimit(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.checkAIRateLimit(w, r) {
-			return
-		}
-		next(w, r)
 	}
 }

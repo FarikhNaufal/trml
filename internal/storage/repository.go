@@ -150,8 +150,6 @@ type Repository interface {
 	SaveLiveEntryIntent(ctx context.Context, intent StoredLiveEntryIntent) error
 	DeleteLiveEntryIntent(ctx context.Context, clientOrderID string) error
 	GetAllLiveEntryIntents(ctx context.Context) ([]StoredLiveEntryIntent, error)
-	UpdateTradeAutopsy(ctx context.Context, clientOrderID, autopsy string) error
-	GetTradeAutopsy(ctx context.Context, clientOrderID string) (string, error)
 	GetRecentExits(ctx context.Context, since time.Time) (map[string]RecentExitRecord, error)
 	GetRecentExitsForMode(ctx context.Context, mode string, since time.Time) (map[string]RecentExitRecord, error)
 	GetRecentExitsByStrategyForMode(ctx context.Context, mode string, strategyID string, since time.Time) (map[string]RecentExitRecord, error)
@@ -1166,34 +1164,6 @@ func parseDecimalOptional(valStr string, fallback decimal.Decimal, fieldName, sy
 		return decimal.Zero, fmt.Errorf("storage: corrupt optional decimal %s '%s' for %s: %w", fieldName, valStr, sym, err)
 	}
 	return d, nil
-}
-
-// UpdateTradeAutopsy menyimpan hasil analisis AI post-trade autopsy ke tabel trade_ledger
-func (r *SQLiteRepository) UpdateTradeAutopsy(ctx context.Context, clientOrderID, autopsy string) error {
-	query := `UPDATE trade_ledger SET ai_autopsy = ? WHERE client_order_id = ?;`
-	res, err := r.db.conn.ExecContext(ctx, query, autopsy, clientOrderID)
-	if err != nil {
-		return fmt.Errorf("storage: failed to update trade autopsy: %w", err)
-	}
-	rowsAffected, _ := res.RowsAffected()
-	if rowsAffected == 0 {
-		return fmt.Errorf("storage: trade not found with client_order_id %s", clientOrderID)
-	}
-	return nil
-}
-
-// GetTradeAutopsy mengambil hasil analisis AI yang sudah tersimpan di database jika ada
-func (r *SQLiteRepository) GetTradeAutopsy(ctx context.Context, clientOrderID string) (string, error) {
-	query := `SELECT ai_autopsy FROM trade_ledger WHERE client_order_id = ?;`
-	var autopsy string
-	err := r.db.conn.QueryRowContext(ctx, query, clientOrderID).Scan(&autopsy)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return "", nil
-		}
-		return "", fmt.Errorf("storage: failed to get trade autopsy: %w", err)
-	}
-	return autopsy, nil
 }
 
 // GetRecentExits mengambil record penutupan posisi terakhir untuk tiap simbol sejak waktu 'since'.

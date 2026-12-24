@@ -153,13 +153,9 @@ type Config struct {
 	TrailingActivateATR float64
 	TrailingDistanceATR float64
 
-	// Dashboard & AI Copilot
+	// Dashboard & Alerting
 	DashboardPIN      string
 	TrustProxyHeaders bool
-	GeminiAPIKey      string
-	GeminiModel       string
-	GeminiTimeoutSec  int
-	AIRateLimitRPM    int
 	AlertWebhookURL   string
 	HeartbeatPingURL  string
 
@@ -169,7 +165,6 @@ type Config struct {
 
 var knownDirectEnvKeys = map[string]bool{
 	"ACCOUNT_LEVERAGE":                 true,
-	"AI_RATE_LIMIT_RPM":                true,
 	"ALERT_WEBHOOK_URL":                true,
 	"BINANCE_API_KEY":                  true,
 	"BINANCE_ENV":                      true,
@@ -188,9 +183,6 @@ var knownDirectEnvKeys = map[string]bool{
 	"EQUITY_MODE_COMPOUNDING":          true,
 	"FLAG_DEDUCT_PENDING_MARGIN":       true,
 	"FLAG_SL_GAP_FILL":                 true,
-	"GEMINI_API_KEY":                   true,
-	"GEMINI_MODEL":                     true,
-	"GEMINI_TIMEOUT_SEC":               true,
 	"HEARTBEAT_PING_URL":               true,
 	"HTTP_PORT":                        true,
 	"INITIAL_EQUITY":                   true,
@@ -695,17 +687,9 @@ func LoadConfigFile(envPath string) (*Config, error) {
 		return nil, fmt.Errorf("config: TRAILING_DISTANCE_ATR must be > 0")
 	}
 
-	geminiTimeout, err := parseIntEnvStrict("GEMINI_TIMEOUT_SEC", 20)
-	if err != nil || geminiTimeout < 1 {
-		return nil, fmt.Errorf("config: invalid GEMINI_TIMEOUT_SEC")
-	}
 	trustProxy, err := parseBoolEnvStrict("TRUST_PROXY_HEADERS", getEnv("TRUST_PROXY_HEADERS", "false"))
 	if err != nil {
 		return nil, err
-	}
-	aiRPM, err := parseIntEnvStrict("AI_RATE_LIMIT_RPM", 10)
-	if err != nil || aiRPM < 1 {
-		return nil, fmt.Errorf("config: invalid AI_RATE_LIMIT_RPM")
 	}
 
 	duo, err := loadDuoConfig(trailEnabled, chandelier, trailAct)
@@ -776,10 +760,6 @@ func LoadConfigFile(envPath string) (*Config, error) {
 		TrailingDistanceATR:         trailDist,
 		DashboardPIN:                getRawEnv("DASHBOARD_PIN", ""),
 		TrustProxyHeaders:           trustProxy,
-		GeminiAPIKey:                strings.TrimSpace(getRawEnv("GEMINI_API_KEY", "")),
-		GeminiModel:                 getEnv("GEMINI_MODEL", "gemini-2.5-flash"),
-		GeminiTimeoutSec:            geminiTimeout,
-		AIRateLimitRPM:              aiRPM,
 		AlertWebhookURL:             strings.TrimSpace(getRawEnv("ALERT_WEBHOOK_URL", "")),
 		HeartbeatPingURL:            strings.TrimSpace(getRawEnv("HEARTBEAT_PING_URL", "")),
 		Duo:                         duo,

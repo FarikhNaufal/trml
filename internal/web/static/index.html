@@ -24,7 +24,7 @@
         <span class="tui-pill pill-cyan">AUTH REQUIRED</span>
       </div>
       <div class="tui-pin-body">
-        <p class="tui-muted">Enter operator dashboard PIN to unlock telemetry &amp; AI copilot.</p>
+        <p class="tui-muted">Enter operator dashboard PIN to unlock telemetry.</p>
         <form id="pin-form" autocomplete="off">
           <label for="pin-input" class="tui-label">OPERATOR_KEY</label>
           <div class="tui-pin-row">
@@ -53,7 +53,6 @@
         <button type="button" class="tui-tab is-active" role="tab" aria-selected="true" data-tab="desk">[1] DESK</button>
         <button type="button" class="tui-tab" role="tab" aria-selected="false" data-tab="signals">[2] SIGNALS</button>
         <button type="button" class="tui-tab" role="tab" aria-selected="false" data-tab="ledger">[3] LEDGER</button>
-        <button type="button" class="tui-tab" role="tab" aria-selected="false" data-tab="copilot">[4] COPILOT</button>
       </nav>
       <div class="tui-status-group">
         <span id="pill-mode" class="tui-pill pill-cyan">MODE: --</span>
@@ -265,11 +264,10 @@
                   <th class="num">UNREAL PNL</th>
                   <th class="num">ROE%</th>
                   <th class="num">AGE</th>
-                  <th class="act">ACTION</th>
                 </tr>
               </thead>
               <tbody id="positions-tbody">
-                <tr><td colspan="12" class="tui-empty-cell">No open positions. Capital standing by.</td></tr>
+                <tr><td colspan="11" class="tui-empty-cell">No open positions. Capital standing by.</td></tr>
               </tbody>
             </table>
           </div>
@@ -320,11 +318,6 @@
             <div class="stream-panel-inner">
               <div id="desk-signal-stream" class="tui-log-scroll">
                 <div class="tui-empty-center">Awaiting closed candle evaluations...</div>
-              </div>
-              <div class="quick-copilot-bar">
-                <button type="button" id="btn-qc-exec" class="tui-btn tui-btn-primary">EXEC SUMMARY</button>
-                <button type="button" id="btn-qc-health" class="tui-btn tui-btn-amber">POS HEALTH</button>
-                <button type="button" id="btn-qc-pattern" class="tui-btn tui-btn-ghost">PATTERN MINER</button>
               </div>
             </div>
           </article>
@@ -450,11 +443,10 @@
                   <th class="num">MAE / MFE</th>
                   <th>EXIT REASON</th>
                   <th class="num">DUR</th>
-                  <th class="act">AI</th>
                 </tr>
               </thead>
               <tbody id="ledger-tbody">
-                <tr><td colspan="13" class="tui-empty-cell">Loading executed trades...</td></tr>
+                <tr><td colspan="12" class="tui-empty-cell">Loading executed trades...</td></tr>
               </tbody>
             </table>
           </div>
@@ -469,45 +461,12 @@
         </div>
       </section>
 
-      <!-- TAB 4: COPILOT (Focused Full-Height AI Terminal Console) -->
-      <section id="view-copilot" class="tui-view" role="tabpanel">
-        <div class="tui-toolbar copilot-toolbar">
-          <div class="copilot-cmd-group">
-            <button type="button" id="cmd-exec-summary" class="tui-btn tui-btn-primary">&gt; executive-summary</button>
-            <div class="copilot-health-group">
-              <select id="copilot-pos-select" class="tui-select-sm" aria-label="Active position symbol for AI health check">
-                <option value="">NO OPEN POS</option>
-              </select>
-              <button type="button" id="cmd-pos-health" class="tui-btn tui-btn-amber">&gt; position-health</button>
-            </div>
-            <button type="button" id="cmd-pattern-miner" class="tui-btn tui-btn-ghost">&gt; pattern-miner</button>
-          </div>
-          <div class="copilot-meta-group">
-            <span id="copilot-model-pill" class="tui-pill pill-lavender">MODEL: --</span>
-            <span id="copilot-source-pill" class="tui-pill pill-muted">IDLE</span>
-            <button type="button" id="cmd-copy-ai" class="tui-btn tui-btn-ghost">COPY</button>
-          </div>
-        </div>
-
-        <article class="tui-panel tui-panel-fill">
-          <div class="tui-panel-head">
-            <span id="copilot-pane-title" class="tui-panel-title">COPILOT_OUTPUT // STANDBY</span>
-            <span id="copilot-pane-ts" class="tui-panel-meta">--</span>
-          </div>
-          <div id="copilot-output" class="tui-copilot-scroll">
-            <div class="tui-copilot-placeholder">
-              <p class="c-cyan">$ trml copilot --ready</p>
-              <p class="tui-muted">Select a command above or click [AI HEALTH] on an active position / [AUTOPSY] in Ledger.</p>
-            </div>
-          </div>
-        </article>
-      </section>
     </main>
 
     <!-- Row 4: Tmux-Style Shortcut & Telemetry Footer -->
     <footer class="tui-statusbar">
       <div class="tui-hints">
-        <span><kbd>1-4</kbd> VIEWS</span>
+        <span><kbd>1-3</kbd> VIEWS</span>
         <span><kbd>R</kbd> SYNC</span>
         <span><kbd>/</kbd> FILTER</span>
         <span><kbd>T</kbd> THEME</span>
@@ -521,13 +480,12 @@
     </footer>
   </div>
 
-  <!-- Shared Modal for Signal Detail & Trade AI Autopsy -->
+  <!-- Shared Modal for Signal Detail -->
   <dialog id="detail-dialog" class="tui-dialog">
     <div class="tui-dialog-frame">
       <div class="tui-panel-head">
         <span id="dialog-title" class="tui-panel-title">INSPECTOR</span>
         <div class="tui-head-controls">
-          <button id="dialog-refresh-btn" type="button" class="tui-btn tui-btn-primary hidden">REFRESH AUTOPSY</button>
           <button id="dialog-close-btn" type="button" class="tui-btn tui-btn-ghost">[ESC] CLOSE</button>
         </div>
       </div>

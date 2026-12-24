@@ -1032,10 +1032,6 @@ func (e *BotEngine) startBackgroundWorkers(
 			},
 			DashboardPIN:      cfg.DashboardPIN,
 			TrustProxyHeaders: cfg.TrustProxyHeaders,
-			GeminiAPIKey:      cfg.GeminiAPIKey,
-			GeminiModel:       cfg.GeminiModel,
-			GeminiTimeoutSec:  cfg.GeminiTimeoutSec,
-			AIRateLimitRPM:    cfg.AIRateLimitRPM,
 		})
 		if err != nil {
 			slog.Error("failed to create web server", "err", err)
