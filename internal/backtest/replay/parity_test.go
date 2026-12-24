@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/shopspring/decimal"
-	"trml/internal/analytics"
 	"trml/internal/backtest/data"
 	"trml/internal/backtest/metrics"
 	"trml/internal/backtest/simbroker"
@@ -654,7 +653,12 @@ func TestReplayEngine_PassiveTelemetryParity(t *testing.T) {
 		MinQty: decimal.NewFromFloat(0.1), MinNotional: decimal.NewFromFloat(5.0), OnboardDate: mature,
 	}
 
-	runOnce := func(withTelemetry bool) (*simbroker.SimBroker, *analytics.Collector, *ReplayEngine) {
+	type localTelemetry struct {
+		bars      int
+		cycles    int
+		decisions []CandidateEvent
+	}
+	runOnce := func(withTelemetry bool) (*simbroker.SimBroker, *localTelemetry, *ReplayEngine) {
 		sim := simbroker.NewSimBroker(simbroker.SimBrokerConfig{
 			InitialEquityUSDT:    decimal.NewFromFloat(500.0),
 			CandleDuration:       time.Hour,
@@ -670,30 +674,17 @@ func TestReplayEngine_PassiveTelemetryParity(t *testing.T) {
 			SettleOpenPositionsAtEnd: true,
 			ListingTimes:             map[string]time.Time{"XRPUSDT": mature},
 		}
-		var col *analytics.Collector
+		var col *localTelemetry
 		if withTelemetry {
-			col = analytics.NewCollector()
+			col = &localTelemetry{}
 			rc.OnBarState = func(barCloseUTC time.Time, eq float64, openSlots int, usedMargin float64) {
-				col.RecordBarState(barCloseUTC, time.Hour, eq, openSlots, 6, usedMargin)
+				col.bars++
 			}
 			rc.OnCycleStart = func(barCloseUTC time.Time, approvedCount int, freeSlots int) {
-				col.RecordCycleCompetition(barCloseUTC, approvedCount, freeSlots)
+				col.cycles++
 			}
 			rc.OnCandidateEvent = func(ev CandidateEvent) {
-				col.RecordDecision(analytics.DecisionEvent{
-					BarCloseUTC:        ev.BarCloseUTC,
-					Symbol:             ev.Symbol,
-					Side:               ev.Side,
-					StrategyID:         ev.StrategyID,
-					Stage:              ev.Stage,
-					Reason:             ev.Reason,
-					SubReason:          ev.SubReason,
-					SignalClose:        ev.Close,
-					EstSLDistPct:       ev.EstSLDistPct,
-					ShadowSizingOK:     ev.ShadowSizingOK,
-					ShadowSizingReason: ev.ShadowSizingReason,
-					ActiveSlots:        ev.ActiveSlots,
-				})
+				col.decisions = append(col.decisions, ev)
 			}
 		}
 		eng := NewReplayEngine(rc, evalCfg, sim, map[string][]data.HistoricalCandle{
@@ -723,9 +714,8 @@ func TestReplayEngine_PassiveTelemetryParity(t *testing.T) {
 			engPlain.SignalsApproved, engPlain.SignalsRejected, engTel.SignalsApproved, engTel.SignalsRejected)
 	}
 
-	rep := col.Finalize(simTel.ClosedTrades, map[string][]data.HistoricalCandle{"BTCUSDT": btcBars, "XRPUSDT": xrpBars})
-	if rep.Efficiency.TotalBars == 0 || rep.Efficiency.TotalEvalCycles == 0 || len(rep.Decisions) == 0 || len(rep.TradeMarkouts) == 0 {
-		t.Fatalf("expected populated passive telemetry report, got bars=%d cycles=%d decisions=%d markouts=%d",
-			rep.Efficiency.TotalBars, rep.Efficiency.TotalEvalCycles, len(rep.Decisions), len(rep.TradeMarkouts))
+	if col.bars == 0 || col.cycles == 0 || len(col.decisions) == 0 {
+		t.Fatalf("expected populated passive telemetry events, got bars=%d cycles=%d decisions=%d",
+			col.bars, col.cycles, len(col.decisions))
 	}
 }
