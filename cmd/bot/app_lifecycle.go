@@ -115,10 +115,19 @@ func (e *BotEngine) initDryRunBroker(ctx context.Context, allExitProfiles map[st
 	takerFeeFloat, _ := cfg.TakerFeeRate.Float64()
 	slippageFloat, _ := cfg.SlippageRate.Float64()
 
+	hardCaps := protection.HardRiskCaps{
+		MaxDirectionalHeatPct:      cfg.MaxDirectionalHeatPct,
+		MaxTotalHeatPct:            cfg.MaxTotalHeatPct,
+		MaxGrossNotionalMult:       cfg.MaxGrossNotionalEquityMult,
+		MaxSingleOrderNotionalMult: cfg.MaxSingleOrderNotionalMult,
+		MaxOrdersPerDay:            cfg.MaxOrdersPerDay,
+	}
 	dryRunCfg := broker.DryRunConfig{
 		MaxSlots:               cfg.MaxSlots,
 		MaxDailyDrawdownPct:    cfg.MaxDailyDrawdown,
 		MaxWeeklyDrawdownPct:   cfg.MaxWeeklyDrawdown,
+		MaxPeakDrawdownPct:     cfg.MaxPeakDrawdownPct,
+		HardCaps:               hardCaps,
 		AccountLeverage:        cfg.Leverage,
 		PartialTPEnabled:       false,
 		Tier1BEEnabled:         false,
@@ -149,6 +158,15 @@ func (e *BotEngine) initDryRunBroker(ctx context.Context, allExitProfiles map[st
 		e.latchRiskStateRecoveryFailure("dryrun_init_latest_daily_state", errLatest)
 	}
 	if !cfg.ResetPeakEquityOnBoot {
+		if peakEq, peakHit, okState, errState := repo.GetPeakStateForMode(ctx, "DRY_RUN"); errState != nil {
+			e.latchRiskStateRecoveryFailure("dryrun_peak_state", errState)
+		} else if okState {
+			e.dryRunBroker.SetPeakState(peakEq, peakHit)
+			if peakHit {
+				slog.Warn("restored latched DRY_RUN peak drawdown kill-switch from database (manual RESET_PEAK_EQUITY_ON_BOOT=true required to clear)",
+					"mode", "DRY_RUN", "peakEquity", peakEq)
+			}
+		}
 		if peakEq, okPeak, errPeak := repo.GetPeakEquityForMode(ctx, "DRY_RUN"); errPeak != nil {
 			e.latchRiskStateRecoveryFailure("dryrun_peak_equity", errPeak)
 		} else if okPeak {
@@ -157,6 +175,25 @@ func (e *BotEngine) initDryRunBroker(ctx context.Context, allExitProfiles map[st
 				slog.Warn("hydrated dry-run peak equity puts current equity inside drawdown throttle (set RESET_PEAK_EQUITY_ON_BOOT=true if starting a fresh capital baseline)",
 					"peakEquity", peakEq, "currentEquity", e.dryRunBroker.GetEffectiveTotalEquityUSDT(), "drawdownPct", dd*100.0)
 			}
+		}
+	} else {
+		e.dryRunBroker.SetPeakState(decimal.Zero, false)
+		if errReset := repo.ResetPeakStateForMode(ctx, "DRY_RUN"); errReset != nil {
+			slog.Warn("failed to reset DRY_RUN peak drawdown kill-switch state in database", "err", errReset)
+		}
+	}
+	e.dryRunBroker.OnPeakStateChangedFn = func(peakEquity decimal.Decimal, breakerTripped bool) {
+		if err := repo.SavePeakStateForMode(context.Background(), "DRY_RUN", peakEquity, breakerTripped); err != nil {
+			slog.Warn("failed to persist DRY_RUN peak drawdown kill-switch state", "err", err)
+		}
+		if breakerTripped {
+			e.notifyAlertAsync("peak_breaker_hit_dryrun", "critical", "TRML peak drawdown kill-switch latched (DRY_RUN)",
+				fmt.Sprintf("peakEquity=%s", peakEquity.StringFixed(2)))
+		}
+	}
+	e.dryRunBroker.OnDailyOrderCountChangedFn = func(epochDay int64, count int) {
+		if err := repo.SaveDailyOrderCountForMode(context.Background(), "DRY_RUN", epochDay, count); err != nil {
+			slog.Warn("failed to persist DRY_RUN daily order count", "epochDay", epochDay, "count", count, "err", err)
 		}
 	}
 	e.dryRunBroker.OnStrategyCooldownRecordedFn = func(symbol, strategyID string, closedAt time.Time, exitReason string) {
@@ -197,6 +234,7 @@ func (e *BotEngine) initDryRunBroker(ctx context.Context, allExitProfiles map[st
 			MAE:                rec.MAE,
 			MFE:                rec.MFE,
 			SignalAuditID:      rec.SignalAuditID,
+			ConfigHash:         e.configHash,
 			UpdateRiskStates:   !recoveryFailed,
 			EpochDay:           epochDay,
 			SessionStartEquity: startEq,
@@ -340,12 +378,20 @@ func (e *BotEngine) initLiveBroker(allExitProfiles map[string]protection.Strateg
 	stateMode := e.storageMode()
 
 	slog.Info("initializing Binance Live Execution Broker")
+	hardCaps := protection.HardRiskCaps{
+		MaxDirectionalHeatPct:      cfg.MaxDirectionalHeatPct,
+		MaxTotalHeatPct:            cfg.MaxTotalHeatPct,
+		MaxGrossNotionalMult:       cfg.MaxGrossNotionalEquityMult,
+		MaxSingleOrderNotionalMult: cfg.MaxSingleOrderNotionalMult,
+		MaxOrdersPerDay:            cfg.MaxOrdersPerDay,
+	}
 	liveCfg := broker.LiveBrokerConfig{
 		MaxSlots:               cfg.MaxSlots,
 		AccountLeverage:        cfg.Leverage,
 		MaxDailyDrawdownPct:    cfg.MaxDailyDrawdown,
 		MaxWeeklyDrawdownPct:   cfg.MaxWeeklyDrawdown,
 		MaxPeakDrawdownPct:     cfg.MaxPeakDrawdownPct,
+		HardCaps:               hardCaps,
 		MaxAccountStaleness:    cfg.MaxAccountStale,
 		LimitOrderTimeout:      cfg.LimitOrderTimeout,
 		MaxHoldingDuration:     cfg.MaxHoldingDuration,
@@ -542,7 +588,26 @@ func (e *BotEngine) initLiveBroker(allExitProfiles map[string]protection.Strateg
 	}
 	e.liveBroker.OnTradeClosedFn = func(rec broker.TradeClosedRecord) {
 		slog.Info("TRADE CLOSED (LIVE)", "symbol", rec.Symbol, "side", rec.Side, "strategyID", rec.StrategyID, "pnl", rec.NetPnL, "reason", rec.ExitReason, "maePct", rec.MAE, "mfePct", rec.MFE, "signalAuditID", rec.SignalAuditID)
-		if err := repo.LogTradeForMode(context.Background(), stateMode, rec.ClientOrderID, rec.Symbol, rec.Side, rec.Qty, rec.EntryPrice, rec.ExitPrice, rec.SLPrice, rec.TPPrice, rec.NetPnL, rec.ExitReason, rec.OpenedAt, rec.ClosedAt, rec.MAE, rec.MFE, rec.SignalAuditID, rec.StrategyID); err != nil {
+		if err := repo.LogTradeRecord(context.Background(), storage.TradeLedgerRecord{
+			Mode:          stateMode,
+			ClientOrderID: rec.ClientOrderID,
+			Symbol:        rec.Symbol,
+			Side:          rec.Side,
+			StrategyID:    rec.StrategyID,
+			ConfigHash:    e.configHash,
+			Qty:           rec.Qty,
+			EntryPrice:    rec.EntryPrice,
+			ExitPrice:     rec.ExitPrice,
+			SLPrice:       rec.SLPrice,
+			TPPrice:       rec.TPPrice,
+			NetPnL:        rec.NetPnL,
+			ExitReason:    rec.ExitReason,
+			OpenedAt:      rec.OpenedAt,
+			ClosedAt:      rec.ClosedAt,
+			MAE:           rec.MAE,
+			MFE:           rec.MFE,
+			SignalAuditID: rec.SignalAuditID,
+		}); err != nil {
 			slog.Error("failed to log LIVE closed trade", "symbol", rec.Symbol, "clientOrderID", rec.ClientOrderID, "err", err)
 		}
 	}
@@ -561,6 +626,15 @@ func (e *BotEngine) initLiveBroker(allExitProfiles map[string]protection.Strateg
 	e.liveBroker.OnPeakStateChangedFn = func(peakEquity decimal.Decimal, breakerTripped bool) {
 		if err := repo.SavePeakStateForMode(context.Background(), stateMode, peakEquity, breakerTripped); err != nil {
 			slog.Warn("failed to persist LIVE peak drawdown kill-switch state", "err", err)
+		}
+		if breakerTripped {
+			e.notifyAlertAsync("peak_breaker_hit_live", "critical", "TRML peak drawdown kill-switch latched (LIVE)",
+				fmt.Sprintf("mode=%s peakEquity=%s", stateMode, peakEquity.StringFixed(2)))
+		}
+	}
+	e.liveBroker.OnDailyOrderCountChangedFn = func(epochDay int64, count int) {
+		if err := repo.SaveDailyOrderCountForMode(context.Background(), stateMode, epochDay, count); err != nil {
+			slog.Warn("failed to persist LIVE daily order count", "mode", stateMode, "epochDay", epochDay, "count", count, "err", err)
 		}
 	}
 	e.broker = e.liveBroker
@@ -697,6 +771,19 @@ func (e *BotEngine) recoverSessionDrawdownStates(ctx context.Context) {
 			e.liveBroker.WeeklyBreakerTripped = false
 			e.liveBroker.Mu.Unlock()
 			_ = repo.SaveWeeklyStateForMode(ctx, stateMode, weekStartEpochDay, earliestEq, earliestEq, false)
+		}
+	}
+
+	if ordersToday, oErr := repo.GetDailyOrderCountForMode(ctx, stateMode, todayEpochDay); oErr != nil {
+		e.latchRiskStateRecoveryFailure("daily_order_count", oErr)
+	} else {
+		if e.liveBroker != nil {
+			e.liveBroker.SetDailyOrderCount(todayEpochDay, ordersToday)
+		} else if e.dryRunBroker != nil {
+			e.dryRunBroker.SetDailyOrderCount(todayEpochDay, ordersToday)
+		}
+		if ordersToday > 0 {
+			slog.Info("recovered daily entry order counter from database", "mode", stateMode, "epochDay", todayEpochDay, "ordersSubmitted", ordersToday)
 		}
 	}
 }

@@ -276,6 +276,7 @@ func (e *BotEngine) getTelemetry() *web.TelemetryDTO {
 		SLV3Count:             slv3Count,
 		SLV6Enabled:           e.cfg.Duo.SLV6.Enabled,
 		SLV6Count:             slv6Count,
+		ConfigHash:            e.configHash,
 		ActivePods:            activePods,
 	}
 }

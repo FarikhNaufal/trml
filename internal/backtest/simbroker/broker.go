@@ -84,6 +84,9 @@ type SimBroker struct {
 	PeakEffectiveEquityUSDT decimal.Decimal
 	CircuitBreakerTripped   bool
 	WeeklyBreakerTripped    bool
+	PeakBreakerTripped      bool
+	DailyOrdersEpochDay     int64
+	DailyOrdersCount        int
 	CurrentSimTime          time.Time
 
 	PendingOrders   map[string]*SimPendingOrder // symbol -> pending
@@ -104,6 +107,10 @@ func NewSimBroker(cfg SimBrokerConfig) *SimBroker {
 	}
 	if cfg.MaxDailyDrawdownPct >= 0 {
 		cfg.MaxDailyDrawdownPct = -0.03 // default -3% daily breaker
+	}
+	if !cfg.Unconstrained {
+		cfg.MaxPeakDrawdownPct = protection.NormalizePeakDrawdownLimit(cfg.MaxPeakDrawdownPct)
+		cfg.HardCaps = protection.NormalizeHardRiskCaps(cfg.HardCaps)
 	}
 	if !cfg.MakerFeeSet && cfg.MakerFeeRate.IsZero() {
 		cfg.MakerFeeRate = decimal.NewFromFloat(0.0002) // 2.0 bps
@@ -209,6 +216,9 @@ func (s *SimBroker) SubmitLimitEntry(intent model.OrderIntent) (bool, error) {
 	if s.WeeklyBreakerTripped || s.isWeeklyDrawdownBreachedLocked() {
 		return false, fmt.Errorf("weekly circuit breaker active")
 	}
+	if !s.Cfg.Unconstrained && (s.PeakBreakerTripped || s.isPeakDrawdownBreachedLocked()) {
+		return false, fmt.Errorf("peak drawdown kill-switch latched")
+	}
 	if s.calculateRealEffectiveEquityLocked().LessThanOrEqual(decimal.Zero) {
 		return false, fmt.Errorf("account equity depleted")
 	}
@@ -227,6 +237,17 @@ func (s *SimBroker) SubmitLimitEntry(intent model.OrderIntent) (bool, error) {
 	}
 	if activeCount >= s.Cfg.MaxSlots {
 		return false, fmt.Errorf("max slots (%d) occupied", s.Cfg.MaxSlots)
+	}
+
+	if !s.Cfg.Unconstrained {
+		refTime := intent.CreatedAt
+		if refTime.IsZero() {
+			refTime = s.CurrentSimTime
+		}
+		capDec := protection.EvaluateEntryHardCaps(intent, s.buildExposureSnapshotLocked(refTime), s.Cfg.HardCaps)
+		if !capDec.Allowed {
+			return false, &protection.EntryHardCapError{Code: capDec.ReasonCode, Detail: capDec.Detail}
+		}
 	}
 
 	timeoutDur := intent.LimitTTL
@@ -248,6 +269,9 @@ func (s *SimBroker) SubmitLimitEntry(intent model.OrderIntent) (bool, error) {
 		TimeoutTime:    timeout,
 	}
 	s.Stats.Submitted++
+	if !s.Cfg.Unconstrained {
+		s.DailyOrdersCount++
+	}
 
 	return true, nil
 }
@@ -337,7 +361,10 @@ func (s *SimBroker) ProcessCandleBatch(candles []data.HistoricalCandle, barIndex
 		s.WeekStartEquityUSDT = s.calculateRealEffectiveEquityLocked()
 		s.WeeklyBreakerTripped = false
 	}
-	if s.isDailyDrawdownBreachedLocked() || s.isWeeklyDrawdownBreachedLocked() {
+	daily := s.isDailyDrawdownBreachedLocked()
+	weekly := s.isWeeklyDrawdownBreachedLocked()
+	peak := !s.Cfg.Unconstrained && s.isPeakDrawdownBreachedLocked()
+	if daily || weekly || peak {
 		s.PendingOrders = make(map[string]*SimPendingOrder)
 	}
 	openSizingEq := s.calculateEffectiveEquityLocked()
@@ -749,7 +776,10 @@ func (s *SimBroker) ProcessCandleBatch(candles []data.HistoricalCandle, barIndex
 		}
 	}
 
-	if s.isDailyDrawdownBreachedLocked() || s.isWeeklyDrawdownBreachedLocked() {
+	daily = s.isDailyDrawdownBreachedLocked()
+	weekly = s.isWeeklyDrawdownBreachedLocked()
+	peak = !s.Cfg.Unconstrained && s.isPeakDrawdownBreachedLocked()
+	if daily || weekly || peak {
 		s.PendingOrders = make(map[string]*SimPendingOrder)
 	}
 }
@@ -932,6 +962,7 @@ func (s *SimBroker) recordClosedTradeLocked(
 		EntryMode:             entryMode,
 		SubReason:             pos.SubReason,
 		EntryFundingRate:      pos.EntryFundingRate,
+		ConfigHash:            s.Cfg.ConfigHash,
 	}
 
 	s.ClosedTrades = append(s.ClosedTrades, rec)
@@ -994,6 +1025,66 @@ func (s *SimBroker) isWeeklyDrawdownBreachedLocked() bool {
 	return breached
 }
 
+func (s *SimBroker) isPeakDrawdownBreachedLocked() bool {
+	eff := s.calculateRealEffectiveEquityLocked()
+	newPeak, ddNonNeg := protection.UpdatePeakAndDrawdownPct(s.PeakEffectiveEquityUSDT, eff)
+	s.PeakEffectiveEquityUSDT = newPeak
+	if s.PeakBreakerTripped {
+		return true
+	}
+	if s.Cfg.Unconstrained || s.Cfg.MaxPeakDrawdownPct >= 0 || newPeak.LessThanOrEqual(decimal.Zero) {
+		return false
+	}
+	if -ddNonNeg <= s.Cfg.MaxPeakDrawdownPct {
+		s.PeakBreakerTripped = true
+		return true
+	}
+	return false
+}
+
+func (s *SimBroker) buildExposureSnapshotLocked(now time.Time) protection.ExposureSnapshot {
+	epochDay := now.UTC().Unix() / 86400
+	if epochDay != s.DailyOrdersEpochDay {
+		s.DailyOrdersEpochDay = epochDay
+		s.DailyOrdersCount = 0
+	}
+	existing := make([]protection.PositionExposure, 0, len(s.OpenPositions)+len(s.PendingOrders))
+	for _, pos := range s.OpenPositions {
+		if pos == nil || pos.Qty.LessThanOrEqual(decimal.Zero) {
+			continue
+		}
+		existing = append(existing, protection.PositionExposure{
+			Side:       pos.Side,
+			Qty:        pos.Qty,
+			EntryPrice: pos.EntryPrice,
+			SLPrice:    pos.CurrentSLPrice,
+			IsOpen:     true,
+		})
+	}
+	for _, ord := range s.PendingOrders {
+		if ord == nil {
+			continue
+		}
+		existing = append(existing, protection.PositionExposure{
+			Side:           ord.Intent.Side,
+			Qty:            ord.Intent.Qty,
+			EntryPrice:     ord.Intent.LimitPrice,
+			SLPrice:        ord.Intent.SLPrice,
+			IsOpen:         false,
+			EntryOrderType: s.effectivePendingOrderType(ord),
+		})
+	}
+	return protection.ExposureSnapshot{
+		HeatEquityUSDT:       s.RealizedEquityUSDT,
+		NotionalEquityUSDT:   s.calculateRealEffectiveEquityLocked(),
+		MakerFeeRate:         s.Cfg.MakerFeeRate,
+		TakerFeeRate:         s.Cfg.TakerFeeRate,
+		SlippageRate:         s.Cfg.SlippageRate,
+		Existing:             existing,
+		DailyOrdersSubmitted: s.DailyOrdersCount,
+	}
+}
+
 // ExecutionBroker Interface Implementation:
 func (s *SimBroker) GetEffectiveTotalEquityUSDT() decimal.Decimal {
 	s.Mu.Lock()
@@ -1051,7 +1142,10 @@ func (s *SimBroker) GetDailyTotalDrawdownPct() float64 {
 func (s *SimBroker) IsCircuitBreakerTripped() bool {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
-	return s.isDailyDrawdownBreachedLocked() || s.isWeeklyDrawdownBreachedLocked()
+	daily := s.isDailyDrawdownBreachedLocked()
+	weekly := s.isWeeklyDrawdownBreachedLocked()
+	peak := !s.Cfg.Unconstrained && s.isPeakDrawdownBreachedLocked()
+	return daily || weekly || peak
 }
 
 // GetWeeklyTotalDrawdownPct returns current equity return fraction vs Monday 00:00 UTC baseline.

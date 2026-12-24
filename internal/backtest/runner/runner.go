@@ -21,6 +21,7 @@ import (
 	"trml/internal/backtest/report"
 	"trml/internal/backtest/simbroker"
 	"trml/internal/backtest/validation"
+	"trml/internal/broker/protection"
 	"trml/internal/config"
 	"trml/internal/model"
 	"trml/internal/scanner"
@@ -593,9 +594,11 @@ func BuildEngineConfigs(ds *LoadedDataset, opts RunOptions) (strategy.EvaluatorC
 		evalCfg.SLV6.EntryOrderType = "MARKET"
 	}
 	if opts.Unconstrained {
+		brokerCfg.Unconstrained = true
 		brokerCfg.MaxSlots = 1000
 		brokerCfg.MaxDailyDrawdownPct = -1.0
 		brokerCfg.MaxWeeklyDrawdownPct = 0.0
+		brokerCfg.MaxPeakDrawdownPct = 0.0
 		evalCfg.MaxSlots = 1000
 		evalCfg.MaxDirectionalSlots = 0
 		evalCfg.MaxEntriesPerCycle = 0
@@ -1440,11 +1443,21 @@ func BuildSimBrokerConfigFromAppConfig(cfg *config.Config, equity float64) simbr
 		candleDur = 15 * time.Minute
 	}
 
+	cfgHash, _ := cfg.StrategyConfigFingerprint()
 	return simbroker.SimBrokerConfig{
-		InitialEquityUSDT:       eqDec,
-		MaxSlots:                cfg.MaxSlots,
-		MaxDailyDrawdownPct:     maxDD,
-		MaxWeeklyDrawdownPct:    cfg.MaxWeeklyDrawdown,
+		InitialEquityUSDT:    eqDec,
+		MaxSlots:             cfg.MaxSlots,
+		MaxDailyDrawdownPct:  maxDD,
+		MaxWeeklyDrawdownPct: cfg.MaxWeeklyDrawdown,
+		MaxPeakDrawdownPct:   cfg.MaxPeakDrawdownPct,
+		HardCaps: protection.HardRiskCaps{
+			MaxDirectionalHeatPct:      cfg.MaxDirectionalHeatPct,
+			MaxTotalHeatPct:            cfg.MaxTotalHeatPct,
+			MaxGrossNotionalMult:       cfg.MaxGrossNotionalEquityMult,
+			MaxSingleOrderNotionalMult: cfg.MaxSingleOrderNotionalMult,
+			MaxOrdersPerDay:            cfg.MaxOrdersPerDay,
+		},
+		ConfigHash:              cfgHash,
 		AccountLeverage:         cfg.Leverage,
 		EntryOrderType:          entryOrderType,
 		MakerFeeRate:            cfg.MakerFeeRate,

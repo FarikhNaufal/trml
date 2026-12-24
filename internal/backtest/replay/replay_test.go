@@ -79,6 +79,7 @@ func TestSimBrokerFixedEquityAvailableBalanceDeductsUsedMargin(t *testing.T) {
 		MaxSlots:              5,
 		AccountLeverage:       10.0,
 		EquityModeCompounding: false,
+		Unconstrained:         true,
 	})
 
 	ok, err := sim.SubmitLimitEntry(model.OrderIntent{

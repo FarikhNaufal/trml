@@ -13,6 +13,10 @@ type SimBrokerConfig struct {
 	MaxSlots                  int
 	MaxDailyDrawdownPct       float64
 	MaxWeeklyDrawdownPct      float64
+	MaxPeakDrawdownPct        float64
+	HardCaps                  protection.HardRiskCaps
+	Unconstrained             bool
+	ConfigHash                string
 	AccountLeverage           float64
 	EntryOrderType            string          // "LIMIT" or "MARKET"
 	MakerFeeRate              decimal.Decimal // default 0.0002 (2.0 bps)

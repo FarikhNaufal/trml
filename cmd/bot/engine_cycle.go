@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/shopspring/decimal"
+	"trml/internal/broker/protection"
 	"trml/internal/exchange"
 	"trml/internal/indicator"
 	"trml/internal/model"
@@ -813,7 +815,11 @@ func (e *BotEngine) evaluateDuoBarWithData(
 			if !reserved || reserveErr != nil {
 				rec.decision = "REJECT"
 				rec.reason = "BROKER_REJECTED"
-				if reserveErr != nil {
+				var capErr *protection.EntryHardCapError
+				if errors.As(reserveErr, &capErr) {
+					rec.reason = capErr.Code
+					rec.subReason = capErr.Detail
+				} else if reserveErr != nil {
 					rec.subReason = reserveErr.Error()
 				}
 				finalResults = append(finalResults, rec)
@@ -831,7 +837,11 @@ func (e *BotEngine) evaluateDuoBarWithData(
 			} else {
 				rec.decision = "REJECT"
 				rec.reason = "BROKER_REJECTED"
-				if submitErr != nil {
+				var capErr *protection.EntryHardCapError
+				if errors.As(submitErr, &capErr) {
+					rec.reason = capErr.Code
+					rec.subReason = capErr.Detail
+				} else if submitErr != nil {
 					rec.subReason = submitErr.Error()
 				}
 			}

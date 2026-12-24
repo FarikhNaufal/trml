@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1287,5 +1288,139 @@ func TestRunLiveExchangeSafetyPreflight(t *testing.T) {
 		func(context.Context) (exchange.APIKeyPermissions, error) { return validPerms, nil },
 	); err != nil {
 		t.Fatalf("expected mainnet valid key + One-Way pass, got %v", err)
+	}
+}
+
+func TestStage4_RestartPersistence_DailyOrderCapPeakKillSwitchAndConfigHash(t *testing.T) {
+	strategyPath := filepath.Join("..", "..", config.DefaultStrategyConfigPath)
+	cfg, err := config.LoadConfigFile(strategyPath)
+	if err != nil {
+		t.Fatalf("LoadConfigFile(%s): %v", strategyPath, err)
+	}
+	cfg.DryRun = true
+	cfg.InitialEquity = decimal.NewFromInt(200)
+	cfgHash, _ := cfg.StrategyConfigFingerprint()
+	if len(cfgHash) != 64 {
+		t.Fatalf("expected 64-char SHA-256 configHash, got %q", cfgHash)
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "stage4_restart.db")
+	db, err := storage.OpenDB(dbPath)
+	if err != nil {
+		t.Fatalf("OpenDB: %v", err)
+	}
+	repo := storage.NewRepository(db)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	todayEpoch := now.Unix() / 86400
+
+	// 1. Dry-run daily order cap persists across restart (15 -> 16th rejected; next UTC day allowed).
+	eng1 := &BotEngine{cfg: cfg, configHash: cfgHash, repo: repo, evaluatorCfg: strategy.FromAppConfig(*cfg)}
+	eng1.initDryRunBroker(ctx, strategy.BuildDuoExitProfiles(cfg), now)
+	eng1.recoverSessionDrawdownStates(ctx)
+	eng1.dryRunBroker.SetDailyOrderCount(todayEpoch, 15)
+	if err := repo.SaveDailyOrderCountForMode(ctx, "DRY_RUN", todayEpoch, 15); err != nil {
+		t.Fatalf("SaveDailyOrderCountForMode: %v", err)
+	}
+	// Persist a latched peak drawdown kill-switch too.
+	if err := repo.SavePeakStateForMode(ctx, "DRY_RUN", decimal.NewFromInt(200), true); err != nil {
+		t.Fatalf("SavePeakStateForMode: %v", err)
+	}
+	// Close a trade to verify config_hash is persisted into trade_ledger.
+	eng1.dryRunBroker.Mu.Lock()
+	eng1.dryRunBroker.OpenPositions["BTCUSDT"] = &broker.VirtualOpenPosition{
+		ClientOrderID:  "DRY_CFG_HASH_1",
+		Symbol:         "BTCUSDT",
+		Side:           model.SideLong,
+		StrategyID:     strategy.StrategyIDSLV2CTA4hLong,
+		Qty:            decimal.NewFromFloat(0.1),
+		InitialQty:     decimal.NewFromFloat(0.1),
+		EntryPrice:     decimal.NewFromInt(100),
+		CurrentSLPrice: decimal.NewFromInt(95),
+		InitialSLPrice: decimal.NewFromInt(95),
+		LastMarkPrice:  decimal.NewFromInt(105),
+		OpenTime:       now.Add(-time.Hour),
+	}
+	eng1.dryRunBroker.Mu.Unlock()
+	if !eng1.dryRunBroker.ClosePositionByStrategy("BTCUSDT", strategy.StrategyIDSLV2CTA4hLong, "TRAILING_STOP", decimal.NewFromInt(105), now) {
+		t.Fatalf("expected ClosePositionByStrategy to succeed")
+	}
+	eng1.dryRunBroker.Close()
+	_ = db.Close()
+
+	// Reboot second BotEngine on the SAME SQLite DB.
+	db2, err := storage.OpenDB(dbPath)
+	if err != nil {
+		t.Fatalf("reopen OpenDB: %v", err)
+	}
+	defer func() { _ = db2.Close() }()
+	repo2 := storage.NewRepository(db2)
+
+	var gotTradeHash string
+	if err := db2.RawConn().QueryRowContext(ctx, `SELECT config_hash FROM trade_ledger WHERE client_order_id = 'DRY_CFG_HASH_1'`).Scan(&gotTradeHash); err != nil {
+		t.Fatalf("query trade_ledger config_hash: %v", err)
+	}
+	if gotTradeHash != cfgHash {
+		t.Fatalf("expected persisted DRY_RUN config_hash %q, got %q", cfgHash, gotTradeHash)
+	}
+
+	eng2 := &BotEngine{cfg: cfg, configHash: cfgHash, repo: repo2, evaluatorCfg: strategy.FromAppConfig(*cfg)}
+	eng2.initDryRunBroker(ctx, strategy.BuildDuoExitProfiles(cfg), now)
+	eng2.recoverSessionDrawdownStates(ctx)
+	defer eng2.dryRunBroker.Close()
+
+	if !eng2.dryRunBroker.PeakBreakerTripped {
+		t.Fatalf("expected DRY_RUN PeakBreakerTripped restored across restart")
+	}
+	if ok, err := eng2.dryRunBroker.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID:  "BLOCKED_BY_PEAK",
+		Symbol:         "ETHUSDT",
+		Side:           model.SideLong,
+		Qty:            decimal.NewFromFloat(0.1),
+		LimitPrice:     decimal.NewFromInt(100),
+		SLPrice:        decimal.NewFromInt(95),
+		EntryOrderType: "LIMIT",
+		CreatedAt:      now,
+	}); ok || err == nil {
+		t.Fatalf("expected entry blocked by restored DRY_RUN peak kill-switch")
+	}
+
+	// Explicit RESET_PEAK_EQUITY_ON_BOOT=true clears peak kill-switch, but daily order cap (15) MUST STILL block today's 16th order!
+	cfgReset := *cfg
+	cfgReset.ResetPeakEquityOnBoot = true
+	eng3 := &BotEngine{cfg: &cfgReset, configHash: cfgHash, repo: repo2, evaluatorCfg: strategy.FromAppConfig(cfgReset)}
+	eng3.initDryRunBroker(ctx, strategy.BuildDuoExitProfiles(&cfgReset), now)
+	eng3.recoverSessionDrawdownStates(ctx)
+	defer eng3.dryRunBroker.Close()
+
+	if eng3.dryRunBroker.PeakBreakerTripped {
+		t.Fatalf("expected RESET_PEAK_EQUITY_ON_BOOT=true to clear DRY_RUN PeakBreakerTripped")
+	}
+	ok, err := eng3.dryRunBroker.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID:  "BLOCKED_BY_DAILY_CAP",
+		Symbol:         "SOLUSDT",
+		Side:           model.SideLong,
+		Qty:            decimal.NewFromFloat(0.1),
+		LimitPrice:     decimal.NewFromInt(100),
+		SLPrice:        decimal.NewFromInt(95),
+		EntryOrderType: "LIMIT",
+		CreatedAt:      now,
+	})
+	var capErr *protection.EntryHardCapError
+	if ok || !errors.As(err, &capErr) || capErr.Code != "MAX_DAILY_ORDERS_CAP" {
+		t.Fatalf("expected 16th order rejected by restored MAX_DAILY_ORDERS_CAP, got ok=%v err=%v", ok, err)
+	}
+	// Next UTC day resets daily order counter cleanly and allows entry.
+	if ok, err := eng3.dryRunBroker.SubmitLimitEntry(model.OrderIntent{
+		ClientOrderID:  "NEXT_DAY_OK",
+		Symbol:         "SOLUSDT",
+		Side:           model.SideLong,
+		Qty:            decimal.NewFromFloat(0.1),
+		LimitPrice:     decimal.NewFromInt(100),
+		SLPrice:        decimal.NewFromInt(95),
+		EntryOrderType: "LIMIT",
+		CreatedAt:      now.Add(24 * time.Hour),
+	}); !ok || err != nil {
+		t.Fatalf("expected next UTC day entry allowed, got ok=%v err=%v", ok, err)
 	}
 }

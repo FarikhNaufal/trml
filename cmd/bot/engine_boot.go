@@ -533,7 +533,26 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 				broker.EnrichTradeRecordWithFunding(ctx, e.client.FetchFundingIncome, rec)
 				exitReason = rec.ExitReason
 				closedAt = rec.ClosedAt
-				if logErr := repo.LogTradeForMode(ctx, liveMode, rec.ClientOrderID, rec.Symbol, rec.Side, rec.Qty, rec.EntryPrice, rec.ExitPrice, rec.SLPrice, rec.TPPrice, rec.NetPnL, rec.ExitReason, rec.OpenedAt, rec.ClosedAt, rec.MAE, rec.MFE, rec.SignalAuditID, rec.StrategyID); logErr != nil {
+				if logErr := repo.LogTradeRecord(ctx, storage.TradeLedgerRecord{
+					Mode:          liveMode,
+					ClientOrderID: rec.ClientOrderID,
+					Symbol:        rec.Symbol,
+					Side:          rec.Side,
+					StrategyID:    rec.StrategyID,
+					ConfigHash:    e.configHash,
+					Qty:           rec.Qty,
+					EntryPrice:    rec.EntryPrice,
+					ExitPrice:     rec.ExitPrice,
+					SLPrice:       rec.SLPrice,
+					TPPrice:       rec.TPPrice,
+					NetPnL:        rec.NetPnL,
+					ExitReason:    rec.ExitReason,
+					OpenedAt:      rec.OpenedAt,
+					ClosedAt:      rec.ClosedAt,
+					MAE:           rec.MAE,
+					MFE:           rec.MFE,
+					SignalAuditID: rec.SignalAuditID,
+				}); logErr != nil {
 					slog.Warn("reconcile: failed to log recovered offline-closed LIVE trade", "symbol", sym, "err", logErr)
 				}
 				slog.Info("reconcile: recovered offline-closed LIVE trade from userTrades", "symbol", sym, "exitPrice", rec.ExitPrice, "netPnL", rec.NetPnL, "exitReason", rec.ExitReason)

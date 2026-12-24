@@ -37,7 +37,7 @@ func TestDryRunBrokerFullCrashRecoveryIntegration(t *testing.T) {
 	// =========================================================================
 	// TAHAP 1: Bot Instance 1 Berjalan Normal
 	// =========================================================================
-	b1 := broker.NewDryRunBroker(decimal.NewFromFloat(125.0), cfg)
+	b1 := broker.NewDryRunBroker(decimal.NewFromFloat(500.0), cfg)
 	b1.OnPositionSavedFn = func(pos broker.VirtualOpenPosition) {
 		_ = repo.SaveDryRunPosition(ctx, storage.StoredDryRunPosition{
 			ClientOrderID:    pos.ClientOrderID,

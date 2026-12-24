@@ -57,6 +57,8 @@ type DryRunConfig struct {
 	MaxSlots                 int
 	MaxDailyDrawdownPct      float64
 	MaxWeeklyDrawdownPct     float64
+	MaxPeakDrawdownPct       float64
+	HardCaps                 protection.HardRiskCaps
 	AccountLeverage          float64
 	BreakEvenTriggerATR      float64
 	Tier1BEEnabled           bool
@@ -141,12 +143,17 @@ type DryRunBroker struct {
 	PeakEffectiveEquityUSDT      decimal.Decimal
 	CircuitBreakerTripped        bool
 	WeeklyBreakerTripped         bool
+	PeakBreakerTripped           bool
+	DailyOrdersEpochDay          int64
+	DailyOrdersCount             int
 	RiskStateRecoveryFailed      bool
 	RiskStateRecoveryReason      string
 	PendingOrders                map[string]*VirtualPendingOrder
 	OpenPositions                map[string]*VirtualOpenPosition
 	OnTradeClosedFn              func(rec TradeClosedRecord)
 	OnTradeCloseAtomicFn         func(rec TradeClosedRecord) error
+	OnPeakStateChangedFn         func(peakEquity decimal.Decimal, breakerTripped bool)
+	OnDailyOrderCountChangedFn   func(epochDay int64, count int)
 	OnSlippageRecordedFn         func(rec model.ExecutionSlippageRecord)
 	OnOrderLifecycleFn           func(rec model.ExecutionOrderLifecycle)
 	OnCooldownRecordedFn         func(symbol string, closedAt time.Time, exitReason string)
@@ -165,6 +172,8 @@ type DryRunBroker struct {
 	eventWg                 sync.WaitGroup
 	asyncWg                 sync.WaitGroup
 	eventMu                 sync.Mutex
+	peakNotifyMu            sync.Mutex
+	orderCountNotifyMu      sync.Mutex
 	acceptClosed            bool
 	eventClosed             bool
 	lastPeriodicSync        time.Time
@@ -482,6 +491,8 @@ func NewDryRunBroker(initialEquity decimal.Decimal, cfg DryRunConfig) *DryRunBro
 	if cfg.MaxDailyDrawdownPct == 0 {
 		cfg.MaxDailyDrawdownPct = -0.05
 	}
+	cfg.MaxPeakDrawdownPct = protection.NormalizePeakDrawdownLimit(cfg.MaxPeakDrawdownPct)
+	cfg.HardCaps = protection.NormalizeHardRiskCaps(cfg.HardCaps)
 	if cfg.AccountLeverage <= 0 {
 		cfg.AccountLeverage = 8.0
 	}
@@ -607,6 +618,9 @@ func (d *DryRunBroker) SubmitLimitEntry(intent model.OrderIntent) (bool, error) 
 	if d.isWeeklyDrawdownBreachedLocked() {
 		return false, fmt.Errorf("weekly circuit breaker active")
 	}
+	if d.PeakBreakerTripped || d.isPeakDrawdownBreachedLocked() {
+		return false, fmt.Errorf("peak drawdown kill-switch latched")
+	}
 	if _, exists := d.OpenPositions[intent.Symbol]; exists {
 		return false, fmt.Errorf("position already open for symbol %s", intent.Symbol)
 	}
@@ -621,6 +635,15 @@ func (d *DryRunBroker) SubmitLimitEntry(intent model.OrderIntent) (bool, error) 
 	}
 	if activeCount >= d.Cfg.MaxSlots {
 		return false, fmt.Errorf("all %d slots are occupied", d.Cfg.MaxSlots)
+	}
+
+	nowUTC := intent.CreatedAt.UTC()
+	if intent.CreatedAt.IsZero() {
+		nowUTC = time.Now().UTC()
+	}
+	capDec := protection.EvaluateEntryHardCaps(intent, d.buildExposureSnapshotLocked(nowUTC), d.Cfg.HardCaps)
+	if !capDec.Allowed {
+		return false, &protection.EntryHardCapError{Code: capDec.ReasonCode, Detail: capDec.Detail}
 	}
 
 	if strings.EqualFold(effOrderType, "MARKET") {
@@ -670,6 +693,8 @@ func (d *DryRunBroker) SubmitLimitEntry(intent model.OrderIntent) (bool, error) 
 			LastFundingEpoch: now.UTC().Unix() / d.fundingEpochIntervalSec(intent.Symbol),
 		}
 		d.OpenPositions[intent.Symbol] = pos
+		d.DailyOrdersCount++
+		d.notifyDailyOrderCountChangedLocked()
 
 		d.enqueuePositionEvent(PositionEvent{
 			Type: PositionEventSave,
@@ -735,6 +760,8 @@ func (d *DryRunBroker) SubmitLimitEntry(intent model.OrderIntent) (bool, error) 
 		GTXValidated:   gtxValidated,
 	}
 	d.PendingOrders[intent.Symbol] = pendingOrd
+	d.DailyOrdersCount++
+	d.notifyDailyOrderCountChangedLocked()
 	subAt := intent.CreatedAt
 	if subAt.IsZero() {
 		subAt = time.Now().UTC()
@@ -771,6 +798,158 @@ func (d *DryRunBroker) isWeeklyDrawdownBreachedLocked() bool {
 		d.WeeklyBreakerTripped = true
 	}
 	return breached
+}
+
+func (d *DryRunBroker) evaluatePeakStateLocked() (breached bool, peakChanged bool, trippedChanged bool) {
+	effectiveEquity := d.calculateEffectiveEquityLocked()
+	prevPeak := d.PeakEffectiveEquityUSDT
+	prevTripped := d.PeakBreakerTripped
+
+	newPeak, ddNonNeg := protection.UpdatePeakAndDrawdownPct(prevPeak, effectiveEquity)
+	d.PeakEffectiveEquityUSDT = newPeak
+	peakChanged = newPeak.GreaterThan(prevPeak)
+
+	if d.PeakBreakerTripped {
+		return true, peakChanged, false
+	}
+	if d.Cfg.MaxPeakDrawdownPct >= 0 || newPeak.LessThanOrEqual(decimal.Zero) {
+		return false, peakChanged, false
+	}
+	if -ddNonNeg <= d.Cfg.MaxPeakDrawdownPct {
+		d.PeakBreakerTripped = true
+		trippedChanged = !prevTripped
+		slog.Warn("DRY_RUN PEAK DRAWDOWN KILL-SWITCH LATCHED",
+			"peakEquity", newPeak, "effectiveEquity", effectiveEquity,
+			"drawdownPct", -ddNonNeg, "limitPct", d.Cfg.MaxPeakDrawdownPct)
+		return true, peakChanged, trippedChanged
+	}
+	return false, peakChanged, false
+}
+
+func (d *DryRunBroker) notifyPeakStateChangedLocked(peakChanged, trippedChanged bool) {
+	if (!peakChanged && !trippedChanged) || d.OnPeakStateChangedFn == nil {
+		return
+	}
+	cb := d.OnPeakStateChangedFn
+	d.goAsync(func() {
+		d.peakNotifyMu.Lock()
+		defer d.peakNotifyMu.Unlock()
+		d.Mu.Lock()
+		latestPeak := d.PeakEffectiveEquityUSDT
+		latestTripped := d.PeakBreakerTripped
+		d.Mu.Unlock()
+		cb(latestPeak, latestTripped)
+	})
+}
+
+func (d *DryRunBroker) isPeakDrawdownBreachedLocked() bool {
+	breached, peakChanged, trippedChanged := d.evaluatePeakStateLocked()
+	d.notifyPeakStateChangedLocked(peakChanged, trippedChanged)
+	return breached
+}
+
+// SetPeakState restores persisted high-water mark equity and peak kill-switch flag at boot.
+func (d *DryRunBroker) SetPeakState(peak decimal.Decimal, tripped bool) {
+	d.Mu.Lock()
+	defer d.Mu.Unlock()
+	if peak.GreaterThan(d.PeakEffectiveEquityUSDT) {
+		d.PeakEffectiveEquityUSDT = peak
+	} else if peak.IsZero() && !tripped {
+		d.PeakEffectiveEquityUSDT = d.calculateEffectiveEquityLocked()
+	}
+	if tripped {
+		d.PeakBreakerTripped = true
+	} else if peak.IsZero() {
+		d.PeakBreakerTripped = false
+	}
+}
+
+// SetDailyOrderCount hydrates the UTC-day entry order counter monotonically from persistent storage.
+func (d *DryRunBroker) SetDailyOrderCount(epochDay int64, count int) {
+	if epochDay <= 0 || count < 0 {
+		return
+	}
+	d.Mu.Lock()
+	defer d.Mu.Unlock()
+	if epochDay > d.DailyOrdersEpochDay {
+		d.DailyOrdersEpochDay = epochDay
+		d.DailyOrdersCount = count
+	} else if epochDay == d.DailyOrdersEpochDay && count > d.DailyOrdersCount {
+		d.DailyOrdersCount = count
+	}
+}
+
+// GetDailyOrderCount returns the current UTC epoch day and submitted entry order count.
+func (d *DryRunBroker) GetDailyOrderCount() (int64, int) {
+	d.Mu.Lock()
+	defer d.Mu.Unlock()
+	return d.DailyOrdersEpochDay, d.DailyOrdersCount
+}
+
+func (d *DryRunBroker) notifyDailyOrderCountChangedLocked() {
+	if d.OnDailyOrderCountChangedFn == nil || d.DailyOrdersEpochDay <= 0 {
+		return
+	}
+	cb := d.OnDailyOrderCountChangedFn
+	d.goAsync(func() {
+		d.orderCountNotifyMu.Lock()
+		defer d.orderCountNotifyMu.Unlock()
+		d.Mu.Lock()
+		day := d.DailyOrdersEpochDay
+		cnt := d.DailyOrdersCount
+		d.Mu.Unlock()
+		cb(day, cnt)
+	})
+}
+
+func (d *DryRunBroker) buildExposureSnapshotLocked(now time.Time) protection.ExposureSnapshot {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	epochDay := now.UTC().Unix() / 86400
+	if !d.RiskStateRecoveryFailed && epochDay != d.DailyOrdersEpochDay {
+		d.DailyOrdersEpochDay = epochDay
+		d.DailyOrdersCount = 0
+	}
+	existing := make([]protection.PositionExposure, 0, len(d.OpenPositions)+len(d.PendingOrders))
+	for _, pos := range d.OpenPositions {
+		if pos == nil || pos.Qty.LessThanOrEqual(decimal.Zero) {
+			continue
+		}
+		existing = append(existing, protection.PositionExposure{
+			Side:       pos.Side,
+			Qty:        pos.Qty,
+			EntryPrice: pos.EntryPrice,
+			SLPrice:    pos.CurrentSLPrice,
+			IsOpen:     true,
+		})
+	}
+	for _, ord := range d.PendingOrders {
+		if ord == nil {
+			continue
+		}
+		remQty := ord.Intent.Qty.Sub(ord.FilledQty)
+		if remQty.LessThanOrEqual(decimal.Zero) {
+			continue
+		}
+		existing = append(existing, protection.PositionExposure{
+			Side:           ord.Intent.Side,
+			Qty:            remQty,
+			EntryPrice:     ord.Intent.LimitPrice,
+			SLPrice:        ord.Intent.SLPrice,
+			IsOpen:         false,
+			EntryOrderType: effectiveEntryOrderType(ord.Intent.EntryOrderType, d.Cfg.EntryOrderType),
+		})
+	}
+	return protection.ExposureSnapshot{
+		HeatEquityUSDT:       d.RealizedEquityUSDT,
+		NotionalEquityUSDT:   d.calculateEffectiveEquityLocked(),
+		MakerFeeRate:         decimal.NewFromFloat(d.Cfg.MakerFeeRate),
+		TakerFeeRate:         decimal.NewFromFloat(d.Cfg.TakerFeeRate),
+		SlippageRate:         decimal.NewFromFloat(d.Cfg.SlippageRate),
+		Existing:             existing,
+		DailyOrdersSubmitted: d.DailyOrdersCount,
+	}
 }
 
 func (d *DryRunBroker) cancelAllPendingOrdersLocked(reason string) {
@@ -824,7 +1003,7 @@ func (d *DryRunBroker) OnRealtimeTick(
 		if pos, ok := d.OpenPositions[symbol]; ok {
 			pos.LastMarkPrice = decimal.NewFromFloat(markPrice)
 			pos.MarkUpdatedAt = now
-			d.PeakEffectiveEquityUSDT, _ = protection.UpdatePeakAndDrawdownPct(d.PeakEffectiveEquityUSDT, d.calculateEffectiveEquityLocked())
+			_ = d.isPeakDrawdownBreachedLocked()
 
 			entryF, _ := pos.EntryPrice.Float64()
 			if entryF > 0 {
@@ -882,8 +1061,15 @@ func (d *DryRunBroker) OnRealtimeTick(
 		}
 	}
 
-	if (d.RiskStateRecoveryFailed || d.isDailyDrawdownBreachedLocked() || d.isWeeklyDrawdownBreachedLocked()) && len(d.PendingOrders) > 0 {
-		d.cancelAllPendingOrdersLocked("CIRCUIT_BREAKER_BREACHED")
+	daily := d.isDailyDrawdownBreachedLocked()
+	weekly := d.isWeeklyDrawdownBreachedLocked()
+	peak := d.isPeakDrawdownBreachedLocked()
+	if (d.RiskStateRecoveryFailed || daily || weekly || peak) && len(d.PendingOrders) > 0 {
+		reason := "CIRCUIT_BREAKER_BREACHED"
+		if peak || d.PeakBreakerTripped {
+			reason = "PEAK_DRAWDOWN_KILL_SWITCH"
+		}
+		d.cancelAllPendingOrdersLocked(reason)
 	}
 
 	// 1. Evaluasi Antrean Limit Order Masuk (Solusi P1-1 & P1-2)
@@ -1562,7 +1748,7 @@ func (d *DryRunBroker) closePositionAtLocked(pos *VirtualOpenPosition, exitPrice
 
 	delete(d.OpenPositions, pos.Symbol)
 	delete(d.appliedFundingEpochs, pos.Symbol)
-	d.PeakEffectiveEquityUSDT, _ = protection.UpdatePeakAndDrawdownPct(d.PeakEffectiveEquityUSDT, d.calculateEffectiveEquityLocked())
+	_ = d.isPeakDrawdownBreachedLocked()
 	_ = d.isDailyDrawdownBreachedLocked()
 
 	if d.OnTradeCloseAtomicFn != nil {
@@ -1715,8 +1901,9 @@ func (d *DryRunBroker) SetPeakEffectiveEquityUSDT(peak decimal.Decimal) {
 func (d *DryRunBroker) GetDrawdownFromPeakPct() float64 {
 	d.Mu.Lock()
 	defer d.Mu.Unlock()
-	var dd float64
-	d.PeakEffectiveEquityUSDT, dd = protection.UpdatePeakAndDrawdownPct(d.PeakEffectiveEquityUSDT, d.calculateEffectiveEquityLocked())
+	_, peakChanged, trippedChanged := d.evaluatePeakStateLocked()
+	d.notifyPeakStateChangedLocked(peakChanged, trippedChanged)
+	_, dd := protection.UpdatePeakAndDrawdownPct(d.PeakEffectiveEquityUSDT, d.calculateEffectiveEquityLocked())
 	return dd
 }
 
@@ -1751,7 +1938,10 @@ func (d *DryRunBroker) IsRiskStateRecoveryFailed() bool {
 func (d *DryRunBroker) IsCircuitBreakerTripped() bool {
 	d.Mu.Lock()
 	defer d.Mu.Unlock()
-	return d.RiskStateRecoveryFailed || d.isDailyDrawdownBreachedLocked() || d.isWeeklyDrawdownBreachedLocked()
+	daily := d.isDailyDrawdownBreachedLocked()
+	weekly := d.isWeeklyDrawdownBreachedLocked()
+	peak := d.isPeakDrawdownBreachedLocked()
+	return d.RiskStateRecoveryFailed || daily || weekly || peak
 }
 
 // GetWeeklyTotalDrawdownPct returns current equity return fraction vs Monday 00:00 UTC baseline.
@@ -1840,8 +2030,15 @@ func (d *DryRunBroker) CheckTimeouts(now time.Time) {
 		}
 	}()
 
-	if (d.isDailyDrawdownBreachedLocked() || d.isWeeklyDrawdownBreachedLocked()) && len(d.PendingOrders) > 0 {
-		d.cancelAllPendingOrdersLocked("CIRCUIT_BREAKER_BREACHED")
+	daily := d.isDailyDrawdownBreachedLocked()
+	weekly := d.isWeeklyDrawdownBreachedLocked()
+	peak := d.isPeakDrawdownBreachedLocked()
+	if (daily || weekly || peak) && len(d.PendingOrders) > 0 {
+		reason := "CIRCUIT_BREAKER_BREACHED"
+		if peak || d.PeakBreakerTripped {
+			reason = "PEAK_DRAWDOWN_KILL_SWITCH"
+		}
+		d.cancelAllPendingOrdersLocked(reason)
 	}
 
 	for sym, ord := range d.PendingOrders {

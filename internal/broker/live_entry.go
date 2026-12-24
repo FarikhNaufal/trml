@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+	"trml/internal/broker/protection"
 	"trml/internal/model"
 )
 
@@ -79,6 +80,15 @@ func (b *BinanceLiveBroker) ReserveEntryIntent(intent model.OrderIntent) (bool, 
 		return false, fmt.Errorf("max slots (%d) reached", b.Cfg.MaxSlots)
 	}
 
+	nowUTC := intent.CreatedAt.UTC()
+	if intent.CreatedAt.IsZero() {
+		nowUTC = time.Now().UTC()
+	}
+	capDec := protection.EvaluateEntryHardCaps(intent, b.buildExposureSnapshotLocked(nowUTC), b.Cfg.HardCaps)
+	if !capDec.Allowed {
+		return false, &protection.EntryHardCapError{Code: capDec.ReasonCode, Detail: capDec.Detail}
+	}
+
 	b.clearSymbolTransientMetadataLocked(intent.Symbol)
 
 	b.OrdersByClient[intent.ClientOrderID] = &model.LiveOrderRecord{
@@ -120,6 +130,8 @@ func (b *BinanceLiveBroker) ReserveEntryIntent(intent model.OrderIntent) (bool, 
 		b.PositionEntryOrderTypes = make(map[string]string)
 	}
 	b.PositionEntryOrderTypes[intent.Symbol] = effectiveEntryOrderType(intent.EntryOrderType, b.Cfg.EntryOrderType)
+	b.DailyOrdersCount++
+	b.notifyDailyOrderCountChangedLocked()
 	return true, nil
 }
 

@@ -1182,7 +1182,7 @@ func TestWebSummaryRealizedEquityAndLedgerWinFilter(t *testing.T) {
 		Side:          model.SideShort,
 		Qty:           decimal.NewFromInt(1),
 		LimitPrice:    decimal.NewFromInt(100),
-		SLPrice:       decimal.NewFromInt(105),
+		SLPrice:       decimal.NewFromInt(102),
 		ATRAtEntry:    decimal.NewFromInt(2),
 		CreatedAt:     t0.Add(time.Hour),
 	})

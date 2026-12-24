@@ -1,6 +1,8 @@
 package simbroker
 
 import (
+	"errors"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -17,6 +19,7 @@ func TestSimBroker_LimitPenetrationAndFill(t *testing.T) {
 		PenetrationTicks:  1,
 		SignalDelayBars:   1,
 		LimitTimeoutBars:  2,
+		Unconstrained:     true,
 	}
 	broker := NewSimBroker(cfg)
 	broker.SetExchangeFilter("BTCUSDT", model.ExchangeFilter{
@@ -340,6 +343,7 @@ func TestSimBroker_FundingSettlement(t *testing.T) {
 		InitialEquityUSDT: decimal.NewFromFloat(1000.0),
 		MakerFeeRate:      decimal.NewFromFloat(0.0002),
 		TakerFeeRate:      decimal.NewFromFloat(0.0005),
+		Unconstrained:     true,
 	}
 	broker := NewSimBroker(cfg)
 	broker.SetExchangeFilter("SOLUSDT", model.ExchangeFilter{
@@ -439,6 +443,7 @@ func TestSimBroker_CircuitBreakerDrawdownParity(t *testing.T) {
 		MaxSlots:              1,
 		PenetrationTicks:      1,
 		SignalDelayBars:       0,
+		Unconstrained:         true,
 	}
 	broker := NewSimBroker(cfg)
 	broker.SetExchangeFilter("BTCUSDT", model.ExchangeFilter{
@@ -1189,6 +1194,7 @@ func TestSimBroker_CrossMarginLiquidationAndDepletedEquity(t *testing.T) {
 		SlippageRate:      decimal.NewFromFloat(0.0002),
 		PenetrationTicks:  1,
 		LimitOrderTimeout: 15 * time.Minute,
+		Unconstrained:     true,
 	})
 	filter := model.ExchangeFilter{
 		TickSize:    decimal.NewFromFloat(0.01),
@@ -1378,6 +1384,7 @@ func TestSimBroker_Batch3TimeNormalizationZeroOverridesAndMarketBarTP(t *testing
 		MakerFeeSet:             true,
 		TakerFeeSet:             true,
 		IntrabarConflictSLFirst: true,
+		Unconstrained:           true,
 	})
 	bLiq.SetExchangeFilter("BTCUSDT", model.ExchangeFilter{TickSize: decimal.NewFromFloat(0.1), StepSize: decimal.NewFromFloat(0.1)})
 	_, _ = bLiq.SubmitLimitEntry(model.OrderIntent{
@@ -1534,6 +1541,7 @@ func TestSimBroker_StrategyExitProfilesAndFilteredSlots(t *testing.T) {
 		TrailingDistanceATR:   1.0,
 		StaleLossExitDuration: 6 * time.Hour,
 		MaxHoldingDuration:    18 * time.Hour,
+		Unconstrained:         true,
 		StrategyExitProfiles: map[string]protection.StrategyExitProfile{
 			"SLV2_CTA4H_L_100M": {
 				HasOverride:           true,
@@ -1607,6 +1615,7 @@ func TestSimBroker_ChandelierLossSideStopOutUsesStopLossReason(t *testing.T) {
 		MakerFeeRate:        decimal.NewFromFloat(0.0002),
 		TakerFeeRate:        decimal.NewFromFloat(0.0005),
 		MaxDailyDrawdownPct: -0.50,
+		Unconstrained:       true,
 		StrategyExitProfiles: map[string]protection.StrategyExitProfile{
 			"SLV3_TREND2H_S": {
 				HasOverride:         true,
@@ -1709,6 +1718,7 @@ func TestSimBroker_HonestLimitPenetrationAndVolumeThrough(t *testing.T) {
 		TakerFeeRate:              decimal.NewFromFloat(0.0005),
 		SlippageRate:              decimal.NewFromFloat(0.0002),
 		LimitOrderTimeout:         2 * time.Hour,
+		Unconstrained:             true,
 	})
 	b.SetExchangeFilter("SOLUSDT", model.ExchangeFilter{
 		TickSize: decimal.NewFromFloat(0.01), StepSize: decimal.NewFromFloat(0.1), MinNotional: decimal.NewFromFloat(5.0),
@@ -1890,6 +1900,7 @@ func TestSimBroker_IntentLimitTTL_ChandelierWiring_AndDelistSettledGuard(t *test
 		MakerFeeSet:          true,
 		TakerFeeSet:          true,
 		SlippageSet:          true,
+		Unconstrained:        true,
 	})
 	mon := time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC)
 	wb.SubmitLimitEntry(model.OrderIntent{
@@ -2062,5 +2073,96 @@ func TestSimBroker_DynamicSlippageSubBarSqrtScaling(t *testing.T) {
 	}, false).InexactFloat64()
 	if math.Abs(r1m-0.0020) > 1e-4 {
 		t.Fatalf("expected 1m sub-bar sqrt(15)-scaled dyn slippage ~0.0020 (20 bps), got %.6f", r1m)
+	}
+}
+
+func TestSimBroker_Stage4HardCapsPeakDDConfigHashAndUnconstrained(t *testing.T) {
+	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	const wantHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	sb := NewSimBroker(SimBrokerConfig{
+		InitialEquityUSDT:   decimal.NewFromInt(200),
+		MaxSlots:            6,
+		MaxDailyDrawdownPct: -0.03,
+		MaxPeakDrawdownPct:  0, // must clamp to -0.25
+		AccountLeverage:     5.0,
+		MakerFeeSet:         true,
+		TakerFeeSet:         true,
+		SlippageSet:         true,
+		ConfigHash:          wantHash,
+	})
+	mkIntent := func(id, sym string, side model.Side, qty, price, sl float64, ts time.Time) model.OrderIntent {
+		return model.OrderIntent{
+			ClientOrderID:  id,
+			Symbol:         sym,
+			Side:           side,
+			Qty:            decimal.NewFromFloat(qty),
+			LimitPrice:     decimal.NewFromFloat(price),
+			SLPrice:        decimal.NewFromFloat(sl),
+			EntryOrderType: "LIMIT",
+			CreatedAt:      ts,
+		}
+	}
+
+	// 3 x 1% LONG pass, 4th rejected PORTFOLIO_HEAT_DIR_CAP.
+	for i := 1; i <= 3; i++ {
+		if ok, err := sb.SubmitLimitEntry(mkIntent(fmt.Sprintf("SL%d", i), fmt.Sprintf("SL%dUSDT", i), model.SideLong, 0.2, 100, 90, now)); !ok || err != nil {
+			t.Fatalf("expected sim LONG #%d allowed, got ok=%v err=%v", i, ok, err)
+		}
+	}
+	if ok, err := sb.SubmitLimitEntry(mkIntent("SL4", "SL4USDT", model.SideLong, 0.2, 100, 90, now)); ok || err == nil {
+		t.Fatalf("expected sim 4th LONG rejected")
+	} else {
+		var capErr *protection.EntryHardCapError
+		if !errors.As(err, &capErr) || capErr.Code != "PORTFOLIO_HEAT_DIR_CAP" {
+			t.Fatalf("expected PORTFOLIO_HEAT_DIR_CAP, got %v", err)
+		}
+	}
+
+	// Closing a trade propagates ConfigHash onto SimTradeRecord.
+	sb.Mu.Lock()
+	sb.OpenPositions["BTCUSDT"] = &SimPosition{
+		Symbol:         "BTCUSDT",
+		Side:           model.SideLong,
+		StrategyID:     "SLV2_CTA4H_L_100M",
+		Qty:            decimal.NewFromFloat(0.1),
+		InitialQty:     decimal.NewFromFloat(0.1),
+		EntryPrice:     decimal.NewFromInt(100),
+		InitialSLPrice: decimal.NewFromInt(90),
+		CurrentSLPrice: decimal.NewFromInt(90),
+		OpenTime:       now,
+		LastClosePrice: decimal.NewFromInt(105),
+	}
+	sb.recordClosedTradeLocked(sb.OpenPositions["BTCUSDT"], decimal.NewFromFloat(0.1), decimal.NewFromInt(105), "TIME_STOP_MAX_HOLDING", now.Add(time.Hour), 4)
+	sb.Mu.Unlock()
+	if len(sb.ClosedTrades) != 1 || sb.ClosedTrades[0].ConfigHash != wantHash {
+		t.Fatalf("expected closed trade ConfigHash %q, got %+v", wantHash, sb.ClosedTrades)
+	}
+
+	// Daily breaker already tripped MUST NOT short-circuit -25% peak kill-switch latching!
+	sb.Mu.Lock()
+	sb.CircuitBreakerTripped = true
+	sb.RealizedEquityUSDT = decimal.NewFromInt(149) // -25.5% from $200 peak
+	sb.Mu.Unlock()
+	_ = sb.IsCircuitBreakerTripped()
+	sb.Mu.Lock()
+	peakHit := sb.PeakBreakerTripped
+	sb.Mu.Unlock()
+	if !peakHit {
+		t.Fatalf("expected SimBroker PeakBreakerTripped latched even with daily breaker already tripped")
+	}
+
+	// Unconstrained mode bypasses heat/notional/daily-order caps cleanly.
+	sbU := NewSimBroker(SimBrokerConfig{
+		InitialEquityUSDT: decimal.NewFromInt(200),
+		MaxSlots:          1000,
+		Unconstrained:     true,
+		MakerFeeSet:       true,
+		TakerFeeSet:       true,
+		SlippageSet:       true,
+	})
+	for i := 1; i <= 18; i++ {
+		if ok, err := sbU.SubmitLimitEntry(mkIntent(fmt.Sprintf("U%d", i), fmt.Sprintf("U%dUSDT", i), model.SideLong, 5.0, 100, 90, now)); !ok || err != nil {
+			t.Fatalf("expected unconstrained order #%d allowed, got ok=%v err=%v", i, ok, err)
+		}
 	}
 }

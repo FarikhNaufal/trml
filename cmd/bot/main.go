@@ -64,6 +64,7 @@ type sideSlotCounter interface {
 
 type BotEngine struct {
 	cfg          *config.Config
+	configHash   string
 	repo         storage.Repository
 	client       *exchange.Client
 	broker       broker.ExecutionBroker
@@ -149,13 +150,20 @@ func main() {
 
 	configureBotLogger(cfg.LogLevel)
 
+	cfgHash, _ := cfg.StrategyConfigFingerprint()
 	slog.Info("configuration loaded",
 		"env", cfg.Env,
 		"dryRun", cfg.DryRun,
+		"configHash", cfgHash,
 		"slv2Enabled", cfg.Duo.SLV2.Enabled,
 		"slv3Enabled", cfg.Duo.SLV3.Enabled,
 		"slv6Enabled", cfg.Duo.SLV6.Enabled,
 		"maxSlots", cfg.MaxSlots,
+		"maxPeakDD", cfg.MaxPeakDrawdownPct,
+		"maxDirHeat", cfg.MaxDirectionalHeatPct,
+		"maxTotalHeat", cfg.MaxTotalHeatPct,
+		"maxGrossMult", cfg.MaxGrossNotionalEquityMult,
+		"maxOrdersPerDay", cfg.MaxOrdersPerDay,
 		"minListingAgeDays", cfg.Duo.MinListingAgeDays,
 	)
 
@@ -194,6 +202,7 @@ func main() {
 	allExitProfiles := strategy.BuildDuoExitProfiles(cfg)
 	engine := &BotEngine{
 		cfg:                  cfg,
+		configHash:           cfgHash,
 		repo:                 repo,
 		client:               client,
 		rootCtx:              ctx,

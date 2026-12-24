@@ -2,6 +2,7 @@ package replay
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -11,6 +12,7 @@ import (
 	"github.com/shopspring/decimal"
 	"trml/internal/backtest/data"
 	"trml/internal/backtest/simbroker"
+	"trml/internal/broker/protection"
 	"trml/internal/model"
 	"trml/internal/strategy"
 )
@@ -926,14 +928,19 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 				}
 			} else {
 				r.SignalsRejected++
-				r.RejectReasons["BROKER_SUBMIT_REJECTED"]++
-				r.DetailedRejectReasons["BROKER_SUBMIT_REJECTED:"+slvTag]++
+				rejCode := "BROKER_SUBMIT_REJECTED"
 				subReason := ""
-				if subErr != nil {
+				var capErr *protection.EntryHardCapError
+				if errors.As(subErr, &capErr) {
+					rejCode = capErr.Code
+					subReason = capErr.Detail
+				} else if subErr != nil {
 					subReason = subErr.Error()
 				}
+				r.RejectReasons[rejCode]++
+				r.DetailedRejectReasons[rejCode+":"+slvTag]++
 				if r.cfg.OnCandidateEvent != nil {
-					r.emitCandidateEventExt(simClose, item.cand, "BROKER", "BROKER_SUBMIT_REJECTED", subReason,
+					r.emitCandidateEventExt(simClose, item.cand, "BROKER", rejCode, subReason,
 						intentSLDist, true, "", activeSlots, activeLongSlots, activeShortSlots, eqF)
 				}
 			}

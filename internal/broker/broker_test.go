@@ -157,7 +157,7 @@ func TestLiveBrokerTwoPhaseAndSafeSL(t *testing.T) {
 }
 
 func TestDryRunPartialFillStopLossTrigger(t *testing.T) {
-	broker := NewDryRunBroker(decimal.NewFromFloat(10000.0), DryRunConfig{})
+	broker := NewDryRunBroker(decimal.NewFromFloat(20000.0), DryRunConfig{})
 	now := time.Now().UTC()
 
 	intent := model.OrderIntent{
@@ -817,7 +817,7 @@ func TestLiveBrokerEntryAndExitPriceAndPnLCapture(t *testing.T) {
 	}
 
 	// 1. Account update awal
-	liveBroker.HandleAccountUpdate(decimal.NewFromFloat(10000.0), decimal.Zero, decimal.NewFromFloat(10000.0), nil, now)
+	liveBroker.HandleAccountUpdate(decimal.NewFromFloat(100000.0), decimal.Zero, decimal.NewFromFloat(100000.0), nil, now)
 
 	// 2. Submit Entry order
 	intent := model.OrderIntent{
@@ -1642,7 +1642,7 @@ func TestDryRunBrokerChandelierBreakEvenAndExitReason(t *testing.T) {
 			},
 		},
 	}
-	b := NewDryRunBroker(decimal.NewFromFloat(1000.0), cfg)
+	b := NewDryRunBroker(decimal.NewFromFloat(5000.0), cfg)
 	defer b.Close()
 
 	closedTrades := make(chan TradeClosedRecord, 10)
@@ -2240,7 +2240,7 @@ func TestLiveBrokerRestorePositionWithATR(t *testing.T) {
 
 func TestDryRunBroker_PartialTP1_CushionedBE(t *testing.T) {
 	now := time.Now().UTC()
-	broker := NewDryRunBroker(decimal.NewFromFloat(100.0), DryRunConfig{
+	broker := NewDryRunBroker(decimal.NewFromFloat(1000.0), DryRunConfig{
 		MaxSlots:              3,
 		AccountLeverage:       5.0,
 		PartialTPEnabled:      true,
@@ -2259,7 +2259,7 @@ func TestDryRunBroker_PartialTP1_CushionedBE(t *testing.T) {
 		ClientOrderID: "TEST-CUSHION-LONG",
 		Symbol:        "SOLUSDT",
 		Side:          model.SideLong,
-		Qty:           decimal.NewFromFloat(10.0),
+		Qty:           decimal.NewFromFloat(5.0),
 		LimitPrice:    decimal.NewFromFloat(100.0),
 		SLPrice:       decimal.NewFromFloat(96.5),  // Initial SL 3.5 ATR
 		TP1Price:      decimal.NewFromFloat(102.0), // TP1 +2.0 (1.0x ATR)
@@ -2274,7 +2274,7 @@ func TestDryRunBroker_PartialTP1_CushionedBE(t *testing.T) {
 	}
 
 	// Trigger TP1 at 102.0
-	broker.OnRealtimeTick("SOLUSDT", 102.0, 102.1, 102.05, 102.05, 5.0, false, now.Add(1*time.Minute))
+	broker.OnRealtimeTick("SOLUSDT", 102.0, 102.1, 102.05, 102.05, 2.5, false, now.Add(1*time.Minute))
 
 	broker.Mu.Lock()
 	defer broker.Mu.Unlock()
@@ -2322,15 +2322,15 @@ func TestLiveBrokerAccountAntiStalenessAndRefresh(t *testing.T) {
 	fetchCalled := 0
 	b.FetchAccountFn = func(ctx context.Context) (decimal.Decimal, decimal.Decimal, decimal.Decimal, map[string]model.LivePosition, error) {
 		fetchCalled++
-		return decimal.NewFromFloat(1000.0), decimal.Zero, decimal.NewFromFloat(1000.0), make(map[string]model.LivePosition), nil
+		return decimal.NewFromFloat(10000.0), decimal.Zero, decimal.NewFromFloat(10000.0), make(map[string]model.LivePosition), nil
 	}
 
 	// 3. Panggil RefreshAccount secara eksplisit
 	if err := b.RefreshAccount(context.Background()); err != nil {
 		t.Fatalf("RefreshAccount failed: %v", err)
 	}
-	if b.WalletBalanceUSDT.String() != "1000" {
-		t.Fatalf("expected wallet balance 1000, got %s", b.WalletBalanceUSDT)
+	if b.WalletBalanceUSDT.String() != "10000" {
+		t.Fatalf("expected wallet balance 10000, got %s", b.WalletBalanceUSDT)
 	}
 	if b.LastAccountUpdateTime.IsZero() {
 		t.Fatalf("expected LastAccountUpdateTime updated")
@@ -2392,7 +2392,7 @@ func TestDryRunPartialLimitFill_TP1_ThenMoreFills(t *testing.T) {
 		SlippageRate:          0.0001,
 		EntryOrderType:        "LIMIT",
 	}
-	broker := NewDryRunBroker(decimal.NewFromFloat(1000.0), cfg)
+	broker := NewDryRunBroker(decimal.NewFromFloat(5000.0), cfg)
 	defer broker.Close()
 
 	now := time.Now().UTC()
@@ -3243,7 +3243,7 @@ func TestLiveBroker_OfflineReconciliation_MissedFill_And_OfflineClose(t *testing
 		defer b.Close()
 
 		t0 := time.Now().UTC().Add(-200 * time.Second)
-		b.HandleAccountUpdate(decimal.NewFromFloat(1000.0), decimal.Zero, decimal.NewFromFloat(1000.0), nil, time.Now().UTC())
+		b.HandleAccountUpdate(decimal.NewFromFloat(5000.0), decimal.Zero, decimal.NewFromFloat(5000.0), nil, time.Now().UTC())
 
 		b.PlaceEntryFn = func(ctx context.Context, intent model.OrderIntent) (int64, error) {
 			return 444111, nil
@@ -3408,7 +3408,7 @@ func TestLiveBroker_OfflineReconciliation_MissedFill_And_OfflineClose(t *testing
 		defer b.Close()
 
 		t0 := time.Now().UTC().Add(-200 * time.Second)
-		b.HandleAccountUpdate(decimal.NewFromFloat(1000.0), decimal.Zero, decimal.NewFromFloat(1000.0), nil, time.Now().UTC())
+		b.HandleAccountUpdate(decimal.NewFromFloat(5000.0), decimal.Zero, decimal.NewFromFloat(5000.0), nil, time.Now().UTC())
 		b.PlaceEntryFn = func(ctx context.Context, intent model.OrderIntent) (int64, error) {
 			return 444222, nil
 		}
@@ -3486,7 +3486,7 @@ func TestDryRunBroker_CircuitBreakerCancelsPendingOrders(t *testing.T) {
 		ClientOrderID: "CB_PENDING_1",
 		Symbol:        "ETHUSDT",
 		Side:          model.SideShort,
-		Qty:           decimal.NewFromFloat(1),
+		Qty:           decimal.NewFromFloat(0.5),
 		LimitPrice:    decimal.NewFromFloat(2000.0),
 		SLPrice:       decimal.NewFromFloat(2050.0),
 		TPPrice:       decimal.NewFromFloat(1900.0),
@@ -3524,7 +3524,7 @@ func TestLiveBroker_ReserveEntryIntent_NoPartialFillDoubleCount(t *testing.T) {
 	defer b.Close()
 
 	now := time.Now().UTC()
-	b.HandleAccountUpdate(decimal.NewFromFloat(1000.0), decimal.Zero, decimal.NewFromFloat(1000.0), nil, now)
+	b.HandleAccountUpdate(decimal.NewFromFloat(10000.0), decimal.Zero, decimal.NewFromFloat(10000.0), nil, now)
 
 	// Simulasikan BTCUSDT sudah partial fill (ada di ActivePositions DAN OrdersByClient StatusPartiallyFilled) -> harus tetap 1 slot
 	b.Mu.Lock()
@@ -4117,7 +4117,7 @@ func TestDryRunBroker_FundingSettlement8hAndRestartPersistence(t *testing.T) {
 	_, err := d.SubmitLimitEntry(model.OrderIntent{
 		ClientOrderID: "FUND_DRY_1", Symbol: "BTCUSDT", Side: model.SideLong,
 		Qty: decimal.NewFromFloat(1.0), LimitPrice: decimal.NewFromFloat(1000.0),
-		SLPrice: decimal.NewFromFloat(900.0), TPPrice: decimal.NewFromFloat(1200.0),
+		SLPrice: decimal.NewFromFloat(980.0), TPPrice: decimal.NewFromFloat(1200.0),
 		CreatedAt: t0755,
 	})
 	if err != nil {
@@ -4390,7 +4390,7 @@ func TestLiveBroker_ReserveEntryIntentAndSubmitReservedEntry(t *testing.T) {
 		EntryOrderType:  "MARKET",
 	})
 	b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
-		WalletBalance: decimal.NewFromFloat(1000.0), AvailableBalance: decimal.NewFromFloat(1000.0),
+		WalletBalance: decimal.NewFromFloat(5000.0), AvailableBalance: decimal.NewFromFloat(5000.0),
 		EventTime: time.Now().UTC(), IsFullSnapshot: true,
 	})
 	b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
@@ -4656,7 +4656,7 @@ func TestDryRunBroker_StaleLossExit_And_PeakDrawdown(t *testing.T) {
 			Side:           model.SideShort,
 			StrategyID:     "SLV3_TREND2H_S",
 			EntryOrderType: "MARKET", // overrides default LIMIT
-			Qty:            decimal.NewFromFloat(1.0),
+			Qty:            decimal.NewFromFloat(0.2),
 			LimitPrice:     decimal.NewFromFloat(100.0),
 			SLPrice:        decimal.NewFromFloat(105.0),
 			TPPrice:        decimal.NewFromFloat(90.0),
@@ -6114,7 +6114,7 @@ func TestLiveBroker_MarketResultPreservesWSCommission(t *testing.T) {
 	b.PlaceAlgoOrderFn = func(ctx context.Context, symbol string, side model.Side, orderType string, qty, triggerPrice decimal.Decimal, clientAlgoID string) (int64, error) {
 		return 8001, nil
 	}
-	b.HandleAccountUpdate(decimal.NewFromInt(1000), decimal.Zero, decimal.NewFromInt(1000), nil, time.Now().UTC())
+	b.HandleAccountUpdate(decimal.NewFromInt(5000), decimal.Zero, decimal.NewFromInt(5000), nil, time.Now().UTC())
 
 	ok, err := b.SubmitLimitEntry(model.OrderIntent{
 		ClientOrderID:  "MKT_COMM_1",
@@ -6164,7 +6164,7 @@ func TestLiveBroker_PartialFillShrinksReservedMargin(t *testing.T) {
 	b.PlaceEntryFn = func(ctx context.Context, intent model.OrderIntent) (int64, error) {
 		return 7101, nil
 	}
-	b.HandleAccountUpdate(decimal.NewFromInt(1000), decimal.Zero, decimal.NewFromInt(1000), nil, time.Now().UTC())
+	b.HandleAccountUpdate(decimal.NewFromInt(5000), decimal.Zero, decimal.NewFromInt(5000), nil, time.Now().UTC())
 
 	ok, err := b.SubmitLimitEntry(model.OrderIntent{
 		ClientOrderID:  "PART_MARG_1",
@@ -7380,7 +7380,7 @@ func TestLiveBroker_DispatchReservedEntryAbortsWhenBreakerTripsAfterReservation(
 			Side:           model.SideLong,
 			StrategyID:     "SLV2_CTA4H_L_100M",
 			EntryOrderType: "MARKET",
-			Qty:            decimal.NewFromFloat(0.1),
+			Qty:            decimal.NewFromFloat(0.05),
 			LimitPrice:     decimal.NewFromFloat(2000),
 			SLPrice:        decimal.NewFromFloat(1900),
 		}
@@ -7622,7 +7622,7 @@ func TestDryRunBroker_ApplyFundingTickRecoversSkippedSettlementsWithDedup(t *tes
 	epoch2At := time.Date(2026, 12, 11, 16, 0, 5, 0, time.UTC)
 
 	t.Run("continuous_two_settlements", func(t *testing.T) {
-		d := NewDryRunBroker(decimal.NewFromFloat(1000), DryRunConfig{MaxSlots: 6, AccountLeverage: 5.0, EntryOrderType: "MARKET"})
+		d := NewDryRunBroker(decimal.NewFromFloat(5000), DryRunConfig{MaxSlots: 6, AccountLeverage: 5.0, EntryOrderType: "MARKET"})
 		defer d.Close()
 		openLong(t, d, openAt)
 
@@ -7638,7 +7638,7 @@ func TestDryRunBroker_ApplyFundingTickRecoversSkippedSettlementsWithDedup(t *tes
 	})
 
 	t.Run("reconnect_skips_first_recovers_via_history_with_dedup", func(t *testing.T) {
-		d := NewDryRunBroker(decimal.NewFromFloat(1000), DryRunConfig{MaxSlots: 6, AccountLeverage: 5.0, EntryOrderType: "MARKET"})
+		d := NewDryRunBroker(decimal.NewFromFloat(5000), DryRunConfig{MaxSlots: 6, AccountLeverage: 5.0, EntryOrderType: "MARKET"})
 		defer d.Close()
 		openLong(t, d, openAt)
 
@@ -7669,7 +7669,7 @@ func TestDryRunBroker_ApplyFundingTickRecoversSkippedSettlementsWithDedup(t *tes
 	})
 
 	t.Run("offline_fallback_without_history_recovers_missed_epochs", func(t *testing.T) {
-		d := NewDryRunBroker(decimal.NewFromFloat(1000), DryRunConfig{MaxSlots: 6, AccountLeverage: 5.0, EntryOrderType: "MARKET"})
+		d := NewDryRunBroker(decimal.NewFromFloat(5000), DryRunConfig{MaxSlots: 6, AccountLeverage: 5.0, EntryOrderType: "MARKET"})
 		defer d.Close()
 		openLong(t, d, openAt)
 
@@ -8652,7 +8652,7 @@ func TestLiveBroker_PendingLimitOrderRetainedOnActiveQueryAndAmbiguousHTTP400(t 
 			StrategyID:     strategy.StrategyIDSLV2CTA4hLong,
 			EntryOrderType: "LIMIT",
 			LimitTTL:       4 * time.Hour,
-			Qty:            decimal.NewFromFloat(0.1),
+			Qty:            decimal.NewFromFloat(0.05),
 			LimitPrice:     decimal.NewFromFloat(2000),
 			SLPrice:        decimal.NewFromFloat(1900),
 			CreatedAt:      now,
@@ -10401,7 +10401,7 @@ func TestLiveBroker_SecondPartialFillDoesNotLoosenTrailedSL(t *testing.T) {
 		delete(live, id)
 		return nil
 	}
-	b.HandleAccountUpdate(d(1000), decimal.Zero, d(1000), nil, time.Now().UTC())
+	b.HandleAccountUpdate(d(5000), decimal.Zero, d(5000), nil, time.Now().UTC())
 	sym := "AAAUSDT"
 	ok, err := b.SubmitLimitEntry(model.OrderIntent{
 		ClientOrderID: "BOT_X1", Symbol: sym, Side: model.SideLong, StrategyID: "SLV2",
@@ -10493,7 +10493,7 @@ func TestLiveBroker_MarketMinus2013PropagationPreservesPlannedStopAndStrategy(t 
 		}
 		return nil, errors.New("binance api error code=-2013 msg=Order does not exist.")
 	}
-	b.HandleAccountUpdate(d(1000), decimal.Zero, d(1000), nil, time.Now().UTC())
+	b.HandleAccountUpdate(d(5000), decimal.Zero, d(5000), nil, time.Now().UTC())
 	sym := "AAAUSDT"
 	_, _ = b.SubmitLimitEntry(model.OrderIntent{
 		ClientOrderID: "BOT_M1", Symbol: sym, Side: model.SideLong, StrategyID: "SLV4",
@@ -10545,7 +10545,7 @@ func TestLiveBroker_MarketPostEmptyAvgOrQtyRecoversViaQueryOrder(t *testing.T) {
 			b.PlaceAlgoOrderFn = func(ctx context.Context, s string, side model.Side, typ string, q, p decimal.Decimal, c string) (int64, error) {
 				return 501, nil
 			}
-			b.HandleAccountUpdate(d(1000), decimal.Zero, d(1000), nil, time.Now().UTC())
+			b.HandleAccountUpdate(d(5000), decimal.Zero, d(5000), nil, time.Now().UTC())
 			ok, err := b.SubmitLimitEntry(model.OrderIntent{
 				ClientOrderID: "BOT_Q1", Symbol: "AAAUSDT", Side: model.SideLong, StrategyID: "SLV6_H8TREND_L",
 				EntryOrderType: "MARKET", Qty: d(10), LimitPrice: d(100), SLPrice: d(96), ATRAtEntry: d(2),

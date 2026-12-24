@@ -39,7 +39,11 @@ func (s *SimBroker) RecordTimelineEquity(simTime time.Time) {
 	defer s.Mu.Unlock()
 
 	effDec := s.calculateRealEffectiveEquityLocked()
-	s.PeakEffectiveEquityUSDT, _ = protection.UpdatePeakAndDrawdownPct(s.PeakEffectiveEquityUSDT, effDec)
+	if !s.Cfg.Unconstrained {
+		_ = s.isPeakDrawdownBreachedLocked()
+	} else {
+		s.PeakEffectiveEquityUSDT, _ = protection.UpdatePeakAndDrawdownPct(s.PeakEffectiveEquityUSDT, effDec)
+	}
 	realF, _ := s.RealizedEquityUSDT.Float64()
 	effF, _ := effDec.Float64()
 	usedF, _ := s.usedMarginLocked().Float64()

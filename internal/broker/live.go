@@ -21,6 +21,7 @@ type LiveBrokerConfig struct {
 	MaxDailyDrawdownPct      float64
 	MaxWeeklyDrawdownPct     float64
 	MaxPeakDrawdownPct       float64
+	HardCaps                 protection.HardRiskCaps
 	AccountLeverage          float64
 	MaxAccountStaleness      time.Duration
 	LimitOrderTimeout        time.Duration
@@ -142,6 +143,8 @@ type BinanceLiveBroker struct {
 	CircuitBreakerTripped   bool
 	WeeklyBreakerTripped    bool
 	PeakBreakerTripped      bool
+	DailyOrdersEpochDay     int64
+	DailyOrdersCount        int
 	RiskStateRecoveryFailed bool
 	RiskStateRecoveryReason string
 
@@ -189,6 +192,7 @@ type BinanceLiveBroker struct {
 	appliedAccountRefreshSeq    uint64
 	lastWSAccountEventTime      time.Time
 	peakNotifyMu                sync.Mutex
+	orderCountNotifyMu          sync.Mutex
 	shuttingDown                atomic.Bool
 	suppressPositionPersistence atomic.Bool
 
@@ -212,6 +216,7 @@ type BinanceLiveBroker struct {
 	OnSlippageRecordedFn         func(rec model.ExecutionSlippageRecord)
 	OnOrderLifecycleFn           func(rec model.ExecutionOrderLifecycle)
 	OnPeakStateChangedFn         func(peakEquity decimal.Decimal, breakerTripped bool)
+	OnDailyOrderCountChangedFn   func(epochDay int64, count int)
 	OnCooldownRecordedFn         func(symbol string, closedAt time.Time, exitReason string)
 	OnStrategyCooldownRecordedFn func(symbol, strategyID string, closedAt time.Time, exitReason string)
 	OnPositionSavedFn            func(pos LiveOpenPosition)
@@ -359,6 +364,8 @@ func NewBinanceLiveBroker(cfg LiveBrokerConfig) *BinanceLiveBroker {
 	if cfg.MaxDailyDrawdownPct == 0 {
 		cfg.MaxDailyDrawdownPct = -0.05
 	}
+	cfg.MaxPeakDrawdownPct = protection.NormalizePeakDrawdownLimit(cfg.MaxPeakDrawdownPct)
+	cfg.HardCaps = protection.NormalizeHardRiskCaps(cfg.HardCaps)
 	if cfg.AccountLeverage <= 0 {
 		cfg.AccountLeverage = 8.0
 	}
@@ -985,6 +992,102 @@ func (b *BinanceLiveBroker) notifyPeakStateChangedLocked(peakChanged, trippedCha
 	})
 }
 
+// SetDailyOrderCount hydrates the UTC-day entry order counter monotonically from persistent storage.
+func (b *BinanceLiveBroker) SetDailyOrderCount(epochDay int64, count int) {
+	if epochDay <= 0 || count < 0 {
+		return
+	}
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	if epochDay > b.DailyOrdersEpochDay {
+		b.DailyOrdersEpochDay = epochDay
+		b.DailyOrdersCount = count
+	} else if epochDay == b.DailyOrdersEpochDay && count > b.DailyOrdersCount {
+		b.DailyOrdersCount = count
+	}
+}
+
+// GetDailyOrderCount returns the current UTC epoch day and submitted entry order count.
+func (b *BinanceLiveBroker) GetDailyOrderCount() (int64, int) {
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	return b.DailyOrdersEpochDay, b.DailyOrdersCount
+}
+
+func (b *BinanceLiveBroker) notifyDailyOrderCountChangedLocked() {
+	if b.OnDailyOrderCountChangedFn == nil || b.DailyOrdersEpochDay <= 0 {
+		return
+	}
+	cb := b.OnDailyOrderCountChangedFn
+	b.goAsync(func() {
+		b.orderCountNotifyMu.Lock()
+		defer b.orderCountNotifyMu.Unlock()
+		b.Mu.Lock()
+		day := b.DailyOrdersEpochDay
+		cnt := b.DailyOrdersCount
+		b.Mu.Unlock()
+		cb(day, cnt)
+	})
+}
+
+func (b *BinanceLiveBroker) buildExposureSnapshotLocked(now time.Time) protection.ExposureSnapshot {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	epochDay := now.UTC().Unix() / 86400
+	if !b.RiskStateRecoveryFailed && epochDay != b.DailyOrdersEpochDay {
+		b.DailyOrdersEpochDay = epochDay
+		b.DailyOrdersCount = 0
+	}
+	existing := make([]protection.PositionExposure, 0, len(b.ActivePositions)+len(b.OrdersByClient))
+	for sym, qty := range b.ActivePositions {
+		if qty.LessThanOrEqual(decimal.Zero) {
+			continue
+		}
+		sl := b.InitialSLPrices[sym]
+		if prot := b.Protections[sym]; prot != nil && prot.SLPrice.GreaterThan(decimal.Zero) {
+			sl = prot.SLPrice
+		}
+		existing = append(existing, protection.PositionExposure{
+			Side:           b.PositionSides[sym],
+			Qty:            qty,
+			EntryPrice:     b.PositionEntryPrices[sym],
+			SLPrice:        sl,
+			IsOpen:         true,
+			EntryOrderType: b.PositionEntryOrderTypes[sym],
+		})
+	}
+	for _, rec := range b.OrdersByClient {
+		if rec == nil || !rec.IsEntry || rec.IsAlgo {
+			continue
+		}
+		if rec.Status != model.StatusNew && rec.Status != model.StatusPendingNew && rec.Status != model.StatusPartiallyFilled {
+			continue
+		}
+		remQty := rec.TargetQty.Sub(rec.CumulativeFilledQty)
+		if remQty.LessThanOrEqual(decimal.Zero) {
+			continue
+		}
+		existing = append(existing, protection.PositionExposure{
+			Side:           rec.Side,
+			Qty:            remQty,
+			EntryPrice:     rec.LimitPrice,
+			SLPrice:        rec.SLPrice,
+			IsOpen:         false,
+			EntryOrderType: effectiveEntryOrderType(rec.EntryOrderType, b.Cfg.EntryOrderType),
+		})
+	}
+	return protection.ExposureSnapshot{
+		HeatEquityUSDT:       b.WalletBalanceUSDT,
+		NotionalEquityUSDT:   b.WalletBalanceUSDT.Add(b.UnrealizedPnLUSDT),
+		MakerFeeRate:         decimal.NewFromFloat(b.Cfg.MakerFeeRate),
+		TakerFeeRate:         decimal.NewFromFloat(b.Cfg.TakerFeeRate),
+		SlippageRate:         decimal.NewFromFloat(b.Cfg.SlippageRate),
+		Existing:             existing,
+		DailyOrdersSubmitted: b.DailyOrdersCount,
+	}
+}
+
 func (b *BinanceLiveBroker) isPeakDrawdownBreachedLocked() bool {
 	breached, peakChanged, trippedChanged := b.evaluatePeakStateLocked()
 	b.notifyPeakStateChangedLocked(peakChanged, trippedChanged)
@@ -1080,7 +1183,10 @@ func (b *BinanceLiveBroker) IsRiskStateRecoveryFailed() bool {
 func (b *BinanceLiveBroker) IsCircuitBreakerTripped() bool {
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
-	return b.RiskStateRecoveryFailed || b.isDailyDrawdownBreachedLocked() || b.isWeeklyDrawdownBreachedLocked() || b.isPeakDrawdownBreachedLocked()
+	daily := b.isDailyDrawdownBreachedLocked()
+	weekly := b.isWeeklyDrawdownBreachedLocked()
+	peak := b.isPeakDrawdownBreachedLocked()
+	return b.RiskStateRecoveryFailed || daily || weekly || peak
 }
 
 // GetWeeklyTotalDrawdownPct returns current live equity return fraction vs Monday 00:00 UTC baseline.
