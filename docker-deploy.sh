@@ -243,6 +243,7 @@ sync_env_file() {
 
     # Preserve every remaining valid TRML override from backup (e.g. SLV2_RISK_SCALE) even if omitted from .env.example,
     # while skipping foreign keys and one-shot RESET_PEAK_EQUITY_ON_BOOT.
+    local delegated_count=0
     local appended_header=0 raw_backup_line trimmed_bk bk_key
     while IFS= read -r raw_backup_line || [ -n "$raw_backup_line" ]; do
       raw_backup_line="${raw_backup_line%$'\r'}"
@@ -286,6 +287,18 @@ sync_env_file() {
           ;;
       esac
       if is_known_preservable_trml_key "$target_key" && val="$(get_env_val "$backup_file" "$bk_key")"; then
+        # When config/strategy.env exists, delegate unmodified identical strategy keys to strategy.env
+        # so future git strategy updates are never permanently shadowed by stale .env copies.
+        if [ -f config/strategy.env ] && strat_val="$(get_env_val config/strategy.env "$target_key")"; then
+          local norm_val norm_strat
+          norm_val="$(strip_quotes_and_cr "$val")"
+          norm_strat="$(strip_quotes_and_cr "$strat_val")"
+          if [ "$norm_val" = "$norm_strat" ]; then
+            emitted_keys="${emitted_keys}${target_key} "
+            delegated_count=$((delegated_count + 1))
+            continue
+          fi
+        fi
         if [ "$appended_header" -eq 0 ]; then
           printf '\n# Preserved Custom Overrides\n' >> "$tmp_file"
           appended_header=1
@@ -300,7 +313,14 @@ sync_env_file() {
     done < "$backup_file"
 
     # Fail-closed verification: refuse to overwrite .env if any known/aliased risk or operational setting changed unexpectedly.
-    if ! awk -F= '
+    local strat_arg="/dev/null"
+    if [ -f config/strategy.env ]; then
+      strat_arg="config/strategy.env"
+    fi
+    if [ "$delegated_count" -gt 0 ]; then
+      echo "ℹ️  Delegated ${delegated_count} unmodified strategy keys to config/strategy.env"
+    fi
+    if ! awk -F= -v has_strat="$( [ -f config/strategy.env ] && echo 1 || echo 0 )" -v sfile="$strat_arg" -v bfile="$backup_file" '
       function canon(k) {
         if (k == "MAX_CONCURRENT_SLOTS") return "MAX_SLOTS"
         if (k == "MAX_MARGIN_AVAIL_FRAC") return "MAX_MARGIN_AVAILABLE_FRACTION"
@@ -313,7 +333,22 @@ sync_env_file() {
         if (k ~ /^SLV[236]_(BLOCK_BTC_4H_BEAR|CHANDELIER_TRAILING|COOLDOWN_MINUTES|EMA_FAST|EMA_SLOW|EMA_TREND|ENABLED|ENTRY_ORDER_TYPE|EXIT_LOOKBACK|HIGH_LOOKBACK|LIMIT_TTL|LONG_MAX_FUNDING_RATE|MAX_HOLDING_DURATION|MAX_MIN_NOTIONAL_USDT|MAX_OWN_SLOTS|MAX_SL_DISTANCE_PCT|MIN_ER20|MIN_RVOL20|MIN_SL_DISTANCE_PCT|MIN_VOLUME_24H_USDT|REENTRY_EXTREME_BARS|RESERVE_CORE_SLOTS|RISK_SCALE|SHORT_MIN_FUNDING_RATE|SL_ATR_MULTIPLIER|TOP_N|TRAILING_ACTIVATE_ATR|TRAILING_DISTANCE_ATR|TRAILING_ENABLED)$/) return 1
         return 0
       }
-      FNR == NR {
+      function normv(v,    s) {
+        s = v
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+        if ((substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"") || (substr(s, 1, 1) == "\x27" && substr(s, length(s), 1) == "\x27")) {
+          s = substr(s, 2, length(s) - 2)
+        }
+        return s
+      }
+      FILENAME == sfile {
+        gsub(/\r$/, "")
+        if ($0 ~ /^[[:space:]]*#/ || $0 !~ /=/) next
+        sk = $1; gsub(/^[[:space:]]+|[[:space:]]+$/, "", sk)
+        strat[sk] = normv(substr($0, length($1) + 2))
+        next
+      }
+      FILENAME == bfile {
         gsub(/\r$/, "")
         if ($0 ~ /^[[:space:]]*#/ || $0 !~ /=/) next
         rawk = $1; gsub(/^[[:space:]]+|[[:space:]]+$/, "", rawk)
@@ -337,14 +372,24 @@ sync_env_file() {
       }
       END {
         for (k in direct) {
-          if (!(k in newv) || newv[k] != direct[k]) {
+          if (!(k in newv)) {
+            if (has_strat == 1 && (k in strat) && normv(direct[k]) == strat[k]) continue
+            print "❌ sync-env verification failed: preserved key missing for " k > "/dev/stderr"
+            exit 1
+          }
+          if (newv[k] != direct[k]) {
             print "❌ sync-env verification failed: preserved key mismatch for " k > "/dev/stderr"
             exit 1
           }
         }
         for (k in aliasv) {
           if (!(k in direct)) {
-            if (!(k in newv) || newv[k] != aliasv[k]) {
+            if (!(k in newv)) {
+              if (has_strat == 1 && (k in strat) && normv(aliasv[k]) == strat[k]) continue
+              print "❌ sync-env verification failed: migrated alias missing for " k > "/dev/stderr"
+              exit 1
+            }
+            if (newv[k] != aliasv[k]) {
               print "❌ sync-env verification failed: migrated alias mismatch for " k > "/dev/stderr"
               exit 1
             }
@@ -357,7 +402,7 @@ sync_env_file() {
           }
         }
       }
-    ' "$backup_file" "$tmp_file"; then
+    ' "$strat_arg" "$backup_file" "$tmp_file"; then
       echo "❌ Aborting --sync-env without modifying .env (original .env remains intact; backup at ${backup_file})." >&2
       exit 1
     fi
@@ -366,7 +411,7 @@ sync_env_file() {
     local diff_summary
     diff_summary="$(awk -F= '
       function is_safe_display_key(k) {
-        return (k ~ /^(DRY_RUN_MODE|BINANCE_ENV|HTTP_PORT|WEB_BIND_HOST|INITIAL_EQUITY|ACCOUNT_LEVERAGE|RISK_PER_TRADE_PCT|MAX_EFFECTIVE_RISK_PER_TRADE_PCT|MAX_SLOTS|MAX_CONCURRENT_SLOTS|MAX_DIRECTIONAL_SLOTS|MAX_ENTRIES_PER_CYCLE|MAX_DAILY_DRAWDOWN_PCT|MAX_WEEKLY_DRAWDOWN_PCT|MAX_PEAK_DRAWDOWN_PCT|MAX_DIRECTIONAL_HEAT_PCT|MAX_TOTAL_HEAT_PCT|MAX_GROSS_NOTIONAL_EQUITY_MULT|MAX_SINGLE_ORDER_NOTIONAL_MULT|MAX_ORDERS_PER_DAY|MAX_MARGIN_AVAILABLE_FRACTION|MAX_MARGIN_AVAIL_FRAC|MAX_SLOT_MARGIN_FRACTION|MAX_HOLDING_DURATION|MAX_SL_DISTANCE_PCT|MIN_SL_DISTANCE_PCT|MIN_LISTING_AGE_DAYS|MIN_VOLUME_24H_USDT|MAX_SPREAD_PCT|MAX_DATA_STALENESS|MAX_ACCOUNT_STALENESS|MAX_BOOK_STALENESS|MAX_MARK_STALENESS|DD_THROTTLE_THRESHOLD_PCT|DD_THROTTLE_RISK_MULT|DD_THROTTLE_TIER2_THRESHOLD_PCT|DD_THROTTLE_TIER2_RISK_MULT|STOPLOSS_GUARD_TRADE_LIMIT|STOPLOSS_GUARD_LOOKBACK|STOPLOSS_GUARD_STOP_DURATION|STRATEGY_CONFIG_PATH|ORPHAN_POSITION_POLICY|TRUST_PROXY_HEADERS|RESET_PEAK_EQUITY_ON_BOOT|TIMEFRAME|SCANNER_INTERVAL|ENTRY_ORDER_TYPE|LIMIT_ORDER_TIMEOUT|ENTRY_REPEG_MAX_ATTEMPTS|ENTRY_REPEG_MAX_DRIFT_PCT|LOG_LEVEL|EQUITY_MODE_COMPOUNDING|TRAILING_ENABLED|TRAILING_ACTIVATE_ATR|TRAILING_DISTANCE_ATR|CHANDELIER_TRAILING|SL_ATR_MULTIPLIER|SL_GAP_FILL_ENABLED|FLAG_SL_GAP_FILL|TP_ATR_MULTIPLIER|MAKER_FEE_RATE|TAKER_FEE_RATE|SLIPPAGE_RATE|DEDUCT_PENDING_MARGIN|FLAG_DEDUCT_PENDING_MARGIN|STALE_LOSS_EXIT_DURATION|RECV_WINDOW_MS|SQLITE_DB_PATH|SLV[0-9]+_[A-Z0-9_]+)$/)
+        return (k ~ /^(DRY_RUN_MODE|BINANCE_ENV|POSITION_ENGINE|HTTP_PORT|WEB_BIND_HOST|INITIAL_EQUITY|ACCOUNT_LEVERAGE|RISK_PER_TRADE_PCT|MAX_EFFECTIVE_RISK_PER_TRADE_PCT|MAX_SLOTS|MAX_CONCURRENT_SLOTS|MAX_DIRECTIONAL_SLOTS|MAX_ENTRIES_PER_CYCLE|MAX_DAILY_DRAWDOWN_PCT|MAX_WEEKLY_DRAWDOWN_PCT|MAX_PEAK_DRAWDOWN_PCT|MAX_DIRECTIONAL_HEAT_PCT|MAX_TOTAL_HEAT_PCT|MAX_GROSS_NOTIONAL_EQUITY_MULT|MAX_SINGLE_ORDER_NOTIONAL_MULT|MAX_ORDERS_PER_DAY|MAX_MARGIN_AVAILABLE_FRACTION|MAX_MARGIN_AVAIL_FRAC|MAX_SLOT_MARGIN_FRACTION|MAX_HOLDING_DURATION|MAX_SL_DISTANCE_PCT|MIN_SL_DISTANCE_PCT|MIN_LISTING_AGE_DAYS|MIN_VOLUME_24H_USDT|MAX_SPREAD_PCT|MAX_DATA_STALENESS|MAX_ACCOUNT_STALENESS|MAX_BOOK_STALENESS|MAX_MARK_STALENESS|DD_THROTTLE_THRESHOLD_PCT|DD_THROTTLE_RISK_MULT|DD_THROTTLE_TIER2_THRESHOLD_PCT|DD_THROTTLE_TIER2_RISK_MULT|STOPLOSS_GUARD_TRADE_LIMIT|STOPLOSS_GUARD_LOOKBACK|STOPLOSS_GUARD_STOP_DURATION|STRATEGY_CONFIG_PATH|ORPHAN_POSITION_POLICY|TRUST_PROXY_HEADERS|RESET_PEAK_EQUITY_ON_BOOT|TIMEFRAME|SCANNER_INTERVAL|ENTRY_ORDER_TYPE|LIMIT_ORDER_TIMEOUT|ENTRY_REPEG_MAX_ATTEMPTS|ENTRY_REPEG_MAX_DRIFT_PCT|LOG_LEVEL|EQUITY_MODE_COMPOUNDING|TRAILING_ENABLED|TRAILING_ACTIVATE_ATR|TRAILING_DISTANCE_ATR|CHANDELIER_TRAILING|SL_ATR_MULTIPLIER|SL_GAP_FILL_ENABLED|FLAG_SL_GAP_FILL|TP_ATR_MULTIPLIER|MAKER_FEE_RATE|TAKER_FEE_RATE|SLIPPAGE_RATE|DEDUCT_PENDING_MARGIN|FLAG_DEDUCT_PENDING_MARGIN|STALE_LOSS_EXIT_DURATION|RECV_WINDOW_MS|SQLITE_DB_PATH|SLV[0-9]+_[A-Z0-9_]+)$/)
       }
       function fmt_val(k, v) {
         return (is_safe_display_key(k) ? v : "<REDACTED>")
@@ -425,11 +470,11 @@ check_env_drift() {
   fi
 
   local has_legacy=0
-  if grep -qE '^[[:space:]]*(VWAP_STRATEGY_ENABLED|MAJOR_POD_ENABLED|CTA_POD_ENABLED)=' .env 2>/dev/null; then
+  if grep -qE '^[[:space:]]*(VWAP_STRATEGY_ENABLED|MAJOR_POD_ENABLED|CTA_POD_ENABLED|SLV4_[A-Z0-9_]+|SLV5_[A-Z0-9_]+|GEMINI_[A-Z0-9_]+|AI_RATE_LIMIT_[A-Z0-9_]+|OVERFLOW_RISK_[A-Z0-9_]+)=' .env 2>/dev/null; then
     has_legacy=1
   fi
   if [ "$has_legacy" -eq 1 ]; then
-    echo "⚠️  WARNING: .env contains deprecated legacy strategy keys!"
+    echo "⚠️  WARNING: .env contains deprecated/removed keys (e.g. SLV4_*/SLV5_*/GEMINI_*). Run ./docker-deploy.sh --sync-env to prevent startup failure."
     echo "⚠️  Strategy & risk defaults now live in config/strategy.env."
     return 0
   fi
@@ -540,6 +585,7 @@ print_safe_config_summary() {
   local summary_keys=(
     BINANCE_ENV
     DRY_RUN_MODE
+    POSITION_ENGINE
     STRATEGY_CONFIG_PATH
     INITIAL_EQUITY
     RISK_PER_TRADE_PCT
@@ -631,7 +677,7 @@ fi
 # 3. Ensure persistent data directory exists on host
 mkdir -p ./data
 
-# Resolve Docker host bind interface (default 127.0.0.1 when DASHBOARD_PIN is unset to avoid public unauth exposure)
+# Resolve Docker host bind interface (ALWAYS default 127.0.0.1 for safety unless WEB_BIND_HOST explicitly set).
 BIND_HOST="${WEB_BIND_HOST:-}"
 if [ -z "$BIND_HOST" ]; then
   if ENV_BIND="$(get_env_val .env WEB_BIND_HOST)"; then
@@ -639,16 +685,8 @@ if [ -z "$BIND_HOST" ]; then
   fi
 fi
 if [ -z "$BIND_HOST" ]; then
-  PIN_VAL=""
-  if ENV_PIN="$(get_env_val .env DASHBOARD_PIN)"; then
-    PIN_VAL="$(strip_quotes_and_cr "$ENV_PIN")"
-  fi
-  if [ -z "$PIN_VAL" ]; then
-    BIND_HOST="127.0.0.1"
-    echo "⚠️  DASHBOARD_PIN is empty; binding WebTUI strictly to 127.0.0.1:${PORT} for safety."
-  else
-    BIND_HOST="0.0.0.0"
-  fi
+  BIND_HOST="127.0.0.1"
+  echo "🔒 WEB_BIND_HOST unset; binding WebTUI strictly to 127.0.0.1:${PORT} (access via SSH tunnel/Tailscale/reverse proxy)."
 fi
 
 print_safe_config_summary
@@ -662,8 +700,9 @@ fi
 if docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
   docker tag "$IMAGE_NAME" "${APP_NAME}:prev" >/dev/null 2>&1 || true
 fi
-echo "🔨 Building Docker image ($IMAGE_NAME)..."
-docker build -t "$IMAGE_NAME" .
+BUILD_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo dev)"
+echo "🔨 Building Docker image ($IMAGE_NAME, commit=${BUILD_COMMIT})..."
+docker build --build-arg BUILD_COMMIT="$BUILD_COMMIT" -t "$IMAGE_NAME" .
 
 # 5. Gracefully stop existing container before DB reset / replacement
 if docker ps -q --filter "name=^/${APP_NAME}$" | grep -q .; then
@@ -735,6 +774,9 @@ fi
 echo "=========================================="
 echo "✅ $APP_NAME successfully deployed and healthy!"
 echo "=========================================="
+if command -v curl >/dev/null 2>&1; then
+  echo "🩺 /health: $(curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/health" 2>/dev/null || echo unavailable)"
+fi
 docker ps --filter "name=$APP_NAME"
 
 echo ""

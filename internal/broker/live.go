@@ -1244,6 +1244,12 @@ func (b *BinanceLiveBroker) CheckTimeouts(now time.Time) {
 	// Prioritize SL repair and pending structural exits FIRST so they are never starved behind pending entry / holding timeout loops.
 	b.RepairFailedProtections(now)
 	b.ProcessPendingStrategyExits(now)
+	// Cancel resting pending entry orders whenever any breaker is tripped.
+	if b.IsCircuitBreakerTripped() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		b.CancelAllPendingEntries(ctx)
+		cancel()
+	}
 	b.CheckPendingEntryTimeouts(now)
 	b.CheckMaxHoldingTimeouts(now)
 }

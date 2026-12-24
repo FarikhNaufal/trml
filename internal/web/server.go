@@ -81,6 +81,8 @@ type ScanDiagnosticsDTO struct {
 
 type ServerConfig struct {
 	Port                 string
+	BindHost             string
+	BuildVersion         string
 	Env                  string
 	MaxSlots             int
 	MaxDailyDrawdown     float64
@@ -109,6 +111,10 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	if !strings.HasPrefix(cfg.Port, ":") {
 		cfg.Port = ":" + cfg.Port
+	}
+	listenAddr := cfg.Port
+	if host := strings.TrimSpace(cfg.BindHost); host != "" && strings.HasPrefix(cfg.Port, ":") {
+		listenAddr = host + cfg.Port
 	}
 
 	limiter := NewIPRateLimiter(10, 3)
@@ -150,7 +156,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	})
 
 	s.httpServer = &http.Server{
-		Addr:         cfg.Port,
+		Addr:         listenAddr,
 		Handler:      mux,
 		ReadTimeout:  15 * time.Second,
 		WriteTimeout: 60 * time.Second,
@@ -411,6 +417,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{
 		"status":    "ok",
 		"timestamp": time.Now().UTC().Format(time.RFC3339),
+	}
+	if s.cfg.BuildVersion != "" {
+		resp["version"] = s.cfg.BuildVersion
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

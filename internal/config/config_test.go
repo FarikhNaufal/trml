@@ -817,3 +817,14 @@ func TestConfig_ServerAndBacktestShareIdenticalSHA256Fingerprint(t *testing.T) {
 		t.Fatalf("expected mutating MaxOrdersPerDay to change StrategyConfigFingerprint")
 	}
 }
+
+func TestConfig_RejectsStage4AndDrawdownTyposInProcessEnv(t *testing.T) {
+	for _, badKey := range []string{"MAX_TOTAL_HEAT_PT", "MAX_ORDERS_DAY", "MAX_WEEKLY_DRWDOWN_PCT", "STRATEGY_CONFIG_PTH"} {
+		t.Run(badKey, func(t *testing.T) {
+			t.Setenv(badKey, "0.02")
+			if err := validateProcessEnvKeys(); err == nil {
+				t.Fatalf("expected validateProcessEnvKeys to reject typo %s", badKey)
+			}
+		})
+	}
+}

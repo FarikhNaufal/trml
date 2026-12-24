@@ -19,7 +19,8 @@ COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 
 # Build statically linked binary (pure Go, CGO disabled for modernc sqlite)
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /app/bot ./cmd/bot
+ARG BUILD_COMMIT=dev
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w -X main.buildCommit=${BUILD_COMMIT}" -o /app/bot ./cmd/bot
 
 # Stage 2: Minimal, secure runtime image
 FROM alpine:3.20

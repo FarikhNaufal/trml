@@ -43,6 +43,7 @@ type StoredDryRunPosition struct {
 
 type StoredLivePosition struct {
 	Symbol                   string
+	ClientOrderID            string
 	Side                     string
 	StrategyID               string
 	Qty                      decimal.Decimal
@@ -75,6 +76,7 @@ type StoredLivePosition struct {
 
 type StoredLiveEntryIntent struct {
 	ClientOrderID  string
+	Mode           string
 	Symbol         string
 	Side           string
 	StrategyID     string
@@ -176,6 +178,7 @@ type Repository interface {
 	SaveLiveEntryIntent(ctx context.Context, intent StoredLiveEntryIntent) error
 	DeleteLiveEntryIntent(ctx context.Context, clientOrderID string) error
 	GetAllLiveEntryIntents(ctx context.Context) ([]StoredLiveEntryIntent, error)
+	GetAllEntryIntentsForMode(ctx context.Context, mode string) ([]StoredLiveEntryIntent, error)
 	GetRecentExits(ctx context.Context, since time.Time) (map[string]RecentExitRecord, error)
 	GetRecentExitsForMode(ctx context.Context, mode string, since time.Time) (map[string]RecentExitRecord, error)
 	GetRecentExitsByStrategyForMode(ctx context.Context, mode string, strategyID string, since time.Time) (map[string]RecentExitRecord, error)
@@ -1452,13 +1455,14 @@ func (r *SQLiteRepository) SaveLivePosition(ctx context.Context, pos StoredLiveP
 	stratID := resolveRepoStrategyID(pos.StrategyID)
 	query := `
 	INSERT INTO live_open_positions (
-		symbol, side, strategy_id, qty, initial_qty, entry_price, sl_order_id, sl_client_algo_id,
+		symbol, client_order_id, side, strategy_id, qty, initial_qty, entry_price, sl_order_id, sl_client_algo_id,
 		sl_price, initial_sl_price, tp_order_id, tp_client_algo_id, tp_price, tp1_price,
 		tp1_order_id, tp1_client_order_id, is_tp1_hit,
 		atr_at_entry, protection_tier, signal_audit_id, opened_at_utc, max_mae, max_mfe, updated_at_utc, peak_price,
 		pending_exit_reason, pending_exit_strategy_id, pending_exit_side, pending_exit_client_order_id
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(symbol) DO UPDATE SET
+		client_order_id = CASE WHEN excluded.client_order_id != '' THEN excluded.client_order_id ELSE live_open_positions.client_order_id END,
 		side = excluded.side,
 		strategy_id = excluded.strategy_id,
 		qty = excluded.qty,
@@ -1519,6 +1523,7 @@ func (r *SQLiteRepository) SaveLivePosition(ctx context.Context, pos StoredLiveP
 		ctx,
 		query,
 		pos.Symbol,
+		strings.TrimSpace(pos.ClientOrderID),
 		pos.Side,
 		stratID,
 		pos.Qty.String(),
@@ -1574,12 +1579,17 @@ func (r *SQLiteRepository) SaveLiveEntryIntent(ctx context.Context, intent Store
 		createdAt = time.Now().UTC()
 	}
 	stratID := resolveRepoStrategyID(intent.StrategyID)
+	mode := strings.ToUpper(strings.TrimSpace(intent.Mode))
+	if mode == "" {
+		mode = "LIVE"
+	}
 	query := `
 	INSERT INTO live_entry_intents (
-		client_order_id, symbol, side, strategy_id, entry_order_type,
+		client_order_id, mode, symbol, side, strategy_id, entry_order_type,
 		qty, limit_price, sl_price, tp_price, atr_at_entry, signal_audit_id, created_at_utc
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(client_order_id) DO UPDATE SET
+		mode = excluded.mode,
 		symbol = excluded.symbol,
 		side = excluded.side,
 		strategy_id = excluded.strategy_id,
@@ -1594,7 +1604,7 @@ func (r *SQLiteRepository) SaveLiveEntryIntent(ctx context.Context, intent Store
 	`
 	_, err := r.db.conn.ExecContext(
 		ctx, query,
-		intent.ClientOrderID, intent.Symbol, intent.Side, stratID, intent.EntryOrderType,
+		intent.ClientOrderID, mode, intent.Symbol, intent.Side, stratID, intent.EntryOrderType,
 		intent.Qty.String(), intent.LimitPrice.String(), intent.SLPrice.String(),
 		intent.TPPrice.String(), intent.ATRAtEntry.String(), intent.SignalAuditID,
 		formatSQLiteTime(createdAt),
@@ -1616,15 +1626,36 @@ func (r *SQLiteRepository) DeleteLiveEntryIntent(ctx context.Context, clientOrde
 	return nil
 }
 
-// GetAllLiveEntryIntents returns all durable live entry intents ordered oldest to newest.
+// GetAllLiveEntryIntents returns all durable non-DRY_RUN entry intents ordered oldest to newest.
 func (r *SQLiteRepository) GetAllLiveEntryIntents(ctx context.Context) ([]StoredLiveEntryIntent, error) {
-	rows, err := r.db.conn.QueryContext(ctx, `
-	SELECT client_order_id, symbol, side, COALESCE(strategy_id, 'UNKNOWN'), COALESCE(entry_order_type, ''),
+	return r.queryEntryIntents(ctx, `
+	SELECT client_order_id, COALESCE(mode, 'LIVE'), symbol, side, COALESCE(strategy_id, 'UNKNOWN'), COALESCE(entry_order_type, ''),
 	       qty, limit_price, sl_price, COALESCE(tp_price, '0'), COALESCE(atr_at_entry, '0'),
 	       COALESCE(signal_audit_id, 0), created_at_utc
 	FROM live_entry_intents
+	WHERE COALESCE(mode, 'LIVE') != 'DRY_RUN'
 	ORDER BY created_at_utc ASC;
 	`)
+}
+
+// GetAllEntryIntentsForMode returns durable entry intents strictly scoped to a single execution mode.
+func (r *SQLiteRepository) GetAllEntryIntentsForMode(ctx context.Context, mode string) ([]StoredLiveEntryIntent, error) {
+	norm := strings.ToUpper(strings.TrimSpace(mode))
+	if norm == "" {
+		norm = "LIVE"
+	}
+	return r.queryEntryIntents(ctx, `
+	SELECT client_order_id, COALESCE(mode, 'LIVE'), symbol, side, COALESCE(strategy_id, 'UNKNOWN'), COALESCE(entry_order_type, ''),
+	       qty, limit_price, sl_price, COALESCE(tp_price, '0'), COALESCE(atr_at_entry, '0'),
+	       COALESCE(signal_audit_id, 0), created_at_utc
+	FROM live_entry_intents
+	WHERE COALESCE(mode, 'LIVE') = ?
+	ORDER BY created_at_utc ASC;
+	`, norm)
+}
+
+func (r *SQLiteRepository) queryEntryIntents(ctx context.Context, query string, args ...any) ([]StoredLiveEntryIntent, error) {
+	rows, err := r.db.conn.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("storage: failed to query live entry intents: %w", err)
 	}
@@ -1635,7 +1666,7 @@ func (r *SQLiteRepository) GetAllLiveEntryIntents(ctx context.Context) ([]Stored
 		var it StoredLiveEntryIntent
 		var qtyStr, limStr, slStr, tpStr, atrStr, createdStr string
 		if err := rows.Scan(
-			&it.ClientOrderID, &it.Symbol, &it.Side, &it.StrategyID, &it.EntryOrderType,
+			&it.ClientOrderID, &it.Mode, &it.Symbol, &it.Side, &it.StrategyID, &it.EntryOrderType,
 			&qtyStr, &limStr, &slStr, &tpStr, &atrStr, &it.SignalAuditID, &createdStr,
 		); err != nil {
 			return nil, fmt.Errorf("storage: failed to scan live entry intent: %w", err)
@@ -1668,7 +1699,7 @@ func (r *SQLiteRepository) GetAllLiveEntryIntents(ctx context.Context) ([]Stored
 // GetAllLivePositions mengambil seluruh posisi live terbuka yang tersimpan saat startup bot
 func (r *SQLiteRepository) GetAllLivePositions(ctx context.Context) ([]StoredLivePosition, error) {
 	query := `
-	SELECT symbol, side, COALESCE(strategy_id, 'UNKNOWN'), qty, initial_qty, entry_price, sl_order_id, sl_client_algo_id,
+	SELECT symbol, COALESCE(client_order_id, ''), side, COALESCE(strategy_id, 'UNKNOWN'), qty, initial_qty, entry_price, sl_order_id, sl_client_algo_id,
 	       sl_price, initial_sl_price, tp_order_id, tp_client_algo_id, tp_price, tp1_price,
 	       COALESCE(tp1_order_id, 0), COALESCE(tp1_client_order_id, ''), is_tp1_hit,
 	       atr_at_entry, protection_tier, signal_audit_id, opened_at_utc, max_mae, max_mfe, updated_at_utc, peak_price,
@@ -1690,6 +1721,7 @@ func (r *SQLiteRepository) GetAllLivePositions(ctx context.Context) ([]StoredLiv
 		var tpHitInt int
 		err := rows.Scan(
 			&p.Symbol,
+			&p.ClientOrderID,
 			&p.Side,
 			&p.StrategyID,
 			&qtyStr,
@@ -1953,8 +1985,8 @@ func (r *SQLiteRepository) UpsertExecutionOrderLifecycle(ctx context.Context, re
 		avg_fill_price = CASE WHEN excluded.avg_fill_price NOT IN ('', '0') THEN excluded.avg_fill_price ELSE execution_order_lifecycle.avg_fill_price END,
 		repeg_count = MAX(execution_order_lifecycle.repeg_count, excluded.repeg_count),
 		status = CASE
-			WHEN execution_order_lifecycle.status IN ('FILLED', 'EXPIRED', 'CANCELED', 'REJECTED') AND excluded.status IN ('SUBMITTED', 'PARTIALLY_FILLED') THEN execution_order_lifecycle.status
-			WHEN execution_order_lifecycle.status = 'PARTIALLY_FILLED' AND excluded.status = 'SUBMITTED' THEN execution_order_lifecycle.status
+			WHEN execution_order_lifecycle.status IN ('FILLED', 'EXPIRED', 'CANCELED', 'REJECTED') AND excluded.status IN ('NEW', 'SUBMITTED', 'PARTIALLY_FILLED') THEN execution_order_lifecycle.status
+			WHEN execution_order_lifecycle.status = 'PARTIALLY_FILLED' AND excluded.status IN ('NEW', 'SUBMITTED') THEN execution_order_lifecycle.status
 			ELSE excluded.status
 		END,
 		terminal_reason = CASE WHEN excluded.terminal_reason != '' THEN excluded.terminal_reason ELSE execution_order_lifecycle.terminal_reason END,

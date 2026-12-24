@@ -1344,3 +1344,71 @@ func TestStorage_TradeLedgerConfigHashAndMigration(t *testing.T) {
 		t.Fatalf("expected dry-run config_hash %q, got %q", wantHash, gotDryHash)
 	}
 }
+
+func TestStorage_IntentModeIsolationLiveClientOrderIDAndLifecycleGuard(t *testing.T) {
+	db, err := OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	repo := NewRepository(db)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// Save DRY_RUN and LIVE intents into shared table and verify strict mode isolation.
+	if err := repo.SaveLiveEntryIntent(ctx, StoredLiveEntryIntent{
+		ClientOrderID: "DRY_INT_1", Mode: "DRY_RUN", Symbol: "SOLUSDT", Side: "LONG",
+		StrategyID: "SLV2", Qty: decimal.NewFromInt(1), LimitPrice: decimal.NewFromInt(100), SLPrice: decimal.NewFromInt(95), CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("save dry intent: %v", err)
+	}
+	if err := repo.SaveLiveEntryIntent(ctx, StoredLiveEntryIntent{
+		ClientOrderID: "LIVE_INT_1", Mode: "LIVE", Symbol: "ETHUSDT", Side: "SHORT",
+		StrategyID: "SLV3", Qty: decimal.NewFromInt(1), LimitPrice: decimal.NewFromInt(2000), SLPrice: decimal.NewFromInt(2100), CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("save live intent: %v", err)
+	}
+	liveIntents, err := repo.GetAllLiveEntryIntents(ctx)
+	if err != nil || len(liveIntents) != 1 || liveIntents[0].ClientOrderID != "LIVE_INT_1" {
+		t.Fatalf("expected only LIVE intent from GetAllLiveEntryIntents, got %+v err=%v", liveIntents, err)
+	}
+	dryIntents, err := repo.GetAllEntryIntentsForMode(ctx, "DRY_RUN")
+	if err != nil || len(dryIntents) != 1 || dryIntents[0].ClientOrderID != "DRY_INT_1" {
+		t.Fatalf("expected only DRY_RUN intent, got %+v err=%v", dryIntents, err)
+	}
+
+	// Verify live_open_positions persists client_order_id across restart.
+	if err := repo.SaveLivePosition(ctx, StoredLivePosition{
+		Symbol: "BTCUSDT", ClientOrderID: "BOT_BTC_L_99", Side: "LONG", StrategyID: "SLV6",
+		Qty: decimal.NewFromFloat(0.1), EntryPrice: decimal.NewFromInt(60000), SLPrice: decimal.NewFromInt(58000), OpenedAt: now,
+	}); err != nil {
+		t.Fatalf("SaveLivePosition: %v", err)
+	}
+	livePos, err := repo.GetAllLivePositions(ctx)
+	if err != nil || len(livePos) != 1 || livePos[0].ClientOrderID != "BOT_BTC_L_99" {
+		t.Fatalf("expected persisted client_order_id BOT_BTC_L_99, got %+v err=%v", livePos, err)
+	}
+
+	// Verify delayed "NEW" lifecycle upsert cannot downgrade terminal "FILLED".
+	if err := repo.UpsertExecutionOrderLifecycle(ctx, model.ExecutionOrderLifecycle{
+		ClientOrderID: "LC_1", Mode: "LIVE", Symbol: "SOLUSDT", Side: "LONG",
+		StrategyID: "SLV2", TargetQty: decimal.NewFromInt(1), FilledQty: decimal.NewFromInt(1),
+		LimitPrice: decimal.NewFromInt(100), Status: "FILLED", SubmittedAt: now, TerminalAt: now,
+	}); err != nil {
+		t.Fatalf("upsert FILLED: %v", err)
+	}
+	if err := repo.UpsertExecutionOrderLifecycle(ctx, model.ExecutionOrderLifecycle{
+		ClientOrderID: "LC_1", Mode: "LIVE", Symbol: "SOLUSDT", Side: "LONG",
+		StrategyID: "SLV2", TargetQty: decimal.NewFromInt(1), FilledQty: decimal.Zero,
+		LimitPrice: decimal.NewFromInt(100), Status: "NEW", SubmittedAt: now,
+	}); err != nil {
+		t.Fatalf("upsert delayed NEW: %v", err)
+	}
+	var gotStatus string
+	if err := db.conn.QueryRowContext(ctx, `SELECT status FROM execution_order_lifecycle WHERE client_order_id = 'LC_1'`).Scan(&gotStatus); err != nil {
+		t.Fatalf("query status: %v", err)
+	}
+	if gotStatus != "FILLED" {
+		t.Fatalf("expected delayed NEW NOT to overwrite FILLED, got %s", gotStatus)
+	}
+}

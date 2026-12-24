@@ -142,6 +142,7 @@ CREATE TABLE IF NOT EXISTS dryrun_open_positions (
 
 CREATE TABLE IF NOT EXISTS live_open_positions (
     symbol               TEXT PRIMARY KEY,
+    client_order_id      TEXT NOT NULL DEFAULT '',
     side                 TEXT NOT NULL,
     strategy_id          TEXT NOT NULL DEFAULT 'UNKNOWN',
     qty                  TEXT NOT NULL,
@@ -233,6 +234,7 @@ CREATE INDEX IF NOT EXISTS idx_exec_lifecycle_submitted_at ON execution_order_li
 
 CREATE TABLE IF NOT EXISTS live_entry_intents (
     client_order_id  TEXT PRIMARY KEY,
+    mode             TEXT NOT NULL DEFAULT 'LIVE',
     symbol           TEXT NOT NULL,
     side             TEXT NOT NULL,
     strategy_id      TEXT NOT NULL DEFAULT 'UNKNOWN',
@@ -353,6 +355,7 @@ func OpenDB(dbPath string) (*DB, error) {
 
 	// Migrasi kolom khusus live_open_positions
 	liveSpecificCols := []struct{ col, def string }{
+		{"client_order_id", "TEXT NOT NULL DEFAULT ''"},
 		{"atr_at_entry", "TEXT NOT NULL DEFAULT ''"},
 		{"tp1_order_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"tp1_client_order_id", "TEXT NOT NULL DEFAULT ''"},
@@ -378,6 +381,11 @@ func OpenDB(dbPath string) (*DB, error) {
 			_ = conn.Close()
 			return nil, fmt.Errorf("failed to migrate dryrun_open_positions schema: %w", err)
 		}
+	}
+
+	if err := ensureColumn("live_entry_intents", "mode", "TEXT NOT NULL DEFAULT 'LIVE'"); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("failed to migrate live_entry_intents schema: %w", err)
 	}
 
 	if _, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_trade_ledger_signal_id ON trade_ledger (signal_audit_id);`); err != nil {

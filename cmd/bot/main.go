@@ -32,6 +32,9 @@ const (
 	maxIdleStreamAltCoins       = 16
 )
 
+// buildCommit is injected at build time via -ldflags "-X main.buildCommit=<sha>".
+var buildCommit = "dev"
+
 type duoCachedQuote struct {
 	MarkPrice     float64
 	FundingRate   float64
@@ -153,8 +156,10 @@ func main() {
 
 	cfgHash, _ := cfg.StrategyConfigFingerprint()
 	slog.Info("configuration loaded",
+		"version", buildCommit,
 		"env", cfg.Env,
 		"dryRun", cfg.DryRun,
+		"positionEngine", cfg.PositionEngine,
 		"configHash", cfgHash,
 		"slv2Enabled", cfg.Duo.SLV2.Enabled,
 		"slv3Enabled", cfg.Duo.SLV3.Enabled,

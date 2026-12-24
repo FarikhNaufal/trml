@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -640,6 +641,47 @@ func (e *BotEngine) initLiveBroker(allExitProfiles map[string]protection.Strateg
 	e.broker = e.liveBroker
 }
 
+func (e *BotEngine) runDailySQLiteBackup(ctx context.Context) {
+	if e == nil || e.cfg == nil || e.repo == nil || strings.TrimSpace(e.cfg.DatabasePath) == "" || e.cfg.DatabasePath == ":memory:" {
+		return
+	}
+	vRepo, ok := e.repo.(interface {
+		VacuumInto(ctx context.Context, destPath string) error
+	})
+	if !ok {
+		return
+	}
+	backupDir := filepath.Join(filepath.Dir(e.cfg.DatabasePath), "backups")
+	if err := os.MkdirAll(backupDir, 0700); err != nil {
+		slog.Warn("daily sqlite backup: failed to create backup dir", "dir", backupDir, "err", err)
+		return
+	}
+	now := time.Now().UTC()
+	dest := filepath.Join(backupDir, fmt.Sprintf("trml-%s.db", now.Format("20060102")))
+	bCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	err := vRepo.VacuumInto(bCtx, dest)
+	cancel()
+	if err != nil {
+		slog.Warn("daily sqlite backup: VACUUM INTO failed", "dest", dest, "err", err)
+		return
+	}
+	slog.Info("daily sqlite backup completed", "dest", dest)
+	// Prune backups older than 7 days.
+	entries, rErr := os.ReadDir(backupDir)
+	if rErr != nil {
+		return
+	}
+	cutoff := now.Add(-7 * 24 * time.Hour)
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasPrefix(ent.Name(), "trml-") || !strings.HasSuffix(ent.Name(), ".db") {
+			continue
+		}
+		if info, iErr := ent.Info(); iErr == nil && info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(backupDir, ent.Name()))
+		}
+	}
+}
+
 func (e *BotEngine) notifyAlertAsync(key, severity, title, body string) {
 	if e == nil || e.notifier == nil {
 		return
@@ -1044,6 +1086,7 @@ func (e *BotEngine) startBackgroundWorkers(
 				if pruned, err := e.repo.PruneOldSignalAuditLogs(ctx, 7); err == nil && pruned > 0 {
 					slog.Info("daily signal audit log maintenance completed", "prunedRejectedSignals", pruned)
 				}
+				e.runDailySQLiteBackup(ctx)
 				timer.Reset(24 * time.Hour)
 			}
 		}
@@ -1094,6 +1137,8 @@ func (e *BotEngine) startBackgroundWorkers(
 		var err error
 		webServer, err = web.NewServer(web.ServerConfig{
 			Port:                 cfg.HTTPPort,
+			BindHost:             strings.TrimSpace(os.Getenv("WEB_BIND_HOST")),
+			BuildVersion:         buildCommit,
 			Env:                  webEnv,
 			MaxSlots:             cfg.MaxSlots,
 			MaxDailyDrawdown:     cfg.MaxDailyDrawdown,

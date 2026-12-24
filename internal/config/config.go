@@ -293,7 +293,9 @@ var trmlOwnedEnvPrefixes = []string{
 	"SLV2_", "SLV3_", "SLV4_", "SLV5_", "SLV6_",
 	"BINANCE_", "DRY_RUN_", "INITIAL_EQUITY",
 	"RISK_PER_TRADE", "MAX_EFFECTIVE_RISK",
-	"MAX_DAILY_DRAWDOWN", "MAX_WEEKLY_DRAWDOWN", "MAX_PEAK_DRAWDOWN",
+	"MAX_DAILY_", "MAX_WEEKLY_", "MAX_PEAK_",
+	"MAX_DIRECTIONAL_HEAT", "MAX_TOTAL_HEAT", "MAX_GROSS_NOTIONAL", "MAX_SINGLE_ORDER_", "MAX_ORDERS_",
+	"STRATEGY_CONFIG_",
 	"MAX_SLOTS", "MAX_CONCURRENT_SLOTS", "MAX_DIRECTIONAL_SLOTS", "MAX_ENTRIES_PER_CYCLE",
 	"MAX_SLOT_MARGIN", "MAX_MARGIN_AVAIL",
 	"MAX_SPREAD_", "MAX_BOOK_", "MAX_MARK_", "MAX_DATA_", "MAX_ACCOUNT_", "MAX_HOLDING_",
@@ -419,6 +421,11 @@ func loadDotEnvWithOverwrite(filepath string, overwrite bool) {
 // process env > .env (secrets/overrides) > STRATEGY_CONFIG_PATH or config/strategy.env > code defaults.
 func LoadConfig() (*Config, error) {
 	stratPath := strings.TrimSpace(os.Getenv("STRATEGY_CONFIG_PATH"))
+	if stratPath == "" {
+		if envVal := peekDotEnvValue(".env", "STRATEGY_CONFIG_PATH"); envVal != "" {
+			stratPath = envVal
+		}
+	}
 	if stratPath != "" {
 		if _, err := os.Stat(stratPath); err != nil {
 			return nil, fmt.Errorf("config: STRATEGY_CONFIG_PATH %q not found: %w", stratPath, err)
@@ -427,6 +434,28 @@ func LoadConfig() (*Config, error) {
 		stratPath = DefaultStrategyConfigPath
 	}
 	return LoadLayeredConfig(stratPath, ".env")
+}
+
+func peekDotEnvValue(filePath, targetKey string) string {
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return ""
+	}
+	var out string
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		if strings.TrimSpace(k) == targetKey {
+			out = strings.Trim(strings.TrimSpace(v), `"'`)
+		}
+	}
+	return out
 }
 
 // LoadLayeredConfig validates and loads secretEnvPath (higher precedence) over strategyPath (canonical defaults).
