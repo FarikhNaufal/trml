@@ -314,9 +314,10 @@ type AccountUpdateEvent struct {
 	AvailableBalance decimal.Decimal // Only authoritative when IsFullSnapshot == true
 	CrossWallet      decimal.Decimal
 	UnrealizedPnL    decimal.Decimal
-	Positions        map[string]LivePosition
-	EventTime        time.Time
-	IsFullSnapshot   bool
+	Positions         map[string]LivePosition
+	EventTime         time.Time
+	ExchangeEventTime time.Time // Authoritative exchange E/T timestamp for out-of-order WS guards
+	IsFullSnapshot    bool
 }
 
 // AlgoOrderUpdateEvent carries Binance Futures User Data Stream ALGO_UPDATE conditional order transitions.

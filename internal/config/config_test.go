@@ -664,3 +664,29 @@ func TestLoadConfig_TrustProxyHeadersDefaultsFalse(t *testing.T) {
 		t.Fatalf("expected TRUST_PROXY_HEADERS default false, got true")
 	}
 }
+
+func TestLoadConfig_RejectsContainerProcessEnvTypoWithoutDotEnvFile(t *testing.T) {
+	dir := t.TempDir()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(wd) })
+
+	// Generic OS / proxy env vars must never trigger false rejections.
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:8888")
+	t.Setenv("DRY_RUN_MODE", "true")
+	t.Setenv("MAX_WEEKLY_DRAWDOWN_PCTT", "-0.10")
+	if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "MAX_WEEKLY_DRAWDOWN_PCTT") {
+		t.Fatalf("expected typo MAX_WEEKLY_DRAWDOWN_PCTT rejected without .env file, got err=%v", err)
+	}
+	_ = os.Unsetenv("MAX_WEEKLY_DRAWDOWN_PCTT")
+
+	t.Setenv("OVERFLOW_RISK_PCT", "0.01")
+	if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "OVERFLOW_RISK_PCT") {
+		t.Fatalf("expected unknown OVERFLOW_RISK_PCT rejected without .env file, got err=%v", err)
+	}
+}

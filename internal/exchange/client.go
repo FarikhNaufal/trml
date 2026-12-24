@@ -106,7 +106,7 @@ func (c *Client) recordResponseHeaders(h http.Header) {
 
 func isCriticalProtectionRequest(method, endpoint string, params url.Values) bool {
 	switch endpoint {
-	case "/fapi/v1/algoOrder", "/fapi/v1/openAlgoOrders", "/fapi/v1/positionRisk":
+	case "/fapi/v1/algoOrder", "/fapi/v1/openAlgoOrders", "/fapi/v1/positionRisk", "/fapi/v2/positionRisk":
 		return true
 	case "/fapi/v1/order":
 		return strings.EqualFold(method, http.MethodPost) && params != nil && strings.EqualFold(params.Get("reduceOnly"), "true")

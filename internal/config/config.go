@@ -288,6 +288,56 @@ func isKnownEnvKey(key string) bool {
 	return false
 }
 
+var trmlOwnedEnvPrefixes = []string{
+	"SLV2_", "SLV3_", "SLV4_", "SLV5_", "SLV6_",
+	"BINANCE_", "DRY_RUN_", "INITIAL_EQUITY",
+	"RISK_PER_TRADE", "MAX_EFFECTIVE_RISK",
+	"MAX_DAILY_DRAWDOWN", "MAX_WEEKLY_DRAWDOWN", "MAX_PEAK_DRAWDOWN",
+	"MAX_SLOTS", "MAX_CONCURRENT_SLOTS", "MAX_DIRECTIONAL_SLOTS", "MAX_ENTRIES_PER_CYCLE",
+	"MAX_SLOT_MARGIN", "MAX_MARGIN_AVAIL",
+	"MAX_SPREAD_", "MAX_BOOK_", "MAX_MARK_", "MAX_DATA_", "MAX_ACCOUNT_", "MAX_HOLDING_",
+	"MAX_SL_DISTANCE", "MIN_SL_DISTANCE", "MIN_LISTING_", "MIN_VOLUME_",
+	"ACCOUNT_LEVERAGE", "EQUITY_MODE_", "ENTRY_ORDER_", "ENTRY_REPEG_", "LIMIT_ORDER_",
+	"MAKER_FEE_", "TAKER_FEE_", "SLIPPAGE_", "SL_ATR_", "SL_GAP_", "TP_ATR_",
+	"TRAILING_", "CHANDELIER_", "STALE_LOSS_", "STOPLOSS_GUARD_", "ORPHAN_POSITION_",
+	"DEDUCT_PENDING_", "FLAG_DEDUCT_", "FLAG_SL_", "DD_THROTTLE_", "RESET_PEAK_",
+	"RECV_WINDOW_", "SQLITE_DB_", "SCANNER_INTERVAL",
+	"DASHBOARD_PIN", "TRUST_PROXY_", "WEB_BIND_HOST",
+	"GEMINI_", "AI_RATE_LIMIT_", "ALERT_WEBHOOK_", "HEARTBEAT_PING_",
+	"OVERFLOW_RISK_",
+}
+
+func hasTRMLOwnedEnvPrefix(key string) bool {
+	for _, p := range trmlOwnedEnvPrefixes {
+		if strings.HasPrefix(key, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateProcessEnvKeys() error {
+	unknownSet := make(map[string]bool)
+	for _, kv := range os.Environ() {
+		key, _, ok := strings.Cut(kv, "=")
+		if !ok || key == "" {
+			continue
+		}
+		if hasTRMLOwnedEnvPrefix(key) && !isKnownEnvKey(key) {
+			unknownSet[key] = true
+		}
+	}
+	if len(unknownSet) > 0 {
+		unknown := make([]string, 0, len(unknownSet))
+		for k := range unknownSet {
+			unknown = append(unknown, k)
+		}
+		sort.Strings(unknown)
+		return fmt.Errorf("config: unknown TRML process environment key(s): %s", strings.Join(unknown, ", "))
+	}
+	return nil
+}
+
 func validateEnvFileKeys(filepath string) error {
 	file, err := os.Open(filepath)
 	if err != nil {
@@ -369,6 +419,9 @@ func LoadConfig() (*Config, error) {
 }
 
 func LoadConfigFile(envPath string) (*Config, error) {
+	if err := validateProcessEnvKeys(); err != nil {
+		return nil, err
+	}
 	if envPath != "" {
 		if err := validateEnvFileKeys(envPath); err != nil {
 			return nil, err

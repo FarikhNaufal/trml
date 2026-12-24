@@ -1011,3 +1011,19 @@ func TestAlgoUpdate_PrefersTriggerPriceOverZeroStopPrice(t *testing.T) {
 		t.Fatalf("expected ALGO_UPDATE TriggerPrice=73.24 when sp=0, got %s", gotTrig)
 	}
 }
+
+func TestAccountUpdate_ParsesExchangeEventTime(t *testing.T) {
+	var gotEvt model.AccountUpdateEvent
+	mgr := NewStreamManager(EventHandlers{
+		OnAccountUpdateEvent: func(evt model.AccountUpdateEvent) {
+			gotEvt = evt
+		},
+	})
+	rawAU := []byte(`{"e":"ACCOUNT_UPDATE","E":1766560000123,"T":1766560000000,"a":{"m":"ORDER","B":[{"a":"USDT","wb":"250.0","cw":"250.0","bc":"0"}],"P":[]}}`)
+	mgr.ProcessMessage(rawAU)
+
+	want := time.UnixMilli(1766560000123).UTC()
+	if !gotEvt.ExchangeEventTime.Equal(want) {
+		t.Fatalf("expected ExchangeEventTime=%v, got %v", want, gotEvt.ExchangeEventTime)
+	}
+}

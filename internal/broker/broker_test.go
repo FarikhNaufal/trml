@@ -12106,3 +12106,29 @@ func TestDryRunBroker_AtomicCloseSerializesAfterSaveAndSkipsLegacyCallbacks(t *t
 		}
 	}
 }
+
+func TestLiveBroker_DiscardsAccountUpdateWithOlderExchangeEventTime(t *testing.T) {
+	b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5, MaxDailyDrawdownPct: -0.05})
+	defer b.Close()
+
+	base := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
+		WalletBalance:     decimal.NewFromFloat(250),
+		EventTime:         base,
+		ExchangeEventTime: base.Add(10 * time.Second),
+		IsFullSnapshot:    false,
+	})
+	// Arrives later locally (+5s), but carries an older exchange timestamp (+2s < +10s) -> must be ignored.
+	b.HandleAccountUpdateEvent(model.AccountUpdateEvent{
+		WalletBalance:     decimal.NewFromFloat(100),
+		EventTime:         base.Add(5 * time.Second),
+		ExchangeEventTime: base.Add(2 * time.Second),
+		IsFullSnapshot:    false,
+	})
+
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	if !b.WalletBalanceUSDT.Equal(decimal.NewFromFloat(250)) {
+		t.Fatalf("expected older ExchangeEventTime update discarded and balance=250 kept, got %s", b.WalletBalanceUSDT)
+	}
+}

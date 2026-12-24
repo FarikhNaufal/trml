@@ -1125,7 +1125,10 @@ func (m *StreamManager) ProcessMessage(msg []byte) {
 
 	case "ACCOUNT_UPDATE":
 		var au struct {
-			Account struct {
+			EventType      string `json:"e"`
+			EventTimeMs    int64  `json:"E"`
+			TransactTimeMs int64  `json:"T"`
+			Account        struct {
 				Balances []struct {
 					Asset         string `json:"a"`
 					WalletBalance string `json:"wb"`
@@ -1139,7 +1142,8 @@ func (m *StreamManager) ProcessMessage(msg []byte) {
 				} `json:"P"`
 			} `json:"a"`
 		}
-		if err := sonic.Unmarshal(payload, &au); err == nil && (m.Handlers.OnAccountUpdate != nil || m.Handlers.OnAccountUpdateEvent != nil) {
+		caseAPI := sonic.Config{CaseSensitive: true}.Froze()
+		if err := caseAPI.Unmarshal(payload, &au); err == nil && (m.Handlers.OnAccountUpdate != nil || m.Handlers.OnAccountUpdateEvent != nil) {
 			var walletBal, unRealizedTotal, crossWallet decimal.Decimal
 			positions := make(map[string]model.LivePosition)
 
@@ -1175,16 +1179,24 @@ func (m *StreamManager) ProcessMessage(msg []byte) {
 				}
 			}
 
-			// Gunakan timestamp penerimaan lokal UTC agar tidak terjadi false stale rejection akibat clock skew jam bursa vs jam lokal
+			// Gunakan timestamp penerimaan lokal UTC untuk staleness (hindari clock skew),
+			// dan ExchangeEventTime (E/T) khusus untuk mendeteksi event WS out-of-order.
 			eventTime := time.Now().UTC()
+			var exchEventTime time.Time
+			if au.EventTimeMs > 0 {
+				exchEventTime = time.UnixMilli(au.EventTimeMs).UTC()
+			} else if au.TransactTimeMs > 0 {
+				exchEventTime = time.UnixMilli(au.TransactTimeMs).UTC()
+			}
 			if m.Handlers.OnAccountUpdateEvent != nil {
 				m.Handlers.OnAccountUpdateEvent(model.AccountUpdateEvent{
-					WalletBalance:  walletBal,
-					CrossWallet:    crossWallet,
-					UnrealizedPnL:  unRealizedTotal,
-					Positions:      positions,
-					EventTime:      eventTime,
-					IsFullSnapshot: false,
+					WalletBalance:     walletBal,
+					CrossWallet:       crossWallet,
+					UnrealizedPnL:     unRealizedTotal,
+					Positions:         positions,
+					EventTime:         eventTime,
+					ExchangeEventTime: exchEventTime,
+					IsFullSnapshot:    false,
 				})
 			}
 			if m.Handlers.OnAccountUpdate != nil {

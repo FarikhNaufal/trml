@@ -1186,3 +1186,15 @@ func TestFetchSettledFundingHistory(t *testing.T) {
 		t.Fatalf("expected chronologically sorted filtered history, got %+v", hist)
 	}
 }
+
+func TestCheckRequestGate_PrioritizesPositionRiskV2DuringThrottle(t *testing.T) {
+	c := NewClient("https://example.invalid", "k", "s")
+	c.setSoftThrottleUntil(time.Now().Add(time.Minute).UnixMilli())
+
+	if err := c.checkRequestGate(http.MethodGet, "/fapi/v2/positionRisk", nil); err != nil {
+		t.Fatalf("expected /fapi/v2/positionRisk allowed during non-critical throttle, got %v", err)
+	}
+	if err := c.checkRequestGate(http.MethodGet, "/fapi/v1/ticker/24hr", nil); err == nil {
+		t.Fatalf("expected non-critical ticker endpoint paused during throttle")
+	}
+}

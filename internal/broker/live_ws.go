@@ -52,15 +52,19 @@ func (b *BinanceLiveBroker) handleAccountUpdateEventInternal(evt model.AccountUp
 		}
 		b.appliedAccountRefreshSeq = restReqSeq
 	} else {
-		if !evt.IsFullSnapshot && !evt.EventTime.IsZero() && !b.lastWSAccountEventTime.IsZero() && evt.EventTime.Before(b.lastWSAccountEventTime) {
+		orderTime := evt.ExchangeEventTime
+		if orderTime.IsZero() {
+			orderTime = evt.EventTime
+		}
+		if !evt.IsFullSnapshot && !orderTime.IsZero() && !b.lastWSAccountEventTime.IsZero() && orderTime.Before(b.lastWSAccountEventTime) {
 			lastWSTime := b.lastWSAccountEventTime
 			b.Mu.Unlock()
 			slog.Warn("live: discarding out-of-order WS account update",
-				"eventTime", evt.EventTime, "lastWSEventTime", lastWSTime)
+				"orderTime", orderTime, "lastWSEventTime", lastWSTime)
 			return false
 		}
-		if !evt.IsFullSnapshot && !evt.EventTime.IsZero() {
-			b.lastWSAccountEventTime = evt.EventTime
+		if !evt.IsFullSnapshot && !orderTime.IsZero() {
+			b.lastWSAccountEventTime = orderTime
 		}
 		b.wsAccountEventSeq.Add(1)
 	}
