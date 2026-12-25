@@ -1279,20 +1279,22 @@ func TestWeb_SignalAllowlist_OutcomeFilters_Tier3Trailing_AndDynamicRateLimit(t 
 		t.Fatalf("NewServer: %v", err)
 	}
 
-	// Verify static UI contains updated cache version v30 without /index.html precache, plus S5A & SLV5/SLV6 UI wiring
+	// Verify static UI contains updated cache version v31 without /index.html precache, plus S5A & SLV5/SLV6/SLV7 UI wiring
 	swRec := httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(swRec, httptest.NewRequest("GET", "/sw.js", nil))
-	if swRec.Code != http.StatusOK || !strings.Contains(swRec.Body.String(), "trml-webtui-v30") || strings.Contains(swRec.Body.String(), "'/index.html'") {
+	if swRec.Code != http.StatusOK || !strings.Contains(swRec.Body.String(), "trml-webtui-v31") || strings.Contains(swRec.Body.String(), "'/index.html'") {
 		t.Fatalf("unexpected sw.js response: code=%d body=%s", swRec.Code, swRec.Body.String())
 	}
 	indexRec := httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(indexRec, httptest.NewRequest("GET", "/", nil))
 	if indexRec.Code != http.StatusOK ||
 		!strings.Contains(indexRec.Body.String(), `data-scan-pod="SLV6"`) ||
+		!strings.Contains(indexRec.Body.String(), `data-scan-pod="SLV7"`) ||
 		!strings.Contains(indexRec.Body.String(), `value="SLV6_H8TREND_L"`) ||
-		!strings.Contains(indexRec.Body.String(), `/app.js?v=30`) ||
-		!strings.Contains(indexRec.Body.String(), `/style.css?v=30`) {
-		t.Fatalf("expected SLV6 filter, strategy option, and v30 cache busting in index.html, code=%d", indexRec.Code)
+		!strings.Contains(indexRec.Body.String(), `value="SLV7_IDIO8H_S"`) ||
+		!strings.Contains(indexRec.Body.String(), `/app.js?v=31`) ||
+		!strings.Contains(indexRec.Body.String(), `/style.css?v=31`) {
+		t.Fatalf("expected SLV6/SLV7 filter, strategy option, and v31 cache busting in index.html, code=%d", indexRec.Code)
 	}
 	appRec := httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(appRec, httptest.NewRequest("GET", "/app.js", nil))
@@ -1300,14 +1302,20 @@ func TestWeb_SignalAllowlist_OutcomeFilters_Tier3Trailing_AndDynamicRateLimit(t 
 	if appRec.Code != http.StatusOK ||
 		!strings.Contains(appJS, "SLV5_PULLBACK1H_S") ||
 		!strings.Contains(appJS, "SLV6_H8TREND_L") ||
+		!strings.Contains(appJS, "SLV7_IDIO8H_S") ||
 		!strings.Contains(appJS, "slv6_eligible") ||
+		!strings.Contains(appJS, "slv7_eligible") ||
 		!strings.Contains(appJS, "H8_DONCH10_EXIT") ||
 		!strings.Contains(appJS, "H8_EMA50_EXIT") ||
+		!strings.Contains(appJS, "IDIO8H_RATIO_DONCH10_EXIT") ||
+		!strings.Contains(appJS, "IDIO8H_RATIO_EMA50_EXIT") ||
+		!strings.Contains(appJS, "IDIO8H_USD_EMA50_EXIT") ||
 		!strings.Contains(appJS, "seg-bo") ||
 		!strings.Contains(appJS, "isDecisionApproved") ||
 		!strings.Contains(appJS, "EMA50 (1H)") ||
-		!strings.Contains(appJS, "ER20 (8H) / SCORE") {
-		t.Fatalf("expected SLV5/SLV6 metadata, slv6_eligible diagnostics, H8 exit tags, seg-bo, EXECUTED decision helper, and EMA50/ER20 labels in app.js, code=%d", appRec.Code)
+		!strings.Contains(appJS, "ER20 (8H) / SCORE") ||
+		!strings.Contains(appJS, "ER20 (8H R) / SCORE") {
+		t.Fatalf("expected SLV5/SLV6/SLV7 metadata, diagnostics, H8/IDIO8H exit tags, seg-bo, EXECUTED decision helper, and EMA50/ER20 labels in app.js, code=%d", appRec.Code)
 	}
 }
 
@@ -1532,19 +1540,21 @@ func TestWebReader_SLV6H8ExitFiltersAndActivePodExecMetaJSON(t *testing.T) {
 
 	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "SLV6_WIN_1", "AVAXUSDT", "LONG", decimal.NewFromInt(2), decimal.NewFromInt(20), decimal.NewFromInt(24), decimal.NewFromInt(18), decimal.Zero, decimal.NewFromFloat(8.0), "H8_DONCH10_EXIT", t0, t0.Add(24*time.Hour), 0.5, 22.0, 1, "SLV6_H8TREND_L")
 	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "SLV6_LOSS_1", "DOTUSDT", "LONG", decimal.NewFromInt(4), decimal.NewFromInt(10), decimal.NewFromFloat(9.5), decimal.NewFromInt(9), decimal.Zero, decimal.NewFromFloat(-2.0), "H8_EMA50_EXIT", t0.Add(time.Hour), t0.Add(16*time.Hour), 5.0, 1.0, 2, "SLV6_H8TREND_L")
+	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "SLV7_WIN_1", "DOGEUSDT", "SHORT", decimal.NewFromInt(10), decimal.NewFromInt(10), decimal.NewFromInt(8), decimal.NewFromInt(11), decimal.Zero, decimal.NewFromFloat(18.0), "IDIO8H_RATIO_DONCH10_EXIT", t0.Add(2*time.Hour), t0.Add(26*time.Hour), 1.0, 20.0, 3, "SLV7_IDIO8H_S")
+	_ = repo.LogTradeForMode(ctx, "DRY_RUN", "SLV7_LOSS_1", "LINKUSDT", "SHORT", decimal.NewFromInt(2), decimal.NewFromInt(10), decimal.NewFromInt(11), decimal.NewFromInt(11), decimal.Zero, decimal.NewFromFloat(-2.0), "IDIO8H_USD_EMA50_EXIT", t0.Add(3*time.Hour), t0.Add(19*time.Hour), 10.0, 2.0, 4, "SLV7_IDIO8H_S")
 
 	reader := &WebReader{db: db.RawConn(), leverage: 5.0, mode: "DRY_RUN"}
 	wins, winTot, err := reader.GetTradesPaginated(ctx, 1, 10, "WIN")
-	if err != nil || winTot != 1 || wins[0].ClientOrderID != "SLV6_WIN_1" {
-		t.Fatalf("expected WIN filter to capture positive H8_DONCH10_EXIT, got tot=%d rows=%+v err=%v", winTot, wins, err)
+	if err != nil || winTot != 2 || wins[0].ClientOrderID != "SLV7_WIN_1" || wins[1].ClientOrderID != "SLV6_WIN_1" {
+		t.Fatalf("expected WIN filter to capture positive H8/IDIO8H exits, got tot=%d rows=%+v err=%v", winTot, wins, err)
 	}
 	losses, lossTot, err := reader.GetTradesPaginated(ctx, 1, 10, "LOSS")
-	if err != nil || lossTot != 1 || losses[0].ClientOrderID != "SLV6_LOSS_1" {
-		t.Fatalf("expected LOSS filter to capture negative H8_EMA50_EXIT, got tot=%d rows=%+v err=%v", lossTot, losses, err)
+	if err != nil || lossTot != 2 || losses[0].ClientOrderID != "SLV7_LOSS_1" || losses[1].ClientOrderID != "SLV6_LOSS_1" {
+		t.Fatalf("expected LOSS filter to capture negative H8/IDIO8H exits, got tot=%d rows=%+v err=%v", lossTot, losses, err)
 	}
 	stats, err := reader.GetOverallStats(ctx)
-	if err != nil || stats.TotalTrades != 2 || stats.WinsCount != 1 || stats.LossesCount != 1 {
-		t.Fatalf("expected 2 trades (1W/1L) for SLV6 exits, got %+v err=%v", stats, err)
+	if err != nil || stats.TotalTrades != 4 || stats.WinsCount != 2 || stats.LossesCount != 2 {
+		t.Fatalf("expected 4 trades (2W/2L) for SLV6/SLV7 exits, got %+v err=%v", stats, err)
 	}
 
 	srv, err := NewServer(ServerConfig{

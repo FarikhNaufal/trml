@@ -1,8 +1,8 @@
-const CACHE_NAME = 'trml-webtui-v30';
+const CACHE_NAME = 'trml-webtui-v31';
 const STATIC_ASSETS = [
   '/',
-  '/style.css?v=30',
-  '/app.js?v=30',
+  '/style.css?v=31',
+  '/app.js?v=31',
   '/manifest.json',
   '/icon.svg',
   '/vendor/webtui-full.css',

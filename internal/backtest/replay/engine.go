@@ -228,9 +228,12 @@ func (r *ReplayEngine) Run(ctx context.Context) error {
 
 		if is4hClose {
 			hasOpenSLV6 := len(r.broker.GetOpenPositionsByStrategy(strategy.IsSLV6Strategy)) > 0
-			if r.evaluatorCfg.SLV2.Enabled || r.evaluatorCfg.SLV6.Enabled || hasOpenSLV6 {
+			hasOpenSLV7 := len(r.broker.GetOpenPositionsByStrategy(strategy.IsSLV7Strategy)) > 0
+			if r.evaluatorCfg.SLV2.Enabled || r.evaluatorCfg.SLV6.Enabled || hasOpenSLV6 || r.evaluatorCfg.SLV7.Enabled || hasOpenSLV7 {
 				simClose4h := effectiveEvalTime(simTime).UTC()
 				isDayClose := simClose4h.Hour() == 0 && simClose4h.Minute() == 0
+				needAltH8 := is8hClose && (r.evaluatorCfg.SLV6.Enabled || hasOpenSLV6 || r.evaluatorCfg.SLV7.Enabled || hasOpenSLV7)
+				needBTCH8 := is8hClose && (r.evaluatorCfg.SLV7.Enabled || hasOpenSLV7)
 				for _, sym := range sortedSymbols {
 					if !closedAtSimTime[sym] {
 						continue
@@ -243,7 +246,7 @@ func (r *ReplayEngine) Run(ctx context.Context) error {
 					cta4hCandles[sym] = strategy.MergeCompleted4HourlyCandle(
 						cta4hCandles[sym], cList[startIdx:], candleDur, strategy.SLV2HistoryCap,
 					)
-					if is8hClose && (r.evaluatorCfg.SLV6.Enabled || hasOpenSLV6) && sym != r.cfg.BenchmarkSym {
+					if (needAltH8 && sym != r.cfg.BenchmarkSym) || (needBTCH8 && sym == r.cfg.BenchmarkSym) {
 						h8Candles[sym] = strategy.MergeCompleted8HourlyFrom4h(
 							h8Candles[sym], cta4hCandles[sym], simClose4h, strategy.SLV6HistoryCap,
 						)
@@ -704,6 +707,15 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 		btc1dBull, btc1dValid, _, btc1dEMA50 = strategy.ClassifyBTC1dBullTrend(daily1dCandles[r.cfg.BenchmarkSym], simClose)
 	}
 
+	var btc8hBars []model.Candle
+	var btc8hByOpen map[int64]model.Candle
+	if is8hClose && (r.evaluatorCfg.SLV7.Enabled || len(r.broker.GetOpenPositionsByStrategy(strategy.IsSLV7Strategy)) > 0) {
+		btc8hBars = h8Candles[r.cfg.BenchmarkSym]
+		if len(btc8hBars) > 0 {
+			btc8hByOpen = strategy.IndexCandlesByOpen(btc8hBars)
+		}
+	}
+
 	specs := strategy.AllSleeveSpecs()
 	sleeveCandles := func(spec strategy.SleeveSpec) (barsBySym map[string][]model.Candle, barsPerDay int, triggered bool) {
 		switch spec.TriggerDuration {
@@ -793,6 +805,8 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 			snap.PortfolioDrawdownPct = portDD
 			in := strategy.SleeveEvalInput{
 				Snapshot:        snap,
+				BTC8hCandles:    btc8hBars,
+				BTC8hByOpen:     btc8hByOpen,
 				BTCRegime:       btcRegime,
 				BTCRegimeValid:  btcRegimeValid,
 				BTC1dBull:       btc1dBull,
@@ -949,6 +963,40 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 
 	if is8hClose {
 		r.manageSLV6Positions(simClose, barIdx, closedAtSimTime, h8Candles)
+		r.manageSLV7Positions(simClose, barIdx, closedAtSimTime, h8Candles, btc8hBars, btc8hByOpen)
+	}
+}
+
+func (r *ReplayEngine) manageSLV7Positions(
+	simClose time.Time,
+	barIdx int64,
+	closedAtSimTime map[string]bool,
+	h8Candles map[string][]model.Candle,
+	btc8hBars []model.Candle,
+	btc8hByOpen map[int64]model.Candle,
+) {
+	openPos := r.broker.GetOpenPositionsByStrategy(strategy.IsSLV7Strategy)
+	if len(openPos) == 0 || len(btc8hBars) == 0 {
+		return
+	}
+	sort.Slice(openPos, func(i, j int) bool { return openPos[i].Symbol < openPos[j].Symbol })
+	expectedOpen := simClose.UTC().Add(-8 * time.Hour)
+	for _, pos := range openPos {
+		if pos.OpenBarIndex >= barIdx || pos.ScheduledExitReason != "" || !closedAtSimTime[pos.Symbol] {
+			continue
+		}
+		curSL, _ := pos.CurrentSLPrice.Float64()
+		dec := strategy.EvaluateSLV7BarManagement(pos.Side, curSL, h8Candles[pos.Symbol], btc8hBars, btc8hByOpen, expectedOpen, r.evaluatorCfg.SLV7)
+		switch dec.Action {
+		case strategy.SLV7ActionExit:
+			if r.broker.ScheduleStrategyExit(pos.Symbol, strategy.IsSLV7Strategy, dec.ExitReason, barIdx) {
+				r.DetailedRejectReasons["SLV7_EXIT_SCHED:"+dec.ExitReason]++
+			}
+		case strategy.SLV7ActionTrailSL:
+			if r.broker.UpdateMonotonicTrailingSL(pos.Symbol, strategy.IsSLV7Strategy, decimal.NewFromFloat(dec.CandidateSL), barIdx) {
+				r.DetailedRejectReasons["SLV7_TRAIL_UPDATED"]++
+			}
+		}
 	}
 }
 

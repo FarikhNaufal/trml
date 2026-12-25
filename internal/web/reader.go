@@ -290,11 +290,11 @@ func (r *WebReader) GetTradesPaginated(ctx context.Context, page, limit int, sta
 	if sf != "" && sf != "ALL" {
 		switch sf {
 		case "TAKE_PROFIT", "TP", "WIN":
-			whereClauses = append(whereClauses, "(exit_reason IN ('TAKE_PROFIT', 'TP', 'PROFIT_LOCK', 'PARTIAL_TAKE_PROFIT', 'PARTIAL_TP1') OR (exit_reason IN ('TRAILING_STOP', 'TIME_STOP_MAX_HOLDING', 'TIME_STOP_STALE_LOSS', 'STALE_LOSS_EXIT', 'OFFLINE_CLOSED', 'MANUAL_CLOSE', 'H8_DONCH10_EXIT', 'H8_EMA50_EXIT', 'EMERGENCY_CLOSE_SL_PLACEMENT_FAIL', 'EMERGENCY_CLOSE_SL_REPAIR_FAIL', 'EMERGENCY_CLOSE_SL_BREACHED', 'EXCHANGE_CLOSED', 'ORPHAN_EMERGENCY_CLOSE', 'LIQUIDATION') AND CAST(net_pnl_usdt AS REAL) > 0))")
+			whereClauses = append(whereClauses, "(exit_reason IN ('TAKE_PROFIT', 'TP', 'PROFIT_LOCK', 'PARTIAL_TAKE_PROFIT', 'PARTIAL_TP1') OR (exit_reason IN ('TRAILING_STOP', 'TIME_STOP_MAX_HOLDING', 'TIME_STOP_STALE_LOSS', 'STALE_LOSS_EXIT', 'OFFLINE_CLOSED', 'MANUAL_CLOSE', 'H8_DONCH10_EXIT', 'H8_EMA50_EXIT', 'IDIO8H_RATIO_DONCH10_EXIT', 'IDIO8H_RATIO_EMA50_EXIT', 'IDIO8H_USD_EMA50_EXIT', 'EMERGENCY_CLOSE_SL_PLACEMENT_FAIL', 'EMERGENCY_CLOSE_SL_REPAIR_FAIL', 'EMERGENCY_CLOSE_SL_BREACHED', 'EXCHANGE_CLOSED', 'ORPHAN_EMERGENCY_CLOSE', 'LIQUIDATION') AND CAST(net_pnl_usdt AS REAL) > 0))")
 		case "BREAK_EVEN", "BE":
 			whereClauses = append(whereClauses, "exit_reason IN ('BREAK_EVEN', 'BE')")
 		case "STOP_LOSS", "SL", "LOSS":
-			whereClauses = append(whereClauses, "(exit_reason IN ('STOP_LOSS', 'SL') OR (exit_reason IN ('TRAILING_STOP', 'TIME_STOP_MAX_HOLDING', 'TIME_STOP_STALE_LOSS', 'STALE_LOSS_EXIT', 'OFFLINE_CLOSED', 'MANUAL_CLOSE', 'H8_DONCH10_EXIT', 'H8_EMA50_EXIT', 'EMERGENCY_CLOSE_SL_PLACEMENT_FAIL', 'EMERGENCY_CLOSE_SL_REPAIR_FAIL', 'EMERGENCY_CLOSE_SL_BREACHED', 'EXCHANGE_CLOSED', 'ORPHAN_EMERGENCY_CLOSE', 'LIQUIDATION') AND CAST(net_pnl_usdt AS REAL) <= 0))")
+			whereClauses = append(whereClauses, "(exit_reason IN ('STOP_LOSS', 'SL') OR (exit_reason IN ('TRAILING_STOP', 'TIME_STOP_MAX_HOLDING', 'TIME_STOP_STALE_LOSS', 'STALE_LOSS_EXIT', 'OFFLINE_CLOSED', 'MANUAL_CLOSE', 'H8_DONCH10_EXIT', 'H8_EMA50_EXIT', 'IDIO8H_RATIO_DONCH10_EXIT', 'IDIO8H_RATIO_EMA50_EXIT', 'IDIO8H_USD_EMA50_EXIT', 'EMERGENCY_CLOSE_SL_PLACEMENT_FAIL', 'EMERGENCY_CLOSE_SL_REPAIR_FAIL', 'EMERGENCY_CLOSE_SL_BREACHED', 'EXCHANGE_CLOSED', 'ORPHAN_EMERGENCY_CLOSE', 'LIQUIDATION') AND CAST(net_pnl_usdt AS REAL) <= 0))")
 		default:
 			whereClauses = append(whereClauses, "exit_reason = ?")
 			args = append(args, statusFilter)
@@ -360,7 +360,7 @@ func (r *WebReader) GetTradesPaginated(ctx context.Context, page, limit int, sta
 	return items, total, nil
 }
 
-const activeStrategyAllowlistClause = "COALESCE(NULLIF(strategy_id, ''), 'UNKNOWN') IN ('SLV2_CTA4H_L_100M', 'SLV3_TREND2H_S', 'SLV4_CARRY4H_L', 'SLV5_PULLBACK1H_S', 'SLV6_H8TREND_L', 'UNKNOWN')"
+const activeStrategyAllowlistClause = "COALESCE(NULLIF(strategy_id, ''), 'UNKNOWN') IN ('SLV2_CTA4H_L_100M', 'SLV3_TREND2H_S', 'SLV4_CARRY4H_L', 'SLV5_PULLBACK1H_S', 'SLV6_H8TREND_L', 'SLV7_IDIO8H_S', 'UNKNOWN')"
 
 func (r *WebReader) GetSignalsPaginated(ctx context.Context, page, limit int, decisionFilter, symbolFilter string, strategyFilter ...string) ([]SignalItem, int, error) {
 	if r == nil || r.db == nil {

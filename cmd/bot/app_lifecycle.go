@@ -907,10 +907,11 @@ func (e *BotEngine) startBackgroundWorkers(
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		slog.Info("D1_DUO_PURE scheduler active (2h SLV3 + 4h SLV2 + 8h SLV6)",
+		slog.Info("D1_DUO_PURE scheduler active (2h SLV3 + 4h SLV2 + 8h SLV6/SLV7)",
 			"slv2", cfg.Duo.SLV2.Enabled,
 			"slv3", cfg.Duo.SLV3.Enabled,
 			"slv6", cfg.Duo.SLV6.Enabled,
+			"slv7", cfg.Duo.SLV7.Enabled,
 		)
 		for {
 			delay := nextDuoEvalDelayStep(e.exchangeNow(), 2*time.Hour)

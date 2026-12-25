@@ -75,6 +75,8 @@ func SleeveShortTag(strategyID string) string {
 		return "SLV5"
 	case strings.Contains(upper, "SLV6"):
 		return "SLV6"
+	case strings.Contains(upper, "SLV7"):
+		return "SLV7"
 	case upper == "":
 		return "UNKNOWN"
 	default:

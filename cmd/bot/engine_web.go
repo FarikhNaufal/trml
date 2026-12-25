@@ -18,6 +18,7 @@ func (e *BotEngine) getScannerCoins() []web.ScannerCoinDTO {
 	slv2List := slices.Clone(e.slv2Symbols)
 	slv3List := slices.Clone(e.slv3Symbols)
 	slv6List := slices.Clone(e.slv6Symbols)
+	slv7List := slices.Clone(e.slv7Symbols)
 	slv2Set := make(map[string]bool, len(e.slv2Set))
 	for k, v := range e.slv2Set {
 		slv2Set[k] = v
@@ -30,6 +31,10 @@ func (e *BotEngine) getScannerCoins() []web.ScannerCoinDTO {
 	for k, v := range e.slv6Set {
 		slv6Set[k] = v
 	}
+	slv7Set := make(map[string]bool, len(e.slv7Set))
+	for k, v := range e.slv7Set {
+		slv7Set[k] = v
+	}
 	quotes := make(map[string]duoCachedQuote, len(e.duoQuoteCache))
 	for k, v := range e.duoQuoteCache {
 		quotes[k] = v
@@ -40,9 +45,9 @@ func (e *BotEngine) getScannerCoins() []web.ScannerCoinDTO {
 	}
 	e.statesMu.RUnlock()
 
-	seen := make(map[string]bool, len(slv2List)+len(slv3List)+len(slv6List))
-	ordered := make([]string, 0, len(slv2List)+len(slv3List)+len(slv6List))
-	for _, list := range [][]string{slv2List, slv3List, slv6List} {
+	seen := make(map[string]bool, len(slv2List)+len(slv3List)+len(slv6List)+len(slv7List))
+	ordered := make([]string, 0, len(slv2List)+len(slv3List)+len(slv6List)+len(slv7List))
+	for _, list := range [][]string{slv2List, slv3List, slv6List, slv7List} {
 		for _, s := range list {
 			if !seen[s] {
 				seen[s] = true
@@ -56,6 +61,7 @@ func (e *BotEngine) getScannerCoins() []web.ScannerCoinDTO {
 		inSLV2 := slv2Set[sym]
 		inSLV3 := slv3Set[sym]
 		inSLV6 := slv6Set[sym]
+		inSLV7 := slv7Set[sym]
 		var pods, strats []string
 		primaryPod := "SLV2"
 		has8h := false
@@ -80,6 +86,14 @@ func (e *BotEngine) getScannerCoins() []web.ScannerCoinDTO {
 			has8h = true
 			if !inSLV2 && !inSLV3 {
 				primaryPod = "SLV6"
+			}
+		}
+		if inSLV7 {
+			pods = append(pods, "SLV7")
+			strats = append(strats, strategy.StrategyIDSLV7Idio8hShort)
+			has8h = true
+			if !inSLV2 && !inSLV3 && !inSLV6 {
+				primaryPod = "SLV7"
 			}
 		}
 		var tfParts []string
@@ -168,6 +182,7 @@ func (e *BotEngine) getTelemetry() *web.TelemetryDTO {
 	slv2Count := len(e.slv2Symbols)
 	slv3Count := len(e.slv3Symbols)
 	slv6Count := len(e.slv6Symbols)
+	slv7Count := len(e.slv7Symbols)
 	e.statesMu.RUnlock()
 
 	var slGuardPaused bool
@@ -181,7 +196,7 @@ func (e *BotEngine) getTelemetry() *web.TelemetryDTO {
 		}
 	}
 
-	usedByID := make(map[string]int, 3)
+	usedByID := make(map[string]int, 4)
 	if counter, ok := e.broker.(sleeveSlotCounter); ok {
 		for _, spec := range strategy.AllSleeveSpecs() {
 			usedByID[spec.ID] = counter.GetActiveSlotCountByFilter(strategy.SleeveSlotFilter(spec.ID))
@@ -191,11 +206,13 @@ func (e *BotEngine) getTelemetry() *web.TelemetryDTO {
 		strategy.StrategyIDSLV2CTA4hLong:    slv2Count,
 		strategy.StrategyIDSLV3Trend2hShort: slv3Count,
 		strategy.StrategyIDSLV6H8TrendLong:  slv6Count,
+		strategy.StrategyIDSLV7Idio8hShort:  slv7Count,
 	}
 	labelByID := map[string]string{
 		strategy.StrategyIDSLV2CTA4hLong:    "SLV2 CTA 4H LONG",
 		strategy.StrategyIDSLV3Trend2hShort: "SLV3 TREND 2H SHORT",
 		strategy.StrategyIDSLV6H8TrendLong:  "SLV6 TREND 8H LONG",
+		strategy.StrategyIDSLV7Idio8hShort:  "SLV7 IDIO 8H SHORT",
 	}
 
 	portfolioDD := 0.0
@@ -276,6 +293,8 @@ func (e *BotEngine) getTelemetry() *web.TelemetryDTO {
 		SLV3Count:             slv3Count,
 		SLV6Enabled:           e.cfg.Duo.SLV6.Enabled,
 		SLV6Count:             slv6Count,
+		SLV7Enabled:           e.cfg.Duo.SLV7.Enabled,
+		SLV7Count:             slv7Count,
 		ConfigHash:            e.configHash,
 		ActivePods:            activePods,
 	}
@@ -329,6 +348,7 @@ func (e *BotEngine) getScanDiagnostics() *web.ScanDiagnosticsDTO {
 		SLV2Eligible:   d.SLV2Eligible,
 		SLV3Eligible:   d.SLV3Eligible,
 		SLV6Eligible:   d.SLV6Eligible,
+		SLV7Eligible:   d.SLV7Eligible,
 		SelectedCount:  d.SelectedCount,
 		ScannedAtUTC:   scannedAt.UTC().Format(time.RFC3339),
 	}

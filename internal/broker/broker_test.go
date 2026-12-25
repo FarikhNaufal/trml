@@ -8015,6 +8015,72 @@ func TestDryRunBroker_StrategyTrailingAndCloseByStrategy(t *testing.T) {
 	}
 }
 
+func TestDryRunBroker_SLV7ShortTrailingAndCloseByStrategy(t *testing.T) {
+	d := NewDryRunBroker(decimal.NewFromInt(200), DryRunConfig{
+		AccountLeverage: 5.0,
+		MakerFeeRate:    0.0002,
+		TakerFeeRate:    0.0005,
+		SlippageRate:    0.0002,
+	})
+	defer d.Close()
+
+	d.GetExchangeFilterFn = func(sym string) (model.ExchangeFilter, bool) {
+		return model.ExchangeFilter{TickSize: decimal.NewFromFloat(0.01)}, true
+	}
+
+	var cooldownStrat, cooldownReason string
+	d.OnStrategyCooldownRecordedFn = func(symbol, strategyID string, closedAt time.Time, exitReason string) {
+		cooldownStrat = strategyID
+		cooldownReason = exitReason
+	}
+
+	now := time.Now().UTC()
+	d.RestoreOpenPosition(&VirtualOpenPosition{
+		ClientOrderID:  "SLV7_CID_1",
+		Symbol:         "DOGEUSDT",
+		Side:           model.SideShort,
+		StrategyID:     strategy.StrategyIDSLV7Idio8hShort,
+		Qty:            decimal.NewFromInt(10),
+		InitialQty:     decimal.NewFromInt(10),
+		EntryPrice:     decimal.NewFromFloat(1.00),
+		CurrentSLPrice: decimal.NewFromFloat(1.08),
+		InitialSLPrice: decimal.NewFromFloat(1.08),
+		LastMarkPrice:  decimal.NewFromFloat(0.85),
+		OpenTime:       now.Add(-8 * time.Hour),
+	})
+
+	// Strategy mismatch rejected
+	if d.UpdateStrategyTrailingSL("DOGEUSDT", strategy.StrategyIDSLV6H8TrendLong, decimal.NewFromFloat(0.95), decimal.NewFromFloat(0.85)) {
+		t.Fatalf("expected strategy mismatch to reject SLV7 short trailing update")
+	}
+	// Widening upward rejected
+	if d.UpdateStrategyTrailingSL("DOGEUSDT", strategy.StrategyIDSLV7Idio8hShort, decimal.NewFromFloat(1.10), decimal.NewFromFloat(0.85)) {
+		t.Fatalf("expected looser (higher) short SL to be rejected")
+	}
+	// Crossing below mark rejected
+	if d.UpdateStrategyTrailingSL("DOGEUSDT", strategy.StrategyIDSLV7Idio8hShort, decimal.NewFromFloat(0.84), decimal.NewFromFloat(0.85)) {
+		t.Fatalf("expected short SL <= mark to be rejected")
+	}
+	// Valid downward tightening below entry promotes tier=3 & BE=true
+	if !d.UpdateStrategyTrailingSL("DOGEUSDT", strategy.StrategyIDSLV7Idio8hShort, decimal.NewFromFloat(0.964), decimal.NewFromFloat(0.85)) {
+		t.Fatalf("expected valid SLV7 short trailing SL update to succeed")
+	}
+	d.Mu.Lock()
+	pos := d.OpenPositions["DOGEUSDT"]
+	if !pos.CurrentSLPrice.Equal(decimal.NewFromFloat(0.97)) || pos.ProtectionTier != 3 || !pos.IsBreakEvenMoved {
+		d.Mu.Unlock()
+		t.Fatalf("expected quantized short SL=0.97 tier=3 BE=true, got %+v", pos)
+	}
+	d.Mu.Unlock()
+
+	if !d.ClosePositionByStrategy("DOGEUSDT", strategy.StrategyIDSLV7Idio8hShort, "IDIO8H_RATIO_DONCH10_EXIT", decimal.NewFromFloat(0.85), now) {
+		t.Fatalf("expected ClosePositionByStrategy to close SLV7 short")
+	}
+	if cooldownStrat != strategy.StrategyIDSLV7Idio8hShort || cooldownReason != "IDIO8H_RATIO_DONCH10_EXIT" {
+		t.Fatalf("expected cooldown callback for SLV7 IDIO8H_RATIO_DONCH10_EXIT, got strat=%q reason=%q", cooldownStrat, cooldownReason)
+	}
+}
+
 func TestLiveBroker_StrategyTrailingAndCloseByStrategy(t *testing.T) {
 	b := NewBinanceLiveBroker(LiveBrokerConfig{MaxSlots: 3, AccountLeverage: 5.0})
 	defer b.Close()

@@ -17,6 +17,8 @@ const (
 	SLV6HistoryCap = 200
 	// SLV6BTC1dHistoryCap retains 120 completed 1d bars so daily BTC EMA50 converges cleanly.
 	SLV6BTC1dHistoryCap = 120
+	// SLV7HistoryCap retains 200 completed 8h bars (~66 days) so ALT/BTC ratio EMA50/ER20/Donch20/ATR14 converge cleanly.
+	SLV7HistoryCap = 200
 )
 
 // DuoCandidate holds the deterministic causal signal output for SLV2 (4h Long) or SLV3 (2h Short).

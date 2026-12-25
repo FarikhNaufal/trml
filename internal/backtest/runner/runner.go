@@ -213,6 +213,7 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 			vol float64
 		}{
 			{univCfg.SLV6Enabled, univCfg.SLV6MinVol24h},
+			{univCfg.SLV7Enabled, univCfg.SLV7MinVol24h},
 			{univCfg.SLV2Enabled, univCfg.SLV2MinVol24h},
 		} {
 			if pair.en {
@@ -592,6 +593,7 @@ func BuildEngineConfigs(ds *LoadedDataset, opts RunOptions) (strategy.EvaluatorC
 		evalCfg.SLV2.EntryOrderType = "MARKET"
 		evalCfg.SLV3.EntryOrderType = "MARKET"
 		evalCfg.SLV6.EntryOrderType = "MARKET"
+		evalCfg.SLV7.EntryOrderType = "MARKET"
 	}
 	if opts.Unconstrained {
 		brokerCfg.Unconstrained = true
@@ -606,10 +608,13 @@ func BuildEngineConfigs(ds *LoadedDataset, opts RunOptions) (strategy.EvaluatorC
 		evalCfg.SLV2.CooldownMinutes = 0
 		evalCfg.SLV3.CooldownMinutes = 0
 		evalCfg.SLV6.CooldownMinutes = 0
+		evalCfg.SLV7.CooldownMinutes = 0
 		evalCfg.SLV2.MaxOwnSlots = 0
 		evalCfg.SLV3.MaxOwnSlots = 0
 		evalCfg.SLV6.MaxOwnSlots = 0
 		evalCfg.SLV6.ReserveCoreSlots = 0
+		evalCfg.SLV7.MaxOwnSlots = 0
+		evalCfg.SLV7.ReserveCoreSlots = 0
 		evalCfg.StoplossGuard.TradeLimit = 0
 	}
 
@@ -1094,6 +1099,8 @@ func ComputePreFromWarmupLead(appCfg *config.Config, candleDur time.Duration) ti
 		minLead = 125 * 24 * time.Hour
 	} else if appCfg != nil && appCfg.Duo.SLV2.Enabled && minLead < 100*24*time.Hour {
 		minLead = 100 * 24 * time.Hour
+	} else if appCfg != nil && appCfg.Duo.SLV7.Enabled && minLead < 70*24*time.Hour {
+		minLead = 70 * 24 * time.Hour
 	} else if appCfg != nil && appCfg.Duo.SLV3.Enabled && minLead < 50*24*time.Hour {
 		minLead = 50 * 24 * time.Hour
 	}

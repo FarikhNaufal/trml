@@ -11,8 +11,8 @@ import (
 
 func TestSleeveRegistry_LookupTimeframesAndSafetyInvariants(t *testing.T) {
 	specs := AllSleeveSpecs()
-	if len(specs) != 3 {
-		t.Fatalf("expected 3 canonical sleeve specs, got %d", len(specs))
+	if len(specs) != 4 {
+		t.Fatalf("expected 4 canonical sleeve specs, got %d", len(specs))
 	}
 
 	// Mutating returned slice must not mutate registry.
@@ -33,6 +33,7 @@ func TestSleeveRegistry_LookupTimeframesAndSafetyInvariants(t *testing.T) {
 		{StrategyIDSLV2CTA4hLong, true, "SLV2", model.SideLong, 4 * time.Hour, "MARKET", false},
 		{"  slv3_trend2h_s ", true, "SLV3", model.SideShort, 2 * time.Hour, "LIMIT", false},
 		{" slv6_h8trend_l ", true, "SLV6", model.SideLong, 8 * time.Hour, "MARKET", true},
+		{" slv7_idio8h_s ", true, "SLV7", model.SideShort, 8 * time.Hour, "MARKET", true},
 		{"", false, "", "", 0, "", false},
 		{"UNKNOWN_ID", false, "", "", 0, "", false},
 	}
@@ -62,11 +63,14 @@ func TestSleeveRegistry_LookupTimeframesAndSafetyInvariants(t *testing.T) {
 	appCfg.Duo.SLV2.Enabled = false
 	appCfg.Duo.SLV3.Enabled = false
 	profiles := BuildDuoExitProfiles(appCfg)
-	if len(profiles) != 3 {
-		t.Fatalf("expected 3 exit profiles when sleeves disabled, got %d", len(profiles))
+	if len(profiles) != 4 {
+		t.Fatalf("expected 4 exit profiles when sleeves disabled, got %d", len(profiles))
 	}
 	if p6 := profiles[StrategyIDSLV6H8TrendLong]; !p6.HasOverride || p6.TrailingEnabled || p6.ChandelierTrailing || p6.MaxHoldingDuration != 504*time.Hour {
 		t.Fatalf("unexpected SLV6 exit profile: %+v", p6)
+	}
+	if p7 := profiles[StrategyIDSLV7Idio8hShort]; !p7.HasOverride || p7.TrailingEnabled || p7.ChandelierTrailing || p7.MaxHoldingDuration != 504*time.Hour {
+		t.Fatalf("unexpected SLV7 exit profile: %+v", p7)
 	}
 
 	evalCfg := FromAppConfig(*appCfg)
@@ -87,10 +91,10 @@ func TestSleeveRegistry_LookupTimeframesAndSafetyInvariants(t *testing.T) {
 	}
 
 	if !IsBaseDuoStrategy(StrategyIDSLV2CTA4hLong) || !IsBaseDuoStrategy("  slv3_trend2h_s ") ||
-		IsBaseDuoStrategy(StrategyIDSLV6H8TrendLong) || IsBaseDuoStrategy("") || IsBaseDuoStrategy("UNKNOWN_ID") {
+		IsBaseDuoStrategy(StrategyIDSLV6H8TrendLong) || IsBaseDuoStrategy(StrategyIDSLV7Idio8hShort) || IsBaseDuoStrategy("") || IsBaseDuoStrategy("UNKNOWN_ID") {
 		t.Fatalf("unexpected IsBaseDuoStrategy predicate results")
 	}
-	if !IsDuoStrategy(StrategyIDSLV2CTA4hLong) || !IsDuoStrategy(StrategyIDSLV3Trend2hShort) || !IsDuoStrategy(StrategyIDSLV6H8TrendLong) || IsDuoStrategy("") || IsDuoStrategy("UNKNOWN_ID") {
+	if !IsDuoStrategy(StrategyIDSLV2CTA4hLong) || !IsDuoStrategy(StrategyIDSLV3Trend2hShort) || !IsDuoStrategy(StrategyIDSLV6H8TrendLong) || !IsDuoStrategy(StrategyIDSLV7Idio8hShort) || IsDuoStrategy("") || IsDuoStrategy("UNKNOWN_ID") {
 		t.Fatalf("unexpected IsDuoStrategy predicate results")
 	}
 }

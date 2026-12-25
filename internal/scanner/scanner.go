@@ -28,6 +28,10 @@ type UniverseConfig struct {
 	SLV6MinVol24h      float64
 	SLV6TopN           int
 	SLV6MaxMinNotional float64
+	SLV7Enabled        bool
+	SLV7MinVol24h      float64
+	SLV7TopN           int
+	SLV7MaxMinNotional float64
 }
 
 // FromAppConfig builds a lean D1_DUO / SLV4 UniverseConfig from App Config.
@@ -46,6 +50,10 @@ func FromAppConfig(cfg *config.Config) UniverseConfig {
 			SLV6MinVol24h:      25_000_000,
 			SLV6TopN:           40,
 			SLV6MaxMinNotional: 10.0,
+			SLV7Enabled:        false,
+			SLV7MinVol24h:      25_000_000,
+			SLV7TopN:           80,
+			SLV7MaxMinNotional: 10.0,
 		}
 	}
 	return UniverseConfig{
@@ -61,6 +69,10 @@ func FromAppConfig(cfg *config.Config) UniverseConfig {
 		SLV6MinVol24h:      cfg.Duo.SLV6.MinVolume24hUSDT,
 		SLV6TopN:           cfg.Duo.SLV6.TopN,
 		SLV6MaxMinNotional: cfg.Duo.SLV6.MaxMinNotionalUSDT,
+		SLV7Enabled:        cfg.Duo.SLV7.Enabled,
+		SLV7MinVol24h:      cfg.Duo.SLV7.MinVolume24hUSDT,
+		SLV7TopN:           cfg.Duo.SLV7.TopN,
+		SLV7MaxMinNotional: cfg.Duo.SLV7.MaxMinNotionalUSDT,
 	}
 }
 
@@ -75,6 +87,7 @@ type LiquidSymbol struct {
 	EligibleSLV2  bool // 4h Long ($100M+ liquid)
 	EligibleSLV3  bool // 2h Short ($25M+ liquid)
 	EligibleSLV6  bool // 8h Slow Trend Long Companion ($25M+ liquid, MinNotional <= $10)
+	EligibleSLV7  bool // 8h Idiosyncratic ALT/BTC Short Companion ($25M+ liquid, MinNotional <= $10)
 }
 
 // UniverseDiagnostics records transparent rejection counts from a universe scan.
@@ -86,16 +99,18 @@ type UniverseDiagnostics struct {
 	SLV2Eligible   int `json:"slv2_eligible"`
 	SLV3Eligible   int `json:"slv3_eligible"`
 	SLV6Eligible   int `json:"slv6_eligible"`
+	SLV7Eligible   int `json:"slv7_eligible"`
 	BookMissing    int `json:"book_missing"`
 	SelectedCount  int `json:"selected_count"`
 }
 
-// UniverseScanResult holds ranked universe slices for SLV2, SLV3, SLV4, SLV5, and SLV6.
+// UniverseScanResult holds ranked universe slices for SLV2, SLV3, SLV6, and SLV7.
 type UniverseScanResult struct {
 	Symbols      []LiquidSymbol
 	SLV2Symbols  []string
 	SLV3Symbols  []string
 	SLV6Symbols  []string
+	SLV7Symbols  []string
 	AllMonitored []string
 	Diagnostics  UniverseDiagnostics
 	ScannedAtUTC time.Time
@@ -119,6 +134,7 @@ func SelectLiquidUniverse(
 		{cfg.SLV2Enabled, cfg.SLV2MinVol24h},
 		{cfg.SLV3Enabled, cfg.SLV3MinVol24h},
 		{cfg.SLV6Enabled, cfg.SLV6MinVol24h},
+		{cfg.SLV7Enabled, cfg.SLV7MinVol24h},
 	} {
 		if pair.enabled && (minFloorVol < 0 || pair.minVol < minFloorVol) {
 			minFloorVol = pair.minVol
@@ -169,7 +185,14 @@ func SelectLiquidUniverse(
 				eligSLV6 = false
 			}
 		}
-		if !eligSLV2 && !eligSLV3 && !eligSLV6 {
+		eligSLV7 := cfg.SLV7Enabled && v >= cfg.SLV7MinVol24h
+		if eligSLV7 && cfg.SLV7MaxMinNotional > 0 {
+			mn, _ := ef.MinNotional.Float64()
+			if mn > cfg.SLV7MaxMinNotional {
+				eligSLV7 = false
+			}
+		}
+		if !eligSLV2 && !eligSLV3 && !eligSLV6 && !eligSLV7 {
 			res.Diagnostics.VolRejected++
 			continue
 		}
@@ -184,6 +207,7 @@ func SelectLiquidUniverse(
 			EligibleSLV2:  eligSLV2,
 			EligibleSLV3:  eligSLV3,
 			EligibleSLV6:  eligSLV6,
+			EligibleSLV7:  eligSLV7,
 		})
 	}
 
@@ -215,7 +239,13 @@ func SelectLiquidUniverse(
 		} else {
 			c.EligibleSLV6 = false
 		}
-		if c.EligibleSLV2 || c.EligibleSLV3 || c.EligibleSLV6 {
+		if c.EligibleSLV7 && (cfg.SLV7TopN <= 0 || len(res.SLV7Symbols) < cfg.SLV7TopN) {
+			res.SLV7Symbols = append(res.SLV7Symbols, c.Symbol)
+			seenMonitored[c.Symbol] = true
+		} else {
+			c.EligibleSLV7 = false
+		}
+		if c.EligibleSLV2 || c.EligibleSLV3 || c.EligibleSLV6 || c.EligibleSLV7 {
 			res.Symbols = append(res.Symbols, *c)
 		}
 	}
@@ -223,6 +253,7 @@ func SelectLiquidUniverse(
 	res.Diagnostics.SLV2Eligible = len(res.SLV2Symbols)
 	res.Diagnostics.SLV3Eligible = len(res.SLV3Symbols)
 	res.Diagnostics.SLV6Eligible = len(res.SLV6Symbols)
+	res.Diagnostics.SLV7Eligible = len(res.SLV7Symbols)
 	res.AllMonitored = make([]string, 0, len(seenMonitored))
 	for _, c := range res.Symbols {
 		res.AllMonitored = append(res.AllMonitored, c.Symbol)

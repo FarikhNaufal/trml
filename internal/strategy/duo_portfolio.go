@@ -59,14 +59,14 @@ func EvaluatePortfolioCandidateGate(cand DuoCandidate, in PortfolioGateInput, cf
 }
 
 func candidatePriorityTier(strategyID string) int {
-	if spec, ok := LookupSleeveSpec(strategyID); ok && spec.IsCompanion {
-		return 1
+	if spec, ok := LookupSleeveSpec(strategyID); ok {
+		return spec.PriorityTier
 	}
 	return 0
 }
 
 // CompareDuoCandidates defines deterministic cycle-ranking order across Replay Backtest, DryRun, and Live:
-// base sleeves (SLV2/SLV3) before companion sleeves (SLV6),
+// base sleeves (SLV2/SLV3, tier 0) before SLV6 (tier 1) before SLV7 (tier 2),
 // then higher Score first, then higher Vol24hUSDT for companion tie-break, then Symbol ascending, then StrategyID ascending.
 func CompareDuoCandidates(a, b DuoCandidate) int {
 	aTier := candidatePriorityTier(a.StrategyID)
@@ -83,7 +83,7 @@ func CompareDuoCandidates(a, b DuoCandidate) int {
 		}
 		return 1
 	}
-	if aTier == 1 && a.Vol24hUSDT != b.Vol24hUSDT {
+	if aTier >= 1 && a.Vol24hUSDT != b.Vol24hUSDT {
 		if a.Vol24hUSDT > b.Vol24hUSDT {
 			return -1
 		}

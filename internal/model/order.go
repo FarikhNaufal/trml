@@ -230,6 +230,8 @@ func SleeveFromStrategyID(strategyID string) string {
 		return "SLV5"
 	case strings.HasPrefix(s, "SLV6"):
 		return "SLV6"
+	case strings.HasPrefix(s, "SLV7"):
+		return "SLV7"
 	default:
 		return "UNKNOWN"
 	}

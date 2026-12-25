@@ -132,9 +132,26 @@ func (e *BotEngine) refreshMarketUniverse(ctx context.Context) {
 		"slv2", len(scanRes.SLV2Symbols),
 		"slv3", len(scanRes.SLV3Symbols),
 		"slv6", len(scanRes.SLV6Symbols),
+		"slv7", len(scanRes.SLV7Symbols),
 		"ageRejected", scanRes.Diagnostics.AgeRejected,
 		"volRejected", scanRes.Diagnostics.VolRejected,
 	)
+}
+
+func is8hManagedStrategy(strategyID string) bool {
+	return strategy.IsSLV6Strategy(strategyID) || strategy.IsSLV7Strategy(strategyID)
+}
+
+func (e *BotEngine) hasOpenSLV7Position() bool {
+	if e == nil || e.broker == nil {
+		return false
+	}
+	for _, pos := range e.broker.GetActivePositions() {
+		if strategy.IsSLV7Strategy(pos.StrategyID) && pos.Symbol != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *BotEngine) openSLV6Symbols() []string {
@@ -148,7 +165,7 @@ func (e *BotEngine) openSLV6Symbols() []string {
 	seen := make(map[string]bool, len(positions))
 	var out []string
 	for _, pos := range positions {
-		if strategy.IsSLV6Strategy(pos.StrategyID) && pos.Symbol != "" && !seen[pos.Symbol] {
+		if is8hManagedStrategy(pos.StrategyID) && pos.Symbol != "" && !seen[pos.Symbol] {
 			seen[pos.Symbol] = true
 			out = append(out, pos.Symbol)
 		}
@@ -158,12 +175,17 @@ func (e *BotEngine) openSLV6Symbols() []string {
 }
 
 func (e *BotEngine) pendingOpenSLV6Symbols(barEndUTC time.Time) []string {
+	syms, _ := e.pendingOpen8hSymbols(barEndUTC)
+	return syms
+}
+
+func (e *BotEngine) pendingOpen8hSymbols(barEndUTC time.Time) ([]string, bool) {
 	if e == nil || e.broker == nil || barEndUTC.IsZero() {
-		return nil
+		return nil, false
 	}
 	positions := e.broker.GetActivePositions()
 	if len(positions) == 0 {
-		return nil
+		return nil, false
 	}
 	latest8hEnd := barEndUTC.UTC().Truncate(8 * time.Hour)
 	expectedBarOpen := latest8hEnd.Add(-8 * time.Hour)
@@ -171,8 +193,9 @@ func (e *BotEngine) pendingOpenSLV6Symbols(barEndUTC time.Time) []string {
 	defer e.slv6ManageMu.Unlock()
 	seen := make(map[string]bool, len(positions))
 	var out []string
+	needBTC8h := false
 	for _, pos := range positions {
-		if !strategy.IsSLV6Strategy(pos.StrategyID) || pos.Symbol == "" || seen[pos.Symbol] {
+		if !is8hManagedStrategy(pos.StrategyID) || pos.Symbol == "" || seen[pos.Symbol] {
 			continue
 		}
 		if pos.OpenTimeUTC != "" {
@@ -189,18 +212,25 @@ func (e *BotEngine) pendingOpenSLV6Symbols(barEndUTC time.Time) []string {
 		}
 		seen[pos.Symbol] = true
 		out = append(out, pos.Symbol)
+		if strategy.IsSLV7Strategy(pos.StrategyID) {
+			needBTC8h = true
+		}
 	}
 	slices.Sort(out)
-	return out
+	return out, needBTC8h
 }
 
 func (e *BotEngine) managePendingOpenSLV6Fallback(ctx context.Context, barEndUTC time.Time) {
 	if e == nil || e.client == nil || e.broker == nil {
 		return
 	}
-	pending := e.pendingOpenSLV6Symbols(barEndUTC)
+	pending, needBTC8h := e.pendingOpen8hSymbols(barEndUTC)
 	if len(pending) == 0 {
 		return
+	}
+	fetchTargets := pending
+	if needBTC8h && !slices.Contains(pending, BenchmarkSymbol) {
+		fetchTargets = append([]string{BenchmarkSymbol}, pending...)
 	}
 	latest8hEnd := barEndUTC.UTC().Truncate(8 * time.Hour)
 	baseCtx := ctx
@@ -224,12 +254,12 @@ func (e *BotEngine) managePendingOpenSLV6Fallback(ctx context.Context, barEndUTC
 			return e.client.FetchKlines(fbCtx, sym, interval, limit)
 		})
 		if kErr != nil {
-			slog.Warn("duo cycle: open SLV6 fallback kline fetch failed", "symbol", sym, "interval", interval, "err", kErr)
+			slog.Warn("duo cycle: open 8h-sleeve fallback kline fetch failed", "symbol", sym, "interval", interval, "err", kErr)
 			return nil
 		}
 		return k
 	}
-	data8h := e.fetchAndMergeBarHistory(fbCtx, pending, "8h", 8*time.Hour, latest8hEnd, strategy.SLV6HistoryCap, e.candles8h, fetchFn)
+	data8h := e.fetchAndMergeBarHistory(fbCtx, fetchTargets, "8h", 8*time.Hour, latest8hEnd, strategy.SLV6HistoryCap, e.candles8h, fetchFn)
 	if len(data8h) == 0 {
 		return
 	}
@@ -360,6 +390,10 @@ func (e *BotEngine) applyUniverseScan(
 	for _, s := range res.SLV6Symbols {
 		slv6Set[s] = true
 	}
+	slv7Set := make(map[string]bool, len(res.SLV7Symbols))
+	for _, s := range res.SLV7Symbols {
+		slv7Set[s] = true
+	}
 
 	quotes := make(map[string]duoCachedQuote, len(res.Symbols)+1)
 	fillQuote := func(sym string, vol float64) {
@@ -394,6 +428,8 @@ func (e *BotEngine) applyUniverseScan(
 	e.slv3Set = slv3Set
 	e.slv6Symbols = res.SLV6Symbols
 	e.slv6Set = slv6Set
+	e.slv7Symbols = res.SLV7Symbols
+	e.slv7Set = slv7Set
 	e.duoQuoteCache = quotes
 	e.lastScanDiag = res.Diagnostics
 	e.lastScanAt = res.ScannedAtUTC
@@ -682,7 +718,7 @@ func (e *BotEngine) evaluateDuoBarWithData(
 	refreshQuotesOpt ...quoteRefreshFunc,
 ) {
 	if e == nil || e.shuttingDown.Load() || e.broker == nil ||
-		(!e.evaluatorCfg.SLV2.Enabled && !e.evaluatorCfg.SLV3.Enabled && !e.evaluatorCfg.SLV6.Enabled && len(e.openSLV6Symbols()) == 0) {
+		(!e.evaluatorCfg.SLV2.Enabled && !e.evaluatorCfg.SLV3.Enabled && !e.evaluatorCfg.SLV6.Enabled && !e.evaluatorCfg.SLV7.Enabled && len(e.openSLV6Symbols()) == 0) {
 		return
 	}
 	now := e.exchangeNow()
@@ -877,6 +913,7 @@ func (e *BotEngine) evaluateDuoBarWithData(
 		"slv3Eval", len(scanRes.SLV3Symbols),
 		"slv2Eval", len(scanRes.SLV2Symbols),
 		"slv6Eval", len(scanRes.SLV6Symbols),
+		"slv7Eval", len(scanRes.SLV7Symbols),
 		"approved", len(acceptedRecs),
 	)
 }
@@ -924,7 +961,7 @@ func (e *BotEngine) seedApprovedQuotes(recs []duoAuditRecord) {
 	}
 }
 
-func (e *BotEngine) pruneBarHistoryMaps(slv3Syms, slv2Syms, slv6Syms []string) {
+func (e *BotEngine) pruneBarHistoryMaps(slv3Syms, slv2Syms, slv6Syms, slv7Syms []string) {
 	keep2h := make(map[string]bool, len(slv3Syms)+8)
 	for _, s := range slv3Syms {
 		keep2h[s] = true
@@ -934,8 +971,14 @@ func (e *BotEngine) pruneBarHistoryMaps(slv3Syms, slv2Syms, slv6Syms []string) {
 	for _, s := range slv2Syms {
 		keep4h[s] = true
 	}
-	keep8h := make(map[string]bool, len(slv6Syms)+8)
+	keep8h := make(map[string]bool, len(slv6Syms)+len(slv7Syms)+9)
+	if e.evaluatorCfg.SLV7.Enabled || e.hasOpenSLV7Position() {
+		keep8h[BenchmarkSymbol] = true
+	}
 	for _, s := range slv6Syms {
+		keep8h[s] = true
+	}
+	for _, s := range slv7Syms {
 		keep8h[s] = true
 	}
 	if e.broker != nil {
@@ -1121,7 +1164,7 @@ func (e *BotEngine) recordSymbolExitForStrategy(symbol, strategyID string, close
 		m := e.cooldownExits[spec.ID]
 		upsertCooldownExitLocked(&m, symbol, strategyID, closedAt, exitReason)
 		e.cooldownExits[spec.ID] = m
-		if spec.ID == strategy.StrategyIDSLV6H8TrendLong {
+		if spec.ID == strategy.StrategyIDSLV6H8TrendLong || spec.ID == strategy.StrategyIDSLV7Idio8hShort {
 			e.slv6ManageMu.Lock()
 			delete(e.slv6LastManaged8hBar, symbol)
 			e.slv6ManageMu.Unlock()

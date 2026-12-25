@@ -76,4 +76,14 @@ func TestSelectLiquidUniverse_FiltersAndRanking(t *testing.T) {
 	if len(res6.SLV6Symbols) != 2 || res6.SLV6Symbols[0] != "SOLUSDT" || res6.SLV6Symbols[1] != "DOGEUSDT" {
 		t.Fatalf("expected SLV6 to exclude ETHUSDT ($20 MinNotional) before Top2 and pick [SOLUSDT DOGEUSDT], got %v", res6.SLV6Symbols)
 	}
+
+	// SLV7 follows identical MinNotional <= $10 and non-BTC rules with independent TopN
+	ucfg.SLV7Enabled = true
+	ucfg.SLV7MinVol24h = 25_000_000
+	ucfg.SLV7TopN = 80
+	ucfg.SLV7MaxMinNotional = 10.0
+	res7 := SelectLiquidUniverse(filters, vol24, books, now, ucfg)
+	if len(res7.SLV7Symbols) != 2 || res7.SLV7Symbols[0] != "SOLUSDT" || res7.SLV7Symbols[1] != "DOGEUSDT" || res7.Diagnostics.SLV7Eligible != 2 {
+		t.Fatalf("expected SLV7 [SOLUSDT DOGEUSDT] eligible=2, got %v diag=%+v", res7.SLV7Symbols, res7.Diagnostics)
+	}
 }

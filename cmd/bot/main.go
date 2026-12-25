@@ -84,6 +84,8 @@ type BotEngine struct {
 	slv3Set                 map[string]bool
 	slv6Symbols             []string
 	slv6Set                 map[string]bool
+	slv7Symbols             []string
+	slv7Set                 map[string]bool
 	duoQuoteCache           map[string]duoCachedQuote
 	lastStreamSymbols       []string
 	lastActiveStreamSymbols []string
@@ -164,6 +166,7 @@ func main() {
 		"slv2Enabled", cfg.Duo.SLV2.Enabled,
 		"slv3Enabled", cfg.Duo.SLV3.Enabled,
 		"slv6Enabled", cfg.Duo.SLV6.Enabled,
+		"slv7Enabled", cfg.Duo.SLV7.Enabled,
 		"maxSlots", cfg.MaxSlots,
 		"maxPeakDD", cfg.MaxPeakDrawdownPct,
 		"maxDirHeat", cfg.MaxDirectionalHeatPct,

@@ -145,7 +145,8 @@ const STRATEGY_META = {
   SLV3_TREND2H_S:    { short: 'SLV3_S', name: 'SLV3 2h Trend Following SHORT ($25M+)',            pod: 'SLV3', tf: '2h', tagCls: 'tag-pod-cta' },
   SLV4_CARRY4H_L:    { short: 'SLV4_L', name: 'SLV4 4h Negative-Carry Squeeze LONG ($25M+)',      pod: 'SLV4', tf: '4h', tagCls: 'tag-strat-core' },
   SLV5_PULLBACK1H_S: { short: 'SLV5_S', name: 'SLV5 1h EMA20 Pullback Rejection SHORT (Standby)', pod: 'SLV5', tf: '1h', tagCls: 'tag-pod-maj' },
-  SLV6_H8TREND_L:    { short: 'SLV6_L', name: 'SLV6 8h Slow Trend Breakout LONG (Companion)',     pod: 'SLV6', tf: '8h', tagCls: 'tag-strat-bo' }
+  SLV6_H8TREND_L:    { short: 'SLV6_L', name: 'SLV6 8h Slow Trend Breakout LONG (Companion)',     pod: 'SLV6', tf: '8h', tagCls: 'tag-strat-bo' },
+  SLV7_IDIO8H_S:     { short: 'SLV7_S', name: 'SLV7 8h Idiosyncratic ALT/BTC SHORT (Companion)',  pod: 'SLV7', tf: '8h', tagCls: 'tag-strat-bo' }
 };
 
 function getStrategyMeta(raw) {
@@ -208,6 +209,9 @@ function fmtExitReasonTag(raw, netPnl = 0) {
     key === 'TIME_STOP_STALE_LOSS' ||
     key === 'H8_DONCH10_EXIT' ||
     key === 'H8_EMA50_EXIT' ||
+    key === 'IDIO8H_RATIO_DONCH10_EXIT' ||
+    key === 'IDIO8H_RATIO_EMA50_EXIT' ||
+    key === 'IDIO8H_USD_EMA50_EXIT' ||
     key === 'OFFLINE_CLOSED' ||
     key === 'STALE_LOSS_EXIT' ||
     key === 'MANUAL_CLOSE' ||
@@ -223,6 +227,9 @@ function fmtExitReasonTag(raw, netPnl = 0) {
       TIME_STOP_STALE_LOSS: 'STALE_EXIT',
       H8_DONCH10_EXIT: 'DONCH10',
       H8_EMA50_EXIT: 'EMA50_8H',
+      IDIO8H_RATIO_DONCH10_EXIT: 'R_DONCH10',
+      IDIO8H_RATIO_EMA50_EXIT: 'R_EMA50',
+      IDIO8H_USD_EMA50_EXIT: 'U_EMA50',
       STALE_LOSS_EXIT: 'STALE_EXIT',
       OFFLINE_CLOSED: 'OFFLINE',
       MANUAL_CLOSE: 'MANUAL',
@@ -565,14 +572,16 @@ function renderSummary(data) {
     const slv2On = Boolean(telem.slv2_enabled);
     const slv3On = Boolean(telem.slv3_enabled);
     const slv6On = Boolean(telem.slv6_enabled);
+    const slv7On = Boolean(telem.slv7_enabled);
     const hasLong = slv2On || slv6On;
-    const hasShort = slv3On;
-    const activeCount = Number(slv2On) + Number(slv3On) + Number(slv6On);
+    const hasShort = slv3On || slv7On;
+    const activeCount = Number(slv2On) + Number(slv3On) + Number(slv6On) + Number(slv7On);
     if (hasLong && hasShort) {
       sidePill.textContent = `SIDE: S+L (${activeCount}-SLEEVE)`;
       sidePill.className = 'tui-pill pill-cyan';
     } else if (hasShort) {
-      sidePill.textContent = 'SIDE: SHORT (SLV3)';
+      const shortIds = [slv3On ? 'SLV3' : '', slv7On ? 'SLV7' : ''].filter(Boolean);
+      sidePill.textContent = `SIDE: SHORT (${shortIds.join('+')})`;
       sidePill.className = 'tui-pill pill-red';
     } else if (hasLong) {
       const longIds = [slv2On ? 'SLV2' : '', slv6On ? 'SLV6' : ''].filter(Boolean);
@@ -642,12 +651,14 @@ function renderSummary(data) {
   let slv2Used = 0;
   let slv3Used = 0;
   let slv6Used = 0;
+  let slv7Used = 0;
   activePods.forEach((p) => {
     const id = String(p.id || '').toUpperCase();
     const u = Math.max(0, Number(p.used_slots || 0));
     if (id === 'SLV2') slv2Used += u;
     else if (id === 'SLV3') slv3Used += u;
     else if (id === 'SLV6') slv6Used += u;
+    else if (id === 'SLV7') slv7Used += u;
   });
 
   setText('val-slots', `${state.activeSlotsCount} / ${state.maxSlots}`);
@@ -655,7 +666,8 @@ function renderSummary(data) {
   if (telem.slv2_enabled || slv2Used > 0) tipParts.push(`S2:${slv2Used}`);
   if (telem.slv3_enabled || slv3Used > 0) tipParts.push(`S3:${slv3Used}`);
   if (telem.slv6_enabled || slv6Used > 0) tipParts.push(`S6:${slv6Used}`);
-  if (tipParts.length === 0) tipParts.push(`S2:${slv2Used}`, `S3:${slv3Used}`, `S6:${slv6Used}`);
+  if (telem.slv7_enabled || slv7Used > 0) tipParts.push(`S7:${slv7Used}`);
+  if (tipParts.length === 0) tipParts.push(`S2:${slv2Used}`, `S3:${slv3Used}`, `S6:${slv6Used}`, `S7:${slv7Used}`);
   const slotMeterEl = document.getElementById('slot-seg-meter');
   if (slotMeterEl) {
     const totalPool = Math.max(1, state.maxSlots);
@@ -663,6 +675,7 @@ function renderSummary(data) {
     for (let i = 0; i < slv2Used; i++) usedClasses.push('is-used seg-core');
     for (let i = 0; i < slv6Used; i++) usedClasses.push('is-used seg-bo');
     for (let i = 0; i < slv3Used; i++) usedClasses.push('is-used seg-cta');
+    for (let i = 0; i < slv7Used; i++) usedClasses.push('is-used seg-bo');
     while (usedClasses.length < state.activeSlotsCount) usedClasses.push('is-used seg-core');
 
     let segHtml = `<div class="slot-seg-group" style="flex:${totalPool}" title="${escapeHtml(`SHARED POOL: ${state.activeSlotsCount}/${totalPool} (${tipParts.join(' · ')})`)}">`;
@@ -734,7 +747,8 @@ function renderSummary(data) {
       if (telem.slv2_enabled || Number(telem.slv2_count || 0) > 0) podParts.push(`S2(${Number(telem.slv2_count || 0)}c)`);
       if (telem.slv3_enabled || Number(telem.slv3_count || 0) > 0) podParts.push(`S3(${Number(telem.slv3_count || 0)}c)`);
       if (telem.slv6_enabled || Number(telem.slv6_count || 0) > 0) podParts.push(`S6(${Number(telem.slv6_count || 0)}c)`);
-      podsEl.textContent = podParts.length > 0 ? `${podParts.join(' · ')} · ${state.maxSlots}S` : `3-SLEEVE · ${state.maxSlots}S`;
+      if (telem.slv7_enabled || Number(telem.slv7_count || 0) > 0) podParts.push(`S7(${Number(telem.slv7_count || 0)}c)`);
+      podsEl.textContent = podParts.length > 0 ? `${podParts.join(' · ')} · ${state.maxSlots}S` : `4-SLEEVE · ${state.maxSlots}S`;
       podsEl.className = 'mono-val c-cyan';
     }
   }
@@ -744,7 +758,7 @@ function renderSummary(data) {
     if (activePods.length > 0) {
       podsListEl.innerHTML = activePods.map((pod) => {
         const pid = String(pod.id || 'DUO').toUpperCase();
-        const badgeCls = pid === 'SLV3' ? 'tag-pod-cta' : pid === 'SLV6' ? 'tag-strat-bo' : 'tag-strat-core';
+        const badgeCls = pid === 'SLV3' ? 'tag-pod-cta' : (pid === 'SLV6' || pid === 'SLV7') ? 'tag-strat-bo' : 'tag-strat-core';
         const strats = Array.isArray(pod.strategies) ? pod.strategies : [];
         const stratHtml = strats.map((s) => renderStrategyTag(s, false)).join('');
         const used = Number(pod.used_slots || 0);
@@ -990,11 +1004,15 @@ function renderActivePositions(positions, scanInterval) {
     const slTip = slTipParts.length ? ` title="${escapeHtml(slTipParts.join(' · '))}"` : '';
     const pnlCls = pnl > 0 ? 'c-green' : pnl < 0 ? 'c-red' : 'tui-muted';
     const sideTagCls = side === 'LONG' ? 'tag-long' : side === 'SHORT' ? 'tag-short' : 'tag-muted';
-    const isSLV6 = String(pos.strategy_id || '').toUpperCase() === 'SLV6_H8TREND_L';
+    const stratIDUp = String(pos.strategy_id || '').toUpperCase();
+    const isSLV6 = stratIDUp === 'SLV6_H8TREND_L';
+    const isSLV7 = stratIDUp === 'SLV7_IDIO8H_S';
     const tpHtml = Number(pos.tp_price || 0) <= 0
       ? (isSLV6
         ? '<span class="tui-muted" title="8h bar-close exit (Donch10 / EMA50 / 3x ATR trail)">8H BAR</span>'
-        : '<span class="tui-muted">TRAIL</span>')
+        : isSLV7
+          ? '<span class="tui-muted" title="8h bar-close exit (ALT/BTC Donch10 / EMA50 / USD EMA50 / 3x ATR trail)">8H BAR</span>'
+          : '<span class="tui-muted">TRAIL</span>')
       : fmtPrice(pos.tp_price);
 
     return `<tr data-pos-symbol="${sym}" class="${isSelected ? 'is-selected' : ''} ${baseTintCls} ${tickPulseCls}">
@@ -1052,6 +1070,7 @@ function renderScanDiagnostics(diag, fallbackAt) {
   const slv2Cnt = Number(diag.slv2_eligible || 0);
   const slv3Cnt = Number(diag.slv3_eligible || 0);
   const slv6Cnt = Number(diag.slv6_eligible || 0);
+  const slv7Cnt = Number(diag.slv7_eligible || 0);
   const bookMissing = Number(diag.book_missing || 0);
   const gridEl = document.getElementById('scan-diag-grid');
   if (gridEl) {
@@ -1078,7 +1097,10 @@ function renderScanDiagnostics(diag, fallbackAt) {
     errEl.title = `Eligible LONG: ${longSleeves.map((s) => `${s.label}=${s.cnt}`).join(', ')}`;
   }
 
-  const shortSleeves = [{ key: 'S3', label: 'SLV3', cnt: slv3Cnt }];
+  const shortSleeves = [];
+  if (slv3Cnt > 0 || Boolean(telem.slv3_enabled) || !state.lastSummaryData) shortSleeves.push({ key: 'S3', label: 'SLV3', cnt: slv3Cnt });
+  if (slv7Cnt > 0 || Boolean(telem.slv7_enabled) || !state.lastSummaryData) shortSleeves.push({ key: 'S7', label: 'SLV7', cnt: slv7Cnt });
+  if (shortSleeves.length === 0) shortSleeves.push({ key: 'S3', label: 'SLV3', cnt: slv3Cnt });
 
   const shortTotal = shortSleeves.reduce((sum, s) => sum + s.cnt, 0);
   const kShort = document.getElementById('diag-k-short');
@@ -1096,7 +1118,8 @@ function syncWatchlistPodButtons(telem, counts) {
   const visibleMap = {
     SLV2: hasSummary ? (Boolean(telem.slv2_enabled) || counts.SLV2 > 0) : true,
     SLV3: hasSummary ? (Boolean(telem.slv3_enabled) || counts.SLV3 > 0) : true,
-    SLV6: hasSummary ? (Boolean(telem.slv6_enabled) || counts.SLV6 > 0) : true
+    SLV6: hasSummary ? (Boolean(telem.slv6_enabled) || counts.SLV6 > 0) : true,
+    SLV7: hasSummary ? (Boolean(telem.slv7_enabled) || counts.SLV7 > 0) : true
   };
   let activeHidden = false;
   document.querySelectorAll('[data-scan-pod]').forEach((btn) => {
@@ -1125,15 +1148,17 @@ function renderWatchlistTable() {
   let slv2Count = 0;
   let slv3Count = 0;
   let slv6Count = 0;
+  let slv7Count = 0;
   for (const c of state.lastScannerCoins) {
     const pods = Array.isArray(c.pods) && c.pods.length > 0 ? c.pods.map((p) => String(p).toUpperCase()) : [String(c.pod || '').toUpperCase()];
     if (pods.includes('SLV2')) slv2Count += 1;
     if (pods.includes('SLV3')) slv3Count += 1;
     if (pods.includes('SLV6')) slv6Count += 1;
+    if (pods.includes('SLV7')) slv7Count += 1;
   }
 
   const telem = (state.lastSummaryData && state.lastSummaryData.telemetry) || {};
-  syncWatchlistPodButtons(telem, { SLV2: slv2Count, SLV3: slv3Count, SLV6: slv6Count });
+  syncWatchlistPodButtons(telem, { SLV2: slv2Count, SLV3: slv3Count, SLV6: slv6Count, SLV7: slv7Count });
   podFilter = String(state.scannerPodFilter || 'ALL').toUpperCase();
 
   const list = state.lastScannerCoins.filter((c) => {
@@ -1153,6 +1178,7 @@ function renderWatchlistTable() {
     if (slv2Count > 0 || telem.slv2_enabled || !state.lastSummaryData) parts.push(`S2:${slv2Count}`);
     if (slv3Count > 0 || telem.slv3_enabled || !state.lastSummaryData) parts.push(`S3:${slv3Count}`);
     if (slv6Count > 0 || telem.slv6_enabled || !state.lastSummaryData) parts.push(`S6:${slv6Count}`);
+    if (slv7Count > 0 || telem.slv7_enabled || !state.lastSummaryData) parts.push(`S7:${slv7Count}`);
     badge.textContent = `[${state.lastScannerCoins.length}${parts.length ? ` · ${parts.join(' ')}` : ''}]`;
   }
   if (!tbody) return;
@@ -1169,11 +1195,11 @@ function renderWatchlistTable() {
     const fund = Number(c.funding_rate || 0);
     const pod = String(c.pod || 'SLV2').toUpperCase();
 
-    const defaultStrat = pod === 'SLV6' ? 'SLV6_H8TREND_L' : pod === 'SLV3' ? 'SLV3_TREND2H_S' : 'SLV2_CTA4H_L_100M';
+    const defaultStrat = pod === 'SLV7' ? 'SLV7_IDIO8H_S' : pod === 'SLV6' ? 'SLV6_H8TREND_L' : pod === 'SLV3' ? 'SLV3_TREND2H_S' : 'SLV2_CTA4H_L_100M';
     const strats = Array.isArray(c.strategies) && c.strategies.length > 0
       ? c.strategies
       : [defaultStrat];
-    const defaultTf = pod === 'SLV6' ? '8h' : pod === 'SLV3' ? '2h' : '4h';
+    const defaultTf = (pod === 'SLV6' || pod === 'SLV7') ? '8h' : pod === 'SLV3' ? '2h' : '4h';
     const tf = escapeHtml(c.timeframe || defaultTf);
     const tfTip = escapeHtml(`Signal timeframe (${tf})`);
     const stratHtml = `<div class="strat-chip-group">${strats.map((s) => renderStrategyTag(s, false)).join('')}<span class="strat-tf" title="${tfTip}">${tf}</span></div>`;
@@ -1283,12 +1309,12 @@ function renderSignalsTable(data) {
     const volVal = Number(s.rvol || 0);
     const scoreVal = Number(s.impulse_atr_mult || 0);
 
-    const trendPrefix = meta.id === 'SLV6_H8TREND_L' ? 'E50<sub>1D</sub>' : (meta.id === 'SLV4_CARRY4H_L' || meta.id === 'SLV5_PULLBACK1H_S' ? 'E50<sub>4H</sub>' : 'E200');
+    const trendPrefix = meta.id === 'SLV6_H8TREND_L' ? 'E50<sub>1D</sub>' : meta.id === 'SLV7_IDIO8H_S' ? 'E20<sub>8H</sub>' : (meta.id === 'SLV4_CARRY4H_L' || meta.id === 'SLV5_PULLBACK1H_S' ? 'E50<sub>4H</sub>' : 'E200');
     const trendCell = trendVal > 0 ? `<span class="metric-k-inline">${trendPrefix}</span> ${fmtPrice(trendVal)}` : '<span class="tui-muted">--</span>';
-    const refPrefix = meta.id === 'SLV5_PULLBACK1H_S' || meta.id === 'SLV6_H8TREND_L' ? 'E50' : 'E36';
+    const refPrefix = meta.id === 'SLV5_PULLBACK1H_S' || meta.id === 'SLV6_H8TREND_L' || meta.id === 'SLV7_IDIO8H_S' ? 'E50' : 'E36';
     const refCell = refVal > 0 ? `<span class="metric-k-inline">${refPrefix}</span> ${fmtPrice(refVal)}` : '<span class="tui-muted">--</span>';
     const sigParts = [];
-    if (erVal > 0) sigParts.push(`<span class="metric-k-inline">${meta.id === 'SLV5_PULLBACK1H_S' ? 'ER4' : 'ER'}</span> ${erVal.toFixed(2)}`);
+    if (erVal > 0) sigParts.push(`<span class="metric-k-inline">${meta.id === 'SLV5_PULLBACK1H_S' ? 'ER4' : meta.id === 'SLV7_IDIO8H_S' ? 'ER<sub>R</sub>' : 'ER'}</span> ${erVal.toFixed(2)}`);
     if (scoreVal !== 0) sigParts.push(`<span class="metric-k-inline">SC</span> ${scoreVal.toFixed(2)}`);
     const sigCell = sigParts.length > 0 ? sigParts.join(' <span class="tui-muted">·</span> ') : '<span class="tui-muted">--</span>';
     const actCell = volVal > 0 ? `<span class="metric-k-inline">$${volVal.toFixed(0)}M</span>` : '<span class="tui-muted">--</span>';
@@ -1403,9 +1429,9 @@ function openSignalDialog(signalId) {
   const atrPctStr = closeVal > 0 && atrVal > 0 ? ` (${((atrVal / closeVal) * 100).toFixed(2)}%)` : '';
   const tfUpper = escapeHtml(displayTF.toUpperCase());
 
-  const trendLabel = meta.id === 'SLV6_H8TREND_L' ? 'EMA50 (1D BTC)' : (meta.id === 'SLV4_CARRY4H_L' || meta.id === 'SLV5_PULLBACK1H_S' ? 'EMA50 (4H)' : `EMA200 (${tfUpper})`);
-  const slowLabel = meta.id === 'SLV5_PULLBACK1H_S' ? 'EMA50 (1H)' : meta.id === 'SLV6_H8TREND_L' ? 'EMA50 (8H)' : meta.id === 'SLV4_CARRY4H_L' ? 'SLOW REF (4H)' : `EMA36 (${tfUpper})`;
-  const sigMetricLabel = meta.id === 'SLV5_PULLBACK1H_S' ? 'ER20 (4H) / SCORE' : meta.id === 'SLV6_H8TREND_L' ? 'ER20 (8H) / SCORE' : meta.id === 'SLV4_CARRY4H_L' ? 'CARRY SCORE' : 'ER20 / SCORE';
+  const trendLabel = meta.id === 'SLV6_H8TREND_L' ? 'EMA50 (1D BTC)' : meta.id === 'SLV7_IDIO8H_S' ? 'EMA20 (8H USD)' : (meta.id === 'SLV4_CARRY4H_L' || meta.id === 'SLV5_PULLBACK1H_S' ? 'EMA50 (4H)' : `EMA200 (${tfUpper})`);
+  const slowLabel = meta.id === 'SLV5_PULLBACK1H_S' ? 'EMA50 (1H)' : (meta.id === 'SLV6_H8TREND_L' || meta.id === 'SLV7_IDIO8H_S') ? 'EMA50 (8H)' : meta.id === 'SLV4_CARRY4H_L' ? 'SLOW REF (4H)' : `EMA36 (${tfUpper})`;
+  const sigMetricLabel = meta.id === 'SLV5_PULLBACK1H_S' ? 'ER20 (4H) / SCORE' : meta.id === 'SLV6_H8TREND_L' ? 'ER20 (8H) / SCORE' : meta.id === 'SLV7_IDIO8H_S' ? 'ER20 (8H R) / SCORE' : meta.id === 'SLV4_CARRY4H_L' ? 'CARRY SCORE' : 'ER20 / SCORE';
   const sigMetricVal = meta.id === 'SLV4_CARRY4H_L'
     ? Number(sig.impulse_atr_mult || 0).toFixed(2)
     : `${Number(sig.bar_delta_zscore || 0).toFixed(3)} / ${Number(sig.impulse_atr_mult || 0).toFixed(2)}`;

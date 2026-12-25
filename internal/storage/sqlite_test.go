@@ -733,9 +733,10 @@ func TestSQLiteTimestampFixedWidthOrdering_ModeExits_AndLiveOpenedAtUpdate(t *te
 	// 3. GetRecentStopLossTimesForMode includes SLV6_H8TREND_L STOP_LOSS and scopes by mode
 	slv6Open := baseSec.Add(4*time.Hour + 30*time.Minute)
 	_ = repo.LogTradeForMode(ctx, "LIVE", "CID_SLV6_LIVE", "XRPUSDT", "LONG", qtyOne, decimal.NewFromInt(1), decimal.NewFromFloat(0.95), decimal.NewFromFloat(0.95), decimal.Zero, decimal.NewFromFloat(-1), "STOP_LOSS", slv6Open, slv6Open.Add(15*time.Minute), 0, 0, 14, "SLV6_H8TREND_L")
+	_ = repo.LogTradeForMode(ctx, "LIVE", "CID_SLV7_LIVE", "DOGEUSDT", "SHORT", qtyOne, decimal.NewFromInt(1), decimal.NewFromFloat(1.05), decimal.NewFromFloat(1.05), decimal.Zero, decimal.NewFromFloat(-1), "STOP_LOSS", slv6Open, slv6Open.Add(20*time.Minute), 0, 0, 15, "SLV7_IDIO8H_S")
 	slTimes, slErr := repo.GetRecentStopLossTimesForMode(ctx, "LIVE", slv6Open)
-	if slErr != nil || len(slTimes) != 1 || !slTimes[0].Equal(slv6Open.Add(15*time.Minute)) {
-		t.Fatalf("expected SLV6_H8TREND_L STOP_LOSS to be included in GetRecentStopLossTimesForMode, got %v err=%v", slTimes, slErr)
+	if slErr != nil || len(slTimes) != 2 || !slTimes[0].Equal(slv6Open.Add(15*time.Minute)) || !slTimes[1].Equal(slv6Open.Add(20*time.Minute)) {
+		t.Fatalf("expected SLV6 and SLV7 STOP_LOSS to be included in GetRecentStopLossTimesForMode, got %v err=%v", slTimes, slErr)
 	}
 
 	// 4. LogSignalAuditForMode persists isolated LIVE vs DRY_RUN rows

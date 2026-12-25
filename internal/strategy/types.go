@@ -15,6 +15,8 @@ const (
 	StrategyIDSLV3Trend2hShort = "SLV3_TREND2H_S"
 	// StrategyIDSLV6H8TrendLong identifies Companion Sleeve: 8h Long Slow-Trend Breakout Companion.
 	StrategyIDSLV6H8TrendLong = "SLV6_H8TREND_L"
+	// StrategyIDSLV7Idio8hShort identifies Companion Sleeve: 8h Short Idiosyncratic ALT/BTC Breakdown Companion.
+	StrategyIDSLV7Idio8hShort = "SLV7_IDIO8H_S"
 	// StrategyIDUnknown is used when historical/orphan records lack a recorded strategy identifier.
 	StrategyIDUnknown = "UNKNOWN"
 )
@@ -32,6 +34,11 @@ func IsSLV3Strategy(id string) bool {
 // IsSLV6Strategy reports whether id belongs to Companion Sleeve (8h Long Slow-Trend Breakout).
 func IsSLV6Strategy(id string) bool {
 	return strings.ToUpper(strings.TrimSpace(id)) == StrategyIDSLV6H8TrendLong
+}
+
+// IsSLV7Strategy reports whether id belongs to Companion Sleeve (8h Short Idiosyncratic ALT/BTC Breakdown).
+func IsSLV7Strategy(id string) bool {
+	return strings.ToUpper(strings.TrimSpace(id)) == StrategyIDSLV7Idio8hShort
 }
 
 // IsBaseDuoStrategy reports whether id belongs to core always-on sleeves (SLV2, SLV3).
@@ -82,6 +89,7 @@ type EvaluatorConfig struct {
 	SLV2                        DuoSleeveConfig
 	SLV3                        DuoSleeveConfig
 	SLV6                        DuoSleeveConfig
+	SLV7                        DuoSleeveConfig
 	StoplossGuard               StoplossGuardConfig
 	Sizing                      SizingConfig
 }
@@ -108,6 +116,7 @@ func FromAppConfig(cfg config.Config) EvaluatorConfig {
 		SLV2:                        cfg.Duo.SLV2,
 		SLV3:                        cfg.Duo.SLV3,
 		SLV6:                        cfg.Duo.SLV6,
+		SLV7:                        cfg.Duo.SLV7,
 		StoplossGuard:               cfg.Duo.StoplossGuard,
 		Sizing: SizingConfig{
 			RiskPerTradePct:                cfg.RiskPerTradePct,

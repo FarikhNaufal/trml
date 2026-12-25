@@ -259,6 +259,8 @@ func WriteDailyCSV(outPath string, trades []metrics.AggregatedTrade, from, to ti
 		slv5R       float64
 		slv6Trades  int
 		slv6R       float64
+		slv7Trades  int
+		slv7R       float64
 		otherTrades int
 		otherR      float64
 	}
@@ -332,6 +334,9 @@ func WriteDailyCSV(outPath string, trades []metrics.AggregatedTrade, from, to ti
 		case "SLV6":
 			agg.slv6Trades++
 			agg.slv6R += tr.RMultiple
+		case "SLV7":
+			agg.slv7Trades++
+			agg.slv7R += tr.RMultiple
 		default:
 			agg.otherTrades++
 			agg.otherR += tr.RMultiple
@@ -352,6 +357,7 @@ func WriteDailyCSV(outPath string, trades []metrics.AggregatedTrade, from, to ti
 		"slv2_trades", "slv2_r", "slv3_trades", "slv3_r",
 		"slv4_trades", "slv4_r", "slv5_trades", "slv5_r",
 		"slv6_trades", "slv6_r",
+		"slv7_trades", "slv7_r",
 		"other_trades", "other_r",
 	}
 	if err := w.Write(header); err != nil {
@@ -384,6 +390,8 @@ func WriteDailyCSV(outPath string, trades []metrics.AggregatedTrade, from, to ti
 			strconv.FormatFloat(agg.slv5R, 'f', 4, 64),
 			strconv.Itoa(agg.slv6Trades),
 			strconv.FormatFloat(agg.slv6R, 'f', 4, 64),
+			strconv.Itoa(agg.slv7Trades),
+			strconv.FormatFloat(agg.slv7R, 'f', 4, 64),
 			strconv.Itoa(agg.otherTrades),
 			strconv.FormatFloat(agg.otherR, 'f', 4, 64),
 		}

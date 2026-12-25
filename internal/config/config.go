@@ -70,13 +70,14 @@ type DuoStrategyConfig struct {
 	SLV2              DuoSleeveConfig
 	SLV3              DuoSleeveConfig
 	SLV6              DuoSleeveConfig
+	SLV7              DuoSleeveConfig
 	MinListingAgeDays int
 	StoplossGuard     StoplossGuardConfig
 }
 
 // IsEnabled reports whether at least one Duo sleeve is enabled.
 func (d DuoStrategyConfig) IsEnabled() bool {
-	return d.SLV2.Enabled || d.SLV3.Enabled || d.SLV6.Enabled
+	return d.SLV2.Enabled || d.SLV3.Enabled || d.SLV6.Enabled || d.SLV7.Enabled
 }
 
 // Config holds validated runtime, risk, exchange, protection, WebTUI, and D1_DUO_PURE settings.
@@ -281,7 +282,7 @@ func isKnownEnvKey(key string) bool {
 	if knownDirectEnvKeys[key] {
 		return true
 	}
-	for _, p := range []string{"SLV2_", "SLV3_", "SLV6_"} {
+	for _, p := range []string{"SLV2_", "SLV3_", "SLV6_", "SLV7_"} {
 		if strings.HasPrefix(key, p) {
 			return knownSleeveEnvSuffixes[strings.TrimPrefix(key, p)]
 		}
@@ -290,7 +291,7 @@ func isKnownEnvKey(key string) bool {
 }
 
 var trmlOwnedEnvPrefixes = []string{
-	"SLV2_", "SLV3_", "SLV4_", "SLV5_", "SLV6_",
+	"SLV2_", "SLV3_", "SLV4_", "SLV5_", "SLV6_", "SLV7_",
 	"BINANCE_", "DRY_RUN_", "INITIAL_EQUITY",
 	"RISK_PER_TRADE", "MAX_EFFECTIVE_RISK",
 	"MAX_DAILY_", "MAX_WEEKLY_", "MAX_PEAK_",
@@ -1000,10 +1001,44 @@ func loadDuoConfig(defaultTrailingEnabled, defaultChandelier bool, defaultTrailA
 		return DuoStrategyConfig{}, err
 	}
 
+	slv7, err := parseSleeveEnv("SLV7", DuoSleeveConfig{
+		Enabled:             false,
+		TopN:                80,
+		MinVolume24hUSDT:    25_000_000,
+		MaxMinNotionalUSDT:  10.0,
+		MinER20:             0.25,
+		EMAFast:             20,
+		EMASlow:             50,
+		EMATrend:            200,
+		BlockBTC4hBear:      false,
+		SLATRMultiplier:     2.0,
+		MinSLDistancePct:    decimal.NewFromFloat(0.025),
+		MaxSLDistancePct:    0.10,
+		TrailingEnabled:     false,
+		ChandelierTrailing:  false,
+		TrailingActivateATR: 0.0,
+		TrailingDistanceATR: 3.0,
+		MaxHoldingDuration:  504 * time.Hour,
+		LimitTTL:            0,
+		CooldownMinutes:     1440,
+		EntryOrderType:      "MARKET",
+		MaxLongFundingRate:  0.99,
+		MinShortFundingRate: -0.0005,
+		HighLookback:        20,
+		ExitLookback:        10,
+		RiskScale:           0.50,
+		MaxOwnSlots:         2,
+		ReserveCoreSlots:    2,
+	})
+	if err != nil {
+		return DuoStrategyConfig{}, err
+	}
+
 	return DuoStrategyConfig{
 		SLV2:              slv2,
 		SLV3:              slv3,
 		SLV6:              slv6,
+		SLV7:              slv7,
 		MinListingAgeDays: minAge,
 		StoplossGuard: StoplossGuardConfig{
 			TradeLimit:   slGuardLimit,

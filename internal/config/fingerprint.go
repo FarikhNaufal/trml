@@ -111,6 +111,7 @@ func CanonicalStrategyConfigMap(cfg *Config) map[string]any {
 			"slv2": sleeveMap(cfg.Duo.SLV2),
 			"slv3": sleeveMap(cfg.Duo.SLV3),
 			"slv6": sleeveMap(cfg.Duo.SLV6),
+			"slv7": sleeveMap(cfg.Duo.SLV7),
 		},
 	}
 }

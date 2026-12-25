@@ -166,15 +166,15 @@ func TestLoadUnifiedStrategyConfigFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed loading %s: %v", DefaultStrategyConfigPath, err)
 	}
-	if cfg.MaxSlots != 6 || cfg.MaxDailyDrawdown != -0.03 {
-		t.Errorf("expected D1_DUO_PURE slots=6 & breaker=-0.03, got slots=%d dd=%f", cfg.MaxSlots, cfg.MaxDailyDrawdown)
+	if cfg.MaxSlots != 8 || cfg.MaxDailyDrawdown != -0.03 {
+		t.Errorf("expected D1_DUO_PURE slots=8 & breaker=-0.03, got slots=%d dd=%f", cfg.MaxSlots, cfg.MaxDailyDrawdown)
 	}
-	if !cfg.Duo.SLV2.Enabled || !cfg.Duo.SLV3.Enabled || !cfg.Duo.SLV6.Enabled {
-		t.Errorf("expected SLV2, SLV3, and SLV6 enabled in %s", DefaultStrategyConfigPath)
+	if !cfg.Duo.SLV2.Enabled || !cfg.Duo.SLV3.Enabled || !cfg.Duo.SLV6.Enabled || !cfg.Duo.SLV7.Enabled {
+		t.Errorf("expected SLV2, SLV3, SLV6, and SLV7 enabled in %s", DefaultStrategyConfigPath)
 	}
-	if cfg.Duo.SLV2.EntryOrderType != "LIMIT" || cfg.Duo.SLV3.EntryOrderType != "LIMIT" || cfg.Duo.SLV6.EntryOrderType != "MARKET" {
-		t.Errorf("unexpected S5A order types in %s: slv2=%s slv3=%s slv6=%s",
-			DefaultStrategyConfigPath, cfg.Duo.SLV2.EntryOrderType, cfg.Duo.SLV3.EntryOrderType, cfg.Duo.SLV6.EntryOrderType)
+	if cfg.Duo.SLV2.EntryOrderType != "LIMIT" || cfg.Duo.SLV3.EntryOrderType != "LIMIT" || cfg.Duo.SLV6.EntryOrderType != "MARKET" || cfg.Duo.SLV7.EntryOrderType != "LIMIT" || cfg.Duo.SLV7.LimitTTL != 4*time.Hour {
+		t.Errorf("unexpected C5_I2_LIM4H order types in %s: slv2=%s slv3=%s slv6=%s slv7=%s ttl=%s",
+			DefaultStrategyConfigPath, cfg.Duo.SLV2.EntryOrderType, cfg.Duo.SLV3.EntryOrderType, cfg.Duo.SLV6.EntryOrderType, cfg.Duo.SLV7.EntryOrderType, cfg.Duo.SLV7.LimitTTL)
 	}
 	if cfg.MaxPeakDrawdownPct != -0.25 || cfg.MaxDirectionalHeatPct != 0.03 || cfg.MaxTotalHeatPct != 0.04 ||
 		cfg.MaxGrossNotionalEquityMult != 4.0 || cfg.MaxOrdersPerDay != 15 {
@@ -182,8 +182,8 @@ func TestLoadUnifiedStrategyConfigFile(t *testing.T) {
 			DefaultStrategyConfigPath, cfg.MaxPeakDrawdownPct, cfg.MaxDirectionalHeatPct, cfg.MaxTotalHeatPct,
 			cfg.MaxGrossNotionalEquityMult, cfg.MaxOrdersPerDay)
 	}
-	if cfg.MaxDirectionalSlots != 5 || cfg.MaxEntriesPerCycle != 3 || cfg.MaxWeeklyDrawdown != -0.10 {
-		t.Errorf("expected MaxDirectionalSlots=5, MaxEntriesPerCycle=3, and MaxWeeklyDrawdown=-0.10 in %s, got dir=%d cycle=%d weekly=%f",
+	if cfg.MaxDirectionalSlots != 6 || cfg.MaxEntriesPerCycle != 3 || cfg.MaxWeeklyDrawdown != -0.10 {
+		t.Errorf("expected MaxDirectionalSlots=6, MaxEntriesPerCycle=3, and MaxWeeklyDrawdown=-0.10 in %s, got dir=%d cycle=%d weekly=%f",
 			DefaultStrategyConfigPath, cfg.MaxDirectionalSlots, cfg.MaxEntriesPerCycle, cfg.MaxWeeklyDrawdown)
 	}
 }
@@ -372,6 +372,17 @@ func TestSLV6CompanionConfigDefaultsOverridesAndValidation(t *testing.T) {
 
 	if d, err := ParseTimeframeToDuration("8h"); err != nil || d != 8*time.Hour {
 		t.Fatalf("expected 8h timeframe to parse as 8h, got d=%v err=%v", d, err)
+	}
+
+	s7 := cfgDef.Duo.SLV7
+	if s7.Enabled || s7.TopN != 80 || s7.MinVolume24hUSDT != 25_000_000 || s7.MaxMinNotionalUSDT != 10.0 ||
+		s7.MinER20 != 0.25 || s7.EMAFast != 20 || s7.EMASlow != 50 || s7.HighLookback != 20 || s7.ExitLookback != 10 ||
+		s7.SLATRMultiplier != 2.0 || s7.MinSLDistancePct.String() != "0.025" || s7.MaxSLDistancePct != 0.10 ||
+		s7.TrailingEnabled || s7.ChandelierTrailing || s7.TrailingDistanceATR != 3.0 ||
+		s7.MaxHoldingDuration != 504*time.Hour || s7.CooldownMinutes != 1440 ||
+		s7.EntryOrderType != "MARKET" || s7.MinShortFundingRate != -0.0005 ||
+		s7.RiskScale != 0.50 || s7.MaxOwnSlots != 2 || s7.ReserveCoreSlots != 2 {
+		t.Fatalf("unexpected SLV7 defaults: %+v", s7)
 	}
 }
 
@@ -624,7 +635,7 @@ func TestDockerDeploySyncEnv_SchemaMatchesConfigGo(t *testing.T) {
 		expected[k] = val
 		lines = append(lines, k+"="+val)
 	}
-	for _, p := range []string{"SLV2_", "SLV3_", "SLV6_"} {
+	for _, p := range []string{"SLV2_", "SLV3_", "SLV6_", "SLV7_"} {
 		for sfx := range knownSleeveEnvSuffixes {
 			k := p + sfx
 			val := "SVAL_" + k
