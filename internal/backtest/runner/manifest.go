@@ -47,6 +47,38 @@ func CheckHoldoutGuard(from, to time.Time, unlockHoldout bool) error {
 	return nil
 }
 
+// CheckHoldoutVaults enforces registered LOCKED holdout vaults in backtest.db.
+// If an overlapping vault is matched by unlockVault, that vault record is returned so callers
+// can record its consumption after a persisted run completes.
+func CheckHoldoutVaults(ctx context.Context, store *data.BacktestStore, from, to time.Time, unlockVault string) (*data.HoldoutVaultRecord, error) {
+	if store == nil || from.IsZero() || to.IsZero() {
+		return nil, nil
+	}
+	fromUTC := from.UTC().Format("2006-01-02")
+	toUTC := to.UTC().Format("2006-01-02")
+	vaults, err := store.FindOverlappingVaults(ctx, fromUTC, toUTC)
+	if err != nil {
+		return nil, err
+	}
+	unlock := strings.TrimSpace(unlockVault)
+	var matched *data.HoldoutVaultRecord
+	for i := range vaults {
+		v := vaults[i]
+		if !strings.EqualFold(v.Status, "LOCKED") {
+			continue
+		}
+		if unlock == "" || v.VaultName != unlock {
+			return nil, fmt.Errorf(
+				"holdout vault %q [%s..%s] is LOCKED (%d/%d opens used); refusing window [%s..%s] (pass --unlock-vault=%s only for final one-shot OOS evaluation)",
+				v.VaultName, v.FromUTC, v.ToUTC, v.OpenCount, v.MaxOpens, fromUTC, toUTC, v.VaultName,
+			)
+		}
+		cp := v
+		matched = &cp
+	}
+	return matched, nil
+}
+
 // SanitizedTradingConfig extracts every trading, risk, execution, and D1_DUO_PURE parameter
 // without exporting API credentials, URLs, tokens, PINs, or private paths.
 func SanitizedTradingConfig(appCfg *config.Config, interval, execTF, universeMode, oiMode string, honestMode, forceMarket, compounding, unconstrained, slGapFill, deductPending bool, warmupBars int, initialEquity float64) map[string]any {
@@ -276,13 +308,17 @@ func resolveDSRTrials(ctx context.Context, store *data.BacktestStore, explicitN 
 	if store != nil {
 		counts, err := store.CountExperimentTrials(ctx)
 		if err == nil {
-			n = counts.DistinctConfigs
+			floor, _, _ := store.GetExternalTrialFloor(ctx)
+			n = floor + counts.DistinctConfigs
 			seen, seenErr := store.HasConfigHashInLedger(ctx, cfgHash)
 			if seenErr == nil && !seen && strings.TrimSpace(cfgHash) != "" {
 				n++
 			}
 			if n < 1 {
 				n = 1
+			}
+			if floor > 0 {
+				return n, "experiment_ledger+external_floor"
 			}
 			return n, "experiment_ledger"
 		}

@@ -120,3 +120,36 @@ func TestMergeCompletedCandlesAndMulti4h_InPlaceBufferParity(t *testing.T) {
 		assertCandlesEqual(t, "MergeCompleted8HourlyFrom4h", got8h, want8h)
 	}
 }
+
+func TestResampleFastPathMatchesMapPath(t *testing.T) {
+	t0 := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	base := makeSubCandles15m(t0, 64) // 16 hours
+
+	// Gapped sequence (drop one candle from middle bucket)
+	gapped := append([]model.Candle(nil), base[:20]...)
+	gapped = append(gapped, base[21:]...)
+
+	// Partial trailing bucket
+	partial := base[:61]
+
+	// Out-of-order + duplicate
+	unordered := append([]model.Candle(nil), base...)
+	unordered[5], unordered[6] = unordered[6], unordered[5]
+	unordered = append(unordered, base[10])
+
+	for _, td := range []time.Duration{2 * time.Hour, 4 * time.Hour, 8 * time.Hour} {
+		for _, tc := range []struct {
+			name string
+			in   []model.Candle
+		}{
+			{"sorted_full", base},
+			{"gapped", gapped},
+			{"partial", partial},
+			{"unordered_dup", unordered},
+		} {
+			got := resampleCompletedIntervalStrict(tc.in, td, 15*time.Minute)
+			want := resampleCompletedIntervalStrictMap(tc.in, td, 15*time.Minute)
+			assertCandlesEqual(t, tc.name+"_"+td.String(), got, want)
+		}
+	}
+}

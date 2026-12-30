@@ -85,6 +85,165 @@ func resampleCompletedIntervalStrict(candles []model.Candle, targetDur, expected
 		requiredBars = int(targetDur / expectedSubStep)
 	}
 
+	// Single zero-allocation pass checking monotonicity and duplicates while inferring step.
+	var inferredStep time.Duration
+	var prevOpen time.Time
+	var prevOpenMs int64
+	hasPrevOpenMs := false
+	isOrderedUnique := true
+	validCount := 0
+	for _, c := range candles {
+		ref := c.OpenTime
+		if ref.IsZero() {
+			ref = c.CloseTime
+		}
+		if ref.IsZero() {
+			continue
+		}
+		if !prevOpen.IsZero() {
+			if ref.After(prevOpen) {
+				step := ref.Sub(prevOpen)
+				if inferredStep == 0 || step < inferredStep {
+					inferredStep = step
+				}
+			} else if ref.Before(prevOpen) {
+				isOrderedUnique = false
+				break
+			}
+		}
+		prevOpen = ref
+		if !isFinitePositive(c.Open) || !isFinitePositive(c.High) ||
+			!isFinitePositive(c.Low) || !isFinitePositive(c.Close) || c.Low > c.High {
+			continue
+		}
+		if !c.OpenTime.IsZero() {
+			ms := c.OpenTime.UTC().UnixMilli()
+			if hasPrevOpenMs && ms <= prevOpenMs {
+				isOrderedUnique = false
+				break
+			}
+			prevOpenMs = ms
+			hasPrevOpenMs = true
+		}
+		validCount++
+	}
+	if validCount == 0 {
+		return nil
+	}
+	if !isOrderedUnique {
+		return resampleCompletedIntervalStrictMap(candles, targetDur, expectedSubStep)
+	}
+
+	// Zero-map single-pass streaming aggregation for the ordered unique common case.
+	estBuckets := validCount/4 + 1
+	if requiredBars > 4 {
+		estBuckets = validCount/requiredBars + 1
+	}
+	out := make([]model.Candle, 0, estBuckets)
+	var cur model.Candle
+	var curBucketKey int64
+	curCount := 0
+	hasCur := false
+
+	flush := func() {
+		if !hasCur {
+			return
+		}
+		if requiredBars > 0 && curCount != requiredBars {
+			return
+		}
+		almostDone := cur.OpenTime.Add(targetDur - time.Minute)
+		if !cur.CloseTime.IsZero() && cur.CloseTime.Before(almostDone) {
+			return
+		}
+		out = append(out, cur)
+	}
+
+	for _, c := range candles {
+		ref := c.OpenTime
+		if ref.IsZero() {
+			ref = c.CloseTime
+		}
+		if ref.IsZero() || !isFinitePositive(c.Open) || !isFinitePositive(c.High) ||
+			!isFinitePositive(c.Low) || !isFinitePositive(c.Close) || c.Low > c.High {
+			continue
+		}
+		volBase := c.VolumeBase
+		if !isFiniteFloat(volBase) || volBase < 0 {
+			volBase = 0
+		}
+		quoteVol := c.QuoteVolumeUSDT
+		if !isFiniteFloat(quoteVol) || quoteVol < 0 {
+			quoteVol = 0
+		}
+		takerQuote := c.TakerBuyQuoteUSDT
+		if !isFiniteFloat(takerQuote) || takerQuote < 0 {
+			takerQuote = 0
+		}
+
+		bucketKey := (ref.UTC().Unix() / bucketSecs) * bucketSecs
+		cClose := c.CloseTime
+		if cClose.IsZero() && inferredStep > 0 {
+			cClose = c.OpenTime.Add(inferredStep)
+		}
+
+		if !hasCur || bucketKey != curBucketKey {
+			flush()
+			curBucketKey = bucketKey
+			curCount = 1
+			hasCur = true
+			cur = model.Candle{
+				OpenTime:          time.Unix(bucketKey, 0).UTC(),
+				CloseTime:         cClose,
+				Open:              c.Open,
+				High:              c.High,
+				Low:               c.Low,
+				Close:             c.Close,
+				VolumeBase:        volBase,
+				QuoteVolumeUSDT:   quoteVol,
+				TakerBuyQuoteUSDT: takerQuote,
+			}
+			continue
+		}
+		if c.High > cur.High {
+			cur.High = c.High
+		}
+		if c.Low < cur.Low {
+			cur.Low = c.Low
+		}
+		cur.Close = c.Close
+		if cClose.After(cur.CloseTime) {
+			cur.CloseTime = cClose
+		}
+		cur.VolumeBase += volBase
+		cur.QuoteVolumeUSDT += quoteVol
+		cur.TakerBuyQuoteUSDT += takerQuote
+		curCount++
+	}
+	flush()
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func resampleCompletedIntervalStrictMap(candles []model.Candle, targetDur, expectedSubStep time.Duration) []model.Candle {
+	if len(candles) == 0 || targetDur <= 0 {
+		return nil
+	}
+	if expectedSubStep > 0 && expectedSubStep > targetDur {
+		return nil
+	}
+	bucketSecs := int64(targetDur / time.Second)
+	if bucketSecs <= 0 {
+		return nil
+	}
+
+	requiredBars := 0
+	if expectedSubStep > 0 && expectedSubStep < targetDur && (targetDur%expectedSubStep == 0) {
+		requiredBars = int(targetDur / expectedSubStep)
+	}
+
 	var inferredStep time.Duration
 	var prevOpen time.Time
 	for _, c := range candles {

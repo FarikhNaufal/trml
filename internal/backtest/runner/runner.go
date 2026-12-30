@@ -35,6 +35,10 @@ type CommonOptions struct {
 	SymbolsCSV          string
 	Interval            string
 	ExecTF              string
+	TickLatencyMs       int64
+	TickQueueMult       float64
+	TickPartialFills    *bool
+	TickSLSlippageBps   float64
 	UniverseMode        string
 	From                time.Time
 	To                  time.Time
@@ -57,6 +61,7 @@ type CommonOptions struct {
 	DSRTrials           int
 	Deterministic       bool
 	UnlockHoldout       bool
+	UnlockVault         string
 	TrialNote           string
 	Argv                []string
 
@@ -113,6 +118,7 @@ type LoadedDataset struct {
 	UniverseRes   data.UniverseResolution
 	CandleMap     map[string][]data.HistoricalCandle
 	ExecCandles   map[string][]data.HistoricalCandle
+	TickProvider  data.TickProvider
 	Filters       map[string]model.ExchangeFilter
 	FundingMgr    *data.FundingManager
 	DataIntegrity data.DataIntegritySummary
@@ -203,6 +209,9 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 	store, dbErr := data.OpenBacktestStore(dirs.DBPath)
 	if dbErr != nil {
 		slog.Warn("gagal membuka backtest.db; hasil tidak disimpan ke sqlite", "err", dbErr)
+	} else if _, vErr := CheckHoldoutVaults(ctx, store, opts.From, opts.To, opts.UnlockVault); vErr != nil {
+		_ = store.Close()
+		return nil, vErr
 	}
 
 	httpClient := data.NewBacktestHTTPClient(data.BacktestHTTPConfig{AllowRESTFallback: opts.AllowRESTFallback})
@@ -264,8 +273,11 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 
 	rawExecTF := strings.ToLower(strings.TrimSpace(opts.ExecTF))
 	execTF := rawExecTF
+	var tickProvider data.TickProvider
 	if execTF == "" {
 		execTF = interval
+	} else if execTF == "tick" {
+		tickProvider = data.NewDiskTickProvider(dirs.TickStoreDir, 16)
 	} else if execTF != "1m" && !strings.EqualFold(execTF, interval) {
 		slog.Warn("exec-tf tidak didukung untuk interval utama; fallback ke interval utama", "requested_exec_tf", opts.ExecTF, "interval", interval)
 		execTF = interval
@@ -303,6 +315,7 @@ func PrepareDataset(ctx context.Context, opts CommonOptions) (*LoadedDataset, er
 		UniverseRes:   univRes,
 		CandleMap:     candleMap,
 		ExecCandles:   execCandles,
+		TickProvider:  tickProvider,
 		Filters:       filters,
 		FundingMgr:    fundingMgr,
 		DataIntegrity: integrity,
@@ -317,6 +330,10 @@ func ExecuteRun(ctx context.Context, ds *LoadedDataset, opts RunOptions) (*RunOu
 		return nil, fmt.Errorf("nil dataset")
 	}
 	if err := CheckHoldoutGuard(opts.From, opts.To, opts.UnlockHoldout); err != nil {
+		return nil, err
+	}
+	matchedVault, err := CheckHoldoutVaults(ctx, ds.Store, opts.From, opts.To, opts.UnlockVault)
+	if err != nil {
 		return nil, err
 	}
 
@@ -377,6 +394,10 @@ func ExecuteRun(ctx context.Context, ds *LoadedDataset, opts RunOptions) (*RunOu
 	if savedToDB {
 		if err := persistRunResult(ctx, ds.Store, runID, "run", ds, opts.CommonOptions, cfgHash, dataHash, cfgJSON, gitDirty, dsrTrials, dsr.DSRPct, summary, sim.ClosedTrades, equityCurve, nil); err != nil {
 			slog.Warn("gagal menyimpan run ke backtest.db", "run_id", runID, "err", err)
+		} else if matchedVault != nil {
+			if cErr := ds.Store.ConsumeHoldoutVault(ctx, matchedVault.VaultName, runID); cErr != nil {
+				slog.Warn("gagal mencatat konsumsi holdout vault", "vault", matchedVault.VaultName, "err", cErr)
+			}
 		}
 	}
 
@@ -407,6 +428,9 @@ func ExecuteWalkForward(ctx context.Context, ds *LoadedDataset, opts WalkForward
 	}
 	if err := CheckHoldoutGuard(opts.From, opts.To, opts.UnlockHoldout); err != nil {
 		return nil, "", err
+	}
+	if _, vErr := CheckHoldoutVaults(ctx, ds.Store, opts.From, opts.To, opts.UnlockVault); vErr != nil {
+		return nil, "", vErr
 	}
 	runOpts := RunOptions{CommonOptions: opts.CommonOptions}
 	evalCfg, brokerCfg, replayCfg := BuildEngineConfigs(ds, runOpts)
@@ -497,6 +521,9 @@ func ExecuteStress(ctx context.Context, ds *LoadedDataset, opts StressOptions) (
 	if err := CheckHoldoutGuard(opts.From, opts.To, opts.UnlockHoldout); err != nil {
 		return nil, "", err
 	}
+	if _, vErr := CheckHoldoutVaults(ctx, ds.Store, opts.From, opts.To, opts.UnlockVault); vErr != nil {
+		return nil, "", vErr
+	}
 	runOpts := RunOptions{CommonOptions: opts.CommonOptions}
 	evalCfg, brokerCfg, replayCfg := BuildEngineConfigs(ds, runOpts)
 	bench := ds.getBenchmarkSym(opts.BenchmarkSym)
@@ -529,6 +556,30 @@ func ExecuteStress(ctx context.Context, ds *LoadedDataset, opts StressOptions) (
 	binPath, binHash := DetectBinaryProvenance()
 	opts.CommitHash = commitHash
 	runID := generateRunID("stress", opts.Deterministic, cfgHash, dataHash)
+
+	if opts.SaveToDB && ds.Store != nil {
+		fromUTC := opts.From.UTC().Format("2006-01-02")
+		toUTC := opts.To.UTC().Format("2006-01-02")
+		for idx, sc := range scenarios {
+			scRunID := fmt.Sprintf("%s-s%d", runID, idx)
+			sig := ComputeTrialSignature(cfgHash, dataHash, fromUTC, toUTC, "stress:"+sc.Label, ds.ExecTF)
+			_ = ds.Store.RecordExperimentTrial(ctx, data.ExperimentLedgerEntry{
+				RunID:           scRunID,
+				TrialSignature:  sig,
+				CommitHash:      commitHash,
+				GitDirty:        gitDirty,
+				ConfigHash:      cfgHash,
+				DataHash:        dataHash,
+				FromUTC:         fromUTC,
+				ToUTC:           toUTC,
+				HoldoutUnlocked: opts.UnlockHoldout,
+				TotalTrades:     sc.Summary.TotalTrades,
+				NetProfitFactor: sc.Summary.NetProfitFactor,
+				Sharpe:          sc.Summary.SharpeRatio,
+				Note:            strings.TrimSpace(opts.TrialNote + " " + sc.Label),
+			})
+		}
+	}
 
 	manifest := buildRunManifest(ds, opts.CommonOptions, "stress", runID, commitHash, gitDirty, binPath, binHash,
 		cfgHash, cfgMap, dataHash, 1, "stress_matrix", 0, false, &baseSummary)
@@ -653,12 +704,30 @@ func BuildEngineConfigs(ds *LoadedDataset, opts RunOptions) (strategy.EvaluatorC
 		spreadFrac = 0.0002
 	}
 
+	if strings.EqualFold(ds.ExecTF, "tick") && ds.TickProvider != nil {
+		brokerCfg.TickExecutionEnabled = true
+		if opts.TickLatencyMs > 0 {
+			brokerCfg.OrderLatencyMs = opts.TickLatencyMs
+			brokerCfg.CancelLatencyMs = opts.TickLatencyMs
+		}
+		if opts.TickQueueMult > 0 {
+			brokerCfg.QueuePositionInitMult = opts.TickQueueMult
+		}
+		if opts.TickPartialFills != nil {
+			brokerCfg.AllowPartialFills = *opts.TickPartialFills
+		}
+		if opts.TickSLSlippageBps > 0 {
+			brokerCfg.TickSLSlippageBps = opts.TickSLSlippageBps
+		}
+	}
+
 	replayCfg := replay.ReplayConfig{
 		WarmupBars:               warmup,
 		SpreadPct:                spreadFrac,
 		FundingRate:              0.0001,
 		FundingMgr:               ds.FundingMgr,
 		ExecCandleMap:            ds.ExecCandles,
+		TickProvider:             ds.TickProvider,
 		BenchmarkSym:             ds.getBenchmarkSym(opts.BenchmarkSym),
 		ListingTimes:             ds.ListingTimes,
 		UnconstrainedMode:        opts.Unconstrained,
@@ -676,6 +745,8 @@ func BuildExecutionAudit(bStats simbroker.SimExecutionStats, rStats replay.Repla
 		SubBarExecCount:   rStats.SubBarExecCount,
 		DelistForceClosed: rStats.DelistForceClosed,
 		DataGapHoldBars:   rStats.DataGapHoldBars,
+		TickExecBars:      rStats.TickExecBars,
+		TickFallbackBars:  rStats.TickFallbackBars,
 	}
 }
 

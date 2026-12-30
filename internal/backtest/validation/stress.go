@@ -78,6 +78,10 @@ func RunFrictionStressMatrix(ctx context.Context, cfg StressConfig) ([]StressSce
 
 	results := make([]StressScenario, 0, len(specs))
 	initEq, _ := cfg.BaseBrokerCfg.InitialEquityUSDT.Float64()
+	baseReplayCfg := cfg.BaseReplayCfg
+	if len(baseReplayCfg.PrecomputedTimeline) == 0 {
+		baseReplayCfg.PrecomputedTimeline = replay.BuildTimeline(cfg.CandleMap)
+	}
 
 	for _, sc := range specs {
 		select {
@@ -110,7 +114,7 @@ func RunFrictionStressMatrix(ctx context.Context, cfg StressConfig) ([]StressSce
 		}
 
 		sim := simbroker.NewSimBroker(bCfg)
-		eng := replay.NewReplayEngine(cfg.BaseReplayCfg, evalCfg, sim, cfg.CandleMap, cfg.Filters)
+		eng := replay.NewReplayEngine(baseReplayCfg, evalCfg, sim, cfg.CandleMap, cfg.Filters)
 		if err := eng.Run(ctx); err != nil {
 			return nil, fmt.Errorf("stress scenario %s failed: %w", sc.label, err)
 		}

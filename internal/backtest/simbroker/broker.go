@@ -96,6 +96,7 @@ type SimBroker struct {
 	Stats           SimExecutionStats
 	ExchangeFilters map[string]model.ExchangeFilter
 	tradeSeq        uint64
+	activeBatchBuf  []data.HistoricalCandle
 }
 
 func NewSimBroker(cfg SimBrokerConfig) *SimBroker {
@@ -317,33 +318,100 @@ func (s *SimBroker) ProcessCandle(c data.HistoricalCandle, barIndex int64) {
 	s.ProcessCandleBatch([]data.HistoricalCandle{c}, barIndex)
 }
 
+// HasAnyActiveOrderOrPosition reports whether at least one position or pending order exists.
+func (s *SimBroker) HasAnyActiveOrderOrPosition() bool {
+	s.Mu.Lock()
+	active := len(s.OpenPositions) > 0 || len(s.PendingOrders) > 0
+	s.Mu.Unlock()
+	return active
+}
+
+// EnsureEquityCapacity pre-allocates EquityCurve backing capacity once to avoid repeated slice growths.
+func (s *SimBroker) EnsureEquityCapacity(n int) {
+	if n <= 0 {
+		return
+	}
+	s.Mu.Lock()
+	if n > cap(s.EquityCurve) {
+		buf := make([]EquityPoint, len(s.EquityCurve), n)
+		copy(buf, s.EquityCurve)
+		s.EquityCurve = buf
+	}
+	s.Mu.Unlock()
+}
+
 // ProcessCandleBatch memproses seluruh candle pada timestamp yang sama secara kausal dalam 4 fase
 // (Open snapshot -> Open actions -> Intrabar fills/exits -> Close mark & breaker)
 // sehingga penutupan simbol lain yang belum terjadi tidak memengaruhi ekuitas/breaker simbol pada bar yang sama.
 func (s *SimBroker) ProcessCandleBatch(candles []data.HistoricalCandle, barIndex int64) {
-	valid := make([]data.HistoricalCandle, 0, len(candles))
-	for _, c := range candles {
-		if isFinitePos(c.Open) && isFinitePos(c.High) && isFinitePos(c.Low) && isFinitePos(c.Close) {
-			valid = append(valid, c)
+	hasValid := false
+	var openTime, batchCloseTime time.Time
+	for i := range candles {
+		c := &candles[i]
+		if !isFinitePos(c.Open) || !isFinitePos(c.High) || !isFinitePos(c.Low) || !isFinitePos(c.Close) {
+			continue
+		}
+		if !hasValid {
+			hasValid = true
+			openTime = c.OpenTime
+			batchCloseTime = normalizeCloseTime(c.CloseTime)
+		} else if ct := normalizeCloseTime(c.CloseTime); ct.After(batchCloseTime) {
+			batchCloseTime = ct
 		}
 	}
-	if len(valid) == 0 {
+	if !hasValid {
 		return
 	}
 
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 
-	openTime := valid[0].OpenTime
-	batchCloseTime := normalizeCloseTime(valid[0].CloseTime)
-	for _, c := range valid[1:] {
-		if ct := normalizeCloseTime(c.CloseTime); ct.After(batchCloseTime) {
-			batchCloseTime = ct
-		}
-	}
 	s.CurrentSimTime = batchCloseTime
 
-	// Fase 1: Snapshot harga pembukaan (Open) semua simbol, rollover UTC, dan pemeriksaan breaker di Open.
+	// Fast path when flat: still run UTC day/week rollover and breaker checks, skipping all per-symbol work.
+	if len(s.OpenPositions) == 0 && len(s.PendingOrders) == 0 {
+		_ = s.processBatchOpenPhaseLocked(nil, openTime)
+		s.processBatchClosePhaseLocked(nil, barIndex)
+		return
+	}
+
+	// Filter strictly to valid candles belonging to active positions or pending orders using reusable scratch buffer.
+	active := s.activeBatchBuf[:0]
+	for i := range candles {
+		c := candles[i]
+		if !isFinitePos(c.Open) || !isFinitePos(c.High) || !isFinitePos(c.Low) || !isFinitePos(c.Close) {
+			continue
+		}
+		_, hasPos := s.OpenPositions[c.Symbol]
+		_, hasPend := s.PendingOrders[c.Symbol]
+		if !hasPos && !hasPend {
+			continue
+		}
+		active = append(active, c)
+	}
+
+	// Fase 1: Snapshot harga pembukaan (Open) semua simbol aktif, rollover UTC, dan pemeriksaan breaker di Open.
+	openSizingEq := s.processBatchOpenPhaseLocked(active, openTime)
+
+	// Fase 2: Aksi di pembukaan bar (MARKET entry, validasi/timeout pembukaan LIMIT, scheduled Open exit).
+	for _, c := range active {
+		s.processCandleOpenSymbolLocked(c, barIndex, openSizingEq)
+	}
+
+	// Fase 3: Eksekusi intrabar (LIMIT fills, pergerakan ekstrem Low/High, serta SL / Partial TP1 / Full TP).
+	intrabarSizingEq := s.calculateEffectiveEquityLocked()
+	for _, c := range active {
+		_ = s.processCandleIntrabarSymbolLocked(c, barIndex, intrabarSizingEq)
+	}
+
+	// Fase 4: Penutupan bar serentak (Close MTM seluruh simbol aktif + Unified Protection + Time-Stops + Breaker Close).
+	s.processBatchClosePhaseLocked(active, barIndex)
+
+	clear(active)
+	s.activeBatchBuf = active[:0]
+}
+
+func (s *SimBroker) processBatchOpenPhaseLocked(valid []data.HistoricalCandle, openTime time.Time) decimal.Decimal {
 	for _, c := range valid {
 		if pos, ok := s.OpenPositions[c.Symbol]; ok && pos.Qty.GreaterThan(decimal.Zero) {
 			pos.LastClosePrice = decimal.NewFromFloat(c.Open)
@@ -367,361 +435,360 @@ func (s *SimBroker) ProcessCandleBatch(candles []data.HistoricalCandle, barIndex
 	if daily || weekly || peak {
 		s.PendingOrders = make(map[string]*SimPendingOrder)
 	}
-	openSizingEq := s.calculateEffectiveEquityLocked()
+	return s.calculateEffectiveEquityLocked()
+}
 
-	// Fase 2: Aksi di pembukaan bar (MARKET entry, validasi/timeout pembukaan LIMIT, scheduled Open exit).
-	limitFilledOnBar := make([]bool, len(valid))
-	for _, c := range valid {
-		filter := s.exchangeFilterLocked(c.Symbol)
-		openDec := decimal.NewFromFloat(c.Open)
+func (s *SimBroker) processCandleOpenSymbolLocked(c data.HistoricalCandle, barIndex int64, openSizingEq decimal.Decimal) {
+	filter := s.exchangeFilterLocked(c.Symbol)
+	openDec := decimal.NewFromFloat(c.Open)
 
-		if pending, exists := s.PendingOrders[c.Symbol]; exists && s.pendingSignalReady(pending, c.OpenTime) {
-			orderType := s.effectivePendingOrderType(pending)
-			if strings.EqualFold(orderType, "MARKET") {
-				fillPrice := openDec
-				slipRate := s.effectiveSlippageRate(c, true)
-				if slipRate.GreaterThan(decimal.Zero) {
-					if pending.Intent.Side == model.SideLong {
-						fillPrice = openDec.Mul(decimal.NewFromFloat(1.0).Add(slipRate))
-					} else {
-						fillPrice = openDec.Mul(decimal.NewFromFloat(1.0).Sub(slipRate))
-					}
+	if pending, exists := s.PendingOrders[c.Symbol]; exists && s.pendingSignalReady(pending, c.OpenTime) {
+		orderType := s.effectivePendingOrderType(pending)
+		if strings.EqualFold(orderType, "MARKET") {
+			fillPrice := openDec
+			slipRate := s.effectiveSlippageRate(c, true)
+			if slipRate.GreaterThan(decimal.Zero) {
+				if pending.Intent.Side == model.SideLong {
+					fillPrice = openDec.Mul(decimal.NewFromFloat(1.0).Add(slipRate))
+				} else {
+					fillPrice = openDec.Mul(decimal.NewFromFloat(1.0).Sub(slipRate))
 				}
-				if filter.TickSize.GreaterThan(decimal.Zero) {
-					if q, qErr := model.QuantizePrice(fillPrice, filter.TickSize, pending.Intent.Side == model.SideLong); qErr == nil && q.GreaterThan(decimal.Zero) {
-						fillPrice = q
-					}
+			}
+			if filter.TickSize.GreaterThan(decimal.Zero) {
+				if q, qErr := model.QuantizePrice(fillPrice, filter.TickSize, pending.Intent.Side == model.SideLong); qErr == nil && q.GreaterThan(decimal.Zero) {
+					fillPrice = q
 				}
-				takerFee := fillPrice.Mul(pending.Intent.Qty).Mul(s.Cfg.TakerFeeRate)
-				s.RealizedEquityUSDT = s.RealizedEquityUSDT.Sub(takerFee)
+			}
+			takerFee := fillPrice.Mul(pending.Intent.Qty).Mul(s.Cfg.TakerFeeRate)
+			s.RealizedEquityUSDT = s.RealizedEquityUSDT.Sub(takerFee)
 
-				pos := s.newSimPositionLocked(c, pending, fillPrice, takerFee, false, barIndex, openSizingEq)
-				pos.LastClosePrice = openDec
-				s.OpenPositions[c.Symbol] = pos
+			pos := s.newSimPositionLocked(c, pending, fillPrice, takerFee, false, barIndex, openSizingEq)
+			pos.LastClosePrice = openDec
+			s.OpenPositions[c.Symbol] = pos
+			delete(s.PendingOrders, c.Symbol)
+			s.Stats.Filled++
+			s.Stats.MarketFilled++
+		} else {
+			shouldEvalFill := true
+			if !pending.TimeoutTime.IsZero() && !c.OpenTime.Before(pending.TimeoutTime) {
 				delete(s.PendingOrders, c.Symbol)
-				s.Stats.Filled++
-				s.Stats.MarketFilled++
-			} else {
-				shouldEvalFill := true
-				if !pending.TimeoutTime.IsZero() && !c.OpenTime.Before(pending.TimeoutTime) {
-					delete(s.PendingOrders, c.Symbol)
-					s.Stats.TimedOut++
-					shouldEvalFill = false
-				}
-				if shouldEvalFill && !pending.GTXValidated && openDec.GreaterThan(decimal.Zero) {
-					gappedThrough := (pending.Intent.Side == model.SideLong && openDec.LessThan(pending.Intent.LimitPrice)) ||
-						(pending.Intent.Side == model.SideShort && openDec.GreaterThan(pending.Intent.LimitPrice))
-					if gappedThrough {
-						openBidF, openAskF := syntheticBarOpenBBO(pending.Intent.Side, openDec, filter.TickSize)
-						if protection.WouldCrossMakerBook(pending.Intent.Side, pending.Intent.LimitPrice, openBidF, openAskF) {
-							maxRepegs, maxDrift := resolveSimRepegSettings(s.Cfg.MaxEntryRepegAttempts, s.Cfg.MaxEntryRepegDriftPct)
-							if pending.RepegAttempts < maxRepegs {
-								if repegged, okRepeg, _ := protection.RepegLimitEntryIntent(
-									pending.Intent, pending.OrigLimitPrice, openBidF, openAskF, filter, maxDrift,
-								); okRepeg {
-									pending.Intent = repegged
-									pending.RepegAttempts++
-									pending.GTXValidated = true
-									s.Stats.Repegged++
-								} else {
-									delete(s.PendingOrders, c.Symbol)
-									s.Stats.RepegAborted++
-								}
+				s.Stats.TimedOut++
+				shouldEvalFill = false
+			}
+			if shouldEvalFill && !pending.GTXValidated && openDec.GreaterThan(decimal.Zero) {
+				gappedThrough := (pending.Intent.Side == model.SideLong && openDec.LessThan(pending.Intent.LimitPrice)) ||
+					(pending.Intent.Side == model.SideShort && openDec.GreaterThan(pending.Intent.LimitPrice))
+				if gappedThrough {
+					openBidF, openAskF := syntheticBarOpenBBO(pending.Intent.Side, openDec, filter.TickSize)
+					if protection.WouldCrossMakerBook(pending.Intent.Side, pending.Intent.LimitPrice, openBidF, openAskF) {
+						maxRepegs, maxDrift := resolveSimRepegSettings(s.Cfg.MaxEntryRepegAttempts, s.Cfg.MaxEntryRepegDriftPct)
+						if pending.RepegAttempts < maxRepegs {
+							if repegged, okRepeg, _ := protection.RepegLimitEntryIntent(
+								pending.Intent, pending.OrigLimitPrice, openBidF, openAskF, filter, maxDrift,
+							); okRepeg {
+								pending.Intent = repegged
+								pending.RepegAttempts++
+								pending.GTXValidated = true
+								s.Stats.Repegged++
 							} else {
 								delete(s.PendingOrders, c.Symbol)
 								s.Stats.RepegAborted++
 							}
 						} else {
-							pending.GTXValidated = true
+							delete(s.PendingOrders, c.Symbol)
+							s.Stats.RepegAborted++
 						}
 					} else {
 						pending.GTXValidated = true
 					}
+				} else {
+					pending.GTXValidated = true
 				}
-			}
-		}
-
-		if pos, hasPos := s.OpenPositions[c.Symbol]; hasPos && pos.Qty.GreaterThan(decimal.Zero) &&
-			pos.ScheduledExitReason != "" && barIndex > pos.OpenBarIndex {
-			slBreachedAtOpen := !pos.CurrentSLPrice.IsZero() &&
-				((pos.Side == model.SideLong && openDec.LessThanOrEqual(pos.CurrentSLPrice)) ||
-					(pos.Side == model.SideShort && openDec.GreaterThanOrEqual(pos.CurrentSLPrice)))
-			if !slBreachedAtOpen {
-				exitPrice := openDec
-				exitSlip := s.effectiveSlippageRate(c, true)
-				if exitSlip.GreaterThan(decimal.Zero) {
-					if pos.Side == model.SideLong {
-						exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Sub(exitSlip))
-					} else {
-						exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Add(exitSlip))
-					}
-				}
-				if filter.TickSize.GreaterThan(decimal.Zero) {
-					if q, qErr := model.QuantizePrice(exitPrice, filter.TickSize, pos.Side == model.SideShort); qErr == nil && q.GreaterThan(decimal.Zero) {
-						exitPrice = q
-					}
-				}
-				s.recordClosedTradeLocked(pos, pos.Qty, exitPrice, pos.ScheduledExitReason, c.OpenTime, int(barIndex-pos.OpenBarIndex))
-				delete(s.OpenPositions, c.Symbol)
 			}
 		}
 	}
 
-	// Fase 3: Eksekusi intrabar (LIMIT fills, pergerakan ekstrem Low/High, serta SL / Partial TP1 / Full TP).
-	intrabarSizingEq := s.calculateEffectiveEquityLocked()
-	for i, c := range valid {
-		evalCloseTime := normalizeCloseTime(c.CloseTime)
-		filter := s.exchangeFilterLocked(c.Symbol)
-		lowDec := decimal.NewFromFloat(c.Low)
-		highDec := decimal.NewFromFloat(c.High)
-
-		if pending, exists := s.PendingOrders[c.Symbol]; exists && s.pendingSignalReady(pending, c.OpenTime) &&
-			!strings.EqualFold(s.effectivePendingOrderType(pending), "MARKET") {
-			penTick := filter.TickSize.Mul(decimal.NewFromInt(int64(s.Cfg.PenetrationTicks)))
-			if penTick.IsZero() && s.Cfg.PenetrationTicks > 0 {
-				penTick = decimal.NewFromFloat(0.01)
-			}
-
-			filled := false
-			limitP := pending.Intent.LimitPrice
-			reqPen := penTick
-			if s.Cfg.LimitMinPenetrationBps > 0 && limitP.GreaterThan(decimal.Zero) {
-				bpsPen := limitP.Mul(decimal.NewFromFloat(s.Cfg.LimitMinPenetrationBps / 10000.0))
-				if bpsPen.GreaterThan(reqPen) {
-					reqPen = bpsPen
-				}
-			}
-			if pending.Intent.Side == model.SideLong {
-				if lowDec.LessThanOrEqual(limitP.Sub(reqPen)) {
-					filled = true
-				}
-			} else {
-				if highDec.GreaterThanOrEqual(limitP.Add(reqPen)) {
-					filled = true
-				}
-			}
-
-			if filled && s.Cfg.LimitMinVolumeThroughMult > 0 {
-				limitPF, _ := limitP.Float64()
-				orderNotional := pending.Intent.Qty.Mul(limitP).InexactFloat64()
-				barRange := c.High - c.Low
-				penDepth := 0.0
-				if pending.Intent.Side == model.SideLong {
-					penDepth = limitPF - c.Low
-				} else {
-					penDepth = c.High - limitPF
-				}
-				barQuoteVol := c.QuoteVolume
-				if barQuoteVol <= 0 && c.Volume > 0 {
-					barQuoteVol = c.Volume * c.Close
-				}
-				estVolThrough := 0.0
-				if barRange > 0 && penDepth > 0 && barQuoteVol > 0 {
-					frac := math.Min(1.0, penDepth/barRange)
-					estVolThrough = barQuoteVol * frac
-				}
-				if estVolThrough < orderNotional*s.Cfg.LimitMinVolumeThroughMult {
-					filled = false
-					s.Stats.LimitVolRejected++
-				}
-			}
-
-			if filled {
-				fillPrice := limitP
-				makerFee := fillPrice.Mul(pending.Intent.Qty).Mul(s.Cfg.MakerFeeRate)
-				s.RealizedEquityUSDT = s.RealizedEquityUSDT.Sub(makerFee)
-
-				pos := s.newSimPositionLocked(c, pending, fillPrice, makerFee, true, barIndex, intrabarSizingEq)
-				pos.LastClosePrice = decimal.NewFromFloat(c.Open)
-				s.OpenPositions[c.Symbol] = pos
-				delete(s.PendingOrders, c.Symbol)
-				s.Stats.Filled++
-				limitFilledOnBar[i] = true
-			} else if !evalCloseTime.Before(pending.TimeoutTime) {
-				delete(s.PendingOrders, c.Symbol)
-				s.Stats.TimedOut++
-			}
-		}
-
-		pos, hasPos := s.OpenPositions[c.Symbol]
-		if !hasPos || pos.Qty.LessThanOrEqual(decimal.Zero) {
-			continue
-		}
-
-		worstPrice := lowDec
-		if pos.Side == model.SideShort {
-			worstPrice = highDec
-		}
-		if pos.LastWorstBarIdx != barIndex || pos.LastWorstPrice.LessThanOrEqual(decimal.Zero) {
-			pos.LastWorstBarIdx = barIndex
-			pos.LastWorstPrice = worstPrice
-		} else if (pos.Side == model.SideLong && worstPrice.LessThan(pos.LastWorstPrice)) ||
-			(pos.Side == model.SideShort && worstPrice.GreaterThan(pos.LastWorstPrice)) {
-			pos.LastWorstPrice = worstPrice
-		}
-
-		// Update Peak Price dan MAE/MFE (jangan pakai wick menguntungkan penuh pada bar LIMIT entry terisi)
-		ePriceF, _ := pos.EntryPrice.Float64()
-		if pos.Side == model.SideLong {
-			favRef := c.High
-			if limitFilledOnBar[i] {
-				favRef = c.Close
-			}
-			if favRef > ePriceF {
-				favPct := ((favRef - ePriceF) / ePriceF) * 100.0
-				if favPct > pos.MaxMFE {
-					pos.MaxMFE = favPct
-				}
-			}
-			if c.Low < ePriceF {
-				advPct := ((ePriceF - c.Low) / ePriceF) * 100.0
-				if advPct > pos.MaxMAE {
-					pos.MaxMAE = advPct
-				}
-			}
-			favDec := decimal.NewFromFloat(favRef)
-			if favDec.GreaterThan(pos.PeakPrice) {
-				pos.PeakPrice = favDec
-			}
-		} else {
-			favRef := c.Low
-			if limitFilledOnBar[i] {
-				favRef = c.Close
-			}
-			if favRef < ePriceF {
-				favPct := ((ePriceF - favRef) / ePriceF) * 100.0
-				if favPct > pos.MaxMFE {
-					pos.MaxMFE = favPct
-				}
-			}
-			if c.High > ePriceF {
-				advPct := ((c.High - ePriceF) / ePriceF) * 100.0
-				if advPct > pos.MaxMAE {
-					pos.MaxMAE = advPct
-				}
-			}
-			favDec := decimal.NewFromFloat(favRef)
-			if pos.PeakPrice.IsZero() || favDec.LessThan(pos.PeakPrice) {
-				pos.PeakPrice = favDec
-			}
-		}
-
-		slTouched := false
-		tp1Touched := false
-		tpFullTouched := false
-		if pos.Side == model.SideLong {
-			if !pos.CurrentSLPrice.IsZero() && lowDec.LessThanOrEqual(pos.CurrentSLPrice) {
-				slTouched = true
-			}
-			if !limitFilledOnBar[i] && !pos.IsTP1Hit && !pos.TP1Price.IsZero() && highDec.GreaterThanOrEqual(pos.TP1Price) {
-				tp1Touched = true
-			}
-			if !limitFilledOnBar[i] && !pos.TPPrice.IsZero() && highDec.GreaterThanOrEqual(pos.TPPrice) {
-				tpFullTouched = true
-			}
-		} else {
-			if !pos.CurrentSLPrice.IsZero() && highDec.GreaterThanOrEqual(pos.CurrentSLPrice) {
-				slTouched = true
-			}
-			if !limitFilledOnBar[i] && !pos.IsTP1Hit && !pos.TP1Price.IsZero() && lowDec.LessThanOrEqual(pos.TP1Price) {
-				tp1Touched = true
-			}
-			if !limitFilledOnBar[i] && !pos.TPPrice.IsZero() && lowDec.LessThanOrEqual(pos.TPPrice) {
-				tpFullTouched = true
-			}
-		}
-
-		// [PESSIMISTIC INTRABAR CONFLICT]
-		if slTouched && (tp1Touched || tpFullTouched) && s.Cfg.IntrabarConflictSLFirst {
-			s.Stats.SLFirstConflicts++
-			tp1Touched = false
-			tpFullTouched = false
-		}
-
-		// A. Eksekusi Stop Loss
-		if slTouched {
-			exitPrice := pos.CurrentSLPrice
+	if pos, hasPos := s.OpenPositions[c.Symbol]; hasPos && pos.Qty.GreaterThan(decimal.Zero) &&
+		pos.ScheduledExitReason != "" && barIndex > pos.OpenBarIndex {
+		slBreachedAtOpen := !pos.CurrentSLPrice.IsZero() &&
+			((pos.Side == model.SideLong && openDec.LessThanOrEqual(pos.CurrentSLPrice)) ||
+				(pos.Side == model.SideShort && openDec.GreaterThanOrEqual(pos.CurrentSLPrice)))
+		if !slBreachedAtOpen {
+			exitPrice := openDec
 			exitSlip := s.effectiveSlippageRate(c, true)
-			if s.Cfg.SLGapFillEnabled {
-				openDec := decimal.NewFromFloat(c.Open)
-				if pos.Side == model.SideLong {
-					if openDec.LessThan(exitPrice) {
-						exitPrice = openDec
-					}
-					if exitSlip.GreaterThan(decimal.Zero) {
-						exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Sub(exitSlip))
-					}
-				} else {
-					if openDec.GreaterThan(exitPrice) {
-						exitPrice = openDec
-					}
-					if exitSlip.GreaterThan(decimal.Zero) {
-						exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Add(exitSlip))
-					}
-				}
-			} else if exitSlip.GreaterThan(decimal.Zero) {
+			if exitSlip.GreaterThan(decimal.Zero) {
 				if pos.Side == model.SideLong {
 					exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Sub(exitSlip))
 				} else {
 					exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Add(exitSlip))
 				}
 			}
-
-			exitReason := "STOP_LOSS"
-			switch pos.ProtectionTier {
-			case 3:
-				if isSimSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, pos.CurrentSLPrice) {
-					exitReason = "TRAILING_STOP"
+			if filter.TickSize.GreaterThan(decimal.Zero) {
+				if q, qErr := model.QuantizePrice(exitPrice, filter.TickSize, pos.Side == model.SideShort); qErr == nil && q.GreaterThan(decimal.Zero) {
+					exitPrice = q
 				}
-			case 2:
-				exitReason = "PROFIT_LOCK"
-			case 1:
-				exitReason = "BREAK_EVEN"
 			}
-
-			s.recordClosedTradeLocked(pos, pos.Qty, exitPrice, exitReason, c.CloseTime, int(barIndex-pos.OpenBarIndex))
+			s.recordClosedTradeLocked(pos, pos.Qty, exitPrice, pos.ScheduledExitReason, c.OpenTime, int(barIndex-pos.OpenBarIndex))
 			delete(s.OpenPositions, c.Symbol)
-			continue
+		}
+	}
+}
+
+func (s *SimBroker) processCandleIntrabarSymbolLocked(c data.HistoricalCandle, barIndex int64, intrabarSizingEq decimal.Decimal) bool {
+	limitFilled := false
+	evalCloseTime := normalizeCloseTime(c.CloseTime)
+	filter := s.exchangeFilterLocked(c.Symbol)
+	lowDec := decimal.NewFromFloat(c.Low)
+	highDec := decimal.NewFromFloat(c.High)
+
+	if pending, exists := s.PendingOrders[c.Symbol]; exists && s.pendingSignalReady(pending, c.OpenTime) &&
+		!strings.EqualFold(s.effectivePendingOrderType(pending), "MARKET") {
+		penTick := filter.TickSize.Mul(decimal.NewFromInt(int64(s.Cfg.PenetrationTicks)))
+		if penTick.IsZero() && s.Cfg.PenetrationTicks > 0 {
+			penTick = decimal.NewFromFloat(0.01)
 		}
 
-		// B. Eksekusi Partial TP1 (Scale-Out + Pindahkan SL ke BE)
-		protCfg := s.toProtectionConfigFor(pos.StrategyID)
-		if tp1Touched && protCfg.PartialTPEnabled && !pos.IsTP1Hit {
-			splitPlan := protection.PlanPartialTP1Split(pos.InitialQty, pos.Qty, decimal.Zero, pos.TP1Price, s.Cfg.PartialTP1Ratio, filter)
-			if splitPlan.SplitPossible {
-				s.recordClosedTradeLocked(pos, splitPlan.CloseQty, pos.TP1Price, "PARTIAL_TAKE_PROFIT", c.CloseTime, int(barIndex-pos.OpenBarIndex))
-				pos.Qty = splitPlan.RemainingQty
-				pos.IsTP1Hit = true
+		filled := false
+		limitP := pending.Intent.LimitPrice
+		reqPen := penTick
+		if s.Cfg.LimitMinPenetrationBps > 0 && limitP.GreaterThan(decimal.Zero) {
+			bpsPen := limitP.Mul(decimal.NewFromFloat(s.Cfg.LimitMinPenetrationBps / 10000.0))
+			if bpsPen.GreaterThan(reqPen) {
+				reqPen = bpsPen
+			}
+		}
+		if pending.Intent.Side == model.SideLong {
+			if lowDec.LessThanOrEqual(limitP.Sub(reqPen)) {
+				filled = true
+			}
+		} else {
+			if highDec.GreaterThanOrEqual(limitP.Add(reqPen)) {
+				filled = true
+			}
+		}
 
-				beSL := protection.CalculateBreakEvenSL(pos.toSnapshot(filter.TickSize), protCfg)
-				if isMoreProtectiveSL(pos.Side, pos.CurrentSLPrice, beSL) {
-					pos.CurrentSLPrice = beSL
-				}
-				if pos.ProtectionTier < 1 {
-					pos.ProtectionTier = 1
-				}
+		if filled && s.Cfg.LimitMinVolumeThroughMult > 0 {
+			limitPF, _ := limitP.Float64()
+			orderNotional := pending.Intent.Qty.Mul(limitP).InexactFloat64()
+			barRange := c.High - c.Low
+			penDepth := 0.0
+			if pending.Intent.Side == model.SideLong {
+				penDepth = limitPF - c.Low
 			} else {
-				s.Stats.UnsplittableTP1++
-				pos.IsTP1Hit = true
-				beSL := protection.CalculateBreakEvenSL(pos.toSnapshot(filter.TickSize), protCfg)
-				if isMoreProtectiveSL(pos.Side, pos.CurrentSLPrice, beSL) {
-					pos.CurrentSLPrice = beSL
-				}
-				if pos.ProtectionTier < 1 {
-					pos.ProtectionTier = 1
-				}
+				penDepth = c.High - limitPF
+			}
+			barQuoteVol := c.QuoteVolume
+			if barQuoteVol <= 0 && c.Volume > 0 {
+				barQuoteVol = c.Volume * c.Close
+			}
+			estVolThrough := 0.0
+			if barRange > 0 && penDepth > 0 && barQuoteVol > 0 {
+				frac := math.Min(1.0, penDepth/barRange)
+				estVolThrough = barQuoteVol * frac
+			}
+			if estVolThrough < orderNotional*s.Cfg.LimitMinVolumeThroughMult {
+				filled = false
+				s.Stats.LimitVolRejected++
 			}
 		}
 
-		// C. Eksekusi Full Take Profit
-		if tpFullTouched && (!protCfg.TrailingEnabled || !pos.IsTP1Hit) {
-			s.recordClosedTradeLocked(pos, pos.Qty, pos.TPPrice, "TAKE_PROFIT", c.CloseTime, int(barIndex-pos.OpenBarIndex))
-			delete(s.OpenPositions, c.Symbol)
-			continue
+		if filled {
+			fillPrice := limitP
+			makerFee := fillPrice.Mul(pending.Intent.Qty).Mul(s.Cfg.MakerFeeRate)
+			s.RealizedEquityUSDT = s.RealizedEquityUSDT.Sub(makerFee)
+
+			pos := s.newSimPositionLocked(c, pending, fillPrice, makerFee, true, barIndex, intrabarSizingEq)
+			pos.LastClosePrice = decimal.NewFromFloat(c.Open)
+			s.OpenPositions[c.Symbol] = pos
+			delete(s.PendingOrders, c.Symbol)
+			s.Stats.Filled++
+			limitFilled = true
+		} else if !evalCloseTime.Before(pending.TimeoutTime) {
+			delete(s.PendingOrders, c.Symbol)
+			s.Stats.TimedOut++
 		}
 	}
 
-	// Fase 4: Penutupan bar serentak (Close MTM seluruh simbol + Unified Protection + Time-Stops + Breaker Close).
+	pos, hasPos := s.OpenPositions[c.Symbol]
+	if !hasPos || pos.Qty.LessThanOrEqual(decimal.Zero) {
+		return limitFilled
+	}
+
+	worstPrice := lowDec
+	if pos.Side == model.SideShort {
+		worstPrice = highDec
+	}
+	if pos.LastWorstBarIdx != barIndex || pos.LastWorstPrice.LessThanOrEqual(decimal.Zero) {
+		pos.LastWorstBarIdx = barIndex
+		pos.LastWorstPrice = worstPrice
+	} else if (pos.Side == model.SideLong && worstPrice.LessThan(pos.LastWorstPrice)) ||
+		(pos.Side == model.SideShort && worstPrice.GreaterThan(pos.LastWorstPrice)) {
+		pos.LastWorstPrice = worstPrice
+	}
+
+	// Update Peak Price dan MAE/MFE (jangan pakai wick menguntungkan penuh pada bar LIMIT entry terisi)
+	ePriceF, _ := pos.EntryPrice.Float64()
+	if pos.Side == model.SideLong {
+		favRef := c.High
+		if limitFilled {
+			favRef = c.Close
+		}
+		if favRef > ePriceF {
+			favPct := ((favRef - ePriceF) / ePriceF) * 100.0
+			if favPct > pos.MaxMFE {
+				pos.MaxMFE = favPct
+			}
+		}
+		if c.Low < ePriceF {
+			advPct := ((ePriceF - c.Low) / ePriceF) * 100.0
+			if advPct > pos.MaxMAE {
+				pos.MaxMAE = advPct
+			}
+		}
+		favDec := decimal.NewFromFloat(favRef)
+		if favDec.GreaterThan(pos.PeakPrice) {
+			pos.PeakPrice = favDec
+		}
+	} else {
+		favRef := c.Low
+		if limitFilled {
+			favRef = c.Close
+		}
+		if favRef < ePriceF {
+			favPct := ((ePriceF - favRef) / ePriceF) * 100.0
+			if favPct > pos.MaxMFE {
+				pos.MaxMFE = favPct
+			}
+		}
+		if c.High > ePriceF {
+			advPct := ((c.High - ePriceF) / ePriceF) * 100.0
+			if advPct > pos.MaxMAE {
+				pos.MaxMAE = advPct
+			}
+		}
+		favDec := decimal.NewFromFloat(favRef)
+		if pos.PeakPrice.IsZero() || favDec.LessThan(pos.PeakPrice) {
+			pos.PeakPrice = favDec
+		}
+	}
+
+	slTouched := false
+	tp1Touched := false
+	tpFullTouched := false
+	if pos.Side == model.SideLong {
+		if !pos.CurrentSLPrice.IsZero() && lowDec.LessThanOrEqual(pos.CurrentSLPrice) {
+			slTouched = true
+		}
+		if !limitFilled && !pos.IsTP1Hit && !pos.TP1Price.IsZero() && highDec.GreaterThanOrEqual(pos.TP1Price) {
+			tp1Touched = true
+		}
+		if !limitFilled && !pos.TPPrice.IsZero() && highDec.GreaterThanOrEqual(pos.TPPrice) {
+			tpFullTouched = true
+		}
+	} else {
+		if !pos.CurrentSLPrice.IsZero() && highDec.GreaterThanOrEqual(pos.CurrentSLPrice) {
+			slTouched = true
+		}
+		if !limitFilled && !pos.IsTP1Hit && !pos.TP1Price.IsZero() && lowDec.LessThanOrEqual(pos.TP1Price) {
+			tp1Touched = true
+		}
+		if !limitFilled && !pos.TPPrice.IsZero() && lowDec.LessThanOrEqual(pos.TPPrice) {
+			tpFullTouched = true
+		}
+	}
+
+	// [PESSIMISTIC INTRABAR CONFLICT]
+	if slTouched && (tp1Touched || tpFullTouched) && s.Cfg.IntrabarConflictSLFirst {
+		s.Stats.SLFirstConflicts++
+		tp1Touched = false
+		tpFullTouched = false
+	}
+
+	// A. Eksekusi Stop Loss
+	if slTouched {
+		exitPrice := pos.CurrentSLPrice
+		exitSlip := s.effectiveSlippageRate(c, true)
+		if s.Cfg.SLGapFillEnabled {
+			openDec := decimal.NewFromFloat(c.Open)
+			if pos.Side == model.SideLong {
+				if openDec.LessThan(exitPrice) {
+					exitPrice = openDec
+				}
+				if exitSlip.GreaterThan(decimal.Zero) {
+					exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Sub(exitSlip))
+				}
+			} else {
+				if openDec.GreaterThan(exitPrice) {
+					exitPrice = openDec
+				}
+				if exitSlip.GreaterThan(decimal.Zero) {
+					exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Add(exitSlip))
+				}
+			}
+		} else if exitSlip.GreaterThan(decimal.Zero) {
+			if pos.Side == model.SideLong {
+				exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Sub(exitSlip))
+			} else {
+				exitPrice = exitPrice.Mul(decimal.NewFromFloat(1.0).Add(exitSlip))
+			}
+		}
+
+		exitReason := "STOP_LOSS"
+		switch pos.ProtectionTier {
+		case 3:
+			if isSimSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, pos.CurrentSLPrice) {
+				exitReason = "TRAILING_STOP"
+			}
+		case 2:
+			exitReason = "PROFIT_LOCK"
+		case 1:
+			exitReason = "BREAK_EVEN"
+		}
+
+		s.recordClosedTradeLocked(pos, pos.Qty, exitPrice, exitReason, c.CloseTime, int(barIndex-pos.OpenBarIndex))
+		delete(s.OpenPositions, c.Symbol)
+		return limitFilled
+	}
+
+	// B. Eksekusi Partial TP1 (Scale-Out + Pindahkan SL ke BE)
+	protCfg := s.toProtectionConfigFor(pos.StrategyID)
+	if tp1Touched && protCfg.PartialTPEnabled && !pos.IsTP1Hit {
+		splitPlan := protection.PlanPartialTP1Split(pos.InitialQty, pos.Qty, decimal.Zero, pos.TP1Price, s.Cfg.PartialTP1Ratio, filter)
+		if splitPlan.SplitPossible {
+			s.recordClosedTradeLocked(pos, splitPlan.CloseQty, pos.TP1Price, "PARTIAL_TAKE_PROFIT", c.CloseTime, int(barIndex-pos.OpenBarIndex))
+			pos.Qty = splitPlan.RemainingQty
+			pos.IsTP1Hit = true
+
+			beSL := protection.CalculateBreakEvenSL(pos.toSnapshot(filter.TickSize), protCfg)
+			if isMoreProtectiveSL(pos.Side, pos.CurrentSLPrice, beSL) {
+				pos.CurrentSLPrice = beSL
+			}
+			if pos.ProtectionTier < 1 {
+				pos.ProtectionTier = 1
+			}
+		} else {
+			s.Stats.UnsplittableTP1++
+			pos.IsTP1Hit = true
+			beSL := protection.CalculateBreakEvenSL(pos.toSnapshot(filter.TickSize), protCfg)
+			if isMoreProtectiveSL(pos.Side, pos.CurrentSLPrice, beSL) {
+				pos.CurrentSLPrice = beSL
+			}
+			if pos.ProtectionTier < 1 {
+				pos.ProtectionTier = 1
+			}
+		}
+	}
+
+	// C. Eksekusi Full Take Profit
+	if tpFullTouched && (!protCfg.TrailingEnabled || !pos.IsTP1Hit) {
+		s.recordClosedTradeLocked(pos, pos.Qty, pos.TPPrice, "TAKE_PROFIT", c.CloseTime, int(barIndex-pos.OpenBarIndex))
+		delete(s.OpenPositions, c.Symbol)
+		return limitFilled
+	}
+	return limitFilled
+}
+
+func (s *SimBroker) processBatchClosePhaseLocked(valid []data.HistoricalCandle, barIndex int64) {
 	for _, c := range valid {
 		pos, hasPos := s.OpenPositions[c.Symbol]
 		if !hasPos || pos.Qty.LessThanOrEqual(decimal.Zero) {
@@ -776,9 +843,9 @@ func (s *SimBroker) ProcessCandleBatch(candles []data.HistoricalCandle, barIndex
 		}
 	}
 
-	daily = s.isDailyDrawdownBreachedLocked()
-	weekly = s.isWeeklyDrawdownBreachedLocked()
-	peak = !s.Cfg.Unconstrained && s.isPeakDrawdownBreachedLocked()
+	daily := s.isDailyDrawdownBreachedLocked()
+	weekly := s.isWeeklyDrawdownBreachedLocked()
+	peak := !s.Cfg.Unconstrained && s.isPeakDrawdownBreachedLocked()
 	if daily || weekly || peak {
 		s.PendingOrders = make(map[string]*SimPendingOrder)
 	}

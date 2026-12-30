@@ -22,12 +22,13 @@ const (
 	fundRecordSize  = 24 // int64 + float64 + int64
 )
 
-// BacktestDirs organizes isolated storage paths for backtest cache, binary store, and SQLite DB.
+// BacktestDirs organizes isolated storage paths for backtest cache, binary store, tick store, and SQLite DB.
 type BacktestDirs struct {
-	BaseDir   string
-	LegacyCSV string
-	StoreDir  string
-	DBPath    string
+	BaseDir      string
+	LegacyCSV    string
+	StoreDir     string
+	TickStoreDir string
+	DBPath       string
 }
 
 // ResolveBacktestDirs derives clean directories from a cacheDir flag without mixing into live bot data.
@@ -41,10 +42,11 @@ func ResolveBacktestDirs(cacheDir string) BacktestDirs {
 		base = filepath.Dir(clean)
 	}
 	return BacktestDirs{
-		BaseDir:   base,
-		LegacyCSV: clean,
-		StoreDir:  filepath.Join(base, "store"),
-		DBPath:    filepath.Join(base, "backtest.db"),
+		BaseDir:      base,
+		LegacyCSV:    clean,
+		StoreDir:     filepath.Join(base, "store"),
+		TickStoreDir: filepath.Join(base, "store_tick"),
+		DBPath:       filepath.Join(base, "backtest.db"),
 	}
 }
 
@@ -87,32 +89,39 @@ func WriteFileAtomic(targetPath string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
+// IsValidClosedCandle reports whether c is closed relative to referenceNow and has valid finite OHLCV.
+func IsValidClosedCandle(c HistoricalCandle, referenceNow time.Time) bool {
+	if c.OpenTime.IsZero() || c.CloseTime.IsZero() {
+		return false
+	}
+	if !referenceNow.IsZero() && c.CloseTime.After(referenceNow) {
+		return false
+	}
+	if math.IsNaN(c.Open) || math.IsNaN(c.High) || math.IsNaN(c.Low) || math.IsNaN(c.Close) ||
+		math.IsInf(c.Open, 0) || math.IsInf(c.High, 0) || math.IsInf(c.Low, 0) || math.IsInf(c.Close, 0) {
+		return false
+	}
+	if c.Open <= 0 || c.High <= 0 || c.Low <= 0 || c.Close <= 0 || c.Low > c.High {
+		return false
+	}
+	if c.High < math.Max(c.Open, c.Close) || c.Low > math.Min(c.Open, c.Close) {
+		return false
+	}
+	if math.IsNaN(c.Volume) || math.IsInf(c.Volume, 0) || c.Volume < 0 ||
+		math.IsNaN(c.QuoteVolume) || math.IsInf(c.QuoteVolume, 0) || c.QuoteVolume < 0 ||
+		math.IsNaN(c.TakerBuyQuoteVolume) || math.IsInf(c.TakerBuyQuoteVolume, 0) || c.TakerBuyQuoteVolume < 0 {
+		return false
+	}
+	return true
+}
+
 // FilterClosedCandles rejects malformed, NaN/Inf, or unclosed future candles relative to referenceNow.
 func FilterClosedCandles(candles []HistoricalCandle, referenceNow time.Time) []HistoricalCandle {
 	out := make([]HistoricalCandle, 0, len(candles))
 	for _, c := range candles {
-		if c.OpenTime.IsZero() || c.CloseTime.IsZero() {
-			continue
+		if IsValidClosedCandle(c, referenceNow) {
+			out = append(out, c)
 		}
-		if !referenceNow.IsZero() && c.CloseTime.After(referenceNow) {
-			continue
-		}
-		if math.IsNaN(c.Open) || math.IsNaN(c.High) || math.IsNaN(c.Low) || math.IsNaN(c.Close) ||
-			math.IsInf(c.Open, 0) || math.IsInf(c.High, 0) || math.IsInf(c.Low, 0) || math.IsInf(c.Close, 0) {
-			continue
-		}
-		if c.Open <= 0 || c.High <= 0 || c.Low <= 0 || c.Close <= 0 || c.Low > c.High {
-			continue
-		}
-		if c.High < math.Max(c.Open, c.Close) || c.Low > math.Min(c.Open, c.Close) {
-			continue
-		}
-		if math.IsNaN(c.Volume) || math.IsInf(c.Volume, 0) || c.Volume < 0 ||
-			math.IsNaN(c.QuoteVolume) || math.IsInf(c.QuoteVolume, 0) || c.QuoteVolume < 0 ||
-			math.IsNaN(c.TakerBuyQuoteVolume) || math.IsInf(c.TakerBuyQuoteVolume, 0) || c.TakerBuyQuoteVolume < 0 {
-			continue
-		}
-		out = append(out, c)
 	}
 	return out
 }

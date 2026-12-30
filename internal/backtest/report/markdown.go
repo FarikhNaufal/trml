@@ -183,7 +183,12 @@ func renderMicrostructureAndScannerSection(sb *strings.Builder, summary metrics.
 		fmt.Fprintf(sb, "| Orders Submitted / Filled | %d / %d (Market=%d) |\n", ea.Submitted, ea.Filled, ea.MarketFilled)
 		fmt.Fprintf(sb, "| Timed Out / Limit Vol Reject / GTX Repeg / Aborted | %d / %d / %d / %d |\n", ea.TimedOut, ea.LimitVolRejected, ea.Repegged, ea.RepegAborted)
 		fmt.Fprintf(sb, "| Unsplittable TP1 / SL-First Conflict / Delist Settled / Gap Holds | %d / %d / %d / %d |\n", ea.UnsplittableTP1, ea.SLFirstConflicts, ea.DelistSettled, ea.DataGapHoldBars)
-		fmt.Fprintf(sb, "| Sub-Bar 1m Steps | %d steps |\n\n", ea.SubBarExecCount)
+		fmt.Fprintf(sb, "| Sub-Bar 1m Steps | %d steps |\n", ea.SubBarExecCount)
+		if ea.TickExecBars > 0 || ea.TickFallbackBars > 0 || ea.TickPartialFills > 0 || ea.TickGTXRejected > 0 {
+			fmt.Fprintf(sb, "| Tick Microstructure | bars=%d (fallback=%d) | queueDepleted=%d priceThrough=%d partial=%d gtxReject=%d |\n",
+				ea.TickExecBars, ea.TickFallbackBars, ea.TickQueueDepleted, ea.TickPriceThroughFills, ea.TickPartialFills, ea.TickGTXRejected)
+		}
+		sb.WriteString("\n")
 	}
 }
 

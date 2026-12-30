@@ -43,6 +43,14 @@ func main() {
 		handleWalkForwardCommand(os.Args[2:])
 	case "stress":
 		handleStressCommand(os.Args[2:])
+	case "torture":
+		handleTortureCommand(os.Args[2:])
+	case "plateau":
+		handlePlateauCommand(os.Args[2:])
+	case "cpcv":
+		handleCPCVCommand(os.Args[2:])
+	case "vault":
+		handleVaultCommand(os.Args[2:])
 	case "compare":
 		handleCompareCommand(os.Args[2:])
 	case "audit-parity":
@@ -65,94 +73,109 @@ func main() {
 func printHelp() {
 	fmt.Println("TRML Backtest v2.1 Engine - D1_DUO_PURE Point-in-Time Binance Ground Truth")
 	fmt.Println("\nSubcommands:")
-	fmt.Println("  data [fetch|verify|import-legacy]   Download, audit, or convert legacy CSV -> .bin + backtest.db")
+	fmt.Println("  data [fetch|verify|fetch-ticks|verify-ticks|import-legacy]   Download, audit, or convert legacy CSV -> .bin + backtest.db")
 	fmt.Println("  run                                 Full single-window simulation + MTM/Regime/Block-Bootstrap MC/DSR report")
 	fmt.Println("  rolling-stability                   Fixed-parameter rolling IS/OOS evaluation (alias: walkforward)")
 	fmt.Println("  stress                              Friction stress matrix across escalating slippage/penetration assumptions")
+	fmt.Println("  torture                             Adversarial OHLCV jitter + bar-drop + execution latency torture suite")
+	fmt.Println("  plateau                             Auto +/-% parameter neighbor sensitivity & plateau scorer")
+	fmt.Println("  cpcv                                Purged-embargoed CPCV, PBO & Hansen SPA test")
+	fmt.Println("  vault [list|lock]                   Manage locked one-shot OOS holdout vaults in backtest.db")
 	fmt.Println("  compare <A> <B>                     Paired TradeKey comparison + 10d daily-R MBB + CB-R + manifest diff")
 	fmt.Println("  audit-parity                        Compare live/dry-run SQLite signal_audit_log vs backtest setups.csv")
 	fmt.Println("  audit-forward                       Summarize forward fill rate, slippage, markouts, ledger, and optional parity")
-	fmt.Println("  ledger                              Inspect experiment_ledger distinct trial counts (DSR N) & history")
+	fmt.Println("  ledger [set-floor <N>]              Inspect/manage experiment_ledger distinct trial counts (DSR N) & history")
 	fmt.Println("  history                             Inspect persisted backtest runs in data/backtest/backtest.db")
 	fmt.Println("\nOpsi Umum:")
 	fmt.Println("  --today / --past-week / --past-month / --from 2026-01-01 --to 2026-06-30")
-	fmt.Println("  --interval=15m      --exec-tf=15m|1m     --universe=pit|cache|legacy-ticker")
+	fmt.Println("  --interval=15m      --exec-tf=15m|1m|tick --universe=pit|cache|legacy-ticker")
+	fmt.Println("  --tick-latency-ms=100 --tick-queue-mult=1.0 --tick-partial-fills --tick-sl-slippage-bps=2.0")
 	fmt.Println("  --honest            --force-market       --dsr-trials=0 (auto) --compounding --unconstrained")
-	fmt.Println("  --no-save           --deterministic      --unlock-holdout      --note \"exp label\"")
+	fmt.Println("  --no-save           --deterministic      --unlock-holdout      --unlock-vault <name> --note \"exp label\"")
 	fmt.Println("  --offline           --allow-rest-fallback --equity <USDT>      --env <file.env>")
 	fmt.Println("  --out-dir <dir>     --out <file.md>      --csv-out <trades.csv> --setups-csv-out <setups.csv>")
 	fmt.Println("  --daily-csv-out <daily.csv> --equity-csv-out <eq.csv> --json-out <file.json> --manifest-out <manifest.json>")
 }
 
 type commonFlagRefs struct {
-	symbols       *string
-	interval      *string
-	timeframe     *string
-	from          *string
-	to            *string
-	pastMonth     *bool
-	pastWeek      *bool
-	today         *bool
-	cacheDir      *string
-	env           *string
-	equity        *float64
-	offline       *bool
-	universe      *string
-	allowREST     *bool
-	execTF        *string
-	compounding   *bool
-	unconstrained *bool
-	honest        *bool
-	forceMarket   *bool
-	dsrTrials     *int
-	noSave        *bool
-	deterministic *bool
-	unlockHoldout *bool
-	note          *string
-	outDir        *string
-	outMD         *string
-	csvOut        *string
-	setupsCSVOut  *string
-	dailyCSVOut   *string
-	eqCSVOut      *string
-	jsonOut       *string
-	manifestOut   *string
+	symbols           *string
+	interval          *string
+	timeframe         *string
+	from              *string
+	to                *string
+	pastMonth         *bool
+	pastWeek          *bool
+	today             *bool
+	cacheDir          *string
+	env               *string
+	equity            *float64
+	offline           *bool
+	universe          *string
+	allowREST         *bool
+	execTF            *string
+	tickLatencyMs     *int64
+	tickQueueMult     *float64
+	tickPartialFills  *bool
+	tickSLSlippageBps *float64
+	compounding       *bool
+	unconstrained     *bool
+	honest            *bool
+	forceMarket       *bool
+	dsrTrials         *int
+	noSave            *bool
+	deterministic     *bool
+	unlockHoldout     *bool
+	unlockVault       *string
+	note              *string
+	outDir            *string
+	outMD             *string
+	csvOut            *string
+	setupsCSVOut      *string
+	dailyCSVOut       *string
+	eqCSVOut          *string
+	jsonOut           *string
+	manifestOut       *string
 }
 
 func registerCommonFlags(fs *flag.FlagSet, defaultUnconstrained bool) *commonFlagRefs {
 	return &commonFlagRefs{
-		symbols:       fs.String("symbols", "", "Comma-separated symbols (if omitted, resolves via --universe)"),
-		interval:      fs.String("interval", "", "Candle interval (e.g. 15m, 1h). Default from env or 15m"),
-		timeframe:     fs.String("timeframe", "", "Alias for --interval"),
-		from:          fs.String("from", "2026-01-01", "Start date (YYYY-MM-DD)"),
-		to:            fs.String("to", "2026-06-30", "End date (YYYY-MM-DD; >= 2026-07-01 requires --unlock-holdout)"),
-		pastMonth:     fs.Bool("past-month", false, "Use past full calendar month"),
-		pastWeek:      fs.Bool("past-week", false, "Use latest 7 completed days"),
-		today:         fs.Bool("today", false, "Simulate today UTC (+warmup lookback)"),
-		cacheDir:      fs.String("cache-dir", filepath.Join("data", "backtest", "cache"), "Cache directory"),
-		env:           fs.String("env", config.DefaultStrategyConfigPath, "Environment config file path"),
-		equity:        fs.Float64("equity", 0.0, "Initial Equity USDT (override env)"),
-		offline:       fs.Bool("offline", false, "Strict offline mode: zero network requests"),
-		universe:      fs.String("universe", "pit", "Universe discovery: pit | cache | legacy-ticker"),
-		allowREST:     fs.Bool("allow-rest-fallback", false, "Allow rate-limited REST fallback if Vision returns 404"),
-		execTF:        fs.String("exec-tf", "", "Broker execution resolution: 1m (sub-bar parity) or match candle interval (default)"),
-		compounding:   fs.Bool("compounding", false, "Enable compounding position sizing"),
-		unconstrained: fs.Bool("unconstrained", defaultUnconstrained, "Unconstrained evaluation (ignore slots/cooldown)"),
-		honest:        fs.Bool("honest", false, "Enable Backtest v2.1 Honest Execution preset (Pen>=4bps, Vol>=10x, DynSlip, Latency, GapFill)"),
-		forceMarket:   fs.Bool("force-market", false, "Force all entries as MARKET orders (zero limit-fill illusion test)"),
-		dsrTrials:     fs.Int("dsr-trials", 0, "Number of trials N for DSR (0 = auto from experiment_ledger; >0 = override)"),
-		noSave:        fs.Bool("no-save", false, "Do not write run results or ledger entry into backtest.db"),
-		deterministic: fs.Bool("deterministic", false, "Omit wall-clock timestamps and use deterministic Run ID"),
-		unlockHoldout: fs.Bool("unlock-holdout", false, "Explicitly unlock >= 2026-07-01 holdout window"),
-		note:          fs.String("note", "", "Optional experiment note recorded in manifest and experiment_ledger"),
-		outDir:        fs.String("out-dir", "", "Output bundle directory (writes report, csvs, setups, daily, manifest)"),
-		outMD:         fs.String("out", "", "Output Markdown report path"),
-		csvOut:        fs.String("csv-out", "", "Output raw leg trades CSV path"),
-		setupsCSVOut:  fs.String("setups-csv-out", "", "Output setup-level setups.csv path"),
-		dailyCSVOut:   fs.String("daily-csv-out", "", "Output daily-R per-sleeve daily.csv path"),
-		eqCSVOut:      fs.String("equity-csv-out", "", "Output MTM equity curve CSV path"),
-		jsonOut:       fs.String("json-out", "", "Output full JSON report path"),
-		manifestOut:   fs.String("manifest-out", "", "Output manifest.json path"),
+		symbols:           fs.String("symbols", "", "Comma-separated symbols (if omitted, resolves via --universe)"),
+		interval:          fs.String("interval", "", "Candle interval (e.g. 15m, 1h). Default from env or 15m"),
+		timeframe:         fs.String("timeframe", "", "Alias for --interval"),
+		from:              fs.String("from", "2026-01-01", "Start date (YYYY-MM-DD)"),
+		to:                fs.String("to", "2026-06-30", "End date (YYYY-MM-DD; >= 2026-07-01 requires --unlock-holdout)"),
+		pastMonth:         fs.Bool("past-month", false, "Use past full calendar month"),
+		pastWeek:          fs.Bool("past-week", false, "Use latest 7 completed days"),
+		today:             fs.Bool("today", false, "Simulate today UTC (+warmup lookback)"),
+		cacheDir:          fs.String("cache-dir", filepath.Join("data", "backtest", "cache"), "Cache directory"),
+		env:               fs.String("env", config.DefaultStrategyConfigPath, "Environment config file path"),
+		equity:            fs.Float64("equity", 0.0, "Initial Equity USDT (override env)"),
+		offline:           fs.Bool("offline", false, "Strict offline mode: zero network requests"),
+		universe:          fs.String("universe", "pit", "Universe discovery: pit | cache | legacy-ticker"),
+		allowREST:         fs.Bool("allow-rest-fallback", false, "Allow rate-limited REST fallback if Vision returns 404"),
+		execTF:            fs.String("exec-tf", "", "Broker execution resolution: 15m | 1m | tick (aggTrades+bookTicker queue replay)"),
+		tickLatencyMs:     fs.Int64("tick-latency-ms", 100, "Order/cancel network latency (ms) in tick execution mode"),
+		tickQueueMult:     fs.Float64("tick-queue-mult", 1.0, "Initial FIFO queue multiplier at BBO in tick execution mode"),
+		tickPartialFills:  fs.Bool("tick-partial-fills", false, "Enable partial LIMIT fills in tick execution mode"),
+		tickSLSlippageBps: fs.Float64("tick-sl-slippage-bps", 2.0, "Extra adverse STOP_MARKET slippage (bps) in tick execution mode"),
+		compounding:       fs.Bool("compounding", false, "Enable compounding position sizing"),
+		unconstrained:     fs.Bool("unconstrained", defaultUnconstrained, "Unconstrained evaluation (ignore slots/cooldown)"),
+		honest:            fs.Bool("honest", false, "Enable Backtest v2.1 Honest Execution preset (Pen>=4bps, Vol>=10x, DynSlip, Latency, GapFill)"),
+		forceMarket:       fs.Bool("force-market", false, "Force all entries as MARKET orders (zero limit-fill illusion test)"),
+		dsrTrials:         fs.Int("dsr-trials", 0, "Number of trials N for DSR (0 = auto from experiment_ledger; >0 = override)"),
+		noSave:            fs.Bool("no-save", false, "Do not write run results or ledger entry into backtest.db"),
+		deterministic:     fs.Bool("deterministic", false, "Omit wall-clock timestamps and use deterministic Run ID"),
+		unlockHoldout:     fs.Bool("unlock-holdout", false, "Explicitly unlock >= 2026-07-01 holdout window"),
+		unlockVault:       fs.String("unlock-vault", "", "Explicitly unlock a named holdout vault for one-shot OOS evaluation"),
+		note:              fs.String("note", "", "Optional experiment note recorded in manifest and experiment_ledger"),
+		outDir:            fs.String("out-dir", "", "Output bundle directory (writes report, csvs, setups, daily, manifest)"),
+		outMD:             fs.String("out", "", "Output Markdown report path"),
+		csvOut:            fs.String("csv-out", "", "Output raw leg trades CSV path"),
+		setupsCSVOut:      fs.String("setups-csv-out", "", "Output setup-level setups.csv path"),
+		dailyCSVOut:       fs.String("daily-csv-out", "", "Output daily-R per-sleeve daily.csv path"),
+		eqCSVOut:          fs.String("equity-csv-out", "", "Output MTM equity curve CSV path"),
+		jsonOut:           fs.String("json-out", "", "Output full JSON report path"),
+		manifestOut:       fs.String("manifest-out", "", "Output manifest.json path"),
 	}
 }
 
@@ -179,12 +202,20 @@ func (f *commonFlagRefs) toRunnerOptions(visited map[string]bool) runner.CommonO
 	if visited != nil && visited["compounding"] {
 		overrideCompounding = f.compounding
 	}
+	var overrideTickPartial *bool
+	if visited != nil && visited["tick-partial-fills"] {
+		overrideTickPartial = f.tickPartialFills
+	}
 	return runner.CommonOptions{
 		EnvPath:             *f.env,
 		CacheDir:            *f.cacheDir,
 		SymbolsCSV:          *f.symbols,
 		Interval:            interval,
 		ExecTF:              *f.execTF,
+		TickLatencyMs:       *f.tickLatencyMs,
+		TickQueueMult:       *f.tickQueueMult,
+		TickPartialFills:    overrideTickPartial,
+		TickSLSlippageBps:   *f.tickSLSlippageBps,
 		UniverseMode:        *f.universe,
 		From:                from,
 		To:                  to,
@@ -206,6 +237,7 @@ func (f *commonFlagRefs) toRunnerOptions(visited map[string]bool) runner.CommonO
 		DSRTrials:           *f.dsrTrials,
 		Deterministic:       *f.deterministic,
 		UnlockHoldout:       *f.unlockHoldout,
+		UnlockVault:         *f.unlockVault,
 		TrialNote:           *f.note,
 		Argv:                append([]string(nil), os.Args...),
 		OutDir:              *f.outDir,
@@ -245,10 +277,14 @@ func resolveDateRange(today, pastWeek, pastMonth bool, fromStr, toStr string) (t
 
 func handleDataCommand(args []string) {
 	if len(args) < 1 {
-		fmt.Println("Usage: backtest data [fetch|verify|import-legacy] [options]")
+		fmt.Println("Usage: backtest data [fetch|verify|fetch-ticks|verify-ticks|import-legacy] [options]")
 		os.Exit(1)
 	}
 	sub := args[0]
+	if sub == "fetch-ticks" || sub == "verify-ticks" {
+		handleDataTicksCommand(sub, args[1:])
+		return
+	}
 	fs := flag.NewFlagSet("data "+sub, flag.ExitOnError)
 	symbolsFlag := fs.String("symbols", "", "Comma-separated symbols (default: resolves point-in-time universe)")
 	intervalFlag := fs.String("interval", "", "Candle interval (default from env or 15m)")
@@ -574,6 +610,10 @@ func handleHistoryCommand(args []string) {
 }
 
 func handleLedgerCommand(args []string) {
+	if len(args) > 0 && args[0] == "set-floor" {
+		handleLedgerSetFloor(args[1:])
+		return
+	}
 	fs := flag.NewFlagSet("ledger", flag.ExitOnError)
 	cacheDirFlag := fs.String("cache-dir", filepath.Join("data", "backtest", "cache"), "Cache directory")
 	limitFlag := fs.Int("limit", 30, "Number of recent ledger entries to show")
@@ -593,8 +633,15 @@ func handleLedgerCommand(args []string) {
 		slog.Error("Gagal membaca experiment_ledger", "err", err)
 		os.Exit(1)
 	}
-	fmt.Printf("Experiment Ledger | Distinct Configs (DSR N): %d | Distinct ConfigxWindow Trials: %d | Total Rows: %d\n\n",
-		counts.DistinctConfigs, counts.DistinctSignatures, counts.TotalRows)
+	floor, floorNote, _ := store.GetExternalTrialFloor(ctx)
+	effectiveN := floor + counts.DistinctConfigs
+	if floor > 0 {
+		fmt.Printf("Experiment Ledger | Distinct Configs: %d | External Floor: %d (%s) | Effective Honest N: %d | Distinct ConfigxWindow Trials: %d | Total Rows: %d\n\n",
+			counts.DistinctConfigs, floor, floorNote, effectiveN, counts.DistinctSignatures, counts.TotalRows)
+	} else {
+		fmt.Printf("Experiment Ledger | Distinct Configs (DSR N): %d | Distinct ConfigxWindow Trials: %d | Total Rows: %d\n\n",
+			counts.DistinctConfigs, counts.DistinctSignatures, counts.TotalRows)
+	}
 
 	entries, err := store.ListExperimentTrials(ctx, *limitFlag)
 	if err != nil {

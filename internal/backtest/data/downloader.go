@@ -162,24 +162,46 @@ func (d *Downloader) FetchCandleRange(
 		return nil, fmt.Errorf("no kline data downloaded for %s between %s and %s", symbol, from.Format("2006-01-02"), to.Format("2006-01-02"))
 	}
 
-	// Only accept closed, finite OHLCV candles inside [from..to].
-	allCandles = FilterClosedCandles(allCandles, nowUTC)
+	// Only accept closed, finite OHLCV candles inside [from..to] using in-place filtering/dedup
+	// to avoid extra allocations across hundreds of symbols.
+	w := 0
+	for _, c := range allCandles {
+		if !IsValidClosedCandle(c, nowUTC) || c.OpenTime.Before(from) || c.OpenTime.After(to) {
+			continue
+		}
+		allCandles[w] = c
+		w++
+	}
+	clear(allCandles[w:])
+	allCandles = allCandles[:w]
+	if len(allCandles) == 0 {
+		return nil, fmt.Errorf("no valid kline data for %s between %s and %s", symbol, from.Format("2006-01-02"), to.Format("2006-01-02"))
+	}
+
 	sort.Slice(allCandles, func(i, j int) bool {
 		return allCandles[i].OpenTime.Before(allCandles[j].OpenTime)
 	})
 
-	deduped := make([]HistoricalCandle, 0, len(allCandles))
-	seen := make(map[int64]bool, len(allCandles))
-	for _, c := range allCandles {
+	dw := 0
+	var prevMs int64
+	for i, c := range allCandles {
 		ms := c.OpenTime.UnixMilli()
-		if seen[ms] || c.OpenTime.Before(from) || c.OpenTime.After(to) {
+		if i > 0 && ms == prevMs {
 			continue
 		}
-		seen[ms] = true
-		deduped = append(deduped, c)
+		prevMs = ms
+		allCandles[dw] = c
+		dw++
 	}
+	clear(allCandles[dw:])
+	allCandles = allCandles[:dw]
 
-	return deduped, nil
+	if cap(allCandles) > len(allCandles)+(len(allCandles)/4)+64 {
+		exact := make([]HistoricalCandle, len(allCandles))
+		copy(exact, allCandles)
+		allCandles = exact
+	}
+	return allCandles, nil
 }
 
 func parseDurationWithFallback(interval string) time.Duration {

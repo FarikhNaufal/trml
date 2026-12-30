@@ -132,6 +132,25 @@ CREATE TABLE IF NOT EXISTS experiment_ledger (
 
 CREATE INDEX IF NOT EXISTS idx_experiment_ledger_sig ON experiment_ledger(trial_signature);
 CREATE INDEX IF NOT EXISTS idx_experiment_ledger_cfg ON experiment_ledger(config_hash);
+
+CREATE TABLE IF NOT EXISTS holdout_vaults (
+    vault_name       TEXT PRIMARY KEY,
+    from_utc         TEXT NOT NULL,
+    to_utc           TEXT NOT NULL,
+    max_opens        INTEGER NOT NULL DEFAULT 1,
+    open_count       INTEGER NOT NULL DEFAULT 0,
+    status           TEXT NOT NULL DEFAULT 'LOCKED',
+    last_run_id      TEXT NOT NULL DEFAULT '',
+    last_opened_utc  TEXT NOT NULL DEFAULT '',
+    note             TEXT NOT NULL DEFAULT '',
+    created_at_utc   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ledger_meta (
+    key              TEXT PRIMARY KEY,
+    value            TEXT NOT NULL,
+    updated_at_utc   TEXT NOT NULL
+);
 `
 
 // BacktestStore manages metadata, filter history, cache manifest, and experiment history in SQLite (backtest.db),
@@ -778,4 +797,176 @@ func (s *BacktestStore) ListExperimentTrials(ctx context.Context, limit int) ([]
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// HoldoutVaultRecord tracks a named locked OOS date range and its one-shot open quota.
+type HoldoutVaultRecord struct {
+	VaultName     string
+	FromUTC       string
+	ToUTC         string
+	MaxOpens      int
+	OpenCount     int
+	Status        string
+	LastRunID     string
+	LastOpenedUTC string
+	Note          string
+	CreatedAtUTC  string
+}
+
+const ledgerMetaExternalFloorKey = "external_trial_floor"
+const ledgerMetaExternalFloorNoteKey = "external_trial_floor_note"
+
+// LockHoldoutVault creates or validates a named locked OOS date range inside backtest.db.
+func (s *BacktestStore) LockHoldoutVault(ctx context.Context, rec HoldoutVaultRecord) error {
+	if s == nil || s.conn == nil {
+		return fmt.Errorf("backtest store unavailable")
+	}
+	name := strings.TrimSpace(rec.VaultName)
+	if name == "" {
+		return fmt.Errorf("vault name must not be empty")
+	}
+	fromUTC := strings.TrimSpace(rec.FromUTC)
+	toUTC := strings.TrimSpace(rec.ToUTC)
+	if fromUTC == "" || toUTC == "" || fromUTC > toUTC {
+		return fmt.Errorf("invalid vault window %q..%q", fromUTC, toUTC)
+	}
+	if rec.MaxOpens <= 0 {
+		rec.MaxOpens = 1
+	}
+	if rec.CreatedAtUTC == "" {
+		rec.CreatedAtUTC = time.Now().UTC().Format(time.RFC3339)
+	}
+	_, err := s.conn.ExecContext(ctx, `
+		INSERT INTO holdout_vaults (
+			vault_name, from_utc, to_utc, max_opens, open_count, status,
+			last_run_id, last_opened_utc, note, created_at_utc
+		) VALUES (?, ?, ?, ?, 0, 'LOCKED', '', '', ?, ?)
+	`, name, fromUTC, toUTC, rec.MaxOpens, strings.TrimSpace(rec.Note), rec.CreatedAtUTC)
+	return err
+}
+
+// ListHoldoutVaults returns all registered holdout vaults ordered by creation date descending.
+func (s *BacktestStore) ListHoldoutVaults(ctx context.Context) ([]HoldoutVaultRecord, error) {
+	if s == nil || s.conn == nil {
+		return nil, nil
+	}
+	rows, err := s.conn.QueryContext(ctx, `
+		SELECT vault_name, from_utc, to_utc, max_opens, open_count, status,
+			last_run_id, last_opened_utc, note, created_at_utc
+		FROM holdout_vaults
+		ORDER BY created_at_utc DESC, vault_name ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []HoldoutVaultRecord
+	for rows.Next() {
+		var r HoldoutVaultRecord
+		if err := rows.Scan(
+			&r.VaultName, &r.FromUTC, &r.ToUTC, &r.MaxOpens, &r.OpenCount, &r.Status,
+			&r.LastRunID, &r.LastOpenedUTC, &r.Note, &r.CreatedAtUTC,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// FindOverlappingVaults returns vaults whose [from_utc, to_utc] overlaps [fromUTC, toUTC].
+func (s *BacktestStore) FindOverlappingVaults(ctx context.Context, fromUTC, toUTC string) ([]HoldoutVaultRecord, error) {
+	if s == nil || s.conn == nil {
+		return nil, nil
+	}
+	rows, err := s.conn.QueryContext(ctx, `
+		SELECT vault_name, from_utc, to_utc, max_opens, open_count, status,
+			last_run_id, last_opened_utc, note, created_at_utc
+		FROM holdout_vaults
+		WHERE from_utc <= ? AND to_utc >= ?
+		ORDER BY vault_name ASC
+	`, strings.TrimSpace(toUTC), strings.TrimSpace(fromUTC))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []HoldoutVaultRecord
+	for rows.Next() {
+		var r HoldoutVaultRecord
+		if err := rows.Scan(
+			&r.VaultName, &r.FromUTC, &r.ToUTC, &r.MaxOpens, &r.OpenCount, &r.Status,
+			&r.LastRunID, &r.LastOpenedUTC, &r.Note, &r.CreatedAtUTC,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ConsumeHoldoutVault increments open_count for vaultName and transitions status to CONSUMED when quota is reached.
+func (s *BacktestStore) ConsumeHoldoutVault(ctx context.Context, vaultName, runID string) error {
+	if s == nil || s.conn == nil {
+		return nil
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.conn.ExecContext(ctx, `
+		UPDATE holdout_vaults
+		SET open_count = open_count + 1,
+		    status = CASE WHEN open_count + 1 >= max_opens THEN 'CONSUMED' ELSE status END,
+		    last_run_id = ?,
+		    last_opened_utc = ?
+		WHERE vault_name = ?
+	`, strings.TrimSpace(runID), now, strings.TrimSpace(vaultName))
+	return err
+}
+
+// SetExternalTrialFloor stores an explicit cumulative trial floor (e.g., historical scratch/research runs).
+func (s *BacktestStore) SetExternalTrialFloor(ctx context.Context, floor int, note string) error {
+	if s == nil || s.conn == nil {
+		return fmt.Errorf("backtest store unavailable")
+	}
+	if floor < 0 {
+		return fmt.Errorf("external trial floor must be >= 0, got %d", floor)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	tx, err := s.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	upsert := `
+		INSERT INTO ledger_meta (key, value, updated_at_utc) VALUES (?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at_utc = excluded.updated_at_utc
+	`
+	if _, err := tx.ExecContext(ctx, upsert, ledgerMetaExternalFloorKey, fmt.Sprintf("%d", floor), now); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, upsert, ledgerMetaExternalFloorNoteKey, strings.TrimSpace(note), now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// GetExternalTrialFloor reads the configured cumulative external trial floor from ledger_meta.
+func (s *BacktestStore) GetExternalTrialFloor(ctx context.Context) (int, string, error) {
+	if s == nil || s.conn == nil {
+		return 0, "", nil
+	}
+	var rawVal, note string
+	err := s.conn.QueryRowContext(ctx, `SELECT value FROM ledger_meta WHERE key = ?`, ledgerMetaExternalFloorKey).Scan(&rawVal)
+	if err == sql.ErrNoRows {
+		return 0, "", nil
+	}
+	if err != nil {
+		return 0, "", err
+	}
+	var floor int
+	if _, scanErr := fmt.Sscanf(strings.TrimSpace(rawVal), "%d", &floor); scanErr != nil || floor < 0 {
+		floor = 0
+	}
+	_ = s.conn.QueryRowContext(ctx, `SELECT value FROM ledger_meta WHERE key = ?`, ledgerMetaExternalFloorNoteKey).Scan(&note)
+	return floor, note, nil
 }

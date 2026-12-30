@@ -59,22 +59,36 @@ type SimBrokerConfig struct {
 	StaleLossExitDuration     time.Duration                             // optional early exit for trades still underwater after duration
 	EquityModeCompounding     bool                                      // true: compounding, false: fixed start equity
 	StrategyExitProfiles      map[string]protection.StrategyExitProfile // optional per-StrategyID exit overrides
+
+	// Microstructure tick-level replay settings (inactive when TickExecutionEnabled == false).
+	TickExecutionEnabled  bool
+	OrderLatencyMs        int64   // default 100ms when TickExecutionEnabled && <= 0
+	CancelLatencyMs       int64   // default 100ms when TickExecutionEnabled && <= 0
+	QueuePositionInitMult float64 // default 1.0 when TickExecutionEnabled && <= 0
+	AllowPartialFills     bool
+	TickSLSlippageBps     float64 // default 2.0 bps extra impact on STOP_MARKET tick fills
 }
 
 // SimExecutionStats records execution microstructure telemetry across a backtest run.
 type SimExecutionStats struct {
-	Submitted          int `json:"submitted"`
-	Filled             int `json:"filled"`
-	MarketFilled       int `json:"market_filled"`
-	TimedOut           int `json:"timed_out"`
-	LimitVolRejected   int `json:"limit_vol_rejected"`
-	Repegged           int `json:"repegged"`
-	RepegAborted       int `json:"repeg_aborted"`
-	UnsplittableTP1    int `json:"unsplittable_tp1"`
-	SLFirstConflicts   int `json:"sl_first_conflicts"`
-	DelistSettled      int `json:"delist_settled"`
-	FundingSettlements int `json:"funding_settlements"`
-	LiquidatedCount    int `json:"liquidated_count"`
+	Submitted             int `json:"submitted"`
+	Filled                int `json:"filled"`
+	MarketFilled          int `json:"market_filled"`
+	TimedOut              int `json:"timed_out"`
+	LimitVolRejected      int `json:"limit_vol_rejected"`
+	Repegged              int `json:"repegged"`
+	RepegAborted          int `json:"repeg_aborted"`
+	UnsplittableTP1       int `json:"unsplittable_tp1"`
+	SLFirstConflicts      int `json:"sl_first_conflicts"`
+	DelistSettled         int `json:"delist_settled"`
+	FundingSettlements    int `json:"funding_settlements"`
+	LiquidatedCount       int `json:"liquidated_count"`
+	TickExecBars          int `json:"tick_exec_bars,omitempty"`
+	TickFallbackBars      int `json:"tick_fallback_bars,omitempty"`
+	TickPartialFills      int `json:"tick_partial_fills,omitempty"`
+	TickQueueDepleted     int `json:"tick_queue_depleted,omitempty"`
+	TickPriceThroughFills int `json:"tick_price_through_fills,omitempty"`
+	TickGTXRejected       int `json:"tick_gtx_rejected,omitempty"`
 }
 
 type SimTradeRecord struct {
@@ -114,13 +128,18 @@ type SimTradeRecord struct {
 }
 
 type SimPendingOrder struct {
-	Intent         model.OrderIntent
-	OrigLimitPrice decimal.Decimal
-	PlacedBar      int64
-	PlacedTime     time.Time
-	TimeoutTime    time.Time
-	RepegAttempts  int
-	GTXValidated   bool
+	Intent           model.OrderIntent
+	OrigLimitPrice   decimal.Decimal
+	PlacedBar        int64
+	PlacedTime       time.Time
+	TimeoutTime      time.Time
+	RepegAttempts    int
+	GTXValidated     bool
+	ActiveAtMs       int64
+	QueueAheadQty    decimal.Decimal
+	QueueInitialized bool
+	FilledQty        decimal.Decimal
+	FilledNotional   decimal.Decimal
 }
 
 type SimPosition struct {

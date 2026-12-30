@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand"
 	"sort"
 	"strings"
 	"time"
@@ -51,6 +52,9 @@ type ReplayConfig struct {
 	FundingRate              float64                            // fallback funding rate when manager absent (0.0001)
 	FundingMgr               *data.FundingManager               // historical funding rate manager
 	ExecCandleMap            map[string][]data.HistoricalCandle // optional 1m candles for sub-bar execution
+	TickProvider             data.TickProvider                  // optional aggTrades+bookTicker provider for tick execution
+	PrecomputedTimeline      []time.Time                        // optional shared timeline from BuildTimeline
+	Perturb                  *CandlePerturbConfig               // optional zero-copy streaming OHLCV perturbation
 	BenchmarkSym             string                             // default "BTCUSDT"
 	ListingTimes             map[string]time.Time               // optional per-symbol onboard timestamps for 180d age filter
 	UnconstrainedMode        bool                               // signal evaluation mode ignoring slot limits/cooldowns
@@ -68,6 +72,9 @@ type ReplayStats struct {
 	SubBarFallbackCount int64 `json:"sub_bar_fallback_count"`
 	DelistForceClosed   int64 `json:"delist_force_closed"`
 	DataGapHoldBars     int64 `json:"data_gap_hold_bars"`
+	TickExecBars        int64 `json:"tick_exec_bars,omitempty"`
+	TickFallbackBars    int64 `json:"tick_fallback_bars,omitempty"`
+	DroppedBars         int64 `json:"dropped_bars,omitempty"`
 }
 
 type lastExitInfo struct {
@@ -144,12 +151,19 @@ func sleeveDetailTag(strategyID string) string {
 
 // Run executes deterministic chronological multi-symbol replay for D1_DUO_PURE.
 func (r *ReplayEngine) Run(ctx context.Context) error {
-	timeline := r.buildTimeline()
+	timeline := r.cfg.PrecomputedTimeline
+	if len(timeline) == 0 {
+		timeline = BuildTimeline(r.candleMap)
+	}
 	if len(timeline) == 0 {
 		return fmt.Errorf("no candle data available for replay")
 	}
+	if eqCap := len(timeline) - r.cfg.WarmupBars + 2; eqCap > 0 {
+		r.broker.EnsureEquityCapacity(eqCap)
+	}
 
-	sortedSymbols := make([]string, 0, len(r.candleMap))
+	numSyms := len(r.candleMap)
+	sortedSymbols := make([]string, 0, numSyms)
 	for sym := range r.candleMap {
 		sortedSymbols = append(sortedSymbols, sym)
 	}
@@ -159,11 +173,38 @@ func (r *ReplayEngine) Run(ctx context.Context) error {
 		r.broker.SetExchangeFilter(sym, f)
 	}
 
-	candleIndices := make(map[string]int, len(sortedSymbols))
+	symCandles := make([][]data.HistoricalCandle, numSyms)
+	symIndices := make([]int, numSyms)
+	symClosed := make([]bool, numSyms)
+	symLastSeenTime := make([]time.Time, numSyms)
+	symLastSeenClose := make([]float64, numSyms)
+	symRolling := make([][]model.Candle, numSyms)
+	stepCandles := make([]data.HistoricalCandle, numSyms)
 	execIndices := make(map[string]int, len(r.cfg.ExecCandleMap))
-	rollingCandles := make(map[string][]model.Candle, len(sortedSymbols))
-	lastSeenBarTime := make(map[string]time.Time, len(sortedSymbols))
-	lastSeenClose := make(map[string]float64, len(sortedSymbols))
+
+	var symPerturbRNG []*rand.Rand
+	var symCanDrop []bool
+	var perturbSigma, perturbDropProb float64
+	if r.cfg.Perturb != nil {
+		p := r.cfg.Perturb
+		benchSym := p.BenchmarkSym
+		if benchSym == "" {
+			benchSym = r.cfg.BenchmarkSym
+		}
+		if p.PriceJitterBps > 0 {
+			perturbSigma = p.PriceJitterBps / 10000.0
+		}
+		perturbDropProb = clampPerturb(p.BarDropProb, 0.0, 0.5)
+		symPerturbRNG = make([]*rand.Rand, numSyms)
+		symCanDrop = make([]bool, numSyms)
+		for i, sym := range sortedSymbols {
+			symPerturbRNG[i] = rand.New(rand.NewSource(SymbolPerturbSeed(p.Seed, sym)))
+			symCanDrop[i] = perturbDropProb > 0 && sym != benchSym
+		}
+	}
+	for i, sym := range sortedSymbols {
+		symCandles[i] = r.candleMap[sym]
+	}
 
 	candleDur := r.evaluatorCfg.CandleDuration
 	if candleDur <= 0 {
@@ -173,6 +214,7 @@ func (r *ReplayEngine) Run(ctx context.Context) error {
 	if req := int((4*time.Hour)/candleDur) + 8; req > bufferCap {
 		bufferCap = req
 	}
+	rollingAllocCap := bufferCap * 2
 
 	h4SubTail := 20
 	if req := int((4*time.Hour)/candleDur) + 4; req > h4SubTail {
@@ -183,14 +225,17 @@ func (r *ReplayEngine) Run(ctx context.Context) error {
 		h2SubTail = req
 	}
 
-	cta4hCandles := make(map[string][]model.Candle, len(sortedSymbols))
-	trend2hCandles := make(map[string][]model.Candle, len(sortedSymbols))
-	h8Candles := make(map[string][]model.Candle, len(sortedSymbols))
+	cta4hCandles := make(map[string][]model.Candle, numSyms)
+	trend2hCandles := make(map[string][]model.Candle, numSyms)
+	h8Candles := make(map[string][]model.Candle, numSyms)
 	daily1dCandles := make(map[string][]model.Candle)
 	lastClosedTradeIdx := 0
 	var prevSimTime time.Time
-	closedAtSimTime := make(map[string]bool, len(sortedSymbols))
-	barBatch := make([]data.HistoricalCandle, 0, len(sortedSymbols))
+	closedAtSimTime := make(map[string]bool, numSyms)
+	rollingView := make(map[string][]model.Candle, numSyms)
+	barBatch := make([]data.HistoricalCandle, 0, numSyms)
+	tickMode := r.cfg.TickProvider != nil && r.broker.Cfg.TickExecutionEnabled
+	hasExecSubBars := len(r.cfg.ExecCandleMap) > 0
 
 	for barIdx, simTime := range timeline {
 		select {
@@ -199,23 +244,143 @@ func (r *ReplayEngine) Run(ctx context.Context) error {
 		default:
 		}
 
-		clear(closedAtSimTime)
-		r.stepAllSymbolsAtTime(
-			sortedSymbols, simTime, prevSimTime, int64(barIdx), bufferCap,
-			candleIndices, execIndices, rollingCandles,
-			lastSeenBarTime, lastSeenClose, closedAtSimTime, &barBatch,
-		)
+		clear(symClosed)
+		mainBatch := barBatch[:0]
+		anyActive := r.broker.HasAnyActiveOrderOrPosition()
+		needFullBatch := tickMode || hasExecSubBars
+
+		// Step 1: Collect candles closing at simTime (streaming-perturb if configured) and settle funding.
+		for i, sym := range sortedSymbols {
+			candles := symCandles[i]
+			idx := symIndices[i]
+			if idx >= len(candles) || !candles[idx].CloseTime.Equal(simTime) {
+				continue
+			}
+			c := candles[idx]
+			if symPerturbRNG != nil {
+				if symCanDrop[i] && symPerturbRNG[i].Float64() < perturbDropProb {
+					symIndices[i]++
+					r.Stats.DroppedBars++
+					continue
+				}
+				if perturbSigma > 0 {
+					c = PerturbCandleWithRNG(c, symPerturbRNG[i], perturbSigma)
+				}
+			}
+			stepCandles[i] = c
+			symClosed[i] = true
+			symLastSeenTime[i] = c.CloseTime
+			symLastSeenClose[i] = c.Close
+
+			isSymActive := false
+			if anyActive {
+				isSymActive = r.broker.HasActiveOrderOrPosition(sym)
+				if isSymActive && r.fundingMgr != nil {
+					if rate, isSettlement := r.fundingMgr.CheckSettlement(sym, c.OpenTime, c.CloseTime); isSettlement {
+						fundMark := c.Open
+						if fundMark <= 0 {
+							fundMark = c.Close
+						}
+						r.broker.ApplyFundingSettlement(sym, decimal.NewFromFloat(fundMark), decimal.NewFromFloat(rate))
+					}
+				}
+			}
+			if needFullBatch || isSymActive || len(mainBatch) == 0 {
+				mainBatch = append(mainBatch, c)
+			}
+		}
+		barBatch = mainBatch
+
+		// Step 2: Advance broker state causally across all symbols sharing a timestamp.
+		if tickMode && len(mainBatch) > 0 {
+			var tickSlices map[string]data.TickSlice
+			for _, mc := range mainBatch {
+				if !r.broker.HasActiveOrderOrPosition(mc.Symbol) {
+					continue
+				}
+				sl, ok := r.cfg.TickProvider.LoadWindow(mc.Symbol, mc.OpenTime.UnixMilli(), mc.CloseTime.UnixMilli())
+				if ok && !sl.Empty() {
+					if tickSlices == nil {
+						tickSlices = make(map[string]data.TickSlice)
+					}
+					tickSlices[mc.Symbol] = sl
+					r.Stats.TickExecBars++
+					r.broker.Stats.TickExecBars++
+				} else {
+					r.Stats.TickFallbackBars++
+					r.broker.Stats.TickFallbackBars++
+				}
+			}
+			if len(tickSlices) > 0 {
+				r.broker.ProcessCandleBatchWithTicks(mainBatch, int64(barIdx), tickSlices)
+			} else {
+				r.broker.ProcessCandleBatch(mainBatch, int64(barIdx))
+			}
+		} else if !hasExecSubBars {
+			if len(mainBatch) > 0 {
+				r.broker.ProcessCandleBatch(mainBatch, int64(barIdx))
+			}
+		} else {
+			r.stepSubBarBatch(sortedSymbols, mainBatch, simTime, prevSimTime, int64(barIdx), execIndices)
+		}
+
+		// Step 3: Update amortized rolling buffers and handle delists / data-gap holds.
+		for i, sym := range sortedSymbols {
+			if symClosed[i] {
+				rc := symRolling[i]
+				if len(rc) >= rollingAllocCap {
+					keep := bufferCap - 1
+					copy(rc[:keep], rc[len(rc)-keep:])
+					rc = rc[:keep]
+				} else if cap(rc) < rollingAllocCap {
+					buf := make([]model.Candle, len(rc), rollingAllocCap)
+					copy(buf, rc)
+					rc = buf
+				}
+				rc = append(rc, stepCandles[i].ToModelCandle())
+				symRolling[i] = rc
+				symIndices[i]++
+				continue
+			}
+			if anyActive && r.broker.HasActiveOrderOrPosition(sym) {
+				lastSym := symLastSeenTime[i]
+				if !lastSym.IsZero() && simTime.Sub(lastSym) >= 2*time.Hour {
+					if symIndices[i] >= len(symCandles[i]) {
+						if r.broker.ForceClosePosition(sym, decimal.NewFromFloat(symLastSeenClose[i]), "DELIST_OR_DATA_END_SETTLE", simTime, int64(barIdx)) {
+							r.Stats.DelistForceClosed++
+						}
+					} else {
+						r.Stats.DataGapHoldBars++
+					}
+				}
+			}
+		}
 
 		is2hClose := strategy.Is2HourCloseTimestamp(simTime)
 		is4hClose := strategy.Is4HourCloseTimestamp(simTime)
 		is8hClose := strategy.Is8HourCloseTimestamp(simTime)
 
+		if is2hClose || is4hClose {
+			clear(closedAtSimTime)
+			for i, sym := range sortedSymbols {
+				if symClosed[i] {
+					closedAtSimTime[sym] = true
+				}
+				rc := symRolling[i]
+				if len(rc) > bufferCap {
+					rollingView[sym] = rc[len(rc)-bufferCap:]
+				} else {
+					rollingView[sym] = rc
+				}
+			}
+		}
+
 		if is2hClose && r.evaluatorCfg.SLV3.Enabled {
-			for _, sym := range sortedSymbols {
-				if sym == r.cfg.BenchmarkSym || !closedAtSimTime[sym] {
+			for i, sym := range sortedSymbols {
+				if sym == r.cfg.BenchmarkSym || !symClosed[i] {
 					continue
 				}
-				cList := rollingCandles[sym]
+				cList := rollingView[sym]
 				if len(cList) == 0 {
 					continue
 				}
@@ -234,11 +399,11 @@ func (r *ReplayEngine) Run(ctx context.Context) error {
 				isDayClose := simClose4h.Hour() == 0 && simClose4h.Minute() == 0
 				needAltH8 := is8hClose && (r.evaluatorCfg.SLV6.Enabled || hasOpenSLV6 || r.evaluatorCfg.SLV7.Enabled || hasOpenSLV7)
 				needBTCH8 := is8hClose && (r.evaluatorCfg.SLV7.Enabled || hasOpenSLV7)
-				for _, sym := range sortedSymbols {
-					if !closedAtSimTime[sym] {
+				for i, sym := range sortedSymbols {
+					if !symClosed[i] {
 						continue
 					}
-					cList := rollingCandles[sym]
+					cList := rollingView[sym]
 					if len(cList) == 0 {
 						continue
 					}
@@ -281,7 +446,7 @@ func (r *ReplayEngine) Run(ctx context.Context) error {
 			if is2hClose || is4hClose {
 				r.evaluateDuoAtBarClose(
 					simTime, int64(barIdx), is2hClose, is4hClose, is8hClose, sortedSymbols, closedAtSimTime,
-					rollingCandles, trend2hCandles, cta4hCandles, h8Candles, daily1dCandles,
+					rollingView, trend2hCandles, cta4hCandles, h8Candles, daily1dCandles,
 				)
 			}
 		}
@@ -291,27 +456,27 @@ func (r *ReplayEngine) Run(ctx context.Context) error {
 
 	lastTime := timeline[len(timeline)-1]
 	lastBarIdx := int64(len(timeline) - 1)
-	for _, sym := range sortedSymbols {
+	for i, sym := range sortedSymbols {
 		if !r.broker.HasActiveOrderOrPosition(sym) {
 			continue
 		}
-		if candleIndices[sym] < len(r.candleMap[sym]) {
+		if symIndices[i] < len(symCandles[i]) {
 			continue
 		}
-		lastSymTime := lastSeenBarTime[sym]
+		lastSymTime := symLastSeenTime[i]
 		if !lastSymTime.IsZero() && lastTime.Sub(lastSymTime) >= 2*time.Hour {
-			if r.broker.ForceClosePosition(sym, decimal.NewFromFloat(lastSeenClose[sym]), "DELIST_OR_DATA_END_SETTLE", lastTime, lastBarIdx) {
+			if r.broker.ForceClosePosition(sym, decimal.NewFromFloat(symLastSeenClose[i]), "DELIST_OR_DATA_END_SETTLE", lastTime, lastBarIdx) {
 				r.Stats.DelistForceClosed++
 			}
 		}
 	}
 	if r.cfg.SettleOpenPositionsAtEnd {
 		settledAny := false
-		for _, sym := range sortedSymbols {
+		for i, sym := range sortedSymbols {
 			if !r.broker.HasActiveOrderOrPosition(sym) {
 				continue
 			}
-			if r.broker.ForceClosePosition(sym, decimal.NewFromFloat(lastSeenClose[sym]), "WINDOW_END_SETTLE", lastTime, lastBarIdx) {
+			if r.broker.ForceClosePosition(sym, decimal.NewFromFloat(symLastSeenClose[i]), "WINDOW_END_SETTLE", lastTime, lastBarIdx) {
 				settledAny = true
 			}
 		}
@@ -322,21 +487,61 @@ func (r *ReplayEngine) Run(ctx context.Context) error {
 	return nil
 }
 
-func (r *ReplayEngine) buildTimeline() []time.Time {
-	timeMap := make(map[int64]time.Time)
-	for _, candles := range r.candleMap {
-		for _, c := range candles {
-			timeMap[c.CloseTime.UnixMilli()] = c.CloseTime
+func (r *ReplayEngine) stepSubBarBatch(
+	sortedSymbols []string,
+	mainBatch []data.HistoricalCandle,
+	simTime, prevSimTime time.Time,
+	barIndex int64,
+	execIndices map[string]int,
+) {
+	var subBuckets map[int64][]data.HistoricalCandle
+	var fallbackBatch []data.HistoricalCandle
+	mainBySym := make(map[string]data.HistoricalCandle, len(mainBatch))
+	for _, mc := range mainBatch {
+		mainBySym[mc.Symbol] = mc
+	}
+	for _, sym := range sortedSymbols {
+		mc, hasBar := mainBySym[sym]
+		var barOpen time.Time
+		if hasBar {
+			barOpen = mc.OpenTime
+		}
+		subSlice, incomplete := r.collectExecSubBars(sym, barOpen, simTime, prevSimTime, execIndices)
+		isActive := r.broker.HasActiveOrderOrPosition(sym)
+		if isActive && !incomplete && len(subSlice) > 0 {
+			if subBuckets == nil {
+				subBuckets = make(map[int64][]data.HistoricalCandle)
+			}
+			for _, sc := range subSlice {
+				ms := normCloseTimeMilli(sc.CloseTime)
+				subBuckets[ms] = append(subBuckets[ms], sc)
+			}
+			r.Stats.SubBarExecCount += int64(len(subSlice))
+		} else if hasBar {
+			if isActive && incomplete {
+				r.Stats.SubBarFallbackCount++
+			}
+			fallbackBatch = append(fallbackBatch, mc)
 		}
 	}
-	timeline := make([]time.Time, 0, len(timeMap))
-	for _, t := range timeMap {
-		timeline = append(timeline, t)
+	if len(subBuckets) == 0 {
+		if len(fallbackBatch) > 0 {
+			r.broker.ProcessCandleBatch(fallbackBatch, barIndex)
+		}
+		return
 	}
-	sort.Slice(timeline, func(i, j int) bool {
-		return timeline[i].Before(timeline[j])
-	})
-	return timeline
+	for _, fc := range fallbackBatch {
+		ms := normCloseTimeMilli(fc.CloseTime)
+		subBuckets[ms] = append(subBuckets[ms], fc)
+	}
+	bucketTimes := make([]int64, 0, len(subBuckets))
+	for ts := range subBuckets {
+		bucketTimes = append(bucketTimes, ts)
+	}
+	sort.Slice(bucketTimes, func(i, j int) bool { return bucketTimes[i] < bucketTimes[j] })
+	for _, ts := range bucketTimes {
+		r.broker.ProcessCandleBatch(subBuckets[ts], barIndex)
+	}
 }
 
 func normCloseTimeMilli(t time.Time) int64 {
@@ -344,138 +549,6 @@ func normCloseTimeMilli(t time.Time) int64 {
 		return t.Add(time.Millisecond).UnixMilli()
 	}
 	return t.UnixMilli()
-}
-
-func (r *ReplayEngine) stepAllSymbolsAtTime(
-	sortedSymbols []string,
-	simTime, prevSimTime time.Time,
-	barIndex int64,
-	bufferCap int,
-	candleIndices, execIndices map[string]int,
-	rollingCandles map[string][]model.Candle,
-	lastSeenBarTime map[string]time.Time,
-	lastSeenClose map[string]float64,
-	closedAtSimTime map[string]bool,
-	barBatch *[]data.HistoricalCandle,
-) {
-	mainBatch := (*barBatch)[:0]
-
-	// Step 1: Collect main candles closing at simTime and apply Open-time funding settlements before stepping prices.
-	for _, sym := range sortedSymbols {
-		candles := r.candleMap[sym]
-		idx := candleIndices[sym]
-		if idx >= len(candles) || !candles[idx].CloseTime.Equal(simTime) {
-			continue
-		}
-		c := candles[idx]
-		closedAtSimTime[sym] = true
-		lastSeenBarTime[sym] = c.CloseTime
-		lastSeenClose[sym] = c.Close
-
-		if r.fundingMgr != nil && r.broker.HasActiveOrderOrPosition(sym) {
-			if rate, isSettlement := r.fundingMgr.CheckSettlement(sym, c.OpenTime, c.CloseTime); isSettlement {
-				fundMark := c.Open
-				if fundMark <= 0 {
-					fundMark = c.Close
-				}
-				r.broker.ApplyFundingSettlement(sym, decimal.NewFromFloat(fundMark), decimal.NewFromFloat(rate))
-			}
-		}
-		mainBatch = append(mainBatch, c)
-	}
-	*barBatch = mainBatch
-
-	// Step 2: Advance broker state causally across all symbols sharing a timestamp.
-	if len(r.cfg.ExecCandleMap) == 0 {
-		if len(mainBatch) > 0 {
-			r.broker.ProcessCandleBatch(mainBatch, barIndex)
-		}
-	} else {
-		var subBuckets map[int64][]data.HistoricalCandle
-		var fallbackBatch []data.HistoricalCandle
-		mainBySym := make(map[string]data.HistoricalCandle, len(mainBatch))
-		for _, mc := range mainBatch {
-			mainBySym[mc.Symbol] = mc
-		}
-		for _, sym := range sortedSymbols {
-			mc, hasBar := mainBySym[sym]
-			var barOpen time.Time
-			if hasBar {
-				barOpen = mc.OpenTime
-			}
-			subSlice, incomplete := r.collectExecSubBars(sym, barOpen, simTime, prevSimTime, execIndices)
-			isActive := r.broker.HasActiveOrderOrPosition(sym)
-			if isActive && !incomplete && len(subSlice) > 0 {
-				if subBuckets == nil {
-					subBuckets = make(map[int64][]data.HistoricalCandle)
-				}
-				for _, sc := range subSlice {
-					ms := normCloseTimeMilli(sc.CloseTime)
-					subBuckets[ms] = append(subBuckets[ms], sc)
-				}
-				r.Stats.SubBarExecCount += int64(len(subSlice))
-			} else if hasBar {
-				if isActive && incomplete {
-					r.Stats.SubBarFallbackCount++
-				}
-				fallbackBatch = append(fallbackBatch, mc)
-			}
-		}
-		if len(subBuckets) == 0 {
-			if len(fallbackBatch) > 0 {
-				r.broker.ProcessCandleBatch(fallbackBatch, barIndex)
-			}
-		} else {
-			for _, fc := range fallbackBatch {
-				ms := normCloseTimeMilli(fc.CloseTime)
-				subBuckets[ms] = append(subBuckets[ms], fc)
-			}
-			bucketTimes := make([]int64, 0, len(subBuckets))
-			for ts := range subBuckets {
-				bucketTimes = append(bucketTimes, ts)
-			}
-			sort.Slice(bucketTimes, func(i, j int) bool { return bucketTimes[i] < bucketTimes[j] })
-			for _, ts := range bucketTimes {
-				r.broker.ProcessCandleBatch(subBuckets[ts], barIndex)
-			}
-		}
-	}
-
-	// Step 3: Update rolling indicator buffers and handle delists / data-gap holds.
-	for _, sym := range sortedSymbols {
-		candles := r.candleMap[sym]
-		idx := candleIndices[sym]
-		if closedAtSimTime[sym] {
-			c := candles[idx]
-			rc := rollingCandles[sym]
-			if len(rc) < bufferCap {
-				if cap(rc) < bufferCap {
-					buf := make([]model.Candle, len(rc), bufferCap)
-					copy(buf, rc)
-					rc = buf
-				}
-				rc = append(rc, c.ToModelCandle())
-			} else {
-				copy(rc[:bufferCap-1], rc[1:])
-				rc[bufferCap-1] = c.ToModelCandle()
-			}
-			rollingCandles[sym] = rc
-			candleIndices[sym]++
-			continue
-		}
-		if r.broker.HasActiveOrderOrPosition(sym) {
-			lastSym := lastSeenBarTime[sym]
-			if !lastSym.IsZero() && simTime.Sub(lastSym) >= 2*time.Hour {
-				if idx >= len(candles) {
-					if r.broker.ForceClosePosition(sym, decimal.NewFromFloat(lastSeenClose[sym]), "DELIST_OR_DATA_END_SETTLE", simTime, barIndex) {
-						r.Stats.DelistForceClosed++
-					}
-				} else {
-					r.Stats.DataGapHoldBars++
-				}
-			}
-		}
-	}
 }
 
 func normalizeBarSpan(d time.Duration) time.Duration {
@@ -730,8 +803,12 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 		}
 	}
 	excludedBySleeve := make(map[string]map[string]bool, len(specs))
-	for _, spec := range specs {
+	maxMinNotionalBySpec := make([]decimal.Decimal, len(specs))
+	for si, spec := range specs {
 		sc := spec.Config(r.evaluatorCfg)
+		if sc.MaxMinNotionalUSDT > 0 {
+			maxMinNotionalBySpec[si] = decimal.NewFromFloat(sc.MaxMinNotionalUSDT)
+		}
 		barsBySym, barsPerDay, triggered := sleeveCandles(spec)
 		if triggered && sc.Enabled && sc.TopN > 0 && barsBySym != nil {
 			excludedBySleeve[spec.ID] = r.selectTopNExcludedSymbols(sortedSymbols, closedAtSimTime, barsBySym, simClose, barsPerDay, sc)
@@ -770,13 +847,13 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 		}
 		listTime := r.symbolListingTime(sym)
 
-		for _, spec := range specs {
+		for si, spec := range specs {
 			sc := spec.Config(r.evaluatorCfg)
 			barsBySym, _, triggered := sleeveCandles(spec)
 			if !triggered || !sc.Enabled || barsBySym == nil {
 				continue
 			}
-			if sc.MaxMinNotionalUSDT > 0 && r.filters[sym].MinNotional.GreaterThan(decimal.NewFromFloat(sc.MaxMinNotionalUSDT)) {
+			if sc.MaxMinNotionalUSDT > 0 && r.filters[sym].MinNotional.GreaterThan(maxMinNotionalBySpec[si]) {
 				continue
 			}
 			symBars := barsBySym[sym]
