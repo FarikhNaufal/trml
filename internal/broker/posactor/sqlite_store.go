@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/shopspring/decimal"
+	"trml/internal/broker/protection"
 	"trml/internal/model"
 	"trml/internal/storage"
 )
@@ -85,7 +86,7 @@ func (s *SQLiteStateStore) SavePosition(ctx context.Context, pos PersistedPositi
 			LastMarkPrice:    pos.LastMarkPrice,
 			MarkUpdatedAt:    pos.MarkUpdatedAt,
 			OpenedAt:         pos.OpenTime,
-			IsBreakEvenMoved: pos.ProtectionTier >= 1,
+			IsBreakEvenMoved: protection.IsPositionAtBreakEven(pos.Side, protection.ProtectionTier(pos.ProtectionTier), pos.EntryPrice, pos.SLPrice),
 			ProtectionTier:   pos.ProtectionTier,
 			SignalAuditID:    pos.SignalAuditID,
 			MaxMAE:           pos.MaxMAE,

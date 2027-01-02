@@ -1313,17 +1313,14 @@ func (b *BinanceLiveBroker) GetActivePositions() []ActivePositionDTO {
 		}
 
 		var slF, tpF float64
+		var slDec decimal.Decimal
 		tier := b.ProtectionTiers[sym]
-		isBE := tier == 1 || tier == 2
 		if prot, ok := b.Protections[sym]; ok {
+			slDec = prot.SLPrice
 			slF, _ = prot.SLPrice.Float64()
 			tpF, _ = prot.TPPrice.Float64()
-			if side == model.SideLong && slF >= entryF && slF > 0 {
-				isBE = true
-			} else if side == model.SideShort && slF <= entryF && slF > 0 {
-				isBE = true
-			}
 		}
+		isBE := protection.IsPositionAtBreakEven(side, protection.ProtectionTier(tier), entryPrice, slDec)
 
 		stratID := normalizeBrokerStrategyID(b.PositionStrategyIDs[sym])
 		protCfg := b.toProtectionConfigFor(stratID)

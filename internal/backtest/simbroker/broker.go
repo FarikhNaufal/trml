@@ -37,16 +37,6 @@ func isMoreProtectiveSL(side model.Side, currentSL, candidateSL decimal.Decimal)
 	return candidateSL.LessThan(currentSL)
 }
 
-func isSimSLAtOrBeyondBreakEven(side model.Side, entryPrice, slPrice decimal.Decimal) bool {
-	if entryPrice.LessThanOrEqual(decimal.Zero) || slPrice.LessThanOrEqual(decimal.Zero) {
-		return false
-	}
-	if side == model.SideLong {
-		return slPrice.GreaterThanOrEqual(entryPrice)
-	}
-	return slPrice.LessThanOrEqual(entryPrice)
-}
-
 func (s *SimBroker) effectiveSlippageRate(c data.HistoricalCandle, includeLatency bool) decimal.Decimal {
 	rate := s.Cfg.SlippageRate
 	if rate.IsNegative() {
@@ -736,7 +726,7 @@ func (s *SimBroker) processCandleIntrabarSymbolLocked(c data.HistoricalCandle, b
 		exitReason := "STOP_LOSS"
 		switch pos.ProtectionTier {
 		case 3:
-			if isSimSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, pos.CurrentSLPrice) {
+			if protection.IsSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, pos.CurrentSLPrice) {
 				exitReason = "TRAILING_STOP"
 			}
 		case 2:
@@ -929,7 +919,7 @@ func (s *SimBroker) UpdateMonotonicTrailingSL(sym string, matchFn func(string) b
 		}
 	}
 	pos.CurrentSLPrice = qSL
-	if isSimSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, qSL) {
+	if protection.IsSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, qSL) {
 		pos.ProtectionTier = 3
 	}
 	return true

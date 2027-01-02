@@ -892,9 +892,7 @@ func (a *Actor) applyOrderUpdate(evt model.OrderTradeUpdateEvent) {
 			reason := ""
 			if s.StopPlan != nil && evt.ClientOrderID != "" && s.StopPlan.ClientAlgoID == evt.ClientOrderID {
 				p := s.Position
-				isProfitSideSL := p.EntryPrice.GreaterThan(decimal.Zero) && p.CurrentSLPrice.GreaterThan(decimal.Zero) &&
-					((p.Side == model.SideLong && p.CurrentSLPrice.GreaterThanOrEqual(p.EntryPrice)) ||
-						(p.Side == model.SideShort && p.CurrentSLPrice.LessThanOrEqual(p.EntryPrice)))
+				isProfitSideSL := protection.IsSLAtOrBeyondBreakEven(p.Side, p.EntryPrice, p.CurrentSLPrice)
 				switch protection.ProtectionTier(p.ProtectionTier) {
 				case protection.Tier3TrailingRatchet:
 					if isProfitSideSL {
@@ -2747,12 +2745,7 @@ func (a *Actor) GetActivePositions() []ActivePositionView {
 					dur = 0
 				}
 			}
-			isBE := p.ProtectionTier >= int(protection.Tier1BreakEven)
-			if p.Side == model.SideLong && slF >= entryF && entryF > 0 {
-				isBE = true
-			} else if p.Side == model.SideShort && slF > 0 && slF <= entryF {
-				isBE = true
-			}
+			isBE := protection.IsPositionAtBreakEven(p.Side, protection.ProtectionTier(p.ProtectionTier), p.EntryPrice, p.CurrentSLPrice)
 			var trailAct float64
 			if p.ATRAtEntry.GreaterThan(decimal.Zero) && entryF > 0 {
 				prof := protection.ResolveProtectionConfig(protection.ProtectionConfig{

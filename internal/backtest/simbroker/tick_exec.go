@@ -611,7 +611,7 @@ func (s *SimBroker) updateAndCheckTickPositionLocked(
 		exitReason := "STOP_LOSS"
 		switch pos.ProtectionTier {
 		case 3:
-			if isSimSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, pos.CurrentSLPrice) {
+			if protection.IsSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, pos.CurrentSLPrice) {
 				exitReason = "TRAILING_STOP"
 			}
 		case 2:

@@ -1097,7 +1097,7 @@ func (b *BinanceLiveBroker) retainOpenPositionAfterUnconfirmedExitLocked(symbol 
 func slExitReasonForTier(currentTier int, closedSide model.Side, closedEntry, slPrice decimal.Decimal) string {
 	switch currentTier {
 	case 3:
-		if slPrice.IsZero() || isSLAtOrBeyondBreakEven(closedSide, closedEntry, slPrice) {
+		if slPrice.IsZero() || protection.IsSLAtOrBeyondBreakEven(closedSide, closedEntry, slPrice) {
 			return "TRAILING_STOP"
 		}
 		return "STOP_LOSS"

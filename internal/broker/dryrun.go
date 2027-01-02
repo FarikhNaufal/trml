@@ -1241,7 +1241,7 @@ func (d *DryRunBroker) OnRealtimeTick(
 			}
 			exitReason := "STOP_LOSS"
 			if pos.ProtectionTier == 3 {
-				if isSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, pos.CurrentSLPrice) {
+				if protection.IsSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, pos.CurrentSLPrice) {
 					exitReason = "TRAILING_STOP"
 				}
 			} else if pos.ProtectionTier == 2 {
@@ -1277,7 +1277,7 @@ func (d *DryRunBroker) OnRealtimeTick(
 		protDec := protection.EvaluatePositionProtection(pos.toSnapshot(tickSize), triggerRefPrice, protCfg)
 		if protDec.ShouldUpdate {
 			pos.CurrentSLPrice = protDec.NewSLPrice
-			if protDec.NewTier < protection.Tier3TrailingRatchet || isSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, protDec.NewSLPrice) {
+			if protDec.NewTier < protection.Tier3TrailingRatchet || protection.IsSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, protDec.NewSLPrice) {
 				pos.IsBreakEvenMoved = true
 			}
 			pos.ProtectionTier = int(protDec.NewTier)
@@ -1791,17 +1791,6 @@ func (d *DryRunBroker) GetEffectiveTotalEquityUSDT() decimal.Decimal {
 	return d.calculateEffectiveEquityLocked()
 }
 
-// isSLAtOrBeyondBreakEven reports whether slPrice has reached or crossed entryPrice in favor of the position.
-func isSLAtOrBeyondBreakEven(side model.Side, entryPrice, slPrice decimal.Decimal) bool {
-	if entryPrice.LessThanOrEqual(decimal.Zero) || slPrice.LessThanOrEqual(decimal.Zero) {
-		return false
-	}
-	if side == model.SideLong {
-		return slPrice.GreaterThanOrEqual(entryPrice)
-	}
-	return slPrice.LessThanOrEqual(entryPrice)
-}
-
 func computeTrailActivatePrice(side model.Side, entryPrice, atrAtEntry decimal.Decimal, protCfg protection.ProtectionConfig) float64 {
 	if !protCfg.TrailingEnabled || protCfg.ChandelierTrailing || protCfg.TrailingActivateATR <= 0 ||
 		entryPrice.LessThanOrEqual(decimal.Zero) || atrAtEntry.LessThanOrEqual(decimal.Zero) {
@@ -2148,7 +2137,7 @@ func (d *DryRunBroker) GetActivePositions() []ActivePositionDTO {
 			UnrealizedROEPct:   roeF,
 			OpenTimeUTC:        pos.OpenTime.Format(time.RFC3339),
 			DurationSec:        int64(now.Sub(pos.OpenTime).Seconds()),
-			IsBreakEven:        pos.IsBreakEvenMoved && (pos.ProtectionTier == 1 || pos.ProtectionTier == 2 || isSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, pos.CurrentSLPrice)),
+			IsBreakEven:        pos.IsBreakEvenMoved && protection.IsPositionAtBreakEven(pos.Side, protection.ProtectionTier(pos.ProtectionTier), pos.EntryPrice, pos.CurrentSLPrice),
 			ProtectionTier:     pos.ProtectionTier,
 			TrailActivatePrice: trailActF,
 			PeakPrice:          peakF,
@@ -2355,7 +2344,7 @@ func (d *DryRunBroker) UpdateStrategyTrailingSL(symbol, strategyID string, candS
 		return false
 	}
 	pos.CurrentSLPrice = qSL
-	if isSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, qSL) {
+	if protection.IsSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, qSL) {
 		pos.ProtectionTier = 3
 		pos.IsBreakEvenMoved = true
 	}

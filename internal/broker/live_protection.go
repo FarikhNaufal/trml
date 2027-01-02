@@ -1521,7 +1521,7 @@ func (b *BinanceLiveBroker) UpdateStrategyTrailingSL(symbol, strategyID string, 
 	oldSLID := prot.SLOrderID
 	oldClientSLID := prot.SLClientAlgoID
 	targetTier := b.ProtectionTiers[symbol]
-	if isSLAtOrBeyondBreakEven(side, b.PositionEntryPrices[symbol], qSL) && targetTier < 3 {
+	if protection.IsSLAtOrBeyondBreakEven(side, b.PositionEntryPrices[symbol], qSL) && targetTier < 3 {
 		targetTier = 3
 	}
 	if b.AlgoUpdateInFlight == nil {

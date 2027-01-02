@@ -461,3 +461,44 @@ func TestResolveStrategyExitProfiles_CaseInsensitive(t *testing.T) {
 		t.Fatalf("expected blank strategy ID to fall back to base 168h, got %v", d)
 	}
 }
+
+func TestIsSLAndPositionAtBreakEven(t *testing.T) {
+	dec := decimal.NewFromFloat
+	cases := []struct {
+		name     string
+		side     model.Side
+		tier     ProtectionTier
+		entry    float64
+		sl       float64
+		wantSLBE bool
+		wantPos  bool
+	}{
+		{"long_t0_loss", model.SideLong, Tier0InitialSL, 100, 96, false, false},
+		{"long_t0_eq", model.SideLong, Tier0InitialSL, 100, 100, true, true},
+		{"long_t0_profit", model.SideLong, Tier0InitialSL, 100, 102, true, true},
+		{"long_t1_cushion", model.SideLong, Tier1BreakEven, 100, 99.8, false, true},
+		{"long_t2_lock", model.SideLong, Tier2ProfitLock, 100, 99.9, false, true},
+		{"long_t3_loss_side", model.SideLong, Tier3TrailingRatchet, 100, 96, false, false},
+		{"long_t3_profit_side", model.SideLong, Tier3TrailingRatchet, 100, 102, true, true},
+		{"short_t0_loss", model.SideShort, Tier0InitialSL, 0.2334, 0.2481, false, false},
+		{"short_t0_eq", model.SideShort, Tier0InitialSL, 4.901, 4.901, true, true},
+		{"short_t0_profit", model.SideShort, Tier0InitialSL, 4.901, 4.787, true, true},
+		{"short_t1_cushion", model.SideShort, Tier1BreakEven, 100, 100.2, false, true},
+		{"short_t2_lock", model.SideShort, Tier2ProfitLock, 100, 100.1, false, true},
+		{"short_t3_loss_side_tia", model.SideShort, Tier3TrailingRatchet, 0.2334, 0.2481, false, false},
+		{"short_t3_profit_side_inj", model.SideShort, Tier3TrailingRatchet, 4.901, 4.787, true, true},
+		{"zero_entry", model.SideLong, Tier3TrailingRatchet, 0, 100, false, false},
+		{"zero_sl", model.SideShort, Tier3TrailingRatchet, 100, 0, false, false},
+		{"invalid_neg_sl", model.SideShort, Tier3TrailingRatchet, 100, -1, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsSLAtOrBeyondBreakEven(tc.side, dec(tc.entry), dec(tc.sl)); got != tc.wantSLBE {
+				t.Fatalf("IsSLAtOrBeyondBreakEven() = %v, want %v", got, tc.wantSLBE)
+			}
+			if got := IsPositionAtBreakEven(tc.side, tc.tier, dec(tc.entry), dec(tc.sl)); got != tc.wantPos {
+				t.Fatalf("IsPositionAtBreakEven() = %v, want %v", got, tc.wantPos)
+			}
+		})
+	}
+}

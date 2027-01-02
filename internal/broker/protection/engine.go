@@ -458,3 +458,24 @@ func IsStopLossInsideLiquidation(side model.Side, slPrice, liqPrice decimal.Deci
 		return true, 0.0
 	}
 }
+
+// IsSLAtOrBeyondBreakEven reports whether slPrice has reached or crossed entryPrice in favor of the position.
+func IsSLAtOrBeyondBreakEven(side model.Side, entryPrice, slPrice decimal.Decimal) bool {
+	if entryPrice.LessThanOrEqual(decimal.Zero) || slPrice.LessThanOrEqual(decimal.Zero) {
+		return false
+	}
+	if side == model.SideLong {
+		return slPrice.GreaterThanOrEqual(entryPrice)
+	}
+	return slPrice.LessThanOrEqual(entryPrice)
+}
+
+// IsPositionAtBreakEven reports whether the position's protection is at or beyond break-even:
+// true for explicit BE/Profit-Lock tiers (Tier1/Tier2) or when current SL has reached/crossed entryPrice.
+// Notably, Tier3TrailingRatchet while SL is still on the loss side of entry returns false ([TRAIL] amber, not [TRAIL+] green).
+func IsPositionAtBreakEven(side model.Side, tier ProtectionTier, entryPrice, slPrice decimal.Decimal) bool {
+	if tier == Tier1BreakEven || tier == Tier2ProfitLock {
+		return true
+	}
+	return IsSLAtOrBeyondBreakEven(side, entryPrice, slPrice)
+}
