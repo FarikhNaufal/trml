@@ -259,7 +259,7 @@ func (d *DryRunBroker) buildPendingLifecycleRecord(ord *VirtualPendingOrder, sta
 		Symbol:         ord.Intent.Symbol,
 		Side:           string(ord.Intent.Side),
 		StrategyID:     normalizeBrokerStrategyID(ord.Intent.StrategyID),
-		OrderType:      effectiveEntryOrderType(ord.Intent.EntryOrderType, d.Cfg.EntryOrderType),
+		OrderType:      protection.NormalizeEntryOrderType(ord.Intent.EntryOrderType, d.Cfg.EntryOrderType),
 		SignalPrice:    sigPrice,
 		LimitPrice:     ord.Intent.LimitPrice,
 		SLPrice:        ord.Intent.SLPrice,
@@ -366,19 +366,10 @@ func (d *DryRunBroker) emitExitSlippageLocked(pos *VirtualOpenPosition, exitPric
 }
 
 func (d *DryRunBroker) fundingEpochIntervalSec(symbol string) int64 {
-	const defaultSec int64 = 28800
 	if d.GetFundingIntervalHoursFn == nil {
-		return defaultSec
+		return protection.FundingIntervalSec(0)
 	}
-	hrs := d.GetFundingIntervalHoursFn(symbol)
-	if hrs <= 0 || math.IsNaN(hrs) || math.IsInf(hrs, 0) || hrs > 24.0 {
-		return defaultSec
-	}
-	sec := int64(math.Round(hrs * 3600.0))
-	if sec < 3600 {
-		return defaultSec
-	}
-	return sec
+	return protection.FundingIntervalSec(d.GetFundingIntervalHoursFn(symbol))
 }
 
 // RestoreOpenPosition memulihkan posisi virtual dari database ke memory saat startup
@@ -503,7 +494,7 @@ func NewDryRunBroker(initialEquity decimal.Decimal, cfg DryRunConfig) *DryRunBro
 		cfg.MinBreakEvenOffsetPct = 0.0010
 	}
 	if cfg.LimitOrderTimeout <= 0 {
-		cfg.LimitOrderTimeout = defaultLimitOrderTimeout
+		cfg.LimitOrderTimeout = protection.DefaultLimitOrderTimeout
 	}
 	if cfg.MaxHoldingDuration <= 0 {
 		cfg.MaxHoldingDuration = 4 * time.Hour
@@ -530,13 +521,13 @@ func (d *DryRunBroker) SubmitLimitEntry(intent model.OrderIntent) (bool, error) 
 	origLimit := intent.LimitPrice
 	gtxValidated := false
 	repegAttempts := 0
-	effOrderType := effectiveEntryOrderType(intent.EntryOrderType, d.Cfg.EntryOrderType)
+	effOrderType := protection.NormalizeEntryOrderType(intent.EntryOrderType, d.Cfg.EntryOrderType)
 
 	// Lakukan refresh BBO dan pre-repeg di luar lock agar tidak terjadi cross-lock contention
 	if !strings.EqualFold(effOrderType, "MARKET") && d.GetBestQuoteFn != nil {
 		if bid, ask, ok := d.GetBestQuoteFn(intent.Symbol); ok && bid > 0 && ask > 0 {
-			if wouldCrossMakerBook(intent.Side, intent.LimitPrice, bid, ask) {
-				maxRepegs, maxDrift := resolveEntryRepegSettings(d.Cfg.MaxEntryRepegAttempts, d.Cfg.MaxEntryRepegDriftPct)
+			if protection.WouldCrossMakerBook(intent.Side, intent.LimitPrice, bid, ask) {
+				maxRepegs, maxDrift := protection.ResolveEntryRepegSettings(d.Cfg.MaxEntryRepegAttempts, d.Cfg.MaxEntryRepegDriftPct)
 				if maxRepegs <= 0 {
 					rejAt := intent.CreatedAt
 					if rejAt.IsZero() {
@@ -565,7 +556,7 @@ func (d *DryRunBroker) SubmitLimitEntry(intent model.OrderIntent) (bool, error) 
 				if d.GetExchangeFilterFn != nil {
 					ef, _ = d.GetExchangeFilterFn(intent.Symbol)
 				}
-				updated, okRepeg, reason := repegLimitEntryIntent(intent, origLimit, bid, ask, ef, maxDrift)
+				updated, okRepeg, reason := protection.RepegLimitEntryIntent(intent, origLimit, bid, ask, ef, maxDrift)
 				if !okRepeg {
 					slog.Warn("dryrun: limit entry REJECTED at submit (cross spread & repeg rejected)",
 						"symbol", intent.Symbol, "clientOrderID", intent.ClientOrderID,
@@ -641,7 +632,9 @@ func (d *DryRunBroker) SubmitLimitEntry(intent model.OrderIntent) (bool, error) 
 	if intent.CreatedAt.IsZero() {
 		nowUTC = time.Now().UTC()
 	}
-	capDec := protection.EvaluateEntryHardCaps(intent, d.buildExposureSnapshotLocked(nowUTC), d.Cfg.HardCaps)
+	capIntent := intent
+	capIntent.EntryOrderType = effOrderType
+	capDec := protection.EvaluateEntryHardCaps(capIntent, d.buildExposureSnapshotLocked(nowUTC), d.Cfg.HardCaps)
 	if !capDec.Allowed {
 		return false, &protection.EntryHardCapError{Code: capDec.ReasonCode, Detail: capDec.Detail}
 	}
@@ -938,7 +931,7 @@ func (d *DryRunBroker) buildExposureSnapshotLocked(now time.Time) protection.Exp
 			EntryPrice:     ord.Intent.LimitPrice,
 			SLPrice:        ord.Intent.SLPrice,
 			IsOpen:         false,
-			EntryOrderType: effectiveEntryOrderType(ord.Intent.EntryOrderType, d.Cfg.EntryOrderType),
+			EntryOrderType: protection.NormalizeEntryOrderType(ord.Intent.EntryOrderType, d.Cfg.EntryOrderType),
 		})
 	}
 	return protection.ExposureSnapshot{
@@ -1077,14 +1070,14 @@ func (d *DryRunBroker) OnRealtimeTick(
 		// Validasi Post-Only GTX hanya dilakukan sekali saat penempatan / konfirmasi book awal.
 		// Setelah lolos diterima di order book (GTXValidated=true), pergeseran BBO menyentuh/melewati harga limit bukan lagi GTX reject, melainkan potensi fill antrean.
 		if !ord.GTXValidated && ord.FilledQty.IsZero() && bestBid > 0 && bestAsk > 0 {
-			if wouldCrossMakerBook(ord.Intent.Side, ord.Intent.LimitPrice, bestBid, bestAsk) {
-				maxRepegs, maxDrift := resolveEntryRepegSettings(d.Cfg.MaxEntryRepegAttempts, d.Cfg.MaxEntryRepegDriftPct)
+			if protection.WouldCrossMakerBook(ord.Intent.Side, ord.Intent.LimitPrice, bestBid, bestAsk) {
+				maxRepegs, maxDrift := protection.ResolveEntryRepegSettings(d.Cfg.MaxEntryRepegAttempts, d.Cfg.MaxEntryRepegDriftPct)
 				if ord.RepegAttempts < maxRepegs {
 					var ef model.ExchangeFilter
 					if d.GetExchangeFilterFn != nil {
 						ef, _ = d.GetExchangeFilterFn(symbol)
 					}
-					if updated, okRepeg, reason := repegLimitEntryIntent(ord.Intent, ord.OrigLimitPrice, bestBid, bestAsk, ef, maxDrift); okRepeg {
+					if updated, okRepeg, reason := protection.RepegLimitEntryIntent(ord.Intent, ord.OrigLimitPrice, bestBid, bestAsk, ef, maxDrift); okRepeg {
 						slog.Info("dryrun: limit entry RE-PEGGED (prevented GTX cross spread)",
 							"symbol", symbol, "clientOrderID", ord.Intent.ClientOrderID,
 							"oldLimit", ord.Intent.LimitPrice, "newLimit", updated.LimitPrice,
@@ -1239,16 +1232,11 @@ func (d *DryRunBroker) OnRealtimeTick(
 			} else {
 				exitPrice = baseSL.Mul(decimal.NewFromFloat(1.0 + d.Cfg.SlippageRate))
 			}
-			exitReason := "STOP_LOSS"
-			if pos.ProtectionTier == 3 {
-				if protection.IsSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, pos.CurrentSLPrice) {
-					exitReason = "TRAILING_STOP"
-				}
-			} else if pos.ProtectionTier == 2 {
-				exitReason = "PROFIT_LOCK"
-			} else if pos.IsBreakEvenMoved {
-				exitReason = "BREAK_EVEN"
+			tier := protection.ProtectionTier(pos.ProtectionTier)
+			if tier == protection.Tier0InitialSL && pos.IsBreakEvenMoved {
+				tier = protection.Tier1BreakEven
 			}
+			exitReason := protection.StopLossExitReason(tier, pos.Side, pos.EntryPrice, pos.CurrentSLPrice)
 			closedRecs = append(closedRecs, d.closePositionAtLocked(pos, exitPrice, d.Cfg.TakerFeeRate, exitReason, now))
 			delete(d.PendingOrders, symbol)
 			return
@@ -1791,25 +1779,6 @@ func (d *DryRunBroker) GetEffectiveTotalEquityUSDT() decimal.Decimal {
 	return d.calculateEffectiveEquityLocked()
 }
 
-func computeTrailActivatePrice(side model.Side, entryPrice, atrAtEntry decimal.Decimal, protCfg protection.ProtectionConfig) float64 {
-	if !protCfg.TrailingEnabled || protCfg.ChandelierTrailing || protCfg.TrailingActivateATR <= 0 ||
-		entryPrice.LessThanOrEqual(decimal.Zero) || atrAtEntry.LessThanOrEqual(decimal.Zero) {
-		return 0
-	}
-	dist := atrAtEntry.Mul(decimal.NewFromFloat(protCfg.TrailingActivateATR))
-	var target decimal.Decimal
-	if side == model.SideLong {
-		target = entryPrice.Add(dist)
-	} else {
-		target = entryPrice.Sub(dist)
-	}
-	if target.LessThanOrEqual(decimal.Zero) {
-		return 0
-	}
-	v, _ := target.Float64()
-	return v
-}
-
 // GetRealizedEquityUSDT mengembalikan realized equity saat ini di memory
 func (d *DryRunBroker) GetRealizedEquityUSDT() decimal.Decimal {
 	d.Mu.Lock()
@@ -2122,7 +2091,7 @@ func (d *DryRunBroker) GetActivePositions() []ActivePositionDTO {
 
 		peakF, _ := pos.PeakPrice.Float64()
 		protCfg := d.toProtectionConfigFor(pos.StrategyID)
-		trailActF := computeTrailActivatePrice(pos.Side, pos.EntryPrice, pos.ATRAtEntry, protCfg)
+		trailActF := protection.ComputeTrailActivatePrice(pos.Side, pos.EntryPrice, pos.ATRAtEntry, protCfg)
 
 		result = append(result, ActivePositionDTO{
 			Symbol:             pos.Symbol,
@@ -2250,42 +2219,6 @@ func (d *DryRunBroker) AttachSignalAuditID(symbol, clientOrderID string, signalA
 	}
 }
 
-func quantizeAndCheckMonotonicSL(side model.Side, currentSL, candSL, currentPrice, markPrice, tickSize decimal.Decimal) (decimal.Decimal, bool) {
-	if candSL.LessThanOrEqual(decimal.Zero) {
-		return decimal.Zero, false
-	}
-	qSL := candSL
-	if tickSize.GreaterThan(decimal.Zero) {
-		q, err := model.QuantizePrice(candSL, tickSize, side == model.SideShort)
-		if err != nil || !q.GreaterThan(decimal.Zero) {
-			return decimal.Zero, false
-		}
-		qSL = q
-	}
-	if side == model.SideLong {
-		if !qSL.GreaterThan(currentSL) {
-			return decimal.Zero, false
-		}
-		if currentPrice.GreaterThan(decimal.Zero) && !qSL.LessThan(currentPrice) {
-			return decimal.Zero, false
-		}
-		if markPrice.GreaterThan(decimal.Zero) && !qSL.LessThan(markPrice) {
-			return decimal.Zero, false
-		}
-	} else {
-		if !currentSL.IsZero() && !qSL.LessThan(currentSL) {
-			return decimal.Zero, false
-		}
-		if currentPrice.GreaterThan(decimal.Zero) && !qSL.GreaterThan(currentPrice) {
-			return decimal.Zero, false
-		}
-		if markPrice.GreaterThan(decimal.Zero) && !qSL.GreaterThan(markPrice) {
-			return decimal.Zero, false
-		}
-	}
-	return qSL, true
-}
-
 // ClosePositionByStrategy closes an open dry-run position matching strategyID at mark/fallback price with exit slippage.
 func (d *DryRunBroker) ClosePositionByStrategy(symbol, strategyID, reason string, fallbackPrice decimal.Decimal, now time.Time) bool {
 	if d == nil || symbol == "" || strings.TrimSpace(strategyID) == "" || strings.TrimSpace(reason) == "" {
@@ -2339,7 +2272,7 @@ func (d *DryRunBroker) UpdateStrategyTrailingSL(symbol, strategyID string, candS
 			tickSize = ef.TickSize
 		}
 	}
-	qSL, okCheck := quantizeAndCheckMonotonicSL(pos.Side, pos.CurrentSLPrice, candSL, currentPrice, pos.LastMarkPrice, tickSize)
+	qSL, okCheck := protection.QuantizeAndCheckMonotonicSL(pos.Side, pos.CurrentSLPrice, candSL, currentPrice, pos.LastMarkPrice, tickSize)
 	if !okCheck {
 		return false
 	}

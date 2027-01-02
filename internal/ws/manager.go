@@ -20,6 +20,8 @@ import (
 	"trml/internal/model"
 )
 
+var caseSensitiveJSON = sonic.Config{CaseSensitive: true}.Froze()
+
 type EventHandlers struct {
 	OnBookTicker               func(symbol string, bestBid, bestAsk float64, now time.Time)
 	OnAggTrade                 func(symbol string, price, qty float64, isBuyerMaker bool, now time.Time)
@@ -1044,7 +1046,9 @@ func (m *StreamManager) ProcessMessage(msg []byte) {
 
 	case "ORDER_TRADE_UPDATE":
 		var otu struct {
-			Order struct {
+			EventTimeMs    int64 `json:"E"`
+			TransactTimeMs int64 `json:"T"`
+			Order          struct {
 				Symbol          string `json:"s"`
 				Side            string `json:"S"`
 				ClientOrderID   string `json:"c"`
@@ -1060,7 +1064,13 @@ func (m *StreamManager) ProcessMessage(msg []byte) {
 				IsMaker         bool   `json:"m"`
 			} `json:"o"`
 		}
-		if err := sonic.Unmarshal(payload, &otu); err == nil && (m.Handlers.OnOrderTradeUpdate != nil || m.Handlers.OnOrderTradeUpdateDetailed != nil) {
+		if err := caseSensitiveJSON.Unmarshal(payload, &otu); err == nil && (m.Handlers.OnOrderTradeUpdate != nil || m.Handlers.OnOrderTradeUpdateDetailed != nil) {
+			var exchEventTime time.Time
+			if otu.EventTimeMs > 0 {
+				exchEventTime = time.UnixMilli(otu.EventTimeMs).UTC()
+			} else if otu.TransactTimeMs > 0 {
+				exchEventTime = time.UnixMilli(otu.TransactTimeMs).UTC()
+			}
 			cumQty, err := decimal.NewFromString(otu.Order.CumFilledQty)
 			if err != nil {
 				slog.Error("ws: failed to parse cumFilledQty in ORDER_TRADE_UPDATE", "raw", otu.Order.CumFilledQty, "err", err)
@@ -1103,19 +1113,20 @@ func (m *StreamManager) ProcessMessage(msg []byte) {
 					orderSide = model.SideShort
 				}
 				m.Handlers.OnOrderTradeUpdateDetailed(model.OrderTradeUpdateEvent{
-					ClientOrderID:   otu.Order.ClientOrderID,
-					ExchangeOrderID: otu.Order.ExchangeOrderID,
-					Symbol:          otu.Order.Symbol,
-					OrderSide:       orderSide,
-					Status:          status,
-					CumFilledQty:    cumQty,
-					LastFilledQty:   lastQty,
-					AvgPrice:        avgPrice,
-					RealizedProfit:  realizedProfit,
-					Commission:      commission,
-					CommissionAsset: otu.Order.CommissionAsset,
-					IsMaker:         otu.Order.IsMaker,
-					HasFillMeta:     true,
+					ClientOrderID:     otu.Order.ClientOrderID,
+					ExchangeOrderID:   otu.Order.ExchangeOrderID,
+					Symbol:            otu.Order.Symbol,
+					OrderSide:         orderSide,
+					Status:            status,
+					CumFilledQty:      cumQty,
+					LastFilledQty:     lastQty,
+					AvgPrice:          avgPrice,
+					RealizedProfit:    realizedProfit,
+					Commission:        commission,
+					CommissionAsset:   otu.Order.CommissionAsset,
+					IsMaker:           otu.Order.IsMaker,
+					HasFillMeta:       true,
+					ExchangeEventTime: exchEventTime,
 				})
 			}
 			if m.Handlers.OnOrderTradeUpdate != nil {
@@ -1142,8 +1153,7 @@ func (m *StreamManager) ProcessMessage(msg []byte) {
 				} `json:"P"`
 			} `json:"a"`
 		}
-		caseAPI := sonic.Config{CaseSensitive: true}.Froze()
-		if err := caseAPI.Unmarshal(payload, &au); err == nil && (m.Handlers.OnAccountUpdate != nil || m.Handlers.OnAccountUpdateEvent != nil) {
+		if err := caseSensitiveJSON.Unmarshal(payload, &au); err == nil && (m.Handlers.OnAccountUpdate != nil || m.Handlers.OnAccountUpdateEvent != nil) {
 			var walletBal, unRealizedTotal, crossWallet decimal.Decimal
 			positions := make(map[string]model.LivePosition)
 

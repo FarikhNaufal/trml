@@ -711,7 +711,7 @@ func (b *BinanceLiveBroker) recordEntryFeeLocked(rec *model.LiveOrderRecord, evt
 		// Hitung delta komisi terhadap CumulativeFeeQty agar WS commission tetap tercatat walau REST MARKET RESULT lebih dulu mengisi CumulativeFilledQty.
 		feeDelta := evt.CumFilledQty.Sub(rec.CumulativeFeeQty)
 		if feeDelta.GreaterThan(decimal.Zero) {
-			if evt.Commission.GreaterThan(decimal.Zero) && isUSDCommissionAsset(evt.CommissionAsset) {
+			if evt.Commission.GreaterThan(decimal.Zero) && protection.IsUSDCommissionAsset(evt.CommissionAsset) {
 				b.EntryFeesUSDT[symbol] = b.EntryFeesUSDT[symbol].Add(evt.Commission)
 			} else if evt.AvgPrice.GreaterThan(decimal.Zero) {
 				chunkQty := evt.LastFilledQty
@@ -724,7 +724,7 @@ func (b *BinanceLiveBroker) recordEntryFeeLocked(rec *model.LiveOrderRecord, evt
 			rec.CumulativeFeeQty = evt.CumFilledQty
 		}
 	} else if _, set := b.EntryWasMaker[symbol]; !set {
-		effOrderType := effectiveEntryOrderType(rec.EntryOrderType, b.Cfg.EntryOrderType)
+		effOrderType := protection.NormalizeEntryOrderType(rec.EntryOrderType, b.Cfg.EntryOrderType)
 		b.EntryWasMaker[symbol] = strings.EqualFold(effOrderType, "LIMIT")
 	}
 }
@@ -736,7 +736,7 @@ func (b *BinanceLiveBroker) buildEntrySlippageRecordLocked(rec *model.LiveOrderR
 	symbol := evt.Symbol
 	refP := rec.RefPrice
 	refSrc := rec.RefSource
-	effType := effectiveEntryOrderType(rec.EntryOrderType, b.Cfg.EntryOrderType)
+	effType := protection.NormalizeEntryOrderType(rec.EntryOrderType, b.Cfg.EntryOrderType)
 	isMarket := strings.EqualFold(effType, "MARKET")
 	if refP.LessThanOrEqual(decimal.Zero) {
 		if !isMarket && rec.LimitPrice.GreaterThan(decimal.Zero) {
@@ -907,7 +907,7 @@ func (b *BinanceLiveBroker) recordPartialExitChunkLocked(rec *model.LiveOrderRec
 		b.ExitFeesUSDT = make(map[string]decimal.Decimal)
 	}
 	b.ExitRealizedProfits[symbol] = b.ExitRealizedProfits[symbol].Add(evt.RealizedProfit)
-	if evt.Commission.GreaterThan(decimal.Zero) && isUSDCommissionAsset(evt.CommissionAsset) {
+	if evt.Commission.GreaterThan(decimal.Zero) && protection.IsUSDCommissionAsset(evt.CommissionAsset) {
 		b.ExitFeesUSDT[symbol] = b.ExitFeesUSDT[symbol].Add(evt.Commission)
 	} else if evt.HasFillMeta && evt.AvgPrice.GreaterThan(decimal.Zero) {
 		chunkQty := evt.LastFilledQty
@@ -997,7 +997,7 @@ func (b *BinanceLiveBroker) handlePartialExitLocked(
 			if b.ExitFeesUSDT == nil {
 				b.ExitFeesUSDT = make(map[string]decimal.Decimal)
 			}
-			if evt.Commission.GreaterThan(decimal.Zero) && isUSDCommissionAsset(evt.CommissionAsset) {
+			if evt.Commission.GreaterThan(decimal.Zero) && protection.IsUSDCommissionAsset(evt.CommissionAsset) {
 				b.ExitFeesUSDT[symbol] = b.ExitFeesUSDT[symbol].Add(evt.Commission)
 			} else if evt.AvgPrice.GreaterThan(decimal.Zero) {
 				rate := b.effectiveFeeRate(evt.IsMaker)
@@ -1094,22 +1094,6 @@ func (b *BinanceLiveBroker) retainOpenPositionAfterUnconfirmedExitLocked(symbol 
 	}
 }
 
-func slExitReasonForTier(currentTier int, closedSide model.Side, closedEntry, slPrice decimal.Decimal) string {
-	switch currentTier {
-	case 3:
-		if slPrice.IsZero() || protection.IsSLAtOrBeyondBreakEven(closedSide, closedEntry, slPrice) {
-			return "TRAILING_STOP"
-		}
-		return "STOP_LOSS"
-	case 2:
-		return "PROFIT_LOCK"
-	case 1:
-		return "BREAK_EVEN"
-	default:
-		return "STOP_LOSS"
-	}
-}
-
 func (b *BinanceLiveBroker) resolveExitReasonAndSiblingCancelsLocked(
 	evt model.OrderTradeUpdateEvent,
 	prot *model.LivePositionProtection,
@@ -1126,14 +1110,14 @@ func (b *BinanceLiveBroker) resolveExitReasonAndSiblingCancelsLocked(
 	}
 	if isTrackedSL && prot.TPOrderID != 0 {
 		algoOrdersToCancel = append(algoOrdersToCancel, prot.TPOrderID)
-		return slExitReasonForTier(currentTier, closedSide, closedEntry, prot.SLPrice), algoOrdersToCancel
+		return protection.StopLossExitReason(protection.ProtectionTier(currentTier), closedSide, closedEntry, prot.SLPrice), algoOrdersToCancel
 	}
 	if isTrackedTP && prot.SLOrderID != 0 {
 		algoOrdersToCancel = append(algoOrdersToCancel, prot.SLOrderID)
 		return "TAKE_PROFIT", algoOrdersToCancel
 	}
 	if isTrackedSL {
-		return slExitReasonForTier(currentTier, closedSide, closedEntry, prot.SLPrice), algoOrdersToCancel
+		return protection.StopLossExitReason(protection.ProtectionTier(currentTier), closedSide, closedEntry, prot.SLPrice), algoOrdersToCancel
 	}
 	if isTrackedTP {
 		return "TAKE_PROFIT", algoOrdersToCancel
@@ -1288,7 +1272,7 @@ func (b *BinanceLiveBroker) finalizeFullExitLocked(
 
 		exitComm := b.ExitFeesUSDT[symbol]
 		if deltaFilled.GreaterThan(decimal.Zero) {
-			if evt.Commission.GreaterThan(decimal.Zero) && isUSDCommissionAsset(evt.CommissionAsset) {
+			if evt.Commission.GreaterThan(decimal.Zero) && protection.IsUSDCommissionAsset(evt.CommissionAsset) {
 				exitComm = exitComm.Add(evt.Commission)
 			} else if exitComm.GreaterThan(decimal.Zero) && exitPrice.GreaterThan(decimal.Zero) {
 				// Chunk sebelumnya terestimasi tetapi chunk terakhir memakai aset non-USD (misal BNB): lengkapi estimasi delta terakhir.

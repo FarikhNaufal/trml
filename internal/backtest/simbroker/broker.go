@@ -17,13 +17,6 @@ func isFinitePos(v float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0
 }
 
-func normalizeCloseTime(t time.Time) time.Time {
-	if !t.IsZero() && t.UnixMilli()%1000 == 999 {
-		return t.Add(time.Millisecond)
-	}
-	return t
-}
-
 func isMoreProtectiveSL(side model.Side, currentSL, candidateSL decimal.Decimal) bool {
 	if candidateSL.LessThanOrEqual(decimal.Zero) {
 		return false
@@ -45,7 +38,7 @@ func (s *SimBroker) effectiveSlippageRate(c data.HistoricalCandle, includeLatenc
 	if s.Cfg.DynamicSlippageRangeMult > 0 && c.Open > 0 && c.High > c.Low {
 		dyn := ((c.High - c.Low) / c.Open) * s.Cfg.DynamicSlippageRangeMult
 		if s.Cfg.CandleDuration > 0 && !c.OpenTime.IsZero() && c.CloseTime.After(c.OpenTime) {
-			barDur := normalizeCloseTime(c.CloseTime).Sub(c.OpenTime)
+			barDur := model.NormalizeCloseTimeBoundary(c.CloseTime).Sub(c.OpenTime)
 			if barDur > 0 && barDur*2 <= s.Cfg.CandleDuration {
 				dyn *= math.Sqrt(float64(s.Cfg.CandleDuration) / float64(barDur))
 			}
@@ -235,7 +228,13 @@ func (s *SimBroker) SubmitLimitEntry(intent model.OrderIntent) (bool, error) {
 		if refTime.IsZero() {
 			refTime = s.CurrentSimTime
 		}
-		capDec := protection.EvaluateEntryHardCaps(intent, s.buildExposureSnapshotLocked(refTime), s.Cfg.HardCaps)
+		capIntent := intent
+		if s.Cfg.ForceMarketEntry {
+			capIntent.EntryOrderType = "MARKET"
+		} else {
+			capIntent.EntryOrderType = protection.NormalizeEntryOrderType(intent.EntryOrderType, s.Cfg.EntryOrderType)
+		}
+		capDec := protection.EvaluateEntryHardCaps(capIntent, s.buildExposureSnapshotLocked(refTime), s.Cfg.HardCaps)
 		if !capDec.Allowed {
 			return false, &protection.EntryHardCapError{Code: capDec.ReasonCode, Detail: capDec.Detail}
 		}
@@ -297,10 +296,11 @@ func (s *SimBroker) effectivePendingOrderType(pending *SimPendingOrder) string {
 	if s.Cfg.ForceMarketEntry {
 		return "MARKET"
 	}
-	if pending != nil && pending.Intent.EntryOrderType != "" {
-		return pending.Intent.EntryOrderType
+	raw := ""
+	if pending != nil {
+		raw = pending.Intent.EntryOrderType
 	}
-	return s.Cfg.EntryOrderType
+	return protection.NormalizeEntryOrderType(raw, s.Cfg.EntryOrderType)
 }
 
 // ProcessCandle memproses 1 candlestick historis untuk evaluasi fill order dan exit ladder.
@@ -344,8 +344,8 @@ func (s *SimBroker) ProcessCandleBatch(candles []data.HistoricalCandle, barIndex
 		if !hasValid {
 			hasValid = true
 			openTime = c.OpenTime
-			batchCloseTime = normalizeCloseTime(c.CloseTime)
-		} else if ct := normalizeCloseTime(c.CloseTime); ct.After(batchCloseTime) {
+			batchCloseTime = model.NormalizeCloseTimeBoundary(c.CloseTime)
+		} else if ct := model.NormalizeCloseTimeBoundary(c.CloseTime); ct.After(batchCloseTime) {
 			batchCloseTime = ct
 		}
 	}
@@ -526,7 +526,7 @@ func (s *SimBroker) processCandleOpenSymbolLocked(c data.HistoricalCandle, barIn
 
 func (s *SimBroker) processCandleIntrabarSymbolLocked(c data.HistoricalCandle, barIndex int64, intrabarSizingEq decimal.Decimal) bool {
 	limitFilled := false
-	evalCloseTime := normalizeCloseTime(c.CloseTime)
+	evalCloseTime := model.NormalizeCloseTimeBoundary(c.CloseTime)
 	filter := s.exchangeFilterLocked(c.Symbol)
 	lowDec := decimal.NewFromFloat(c.Low)
 	highDec := decimal.NewFromFloat(c.High)
@@ -723,17 +723,7 @@ func (s *SimBroker) processCandleIntrabarSymbolLocked(c data.HistoricalCandle, b
 			}
 		}
 
-		exitReason := "STOP_LOSS"
-		switch pos.ProtectionTier {
-		case 3:
-			if protection.IsSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, pos.CurrentSLPrice) {
-				exitReason = "TRAILING_STOP"
-			}
-		case 2:
-			exitReason = "PROFIT_LOCK"
-		case 1:
-			exitReason = "BREAK_EVEN"
-		}
+		exitReason := protection.StopLossExitReason(protection.ProtectionTier(pos.ProtectionTier), pos.Side, pos.EntryPrice, pos.CurrentSLPrice)
 
 		s.recordClosedTradeLocked(pos, pos.Qty, exitPrice, exitReason, c.CloseTime, int(barIndex-pos.OpenBarIndex))
 		delete(s.OpenPositions, c.Symbol)
@@ -784,7 +774,7 @@ func (s *SimBroker) processBatchClosePhaseLocked(valid []data.HistoricalCandle, 
 		if !hasPos || pos.Qty.LessThanOrEqual(decimal.Zero) {
 			continue
 		}
-		evalCloseTime := normalizeCloseTime(c.CloseTime)
+		evalCloseTime := model.NormalizeCloseTimeBoundary(c.CloseTime)
 		pos.LastClosePrice = decimal.NewFromFloat(c.Close)
 		filter := s.exchangeFilterLocked(c.Symbol)
 		protCfg := s.toProtectionConfigFor(pos.StrategyID)
@@ -895,28 +885,9 @@ func (s *SimBroker) UpdateMonotonicTrailingSL(sym string, matchFn func(string) b
 	if !hasFilter {
 		filter = model.ExchangeFilter{TickSize: decimal.NewFromFloat(0.01)}
 	}
-	qSL := candSL
-	if filter.TickSize.GreaterThan(decimal.Zero) {
-		q, err := model.QuantizePrice(candSL, filter.TickSize, pos.Side == model.SideShort)
-		if err != nil || !q.GreaterThan(decimal.Zero) {
-			return false
-		}
-		qSL = q
-	}
-	if pos.Side == model.SideLong {
-		if !qSL.GreaterThan(pos.CurrentSLPrice) {
-			return false
-		}
-		if pos.LastClosePrice.GreaterThan(decimal.Zero) && !qSL.LessThan(pos.LastClosePrice) {
-			return false
-		}
-	} else {
-		if !pos.CurrentSLPrice.IsZero() && !qSL.LessThan(pos.CurrentSLPrice) {
-			return false
-		}
-		if pos.LastClosePrice.GreaterThan(decimal.Zero) && !qSL.GreaterThan(pos.LastClosePrice) {
-			return false
-		}
+	qSL, okCheck := protection.QuantizeAndCheckMonotonicSL(pos.Side, pos.CurrentSLPrice, candSL, pos.LastClosePrice, decimal.Zero, filter.TickSize)
+	if !okCheck {
+		return false
 	}
 	pos.CurrentSLPrice = qSL
 	if protection.IsSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, qSL) {

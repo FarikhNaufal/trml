@@ -42,9 +42,6 @@ type ExecutionBroker interface {
 	GetActivePositions() []ActivePositionDTO
 }
 
-func effectiveEntryOrderType(intentType, defaultType string) string {
-	if t := strings.TrimSpace(intentType); t != "" {
-		return t
-	}
-	return strings.TrimSpace(defaultType)
+func matchesEntryClientID(actualID, baseID string) bool {
+	return baseID == "" || actualID == baseID || strings.HasPrefix(actualID, baseID+"-r")
 }

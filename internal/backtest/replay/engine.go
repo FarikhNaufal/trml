@@ -395,7 +395,7 @@ func (r *ReplayEngine) Run(ctx context.Context) error {
 			hasOpenSLV6 := len(r.broker.GetOpenPositionsByStrategy(strategy.IsSLV6Strategy)) > 0
 			hasOpenSLV7 := len(r.broker.GetOpenPositionsByStrategy(strategy.IsSLV7Strategy)) > 0
 			if r.evaluatorCfg.SLV2.Enabled || r.evaluatorCfg.SLV6.Enabled || hasOpenSLV6 || r.evaluatorCfg.SLV7.Enabled || hasOpenSLV7 {
-				simClose4h := effectiveEvalTime(simTime).UTC()
+				simClose4h := model.NormalizeCloseTimeBoundary(simTime).UTC()
 				isDayClose := simClose4h.Hour() == 0 && simClose4h.Minute() == 0
 				needAltH8 := is8hClose && (r.evaluatorCfg.SLV6.Enabled || hasOpenSLV6 || r.evaluatorCfg.SLV7.Enabled || hasOpenSLV7)
 				needBTCH8 := is8hClose && (r.evaluatorCfg.SLV7.Enabled || hasOpenSLV7)
@@ -513,7 +513,7 @@ func (r *ReplayEngine) stepSubBarBatch(
 				subBuckets = make(map[int64][]data.HistoricalCandle)
 			}
 			for _, sc := range subSlice {
-				ms := normCloseTimeMilli(sc.CloseTime)
+				ms := model.NormalizeCloseTimeBoundary(sc.CloseTime).UnixMilli()
 				subBuckets[ms] = append(subBuckets[ms], sc)
 			}
 			r.Stats.SubBarExecCount += int64(len(subSlice))
@@ -531,7 +531,7 @@ func (r *ReplayEngine) stepSubBarBatch(
 		return
 	}
 	for _, fc := range fallbackBatch {
-		ms := normCloseTimeMilli(fc.CloseTime)
+		ms := model.NormalizeCloseTimeBoundary(fc.CloseTime).UnixMilli()
 		subBuckets[ms] = append(subBuckets[ms], fc)
 	}
 	bucketTimes := make([]int64, 0, len(subBuckets))
@@ -542,13 +542,6 @@ func (r *ReplayEngine) stepSubBarBatch(
 	for _, ts := range bucketTimes {
 		r.broker.ProcessCandleBatch(subBuckets[ts], barIndex)
 	}
-}
-
-func normCloseTimeMilli(t time.Time) int64 {
-	if !t.IsZero() && t.UnixMilli()%1000 == 999 {
-		return t.Add(time.Millisecond).UnixMilli()
-	}
-	return t.UnixMilli()
 }
 
 func normalizeBarSpan(d time.Duration) time.Duration {
@@ -702,7 +695,7 @@ func (r *ReplayEngine) selectTopNExcludedSymbols(
 		if len(bars) == 0 {
 			continue
 		}
-		barClose := effectiveEvalTime(bars[len(bars)-1].CloseTime)
+		barClose := model.NormalizeCloseTimeBoundary(bars[len(bars)-1].CloseTime)
 		if barClose.IsZero() {
 			barClose = bars[len(bars)-1].OpenTime.Add(barSpan)
 		}
@@ -746,7 +739,7 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 	h8Candles map[string][]model.Candle,
 	daily1dCandles map[string][]model.Candle,
 ) {
-	simClose := effectiveEvalTime(simTime)
+	simClose := model.NormalizeCloseTimeBoundary(simTime)
 	isDailyBreached := r.broker.IsCircuitBreakerTripped()
 	if !r.cfg.UnconstrainedMode && r.slGuard != nil {
 		if paused, _ := r.slGuard.IsPaused(simClose); paused {
@@ -758,7 +751,7 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 	if is4hClose && r.evaluatorCfg.SLV2.Enabled {
 		btcBars := cta4hCandles[r.cfg.BenchmarkSym]
 		if len(btcBars) > 0 {
-			h4Close := effectiveEvalTime(btcBars[len(btcBars)-1].CloseTime)
+			h4Close := model.NormalizeCloseTimeBoundary(btcBars[len(btcBars)-1].CloseTime)
 			if h4Close.IsZero() {
 				h4Close = btcBars[len(btcBars)-1].OpenTime.Add(4 * time.Hour)
 			}
@@ -838,7 +831,11 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 
 		fundingRate := r.cfg.FundingRate
 		if r.fundingMgr != nil {
-			fundingRate = r.fundingMgr.GetFundingRate(sym, simTime)
+			if rate, ok := r.fundingMgr.GetFundingRateStrict(sym, simTime, 24*time.Hour); ok {
+				fundingRate = rate
+			} else {
+				fundingRate = math.NaN()
+			}
 		}
 		hasActive := r.broker.HasActiveOrderOrPosition(sym)
 		if r.cfg.UnconstrainedMode {
@@ -860,7 +857,7 @@ func (r *ReplayEngine) evaluateDuoAtBarClose(
 			if len(symBars) == 0 {
 				continue
 			}
-			barClose := effectiveEvalTime(symBars[len(symBars)-1].CloseTime)
+			barClose := model.NormalizeCloseTimeBoundary(symBars[len(symBars)-1].CloseTime)
 			if barClose.IsZero() {
 				barClose = symBars[len(symBars)-1].OpenTime.Add(spec.TriggerDuration)
 			}

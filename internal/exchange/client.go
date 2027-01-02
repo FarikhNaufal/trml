@@ -410,7 +410,8 @@ func (c *Client) DoRequest(ctx context.Context, method, endpoint string, params 
 					return existingBody, nil
 				}
 				if st != postIdempConfirmedNotFound {
-					return body, fmt.Errorf("exchange: ambiguous POST %s HTTP %d (retry aborted to prevent duplicate order): %s", endpoint, resp.StatusCode, string(body))
+					return body, fmt.Errorf("exchange: ambiguous POST %s HTTP %d (retry aborted to prevent duplicate order): %w",
+						endpoint, resp.StatusCode, &APIError{HTTPStatusCode: resp.StatusCode, Msg: string(body)})
 				}
 			}
 

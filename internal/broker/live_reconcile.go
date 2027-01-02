@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/shopspring/decimal"
+	"trml/internal/broker/protection"
 	"trml/internal/model"
 )
 
@@ -402,7 +403,7 @@ func RecoverOfflineClosedTrade(
 		closedQty = closedQty.Add(tr.Qty)
 		quoteSum = quoteSum.Add(tr.Price.Mul(tr.Qty))
 		realizedSum = realizedSum.Add(tr.RealizedPnL)
-		if tr.Commission.GreaterThan(decimal.Zero) && isUSDCommissionAsset(tr.CommissionAsset) {
+		if tr.Commission.GreaterThan(decimal.Zero) && protection.IsUSDCommissionAsset(tr.CommissionAsset) {
 			exitFeeSum = exitFeeSum.Add(tr.Commission)
 		} else if takerFeeRate > 0 {
 			exitFeeSum = exitFeeSum.Add(tr.Price.Mul(tr.Qty).Mul(decimal.NewFromFloat(takerFeeRate)))
@@ -444,9 +445,7 @@ func RecoverOfflineClosedTrade(
 	} else if slPrice.GreaterThan(decimal.Zero) &&
 		((side == model.SideLong && exitPrice.LessThanOrEqual(slPrice.Mul(decimal.NewFromFloat(1.0015)))) ||
 			(side == model.SideShort && exitPrice.GreaterThanOrEqual(slPrice.Mul(decimal.NewFromFloat(0.9985))))) {
-		if entryPrice.GreaterThan(decimal.Zero) &&
-			((side == model.SideLong && slPrice.GreaterThanOrEqual(entryPrice)) ||
-				(side == model.SideShort && slPrice.LessThanOrEqual(entryPrice))) {
+		if protection.IsSLAtOrBeyondBreakEven(side, entryPrice, slPrice) {
 			exitReason = "TRAILING_STOP"
 		} else {
 			exitReason = "STOP_LOSS"

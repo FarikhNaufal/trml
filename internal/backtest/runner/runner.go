@@ -685,11 +685,11 @@ func BuildEngineConfigs(ds *LoadedDataset, opts RunOptions) (strategy.EvaluatorC
 			}
 			todayCutoff = time.Date(ref.Year(), ref.Month(), ref.Day(), 0, 0, 0, 0, time.UTC)
 		}
-		if preCount := countUniquePreCutoffBars(ds.CandleMap, todayCutoff); preCount > 0 {
+		if preCount := data.CountUniquePreCutoffBars(ds.CandleMap, todayCutoff); preCount > 0 {
 			warmup = preCount
 		}
 	} else if !ds.RequestedFrom.IsZero() && len(ds.CandleMap) > 0 {
-		if preCount := countUniquePreCutoffBars(ds.CandleMap, ds.RequestedFrom); preCount > 0 {
+		if preCount := data.CountUniquePreCutoffBars(ds.CandleMap, ds.RequestedFrom); preCount > 0 {
 			warmup = preCount
 		}
 	}
@@ -846,7 +846,7 @@ func buildReportMeta(
 		DataIntegrity:      dataIntegrityInfo,
 		ExecutionMode:      execMode,
 		FeeModel:           feeModel,
-		FeaturesMode:       fmt.Sprintf("D1_DUO_PURE (4h Long + 2h Short) | Kline %s (Exec %s) + Real Binance Filters, OnboardDate & Settled Funding (SLV4 live uses settled fundingRate <= barEnd-1ms)", ds.Interval, ds.ExecTF),
+		FeaturesMode:       fmt.Sprintf("D1_DUO_PURE (SLV2 4h Long + SLV3 2h Short + SLV6 8h Long + SLV7 8h Short) | Kline %s (Exec %s) + Real Binance Filters, OnboardDate & Funding (live: /fapi/v1/premiumIndex; replay: historical settled funding fail-closed <=24h)", ds.Interval, ds.ExecTF),
 		Trades:             trades,
 		MonteCarlo:         mc,
 		DeflatedSharpe:     dsr,
@@ -1166,31 +1166,21 @@ func ComputePreFromWarmupLead(appCfg *config.Config, candleDur time.Duration) ti
 	if barLead := time.Duration(200) * candleDur; barLead > minLead {
 		minLead = barLead
 	}
-	if appCfg != nil && appCfg.Duo.SLV6.Enabled && minLead < 125*24*time.Hour {
-		minLead = 125 * 24 * time.Hour
-	} else if appCfg != nil && appCfg.Duo.SLV2.Enabled && minLead < 100*24*time.Hour {
-		minLead = 100 * 24 * time.Hour
-	} else if appCfg != nil && appCfg.Duo.SLV7.Enabled && minLead < 70*24*time.Hour {
-		minLead = 70 * 24 * time.Hour
-	} else if appCfg != nil && appCfg.Duo.SLV3.Enabled && minLead < 50*24*time.Hour {
-		minLead = 50 * 24 * time.Hour
-	}
-	return minLead
-}
-
-func countUniquePreCutoffBars(candleMap map[string][]data.HistoricalCandle, cutoff time.Time) int {
-	if cutoff.IsZero() {
-		return 0
-	}
-	preCutoff := make(map[int64]struct{})
-	for _, bars := range candleMap {
-		for _, c := range bars {
-			if c.CloseTime.Before(cutoff) {
-				preCutoff[c.CloseTime.UnixMilli()] = struct{}{}
-			}
+	if appCfg != nil {
+		if appCfg.Duo.SLV6.Enabled && minLead < 125*24*time.Hour {
+			minLead = 125 * 24 * time.Hour
+		}
+		if appCfg.Duo.SLV2.Enabled && minLead < 100*24*time.Hour {
+			minLead = 100 * 24 * time.Hour
+		}
+		if appCfg.Duo.SLV7.Enabled && minLead < 70*24*time.Hour {
+			minLead = 70 * 24 * time.Hour
+		}
+		if appCfg.Duo.SLV3.Enabled && minLead < 50*24*time.Hour {
+			minLead = 50 * 24 * time.Hour
 		}
 	}
-	return len(preCutoff)
+	return minLead
 }
 
 func trimEquityCurveFrom(curve []simbroker.EquityPoint, from time.Time) []simbroker.EquityPoint {
@@ -1199,7 +1189,7 @@ func trimEquityCurveFrom(curve []simbroker.EquityPoint, from time.Time) []simbro
 	}
 	out := make([]simbroker.EquityPoint, 0, len(curve))
 	for _, pt := range curve {
-		if !pt.Time.Before(from) {
+		if !model.NormalizeCloseTimeBoundary(pt.Time).Before(from) {
 			out = append(out, pt)
 		}
 	}
@@ -1215,6 +1205,11 @@ func LoadConfigForBacktest(envPath string) (*config.Config, error) {
 	if trimmed != "" {
 		if _, err := os.Stat(trimmed); err != nil {
 			return nil, fmt.Errorf("backtest config env file %q not found: %w", trimmed, err)
+		}
+		if filepath.Clean(trimmed) == ".env" {
+			if _, err := os.Stat(config.DefaultStrategyConfigPath); err == nil {
+				return config.LoadLayeredConfig(config.DefaultStrategyConfigPath, trimmed)
+			}
 		}
 		return config.LoadConfigFile(trimmed)
 	}

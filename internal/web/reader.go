@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -119,12 +121,44 @@ type WebReader struct {
 	mode     string
 }
 
-func OpenReadOnlyReader(dbPath string, leverage float64, mode ...string) (*WebReader, error) {
-	sep := "?"
-	if strings.Contains(dbPath, "?") {
-		sep = "&"
+func ensureQueryPragma(q *url.Values, expr string) {
+	for _, existing := range (*q)["_pragma"] {
+		if strings.EqualFold(strings.TrimSpace(existing), expr) {
+			return
+		}
 	}
-	dsn := fmt.Sprintf("%s%smode=ro&_pragma=busy_timeout(2000)&_pragma=query_only(true)", dbPath, sep)
+	q.Add("_pragma", expr)
+}
+
+func OpenReadOnlyReader(dbPath string, leverage float64, mode ...string) (*WebReader, error) {
+	var dsn string
+	switch {
+	case dbPath == ":memory:":
+		dsn = ":memory:?_pragma=busy_timeout(2000)&_pragma=query_only(true)"
+	case strings.HasPrefix(dbPath, "file:"):
+		u, err := url.Parse(dbPath)
+		if err != nil {
+			return nil, fmt.Errorf("web reader: invalid sqlite file URI: %w", err)
+		}
+		q := u.Query()
+		q.Set("mode", "ro")
+		ensureQueryPragma(&q, "busy_timeout(2000)")
+		ensureQueryPragma(&q, "query_only(true)")
+		u.RawQuery = q.Encode()
+		dsn = u.String()
+	default:
+		slashPath := filepath.ToSlash(dbPath)
+		if len(slashPath) >= 2 && slashPath[1] == ':' {
+			slashPath = "/" + slashPath
+		}
+		u := &url.URL{Scheme: "file", Path: slashPath}
+		q := url.Values{}
+		q.Set("mode", "ro")
+		q.Add("_pragma", "busy_timeout(2000)")
+		q.Add("_pragma", "query_only(true)")
+		u.RawQuery = q.Encode()
+		dsn = u.String()
+	}
 
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -266,6 +300,8 @@ func (r *WebReader) buildSetupStatsQuery() (string, []any) {
 	return query, args
 }
 
+const ledgerPnLBasedExitReasonsSQL = `'TRAILING_STOP', 'TIME_STOP_MAX_HOLDING', 'TIME_STOP_STALE_LOSS', 'STALE_LOSS_EXIT', 'OFFLINE_CLOSED', 'MANUAL_CLOSE', 'H8_DONCH10_EXIT', 'H8_EMA50_EXIT', 'IDIO8H_RATIO_DONCH10_EXIT', 'IDIO8H_RATIO_EMA50_EXIT', 'IDIO8H_USD_EMA50_EXIT', 'EMERGENCY_CLOSE_SL_PLACEMENT_FAIL', 'EMERGENCY_CLOSE_SL_REPAIR_FAIL', 'EMERGENCY_CLOSE_SL_BREACHED', 'SL_IMMEDIATE_TRIGGER_FALLBACK', 'SL_PLACEMENT_FAILED_3X', 'ORPHAN_CLOSE_POLICY', 'CLOSED', 'EXCHANGE_CLOSED', 'ORPHAN_EMERGENCY_CLOSE', 'LIQUIDATION'`
+
 func (r *WebReader) GetTradesPaginated(ctx context.Context, page, limit int, statusFilter string, strategyFilter ...string) ([]TradeItem, int, error) {
 	if r == nil || r.db == nil {
 		return nil, 0, errors.New("reader: database not available")
@@ -290,11 +326,11 @@ func (r *WebReader) GetTradesPaginated(ctx context.Context, page, limit int, sta
 	if sf != "" && sf != "ALL" {
 		switch sf {
 		case "TAKE_PROFIT", "TP", "WIN":
-			whereClauses = append(whereClauses, "(exit_reason IN ('TAKE_PROFIT', 'TP', 'PROFIT_LOCK', 'PARTIAL_TAKE_PROFIT', 'PARTIAL_TP1') OR (exit_reason IN ('TRAILING_STOP', 'TIME_STOP_MAX_HOLDING', 'TIME_STOP_STALE_LOSS', 'STALE_LOSS_EXIT', 'OFFLINE_CLOSED', 'MANUAL_CLOSE', 'H8_DONCH10_EXIT', 'H8_EMA50_EXIT', 'IDIO8H_RATIO_DONCH10_EXIT', 'IDIO8H_RATIO_EMA50_EXIT', 'IDIO8H_USD_EMA50_EXIT', 'EMERGENCY_CLOSE_SL_PLACEMENT_FAIL', 'EMERGENCY_CLOSE_SL_REPAIR_FAIL', 'EMERGENCY_CLOSE_SL_BREACHED', 'EXCHANGE_CLOSED', 'ORPHAN_EMERGENCY_CLOSE', 'LIQUIDATION') AND CAST(net_pnl_usdt AS REAL) > 0))")
+			whereClauses = append(whereClauses, "(exit_reason IN ('TAKE_PROFIT', 'TP', 'PROFIT_LOCK', 'PARTIAL_TAKE_PROFIT', 'PARTIAL_TP1') OR (exit_reason IN ("+ledgerPnLBasedExitReasonsSQL+") AND CAST(net_pnl_usdt AS REAL) > 0))")
 		case "BREAK_EVEN", "BE":
 			whereClauses = append(whereClauses, "exit_reason IN ('BREAK_EVEN', 'BE')")
 		case "STOP_LOSS", "SL", "LOSS":
-			whereClauses = append(whereClauses, "(exit_reason IN ('STOP_LOSS', 'SL') OR (exit_reason IN ('TRAILING_STOP', 'TIME_STOP_MAX_HOLDING', 'TIME_STOP_STALE_LOSS', 'STALE_LOSS_EXIT', 'OFFLINE_CLOSED', 'MANUAL_CLOSE', 'H8_DONCH10_EXIT', 'H8_EMA50_EXIT', 'IDIO8H_RATIO_DONCH10_EXIT', 'IDIO8H_RATIO_EMA50_EXIT', 'IDIO8H_USD_EMA50_EXIT', 'EMERGENCY_CLOSE_SL_PLACEMENT_FAIL', 'EMERGENCY_CLOSE_SL_REPAIR_FAIL', 'EMERGENCY_CLOSE_SL_BREACHED', 'EXCHANGE_CLOSED', 'ORPHAN_EMERGENCY_CLOSE', 'LIQUIDATION') AND CAST(net_pnl_usdt AS REAL) <= 0))")
+			whereClauses = append(whereClauses, "(exit_reason IN ('STOP_LOSS', 'SL') OR (exit_reason IN ("+ledgerPnLBasedExitReasonsSQL+") AND CAST(net_pnl_usdt AS REAL) <= 0))")
 		default:
 			whereClauses = append(whereClauses, "exit_reason = ?")
 			args = append(args, statusFilter)
@@ -421,7 +457,7 @@ func (r *WebReader) GetSignalsPaginated(ctx context.Context, page, limit int, de
 
 	query := `
 		SELECT id, candle_open_time_utc, symbol, side, COALESCE(NULLIF(strategy_id, ''), 'UNKNOWN'), close_price, ema200, session_vwap, 
-		       atr14, bar_delta_zscore, oi_delta_pct, funding_rate, spread_pct, rvol, 
+		       atr14, bar_delta_zscore, oi_delta_pct, COALESCE(funding_rate, 0), COALESCE(spread_pct, 0), rvol,
 		       impulse_atr_mult, decision, reject_reason_code, reject_sub_reason, created_at_utc
 		FROM signal_audit_log` + whereSQL + `
 		ORDER BY id DESC

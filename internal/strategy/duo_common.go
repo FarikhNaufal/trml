@@ -77,7 +77,7 @@ func evaluateDuoPreGuards(
 	if !isFinitePositive(snap.BestBid) || !isFinitePositive(snap.BestAsk) || snap.BestAsk <= snap.BestBid {
 		return false, "INVALID_BID_ASK", ""
 	}
-	spreadPct := ((snap.BestAsk - snap.BestBid) / snap.BestBid) * 100.0
+	spreadPct := model.SpreadPct(snap.BestBid, snap.BestAsk)
 	if !isFiniteFloat(spreadPct) || (cfg.MaxSpreadPct > 0 && spreadPct > cfg.MaxSpreadPct) {
 		return false, "SPREAD_EXCEEDED", fmt.Sprintf("SPREAD_%.3f%%_MAX_%.3f%%", spreadPct, cfg.MaxSpreadPct)
 	}

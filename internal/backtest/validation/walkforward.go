@@ -90,7 +90,10 @@ func RunWalkForward(ctx context.Context, cfg WalkForwardConfig) (WalkForwardRepo
 		warmupBars = 200
 	}
 	warmupLead := time.Duration(warmupBars) * barDur
-	if cfg.EvalCfg.SLV2.Enabled || cfg.EvalCfg.SLV3.Enabled || cfg.EvalCfg.SLV6.Enabled || cfg.EvalCfg.SLV7.Enabled {
+	if cfg.EvalCfg.SLV6.Enabled && warmupLead < 125*24*time.Hour {
+		warmupLead = 125 * 24 * time.Hour
+	}
+	if cfg.EvalCfg.SLV2.Enabled || cfg.EvalCfg.SLV3.Enabled || cfg.EvalCfg.SLV7.Enabled {
 		duoLead := time.Duration(strategy.SLV2HistoryCap) * 4 * time.Hour
 		if warmupLead < duoLead {
 			warmupLead = duoLead
@@ -323,7 +326,11 @@ func runWindowedSlice(
 	winExec := sliceCandlesWindow(cfg.ReplayCfg.ExecCandleMap, sliceStart, winSliceTo)
 
 	rCfg := cfg.ReplayCfg
-	rCfg.WarmupBars = countWarmupBars(winCandles, winFrom, warmupBars)
+	if preCount := data.CountUniquePreCutoffBars(winCandles, winFrom); preCount > 0 {
+		rCfg.WarmupBars = preCount
+	} else {
+		rCfg.WarmupBars = warmupBars
+	}
 	rCfg.ExecCandleMap = winExec
 	rCfg.SettleOpenPositionsAtEnd = true
 
@@ -379,21 +386,6 @@ func sliceCandlesWindow(src map[string][]data.HistoricalCandle, from, to time.Ti
 		}
 	}
 	return out
-}
-
-func countWarmupBars(winCandles map[string][]data.HistoricalCandle, winFrom time.Time, fallbackWarmup int) int {
-	timelineWarm := make(map[int64]struct{})
-	for _, bars := range winCandles {
-		for _, c := range bars {
-			if c.CloseTime.Before(winFrom) {
-				timelineWarm[c.CloseTime.UnixMilli()] = struct{}{}
-			}
-		}
-	}
-	if len(timelineWarm) > 0 {
-		return len(timelineWarm)
-	}
-	return fallbackWarmup
 }
 
 func scoreFoldDegradation(isExp, oosExp float64, oosTrades int) (degradPct float64, verdict string) {

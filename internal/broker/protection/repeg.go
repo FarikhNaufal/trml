@@ -166,3 +166,35 @@ func RepegLimitEntryIntent(
 
 	return updated, true, ""
 }
+
+// RepegLimitEntryAfterReject calls RepegLimitEntryIntent after a post-only rejection (e.g. -5022).
+// If the computed limit equals the just-rejected price, it nudges 1 tick outward so a stale local
+// BBO never retries the exact price that was rejected.
+func RepegLimitEntryAfterReject(
+	intent model.OrderIntent,
+	origLimit decimal.Decimal,
+	bestBid, bestAsk float64,
+	filter model.ExchangeFilter,
+	maxDriftPct float64,
+) (model.OrderIntent, bool, string) {
+	updated, okRepeg, reason := RepegLimitEntryIntent(intent, origLimit, bestBid, bestAsk, filter, maxDriftPct)
+	if !okRepeg {
+		return intent, false, reason
+	}
+	if updated.LimitPrice.Equal(intent.LimitPrice) && filter.TickSize.GreaterThan(decimal.Zero) {
+		var nudgedBid, nudgedAsk float64
+		if intent.Side == model.SideShort {
+			nudgedBid = updated.LimitPrice.InexactFloat64()
+			nudgedAsk, _ = updated.LimitPrice.Add(filter.TickSize).Float64()
+		} else {
+			nudgedAsk = updated.LimitPrice.InexactFloat64()
+			nudgedBid, _ = updated.LimitPrice.Sub(filter.TickSize).Float64()
+		}
+		if altUpdated, okAlt, altReason := RepegLimitEntryIntent(intent, origLimit, nudgedBid, nudgedAsk, filter, maxDriftPct); okAlt {
+			return altUpdated, true, ""
+		} else {
+			return intent, false, altReason
+		}
+	}
+	return updated, true, ""
+}

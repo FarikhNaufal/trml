@@ -10,6 +10,7 @@ import (
 
 	"github.com/shopspring/decimal"
 	"trml/internal/backtest/data"
+	"trml/internal/backtest/simbroker"
 	"trml/internal/config"
 	"trml/internal/model"
 )
@@ -231,9 +232,9 @@ func TestBuildEngineConfigs_PreservesAppCfgAndFractionalSpreadAndOverrideCompoun
 	if replayCfg.SpreadPct < 0.00059 || replayCfg.SpreadPct > 0.00061 {
 		t.Fatalf("expected fractional SpreadPct 0.0006 (not 0.06), got %f", replayCfg.SpreadPct)
 	}
-	// 24h on 15m before todayCut = 96 bars
-	if replayCfg.WarmupBars != 96 {
-		t.Fatalf("expected TodayMode WarmupBars=96 pre-today bars on 15m, got %d", replayCfg.WarmupBars)
+	// 24h on 15m before todayCut = 95 strictly-prior bars (the 23:45..23:59:59.999 bar closes at todayCut 00:00:00 UTC).
+	if replayCfg.WarmupBars != 95 {
+		t.Fatalf("expected TodayMode WarmupBars=95 pre-today bars on 15m, got %d", replayCfg.WarmupBars)
 	}
 	if !replayCfg.SettleOpenPositionsAtEnd {
 		t.Fatalf("expected SettleOpenPositionsAtEnd=true in BuildEngineConfigs")
@@ -274,8 +275,9 @@ func TestRunner_RequestedFromWarmup_ForceMarket_Chandelier_And_InferListingTimes
 	evalCfg, brokerCfg, replayCfg := BuildEngineConfigs(ds, RunOptions{
 		CommonOptions: CommonOptions{ForceMarket: true},
 	})
-	if replayCfg.WarmupBars != 8 {
-		t.Fatalf("expected pre-RequestedFrom WarmupBars=8, got %d", replayCfg.WarmupBars)
+	// 2h on 15m before reqFrom = 7 strictly-prior bars (bar closing at 23:59:59.999 belongs to the 00:00:00 UTC opening cycle).
+	if replayCfg.WarmupBars != 7 {
+		t.Fatalf("expected pre-RequestedFrom WarmupBars=7, got %d", replayCfg.WarmupBars)
 	}
 	if !brokerCfg.ChandelierTrailing {
 		t.Fatalf("expected SimBrokerConfig.ChandelierTrailing=true")
@@ -333,5 +335,63 @@ func TestLoadConfigForBacktest_MissingExplicitEnvFailsClosed(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "does_not_exist.env")
 	if _, err := LoadConfigForBacktest(missing); err == nil {
 		t.Fatalf("expected error when explicit env path %q does not exist", missing)
+	}
+}
+
+func TestBatch3_BoundaryBarWarmupTrimAndDotEnvLayering(t *testing.T) {
+	// (a) Bar closing at prevDay 23:59:59.999 normalizes to exact 00:00:00 UTC cutoff -> active, not warmup, and retained by trimEquityCurveFrom.
+	cutoff := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
+	bars := []data.HistoricalCandle{
+		{Symbol: "SOLUSDT", OpenTime: cutoff.Add(-30 * time.Minute), CloseTime: cutoff.Add(-15*time.Minute - time.Millisecond)},
+		{Symbol: "SOLUSDT", OpenTime: cutoff.Add(-15 * time.Minute), CloseTime: cutoff.Add(-time.Millisecond)},
+		{Symbol: "SOLUSDT", OpenTime: cutoff, CloseTime: cutoff.Add(15*time.Minute - time.Millisecond)},
+	}
+	if pre := data.CountUniquePreCutoffBars(map[string][]data.HistoricalCandle{"SOLUSDT": bars}, cutoff); pre != 1 {
+		t.Fatalf("expected exactly 1 strictly pre-cutoff bar, got %d", pre)
+	}
+	curve := []simbroker.EquityPoint{
+		{Time: cutoff.Add(-15*time.Minute - time.Millisecond), RealizedEquity: 100},
+		{Time: cutoff.Add(-time.Millisecond), RealizedEquity: 101},
+		{Time: cutoff.Add(15*time.Minute - time.Millisecond), RealizedEquity: 102},
+	}
+	trimmed := trimEquityCurveFrom(curve, cutoff)
+	if len(trimmed) != 2 || trimmed[0].RealizedEquity != 101 {
+		t.Fatalf("expected boundary bar closing at 23:59:59.999 retained in trimEquityCurveFrom, got %+v", trimmed)
+	}
+
+	// (b) LoadConfigForBacktest(".env") layers config/strategy.env underneath .env identically to config.LoadConfig().
+	tmp := t.TempDir()
+	stratDir := filepath.Join(tmp, "config")
+	if err := os.MkdirAll(stratDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stratDir, "strategy.env"), []byte("MAX_SLOTS=8\nSLV6_ENABLED=true\nSLV2_ENTRY_ORDER_TYPE=LIMIT\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, ".env"), []byte("DRY_RUN_MODE=true\nRISK_PER_TRADE_PCT=0.005\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(tmp); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(wd) })
+
+	btCfg, err := LoadConfigForBacktest(".env")
+	if err != nil {
+		t.Fatalf("LoadConfigForBacktest(.env): %v", err)
+	}
+	botCfg, err := config.LoadConfig()
+	if err != nil {
+		t.Fatalf("config.LoadConfig(): %v", err)
+	}
+	btHash, _ := btCfg.StrategyConfigFingerprint()
+	botHash, _ := botCfg.StrategyConfigFingerprint()
+	if btHash != botHash || btCfg.MaxSlots != 8 || !btCfg.Duo.SLV6.Enabled || btCfg.RiskPerTradePct.String() != "0.005" {
+		t.Fatalf("expected layered .env match: btHash=%s botHash=%s slots=%d slv6=%v risk=%s",
+			btHash, botHash, btCfg.MaxSlots, btCfg.Duo.SLV6.Enabled, btCfg.RiskPerTradePct)
 	}
 }

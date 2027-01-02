@@ -174,11 +174,6 @@ func (e *BotEngine) openSLV6Symbols() []string {
 	return out
 }
 
-func (e *BotEngine) pendingOpenSLV6Symbols(barEndUTC time.Time) []string {
-	syms, _ := e.pendingOpen8hSymbols(barEndUTC)
-	return syms
-}
-
 func (e *BotEngine) pendingOpen8hSymbols(barEndUTC time.Time) ([]string, bool) {
 	if e == nil || e.broker == nil || barEndUTC.IsZero() {
 		return nil, false
@@ -400,16 +395,20 @@ func (e *BotEngine) applyUniverseScan(
 		var q duoCachedQuote
 		q.Volume24hUSDT = vol
 		q.UpdatedAt = now
-		if bq, okB := bookMap[sym]; okB && bq.BestBid > 0 && bq.BestAsk > bq.BestBid {
-			q.SpreadPct = ((bq.BestAsk - bq.BestBid) / bq.BestBid) * 100.0
-			q.MarkPrice = (bq.BestBid + bq.BestAsk) / 2.0
+		if bq, okB := bookMap[sym]; okB {
+			if sp := model.SpreadPct(bq.BestBid, bq.BestAsk); !math.IsNaN(sp) {
+				q.SpreadPct = sp
+				q.MarkPrice = (bq.BestBid + bq.BestAsk) / 2.0
+			}
 		}
 		if premMap != nil {
 			if pq, okP := premMap[sym]; okP {
 				if pq.MarkPrice > 0 {
 					q.MarkPrice = pq.MarkPrice
 				}
-				q.FundingRate = pq.LastFundingRate
+				if !math.IsNaN(pq.LastFundingRate) && !math.IsInf(pq.LastFundingRate, 0) {
+					q.FundingRate = pq.LastFundingRate
+				}
 			}
 		}
 		quotes[sym] = q
@@ -530,7 +529,6 @@ func (e *BotEngine) evaluateDuoCycle(ctx context.Context) bool {
 		e.lastEvalBarUnix.CompareAndSwap(barKey, lastKey)
 		return false
 	}
-	initialBookAt := e.exchangeNow()
 
 	if e.cfg != nil && !e.cfg.DryRun && e.actorBroker != nil && e.actorBroker.IsAccountStale(time.Now().UTC()) {
 		rCtx, rCancel := context.WithTimeout(cycleCtx, 3*time.Second)
@@ -558,9 +556,9 @@ func (e *BotEngine) evaluateDuoCycle(ctx context.Context) bool {
 		})
 		bookAt := e.exchangeNow()
 		if bErr != nil {
-			slog.Warn("duo cycle: post-kline FetchBookTickers failed; using scan-time BBO", "err", bErr)
-			freshBooks = initialBookMap
-			bookAt = initialBookAt
+			slog.Warn("duo cycle: post-kline FetchBookTickers failed; keeping prior BBO snapshot", "err", bErr)
+			freshBooks = nil
+			bookAt = time.Time{}
 		}
 		freshPrems, pErr := retryOnceWithBackoff(qCtx, time.Second, func() (map[string]exchange.PremiumIndexQuote, error) {
 			return e.client.FetchPremiumIndexMap(qCtx)
@@ -757,6 +755,17 @@ func (e *BotEngine) evaluateDuoBarWithData(
 			// Refresh BBO/Mark/Funding & akun bila perlu pasca verifikasi REST sekuensial agar timestamp tidak melewati staleness window.
 			e.refreshDuoQuotes(ctx, filters, volMap, &qw, refreshQuotesOpt...)
 			if freshApproved, _, _, _ := buildRecs(); len(freshApproved) > 0 {
+				var newlyApproved []string
+				for _, rec := range freshApproved {
+					if !verifiedApprovedSet[rec.sym] {
+						newlyApproved = append(newlyApproved, rec.sym)
+					}
+				}
+				if len(newlyApproved) > 0 {
+					for _, s := range e.verifyLiveSymbolList(ctx, newlyApproved) {
+						verifiedApprovedSet[s] = true
+					}
+				}
 				e.seedApprovedQuotes(freshApproved)
 			}
 			if e.actorBroker != nil && !e.cfg.DryRun && e.client != nil && e.actorBroker.IsAccountStale(time.Now().UTC()) {
@@ -941,8 +950,10 @@ func (e *BotEngine) seedApprovedQuotes(recs []duoAuditRecord) {
 				st.MarkPrice = rec.snap.MarkPrice
 				st.MarkPriceUpdatedAt = rec.snap.MarkPriceUpdatedAt
 			}
-			st.FundingRate = rec.snap.FundingRate
-			st.FundingUpdatedAt = rec.snap.FundingUpdatedAt
+			if !math.IsNaN(rec.snap.FundingRate) && !math.IsInf(rec.snap.FundingRate, 0) {
+				st.FundingRate = rec.snap.FundingRate
+				st.FundingUpdatedAt = rec.snap.FundingUpdatedAt
+			}
 			st.Mu.Unlock()
 		}
 	}

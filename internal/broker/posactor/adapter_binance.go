@@ -2,12 +2,11 @@ package posactor
 
 import (
 	"context"
-	"errors"
-	"net"
 	"strings"
 	"time"
 
 	"github.com/shopspring/decimal"
+	"trml/internal/broker/protection"
 	"trml/internal/exchange"
 	"trml/internal/model"
 )
@@ -34,11 +33,11 @@ func (b *BinanceExchangeAdapter) Name() string      { return "binance_usdm" }
 func (b *BinanceExchangeAdapter) IsSimulated() bool { return false }
 
 func (b *BinanceExchangeAdapter) PlaceEntryOrder(ctx context.Context, intent model.OrderIntent) (PlaceEntryResult, error) {
-	effType := effectiveOrderType(intent.EntryOrderType, "LIMIT")
+	effType := protection.NormalizeEntryOrderType(intent.EntryOrderType, "LIMIT")
 	if effType == "MARKET" {
 		oid, avgPrice, execQty, status, err := b.Client.PlaceMarketEntryWithResult(ctx, intent)
 		if err != nil {
-			uncertain := isUncertainExchangeError(err) || isOrderNotFoundError(err)
+			uncertain := exchange.IsUncertainOrderError(err) || exchange.IsOrderNotFoundError(err)
 			return PlaceEntryResult{Uncertain: uncertain}, err
 		}
 		missingFill := oid != 0 && (execQty.LessThanOrEqual(decimal.Zero) || avgPrice.LessThanOrEqual(decimal.Zero))
@@ -54,7 +53,7 @@ func (b *BinanceExchangeAdapter) PlaceEntryOrder(ctx context.Context, intent mod
 
 	oid, err := b.Client.PlaceLimitEntry(ctx, intent)
 	if err != nil {
-		return PlaceEntryResult{Uncertain: isUncertainExchangeError(err)}, err
+		return PlaceEntryResult{Uncertain: exchange.IsUncertainOrderError(err)}, err
 	}
 	return PlaceEntryResult{
 		ExchangeOrderID: oid,
@@ -70,7 +69,7 @@ func (b *BinanceExchangeAdapter) CancelOrder(ctx context.Context, symbol string,
 		if clientOrderID != "" {
 			if qRec, qErr := b.Client.QueryOrder(ctx, symbol, clientOrderID); qErr == nil && qRec != nil {
 				return liveRecToQueryResult(qRec), nil
-			} else if qErr != nil && isOrderNotFoundError(qErr) && !isUncertainExchangeError(qErr) {
+			} else if qErr != nil && exchange.IsOrderNotFoundError(qErr) && !exchange.IsUncertainOrderError(qErr) {
 				return OrderQueryResult{
 					Found:           false,
 					ExchangeOrderID: exchangeOrderID,
@@ -100,7 +99,7 @@ func (b *BinanceExchangeAdapter) CancelOrder(ctx context.Context, symbol string,
 func (b *BinanceExchangeAdapter) QueryOrder(ctx context.Context, symbol string, exchangeOrderID int64, clientOrderID string) (OrderQueryResult, error) {
 	rec, err := b.Client.QueryOrder(ctx, symbol, clientOrderID)
 	if err != nil {
-		uncertain := !isOrderNotFoundError(err) || isUncertainExchangeError(err)
+		uncertain := !exchange.IsOrderNotFoundError(err) || exchange.IsUncertainOrderError(err)
 		return OrderQueryResult{
 			Found:           false,
 			ExchangeOrderID: exchangeOrderID,
@@ -117,12 +116,12 @@ func (b *BinanceExchangeAdapter) QueryOrder(ctx context.Context, symbol string, 
 func (b *BinanceExchangeAdapter) PlaceStopOrder(ctx context.Context, req StopOrderRequest) (StopOrderResult, error) {
 	algoID, err := b.Client.PlaceAlgoOrder(ctx, req.Symbol, req.ExitSide, "STOP_MARKET", req.Qty, req.StopPrice, req.ClientAlgoID)
 	if err != nil {
-		if isImmediateTriggerErr(err) {
+		if exchange.IsImmediateTriggerError(err) {
 			return StopOrderResult{ClientAlgoID: req.ClientAlgoID, ImmediateTrigger: true}, err
 		}
 		return StopOrderResult{
 			ClientAlgoID: req.ClientAlgoID,
-			Uncertain:    isUncertainExchangeError(err),
+			Uncertain:    exchange.IsUncertainOrderError(err),
 		}, err
 	}
 	return StopOrderResult{
@@ -146,7 +145,7 @@ func (b *BinanceExchangeAdapter) MarketClose(ctx context.Context, req MarketClos
 	}
 	oid, avgPrice, execQty, err := b.Client.PlaceMarketClose(ctx, req.Symbol, exitSide, req.Qty, cid)
 	if err != nil {
-		return MarketCloseResult{Uncertain: isUncertainExchangeError(err)}, err
+		return MarketCloseResult{Uncertain: exchange.IsUncertainOrderError(err)}, err
 	}
 	return MarketCloseResult{
 		OrderID:     oid,
@@ -298,9 +297,13 @@ func (b *BinanceExchangeAdapter) FetchClosedTradePnL(ctx context.Context, req Cl
 
 	exitExecSide := model.ExecSideForExit(req.Side)
 	upperBound := endUTC.Add(5 * time.Second)
-	var exitQty, exitNotional, exitRealized, exitFee, entryFee decimal.Decimal
+	var exitQty, entryQty, exitNotional, exitRealized, exitFee, entryFee decimal.Decimal
 	var lastExitTime time.Time
 	takerRate := decimal.NewFromFloat(req.TakerFeeRate)
+	makerRate := decimal.NewFromFloat(req.MakerFeeRate)
+	if makerRate.LessThanOrEqual(decimal.Zero) {
+		makerRate = takerRate
+	}
 	for _, tr := range trades {
 		if tr.Time.Before(req.OpenTime.Add(-2 * time.Second)) {
 			continue
@@ -308,7 +311,7 @@ func (b *BinanceExchangeAdapter) FetchClosedTradePnL(ctx context.Context, req Cl
 		if tr.Time.After(upperBound) {
 			continue
 		}
-		isUSDTFee := tr.CommissionAsset == "" || strings.EqualFold(tr.CommissionAsset, "USDT")
+		isUSDFee := protection.IsUSDCommissionAsset(tr.CommissionAsset)
 		if strings.EqualFold(tr.Side, exitExecSide) {
 			tradeQty := tr.Qty
 			scale := decimal.NewFromInt(1)
@@ -325,7 +328,7 @@ func (b *BinanceExchangeAdapter) FetchClosedTradePnL(ctx context.Context, req Cl
 			exitQty = exitQty.Add(tradeQty)
 			exitNotional = exitNotional.Add(tr.Price.Mul(tradeQty))
 			exitRealized = exitRealized.Add(tr.RealizedPnL.Mul(scale))
-			if isUSDTFee {
+			if isUSDFee {
 				exitFee = exitFee.Add(tr.Commission.Mul(scale))
 			} else if takerRate.GreaterThan(decimal.Zero) {
 				exitFee = exitFee.Add(tr.Price.Mul(tradeQty).Mul(takerRate))
@@ -334,10 +337,29 @@ func (b *BinanceExchangeAdapter) FetchClosedTradePnL(ctx context.Context, req Cl
 				lastExitTime = tr.Time
 			}
 		} else {
-			if isUSDTFee {
-				entryFee = entryFee.Add(tr.Commission)
-			} else if takerRate.GreaterThan(decimal.Zero) {
-				entryFee = entryFee.Add(tr.Price.Mul(tr.Qty).Mul(takerRate))
+			tradeQty := tr.Qty
+			scale := decimal.NewFromInt(1)
+			if req.Qty.GreaterThan(decimal.Zero) {
+				rem := req.Qty.Sub(entryQty)
+				if rem.LessThanOrEqual(decimal.Zero) {
+					continue
+				}
+				if tradeQty.GreaterThan(rem) {
+					scale = rem.Div(tradeQty)
+					tradeQty = rem
+				}
+			}
+			entryQty = entryQty.Add(tradeQty)
+			if isUSDFee {
+				entryFee = entryFee.Add(tr.Commission.Mul(scale))
+			} else {
+				estRate := takerRate
+				if tr.Maker {
+					estRate = makerRate
+				}
+				if estRate.GreaterThan(decimal.Zero) {
+					entryFee = entryFee.Add(tr.Price.Mul(tradeQty).Mul(estRate))
+				}
 			}
 		}
 	}
@@ -373,61 +395,4 @@ func liveRecToQueryResult(rec *model.LiveOrderRecord) OrderQueryResult {
 		ExecutedQty:     rec.CumulativeFilledQty,
 		AvgPrice:        rec.AvgPrice,
 	}
-}
-
-func isUncertainExchangeError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		return true
-	}
-	var netErr net.Error
-	if errors.As(err, &netErr) {
-		return true
-	}
-	var apiErr *exchange.APIError
-	if errors.As(err, &apiErr) {
-		if apiErr.HTTPStatusCode == 503 || apiErr.HTTPStatusCode == 502 || apiErr.HTTPStatusCode == 504 || apiErr.HTTPStatusCode == 500 || apiErr.HTTPStatusCode == 408 {
-			return true
-		}
-		if apiErr.Code == -1007 || apiErr.Code == -1006 || apiErr.Code == -1001 || apiErr.Code == -1021 {
-			return true
-		}
-		if apiErr.HTTPStatusCode >= 400 && apiErr.HTTPStatusCode < 500 {
-			return false
-		}
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "timeout") ||
-		strings.Contains(msg, "http 503") ||
-		strings.Contains(msg, "http 502") ||
-		strings.Contains(msg, "http 504") ||
-		strings.Contains(msg, "connection reset") ||
-		strings.Contains(msg, "eof") ||
-		strings.Contains(msg, "unknown status")
-}
-
-func isOrderNotFoundError(err error) bool {
-	if err == nil {
-		return false
-	}
-	var apiErr *exchange.APIError
-	if errors.As(err, &apiErr) {
-		return apiErr.Code == -2013 || apiErr.Code == -2011
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "-2013") || strings.Contains(msg, "Order does not exist")
-}
-
-func isImmediateTriggerErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	var apiErr *exchange.APIError
-	if errors.As(err, &apiErr) && apiErr.Code == -2021 {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "-2021") || strings.Contains(msg, "would immediately trigger")
 }

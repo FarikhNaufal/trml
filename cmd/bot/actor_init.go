@@ -125,7 +125,8 @@ func (e *BotEngine) initActorDryRunBroker(ctx context.Context, allExitProfiles m
 			f, ok := e.exchangeFilters[symbol]
 			return f, ok
 		},
-		GetBestQuoteFn: e.getBestQuote,
+		GetBestQuoteFn:    e.getBestQuote,
+		GetFundingHoursFn: e.getFundingIntervalHours,
 		OnCooldownRecordedFn: func(symbol, strategyID string, closedAt time.Time, exitReason string) {
 			e.recordSymbolExitForStrategy(symbol, strategyID, closedAt, exitReason)
 		},
@@ -207,7 +208,8 @@ func (e *BotEngine) initActorLiveBroker(allExitProfiles map[string]protection.St
 			f, ok := e.exchangeFilters[symbol]
 			return f, ok
 		},
-		GetBestQuoteFn: e.getBestQuote,
+		GetBestQuoteFn:    e.getBestQuote,
+		GetFundingHoursFn: e.getFundingIntervalHours,
 		OnCooldownRecordedFn: func(symbol, strategyID string, closedAt time.Time, exitReason string) {
 			e.recordSymbolExitForStrategy(symbol, strategyID, closedAt, exitReason)
 		},

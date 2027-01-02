@@ -10,14 +10,6 @@ import (
 	"trml/internal/strategy"
 )
 
-// effectiveEvalTime normalizes Binance kline CloseTime (...59.999) by +1ms to the exact UTC boundary.
-func effectiveEvalTime(t time.Time) time.Time {
-	if t.UnixMilli()%1000 == 999 {
-		return t.Add(time.Millisecond)
-	}
-	return t
-}
-
 // BuildSymbolSnapshot builds the strategy evaluation MarketSnapshot for sym at simTime.
 func BuildSymbolSnapshot(
 	sym string,
@@ -45,8 +37,12 @@ func BuildSymbolSnapshot(
 		}
 	}
 
-	evalTime := effectiveEvalTime(simTime)
+	evalTime := model.NormalizeCloseTimeBoundary(simTime)
 	dynSpread := calculateDynamicSpread(cList, lastC.Close, baseSpreadPct)
+	var fundingUpdatedAt time.Time
+	if !math.IsNaN(fundingRate) && !math.IsInf(fundingRate, 0) {
+		fundingUpdatedAt = evalTime
+	}
 	snap := model.MarketSnapshot{
 		Symbol:             sym,
 		Filter:             filter,
@@ -57,7 +53,7 @@ func BuildSymbolSnapshot(
 		MarkPrice:          lastC.Close,
 		MarkPriceUpdatedAt: evalTime,
 		FundingRate:        fundingRate,
-		FundingUpdatedAt:   evalTime,
+		FundingUpdatedAt:   fundingUpdatedAt,
 		ClosedCandles:      cList,
 		LastExitTime:       exitInfo.time,
 		LastExitReason:     exitInfo.reason,

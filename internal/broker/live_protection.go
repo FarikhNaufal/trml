@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 	"trml/internal/broker/protection"
+	"trml/internal/exchange"
 	"trml/internal/model"
 )
 
@@ -172,7 +173,7 @@ func (b *BinanceLiveBroker) executeProtectionPlan(action model.ProtectionPlanAct
 			if slErr == nil && newSLOrderID != 0 {
 				break
 			}
-			if isImmediateTriggerError(slErr) {
+			if exchange.IsImmediateTriggerError(slErr) {
 				break
 			}
 			time.Sleep(time.Duration(attempt*300) * time.Millisecond)
@@ -656,7 +657,7 @@ func (b *BinanceLiveBroker) RepairFailedProtections(now time.Time) {
 		prot, hasProt := b.Protections[tgt.symbol]
 
 		if err != nil || newSLID == 0 {
-			immediateTrigger := isImmediateTriggerError(err)
+			immediateTrigger := exchange.IsImmediateTriggerError(err)
 			if immediateTrigger || isDefinitivePlacementReject(err) {
 				delete(b.ops.pendingRepairClientSL, tgt.symbol)
 			}
@@ -901,14 +902,6 @@ func (b *BinanceLiveBroker) RepairFailedProtections(now time.Time) {
 	}
 }
 
-func isImmediateTriggerError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "-2021") || strings.Contains(msg, "immediately trigger")
-}
-
 type slReplaceRequest struct {
 	symbol                  string
 	strategyID              string
@@ -1090,7 +1083,7 @@ func (b *BinanceLiveBroker) replaceStopLossAsync(req slReplaceRequest) {
 			if slErr == nil && newID != 0 {
 				break
 			}
-			if isImmediateTriggerError(slErr) {
+			if exchange.IsImmediateTriggerError(slErr) {
 				break
 			}
 			if attempt < attempts {
@@ -1145,10 +1138,7 @@ func (b *BinanceLiveBroker) replaceStopLossAsync(req slReplaceRequest) {
 				oldCanceledOrGone := true
 				if req.oldSLID != 0 && req.oldSLID != newID && b.CancelAlgoOrderFn != nil {
 					ctxC, cancelC := context.WithTimeout(context.Background(), 5*time.Second)
-					if cancelErr := b.CancelAlgoOrderFn(ctxC, req.symbol, req.oldSLID); cancelErr != nil &&
-						!strings.Contains(cancelErr.Error(), "Unknown order") &&
-						!strings.Contains(cancelErr.Error(), "Order does not exist") &&
-						!strings.Contains(cancelErr.Error(), "-2011") {
+					if cancelErr := b.CancelAlgoOrderFn(ctxC, req.symbol, req.oldSLID); cancelErr != nil && !exchange.IsOrderNotFoundError(cancelErr) {
 						oldCanceledOrGone = false
 						slog.Warn("live: failed to cancel superseded SL algo order; retaining old order mapping to recognize any race fill",
 							"symbol", req.symbol, "oldSLID", req.oldSLID, "newSLID", newID, "err", cancelErr)
@@ -1189,7 +1179,7 @@ func (b *BinanceLiveBroker) replaceStopLossAsync(req slReplaceRequest) {
 		b.LastAlgoFailTimes[req.symbol] = failAt
 		if req.markFailedOnErr {
 			if p, ok := b.Protections[req.symbol]; ok && p.PlanGeneration == req.generation {
-				if isImmediateTriggerError(slErr) && req.oldSLID != 0 {
+				if exchange.IsImmediateTriggerError(slErr) && req.oldSLID != 0 {
 					// Harga sudah menembus target SL (misal BE SL -2021): jangan timpa p.SLPrice atau buang SL lama.
 					slog.Warn("live: replacement SL rejected -2021 (price crossed trigger); retaining previous SL",
 						"symbol", req.symbol, "context", req.contextLabel, "targetSL", req.targetSL, "retainedSL", p.SLPrice)
@@ -1205,7 +1195,7 @@ func (b *BinanceLiveBroker) replaceStopLossAsync(req slReplaceRequest) {
 		var emgQty decimal.Decimal
 		var emgReason, emgDetail string
 		var runEmgClose bool
-		if req.closeOnImmediateTrigger && isImmediateTriggerError(slErr) && b.EmergencyMarketCloseFn != nil {
+		if req.closeOnImmediateTrigger && exchange.IsImmediateTriggerError(slErr) && b.EmergencyMarketCloseFn != nil {
 			posQty, stillActive := b.ActivePositions[req.symbol]
 			posSide := b.PositionSides[req.symbol]
 			entryPrice := b.PositionEntryPrices[req.symbol]
@@ -1214,9 +1204,7 @@ func (b *BinanceLiveBroker) replaceStopLossAsync(req slReplaceRequest) {
 			p, hasProt := b.Protections[req.symbol]
 			if stillActive && posQty.GreaterThan(decimal.Zero) && posSide != "" && ownerOK && hasProt && p.PlanGeneration == req.generation {
 				closingReason := "EMERGENCY_CLOSE_SL_BREACHED"
-				if entryPrice.GreaterThan(decimal.Zero) &&
-					((posSide == model.SideLong && req.targetSL.GreaterThanOrEqual(entryPrice)) ||
-						(posSide == model.SideShort && req.targetSL.LessThanOrEqual(entryPrice))) {
+				if protection.IsSLAtOrBeyondBreakEven(posSide, entryPrice, req.targetSL) {
 					closingReason = "TRAILING_STOP"
 				}
 				if req.strategyID != "" {
@@ -1511,7 +1499,7 @@ func (b *BinanceLiveBroker) UpdateStrategyTrailingSL(symbol, strategyID string, 
 			tickSize = ef.TickSize
 		}
 	}
-	qSL, okCheck := quantizeAndCheckMonotonicSL(side, prot.SLPrice, candSL, currentPrice, b.LastMarkPrices[symbol], tickSize)
+	qSL, okCheck := protection.QuantizeAndCheckMonotonicSL(side, prot.SLPrice, candSL, currentPrice, b.LastMarkPrices[symbol], tickSize)
 	if !okCheck {
 		b.Mu.Unlock()
 		return false

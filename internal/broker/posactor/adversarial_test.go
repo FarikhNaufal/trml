@@ -187,6 +187,10 @@ func TestAdversarial_P001_StaleRepairAfterNewerTrailACKNeverRollsBackSL(t *testi
 	close(release)
 	actor.WaitIdle()
 
+	// Advance mark price to 105 so profit-side trailing SL 101 does not cross LastMarkPrice.
+	actor.OnRealtimeTick("SOLUSDT", 0, 0, 105, 0, 0, false, now.Add(time.Second))
+	actor.WaitIdle()
+
 	// Now position is Protected at 95 -> trail cleanly to 101.
 	if !actor.UpdateStrategyTrailingSL("SOLUSDT", "SLV6_H8TREND_L", decimal.NewFromInt(101), decimal.NewFromInt(105)) {
 		t.Fatal("expected trailing SL to succeed once initial stop confirmed")
@@ -453,12 +457,21 @@ func TestAdversarial_P101_ImmediateTriggerMinus2021TriggersGuardedClose(t *testi
 		t.Fatalf("submit failed: %v", err)
 	}
 
+	// Advance mark price to 102 so candidate trailing SL 101 is initially valid before in-flight drop to 100.
+	actor.OnRealtimeTick("SOLUSDT", 0, 0, 102, 0, 0, false, now.Add(time.Second))
+	actor.WaitIdle()
+
 	faulty.onPlaceStop = func(ctx context.Context, req StopOrderRequest) (bool, StopOrderResult, error) {
+		actor.callSync(func(st *actorState) {
+			if p := st.sym("SOLUSDT").Position; p != nil {
+				p.LastMarkPrice = decimal.NewFromInt(100)
+			}
+		})
 		return true, StopOrderResult{ImmediateTrigger: true, ClientAlgoID: req.ClientAlgoID}, errors.New("APIError code=-2021: Order would immediately trigger")
 	}
 
-	// Current mark 100 <= candidate trailing SL 101 -> triggers emergency MarketClose!
-	actor.UpdateStrategyTrailingSL("SOLUSDT", "SLV6_H8TREND_L", decimal.NewFromInt(101), decimal.NewFromInt(100))
+	// Candidate trailing SL 101 is valid at currentPrice 102, then mark drops to 100 in-flight -> -2021 triggers emergency MarketClose!
+	actor.UpdateStrategyTrailingSL("SOLUSDT", "SLV6_H8TREND_L", decimal.NewFromInt(101), decimal.NewFromInt(102))
 	actor.WaitIdle()
 
 	snap := actor.InspectSymbol("SOLUSDT")

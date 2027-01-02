@@ -170,7 +170,7 @@ func SelectLiquidUniverse(
 			res.Diagnostics.BookMissing++
 			continue
 		}
-		spreadPct := ((bk.BestAsk - bk.BestBid) / bk.BestBid) * 100.0
+		spreadPct := model.SpreadPct(bk.BestBid, bk.BestAsk)
 		if cfg.MaxSpreadPct > 0 && spreadPct > cfg.MaxSpreadPct {
 			res.Diagnostics.SpreadRejected++
 			continue

@@ -12,6 +12,7 @@ import (
 
 	"github.com/shopspring/decimal"
 	"trml/internal/broker/protection"
+	"trml/internal/exchange"
 	"trml/internal/model"
 )
 
@@ -48,6 +49,7 @@ type Config struct {
 	NowFn                  func() time.Time
 	GetExchangeFilterFn    func(symbol string) (model.ExchangeFilter, bool)
 	GetBestQuoteFn         func(symbol string) (float64, float64, bool)
+	GetFundingHoursFn      func(symbol string) float64
 	OnTradeClosedFn        func(rec ClosedTradeEvent)
 	OnCooldownRecordedFn   func(symbol, strategyID string, closedAt time.Time, exitReason string)
 	OnPeakStateChangedFn   func(peakEquity decimal.Decimal, tripped bool)
@@ -87,8 +89,18 @@ type actorState struct {
 	accountRefreshSeq     uint64
 	lastAppliedRefreshSeq uint64
 	lastWSAccountTime     time.Time
+	lastWSOrderTime       time.Time
+	wsAccountSeq          uint64
+	symbolMutationSeq     uint64
 
 	nextStopPlanSeq uint64
+}
+
+func (st *actorState) markSymbolMutated(s *SymbolState) {
+	if s != nil {
+		s.StateVersion++
+	}
+	st.symbolMutationSeq++
 }
 
 // Actor is the single-goroutine Position Owner Actor implementing Stage 5 FSM rules.
@@ -147,7 +159,7 @@ func NewActor(cfg Config, adapter ExchangeAdapter, store StateStore) *Actor {
 		symbols:             make(map[string]*SymbolState),
 		sessionEpochDay:     now.Unix() / 86400,
 		sessionStartEquity:  initEq,
-		weekStartEpochDay:   utcWeekStartEpochDay(now),
+		weekStartEpochDay:   protection.UTCWeekStartEpochDay(now),
 		weekStartEquity:     initEq,
 		walletBalance:       initEq,
 		availableBalance:    initEq,
@@ -382,14 +394,33 @@ func (st *actorState) recomputeUnrealizedPnL() {
 		}
 		total = total.Add(s.Position.UnrealizedPnL)
 	}
-	if st.actor.adapter != nil && st.actor.adapter.IsSimulated() {
+	if st.bootReconciled || (st.actor.adapter != nil && st.actor.adapter.IsSimulated()) {
 		st.unrealizedPnL = total
 	}
 }
 
+func (st *actorState) pureRealizedEquity() decimal.Decimal {
+	pure := st.walletBalance
+	if st.actor.adapter != nil && st.actor.adapter.IsSimulated() {
+		for _, s := range st.symbols {
+			p := s.Position
+			if p == nil || p.Qty.LessThanOrEqual(decimal.Zero) {
+				continue
+			}
+			entryFeeRem := p.EntryFee
+			if p.InitialQty.GreaterThan(p.Qty) && p.InitialQty.GreaterThan(decimal.Zero) {
+				entryFeeRem = p.EntryFee.Mul(p.Qty).Div(p.InitialQty)
+			}
+			// Cashflow convention: FundingPaid < 0 means paid out of wallet, so subtracting adds it back.
+			pure = pure.Add(entryFeeRem).Sub(p.FundingPaid)
+		}
+	}
+	return pure
+}
+
 func (st *actorState) rollSessionIfNeeded(now time.Time) {
 	day := now.UTC().Unix() / 86400
-	week := utcWeekStartEpochDay(now)
+	week := protection.UTCWeekStartEpochDay(now)
 	effEq := st.effectiveEquity()
 
 	if st.sessionEpochDay != day {
@@ -423,36 +454,28 @@ func (st *actorState) evaluateAllBreakers(now time.Time) (dailyHit, weeklyHit, p
 	effEq := st.effectiveEquity()
 
 	dailyHit = st.dailyTripped
-	if st.actor.cfg.MaxDailyDrawdownPct < 0 && st.sessionStartEquity.GreaterThan(decimal.Zero) && effEq.GreaterThanOrEqual(decimal.Zero) {
-		dd := effEq.Sub(st.sessionStartEquity).Div(st.sessionStartEquity).InexactFloat64()
-		if dd <= st.actor.cfg.MaxDailyDrawdownPct {
-			st.dailyTripped = true
-			dailyHit = true
-		}
+	if breached, _ := protection.EvaluatePeriodDrawdownBreach(st.dailyTripped, st.sessionStartEquity, effEq, st.actor.cfg.MaxDailyDrawdownPct); breached {
+		st.dailyTripped = true
+		dailyHit = true
 	}
 
 	weeklyHit = st.weeklyTripped
-	if st.actor.cfg.MaxWeeklyDrawdownPct < 0 && st.weekStartEquity.GreaterThan(decimal.Zero) && effEq.GreaterThanOrEqual(decimal.Zero) {
-		dd := effEq.Sub(st.weekStartEquity).Div(st.weekStartEquity).InexactFloat64()
-		if dd <= st.actor.cfg.MaxWeeklyDrawdownPct {
-			st.weeklyTripped = true
-			weeklyHit = true
-		}
+	if breached, _ := protection.EvaluateWeeklyDrawdownBreach(st.weeklyTripped, st.weekStartEquity, effEq, st.actor.cfg.MaxWeeklyDrawdownPct); breached {
+		st.weeklyTripped = true
+		weeklyHit = true
 	}
 
 	peakChanged := false
 	prevPeakTripped := st.peakTripped
-	if effEq.GreaterThan(st.peakEquity) {
-		st.peakEquity = effEq
+	newPeak, ddFrac := protection.UpdatePeakAndDrawdownPct(st.peakEquity, effEq)
+	if !newPeak.Equal(st.peakEquity) {
+		st.peakEquity = newPeak
 		peakChanged = true
 	}
 	peakHit = st.peakTripped
-	if st.peakEquity.GreaterThan(decimal.Zero) && effEq.GreaterThanOrEqual(decimal.Zero) {
-		dd := effEq.Sub(st.peakEquity).Div(st.peakEquity).InexactFloat64()
-		if dd <= st.actor.cfg.MaxPeakDrawdownPct {
-			st.peakTripped = true
-			peakHit = true
-		}
+	if st.peakEquity.GreaterThan(decimal.Zero) && st.actor.cfg.MaxPeakDrawdownPct < 0 && -ddFrac <= st.actor.cfg.MaxPeakDrawdownPct {
+		st.peakTripped = true
+		peakHit = true
 	}
 	if peakChanged || st.peakTripped != prevPeakTripped {
 		peakSnap := st.peakEquity
@@ -565,6 +588,7 @@ func (st *actorState) riskSnapshot() RiskStateSnapshot {
 		PeakEquity:           st.peakEquity,
 		PeakBreakerTripped:   st.peakTripped,
 		WalletBalance:        st.walletBalance,
+		PureRealizedEquity:   st.pureRealizedEquity(),
 		EffectiveEquity:      st.effectiveEquity(),
 		AvailableBalance:     st.availableBalance,
 		DailyOrdersEpochDay:  st.dailyOrdersEpochDay,
@@ -652,6 +676,7 @@ func (st *actorState) resetSymbolToIdle(s *SymbolState) {
 	s.StopPlan = nil
 	s.PendingExit = nil
 	s.Generation++
+	st.markSymbolMutated(s)
 }
 
 // SubmitEntry validates breakers + single-door hard caps, applies GTX pre-repeg & -5022 retry,
@@ -665,7 +690,7 @@ func (a *Actor) SubmitEntry(intent model.OrderIntent) (bool, error) {
 	}
 	intent.Symbol = strings.ToUpper(strings.TrimSpace(intent.Symbol))
 	intent.StrategyID = normalizeStrategyID(intent.StrategyID)
-	intent.EntryOrderType = effectiveOrderType(intent.EntryOrderType, a.cfg.EntryOrderType)
+	intent.EntryOrderType = protection.NormalizeEntryOrderType(intent.EntryOrderType, a.cfg.EntryOrderType)
 	origLimit := intent.LimitPrice
 
 	// Pre-repeg crossing LIMIT orders when BBO and exchange filter are available.
@@ -679,15 +704,21 @@ func (a *Actor) SubmitEntry(intent model.OrderIntent) (bool, error) {
 		maxRepegDriftPct = protection.DefaultMaxEntryRepegDriftPct
 	}
 	attempt := 0
-	if intent.EntryOrderType == "LIMIT" && maxRepegAttempts > 0 && a.cfg.GetBestQuoteFn != nil && a.cfg.GetExchangeFilterFn != nil {
-		if bid, ask, okQ := a.cfg.GetBestQuoteFn(intent.Symbol); okQ && protection.WouldCrossMakerBook(intent.Side, intent.LimitPrice, bid, ask) {
-			if flt, okF := a.cfg.GetExchangeFilterFn(intent.Symbol); okF {
-				repegged, okR, rReason := protection.RepegLimitEntryIntent(intent, origLimit, bid, ask, flt, maxRepegDriftPct)
-				if !okR {
-					return false, fmt.Errorf("gtx pre-repeg failed for %s: %s", intent.Symbol, rReason)
+	if intent.EntryOrderType == "LIMIT" && a.cfg.GetBestQuoteFn != nil {
+		if bid, ask, okQ := a.cfg.GetBestQuoteFn(intent.Symbol); okQ && bid > 0 && ask > 0 &&
+			protection.WouldCrossMakerBook(intent.Side, intent.LimitPrice, bid, ask) {
+			if maxRepegAttempts <= 0 {
+				return false, fmt.Errorf("posactor: limit entry crossed spread before submit (bid=%v ask=%v limit=%s)", bid, ask, intent.LimitPrice)
+			}
+			if a.cfg.GetExchangeFilterFn != nil {
+				if flt, okF := a.cfg.GetExchangeFilterFn(intent.Symbol); okF {
+					repegged, okR, rReason := protection.RepegLimitEntryIntent(intent, origLimit, bid, ask, flt, maxRepegDriftPct)
+					if !okR {
+						return false, fmt.Errorf("gtx pre-repeg failed for %s: %s", intent.Symbol, rReason)
+					}
+					intent = repegged
+					attempt = 1
 				}
-				intent = repegged
-				attempt = 1
 			}
 		}
 	}
@@ -753,6 +784,7 @@ func (a *Actor) SubmitEntry(intent model.OrderIntent) (bool, error) {
 			resErr = err
 			return
 		}
+		st.markSymbolMutated(s)
 		reserved = true
 	})
 	if !ok {
@@ -782,6 +814,7 @@ func (a *Actor) SubmitEntry(intent model.OrderIntent) (bool, error) {
 			return
 		}
 		_ = s.transitionOrder(OrderStateSubmitted)
+		st.markSymbolMutated(s)
 	})
 
 	if a.adapter == nil {
@@ -801,29 +834,59 @@ func (a *Actor) SubmitEntry(intent model.OrderIntent) (bool, error) {
 		cancel()
 
 		if placeErr != nil && !placeRes.Uncertain && intent.EntryOrderType == "LIMIT" &&
-			strings.Contains(placeErr.Error(), "-5022") && attempt+1 < maxTotalAttempts &&
+			exchange.IsGTXPostOnlyError(placeErr) && attempt+1 < maxTotalAttempts &&
 			a.cfg.GetBestQuoteFn != nil && a.cfg.GetExchangeFilterFn != nil {
 			bid, ask, okQ := a.cfg.GetBestQuoteFn(intent.Symbol)
 			flt, okF := a.cfg.GetExchangeFilterFn(intent.Symbol)
 			if okQ && okF {
-				if repegged, okR, _ := protection.RepegLimitEntryIntent(intent, origLimit, bid, ask, flt, maxRepegDriftPct); okR {
-					attempt++
-					intent = repegged
+				if repegged, okR, _ := protection.RepegLimitEntryAfterReject(intent, origLimit, bid, ask, flt, maxRepegDriftPct); okR {
+					oldCID := intent.ClientOrderID
+					repegged.ClientOrderID = model.FormatClientID("live_repeg", intent.Symbol, a.now())
+					stillEligible := false
+					a.callSync(func(st *actorState) {
+						s := st.sym(intent.Symbol)
+						stillEligible = s.Generation == gen && s.EntryOrder != nil && s.EntryOrder.ClientOrderID == oldCID && !s.EntryOrder.State.IsTerminal()
+					})
+					if !stillEligible {
+						break
+					}
 					if a.store != nil {
-						if sErr := a.store.SaveEntryIntentSync(context.Background(), intent); sErr != nil {
+						if sErr := a.store.SaveEntryIntentSync(context.Background(), repegged); sErr != nil {
 							placeErr = fmt.Errorf("posactor: failed to persist repegged entry intent: %w", sErr)
 							break
 						}
 					}
+					canRetry := false
 					a.callSync(func(st *actorState) {
 						s := st.sym(intent.Symbol)
-						if s.Generation == gen && s.EntryOrder != nil && s.EntryOrder.ClientOrderID == intent.ClientOrderID {
-							s.EntryOrder.LimitPrice = intent.LimitPrice
-							s.EntryOrder.SLPrice = intent.SLPrice
-							s.EntryOrder.InitialSLPrice = intent.SLPrice
-							s.EntryOrder.TPPrice = intent.TPPrice
+						if s.Generation != gen || s.EntryOrder == nil || s.EntryOrder.ClientOrderID != oldCID || s.EntryOrder.State.IsTerminal() {
+							return
 						}
+						s.recordClosedOrder(oldCID, placeRes.ExchangeOrderID, a.now())
+						s.EntryOrder.ClientOrderID = repegged.ClientOrderID
+						s.EntryOrder.ExchangeOrderID = 0
+						s.EntryOrder.LimitPrice = repegged.LimitPrice
+						s.EntryOrder.RefPrice = repegged.LimitPrice
+						s.EntryOrder.SLPrice = repegged.SLPrice
+						s.EntryOrder.InitialSLPrice = repegged.SLPrice
+						s.EntryOrder.TPPrice = repegged.TPPrice
+						st.markSymbolMutated(s)
+						canRetry = true
 					})
+					if !canRetry {
+						if a.store != nil {
+							store := a.store
+							newCID := repegged.ClientOrderID
+							a.enqueueDB(func() { _ = store.DeleteEntryIntent(context.Background(), newCID) })
+						}
+						break
+					}
+					if a.store != nil {
+						store := a.store
+						a.enqueueDB(func() { _ = store.DeleteEntryIntent(context.Background(), oldCID) })
+					}
+					attempt++
+					intent = repegged
 					continue
 				}
 			}
@@ -863,6 +926,7 @@ func (a *Actor) SubmitEntry(intent model.OrderIntent) (bool, error) {
 				// Rule #2: Uncertain placement enters UNKNOWN and retains slot/heat/intent!
 				_ = s.transitionOrder(OrderStateUnknown)
 				ord.UncertainReason = placeErr.Error()
+				st.markSymbolMutated(s)
 				st.dailyOrdersCount++
 				dailyCount = st.dailyOrdersCount
 				epochDay = st.dailyOrdersEpochDay
@@ -896,6 +960,7 @@ func (a *Actor) SubmitEntry(intent model.OrderIntent) (bool, error) {
 		if placeRes.MissingFillDetails {
 			_ = s.transitionOrder(OrderStateUnknown)
 			ord.UncertainReason = "market_missing_fill_details"
+			st.markSymbolMutated(s)
 			needQueryImmediate = true
 			accepted = true
 			return
@@ -910,6 +975,7 @@ func (a *Actor) SubmitEntry(intent model.OrderIntent) (bool, error) {
 		if err := s.transitionOrder(OrderStateActive); err == nil {
 			st.emitOrderLifecycleAsync(ord, "SUBMITTED", "", now)
 		}
+		st.markSymbolMutated(s)
 		accepted = true
 	})
 
@@ -938,13 +1004,6 @@ func normalizeOrphanPolicy(p string) string {
 	default:
 		return "PROTECT_ONLY"
 	}
-}
-
-func utcWeekStartEpochDay(now time.Time) int64 {
-	u := now.UTC()
-	daysSinceMonday := (int(u.Weekday()) + 6) % 7
-	monday := time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -daysSinceMonday)
-	return monday.Unix() / 86400
 }
 
 func fallbackStopPrice(side model.Side, entryPrice decimal.Decimal) decimal.Decimal {

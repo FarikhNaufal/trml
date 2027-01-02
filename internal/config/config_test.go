@@ -839,3 +839,102 @@ func TestConfig_RejectsStage4AndDrawdownTyposInProcessEnv(t *testing.T) {
 		})
 	}
 }
+
+func TestConfig_Batch3PrecedenceNoBleedAndDockerQuotes(t *testing.T) {
+	savedEnv := os.Environ()
+	t.Cleanup(func() {
+		os.Clearenv()
+		for _, kv := range savedEnv {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				_ = os.Setenv(k, v)
+			}
+		}
+	})
+
+	tmpDir := t.TempDir()
+	fileA := filepath.Join(tmpDir, "a.env")
+	if err := os.WriteFile(fileA, []byte(strings.Join([]string{
+		`DRY_RUN_MODE="true"`,
+		`RISK_PER_TRADE_PCT='0.02'`,
+		`MAX_SLOTS=9`,
+		`WEB_BIND_HOST="0.0.0.0"`,
+		`BINANCE_API_KEY="quoted_key_#123"`,
+	}, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Process env MUST win over fileA, and fileA MUST NOT bleed into os.Environ().
+	os.Clearenv()
+	_ = os.Setenv("RISK_PER_TRADE_PCT", "0.005")
+	_ = os.Setenv("MAX_SLOTS", "4")
+	cfgA, err := LoadConfigFile(fileA)
+	if err != nil {
+		t.Fatalf("LoadConfigFile(fileA): %v", err)
+	}
+	if cfgA.RiskPerTradePct.String() != "0.005" || cfgA.MaxSlots != 4 {
+		t.Fatalf("expected process env precedence risk=0.005 slots=4, got risk=%s slots=%d", cfgA.RiskPerTradePct, cfgA.MaxSlots)
+	}
+	if !cfgA.DryRun || cfgA.WebBindHost != "0.0.0.0" || cfgA.APIKey != "quoted_key_#123" {
+		t.Fatalf("unexpected Docker-quote parsing: dry=%v bind=%q apiKey=%q", cfgA.DryRun, cfgA.WebBindHost, cfgA.APIKey)
+	}
+	if got := os.Getenv("WEB_BIND_HOST"); got != "" {
+		t.Fatalf("expected zero os.Setenv bleed from LoadConfigFile, got WEB_BIND_HOST=%q", got)
+	}
+
+	// Process env Docker-quoted values parse cleanly too.
+	os.Clearenv()
+	_ = os.Setenv("DRY_RUN_MODE", `"true"`)
+	_ = os.Setenv("RISK_PER_TRADE_PCT", `'0.0075'`)
+	_ = os.Setenv("WEB_BIND_HOST", `"127.0.0.1"`)
+	_ = os.Setenv("BINANCE_API_KEY", `"env_key_#999"`)
+	cfgProc, err := LoadConfigFile("")
+	if err != nil {
+		t.Fatalf("LoadConfigFile with quoted process env: %v", err)
+	}
+	if !cfgProc.DryRun || cfgProc.RiskPerTradePct.String() != "0.0075" || cfgProc.WebBindHost != "127.0.0.1" || cfgProc.APIKey != "env_key_#999" {
+		t.Fatalf("unexpected quoted process env parse: dry=%v risk=%s bind=%q key=%q", cfgProc.DryRun, cfgProc.RiskPerTradePct, cfgProc.WebBindHost, cfgProc.APIKey)
+	}
+}
+
+func TestBatch4_QuotedHashWithTrailingCommentAndEmptySecretOverride(t *testing.T) {
+	savedEnv := os.Environ()
+	t.Cleanup(func() {
+		os.Clearenv()
+		for _, kv := range savedEnv {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				_ = os.Setenv(k, v)
+			}
+		}
+	})
+
+	tmp := t.TempDir()
+	envPath := filepath.Join(tmp, "b4.env")
+	if err := os.WriteFile(envPath, []byte(strings.Join([]string{
+		`DRY_RUN_MODE="true"`,
+		`BINANCE_SECRET_KEY="abc#def" # prod key comment`,
+		`ALERT_WEBHOOK_URL='https://hook/a#b' # alert comment`,
+		`DASHBOARD_PIN="pin#1" # rotated`,
+	}, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	os.Clearenv()
+	cfg, err := LoadConfigFile(envPath)
+	if err != nil {
+		t.Fatalf("LoadConfigFile: %v", err)
+	}
+	if cfg.SecretKey != "abc#def" || cfg.AlertWebhookURL != "https://hook/a#b" || cfg.DashboardPIN != "pin#1" {
+		t.Fatalf("expected quoted '#' preserved with trailing comment, got secret=%q hook=%q pin=%q",
+			cfg.SecretKey, cfg.AlertWebhookURL, cfg.DashboardPIN)
+	}
+
+	// Explicitly empty process env for clearable secret MUST override file value instead of falling through.
+	_ = os.Setenv("DASHBOARD_PIN", "")
+	cfgCleared, err := LoadConfigFile(envPath)
+	if err != nil {
+		t.Fatalf("LoadConfigFile with cleared DASHBOARD_PIN: %v", err)
+	}
+	if cfgCleared.DashboardPIN != "" {
+		t.Fatalf("expected empty process env DASHBOARD_PIN to clear file value, got %q", cfgCleared.DashboardPIN)
+	}
+}

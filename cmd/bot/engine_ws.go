@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -274,8 +275,10 @@ func (e *BotEngine) applyMarketStreamUpdateLocked(parentCtx context.Context, act
 				st.Mu.Lock()
 				st.MarkPrice = markPrice
 				st.MarkPriceUpdatedAt = now
-				st.FundingRate = fundingRate
-				st.FundingUpdatedAt = now
+				if !math.IsNaN(fundingRate) && !math.IsInf(fundingRate, 0) {
+					st.FundingRate = fundingRate
+					st.FundingUpdatedAt = now
+				}
 				bestBid = st.BestBid
 				bestAsk = st.BestAsk
 				st.Mu.Unlock()

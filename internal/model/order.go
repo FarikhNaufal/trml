@@ -295,19 +295,20 @@ type LivePosition struct {
 
 // OrderTradeUpdateEvent carries full parsed execution metadata from Binance ORDER_TRADE_UPDATE stream.
 type OrderTradeUpdateEvent struct {
-	ClientOrderID   string
-	ExchangeOrderID int64
-	Symbol          string
-	OrderSide       Side
-	Status          OrderLifecycleStatus
-	CumFilledQty    decimal.Decimal
-	LastFilledQty   decimal.Decimal
-	AvgPrice        decimal.Decimal
-	RealizedProfit  decimal.Decimal
-	Commission      decimal.Decimal
-	CommissionAsset string
-	IsMaker         bool
-	HasFillMeta     bool
+	ClientOrderID     string
+	ExchangeOrderID   int64
+	Symbol            string
+	OrderSide         Side
+	Status            OrderLifecycleStatus
+	CumFilledQty      decimal.Decimal
+	LastFilledQty     decimal.Decimal
+	AvgPrice          decimal.Decimal
+	RealizedProfit    decimal.Decimal
+	Commission        decimal.Decimal
+	CommissionAsset   string
+	IsMaker           bool
+	HasFillMeta       bool
+	ExchangeEventTime time.Time // Authoritative exchange E/T timestamp for out-of-order WS guards
 }
 
 // AccountUpdateEvent distinguishes partial WebSocket ACCOUNT_UPDATE deltas from full REST snapshots.

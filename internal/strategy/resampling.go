@@ -28,19 +28,12 @@ func (r BTC4hRegime) String() string {
 	}
 }
 
-func normalizeBoundaryTime(t time.Time) time.Time {
-	if !t.IsZero() && t.UnixMilli()%1000 == 999 {
-		return t.Add(time.Millisecond)
-	}
-	return t
-}
-
 // Is8HourCloseTimestamp reports whether t falls on an exact UTC 8h bar boundary (00:00, 08:00, 16:00).
 func Is8HourCloseTimestamp(t time.Time) bool {
 	if t.IsZero() {
 		return false
 	}
-	norm := normalizeBoundaryTime(t).UTC()
+	norm := model.NormalizeCloseTimeBoundary(t).UTC()
 	return norm.Hour()%8 == 0 && norm.Minute() == 0 && norm.Second() == 0
 }
 
@@ -49,7 +42,7 @@ func Is4HourCloseTimestamp(t time.Time) bool {
 	if t.IsZero() {
 		return false
 	}
-	norm := normalizeBoundaryTime(t).UTC()
+	norm := model.NormalizeCloseTimeBoundary(t).UTC()
 	return norm.Hour()%4 == 0 && norm.Minute() == 0 && norm.Second() == 0
 }
 
@@ -58,14 +51,16 @@ func Is2HourCloseTimestamp(t time.Time) bool {
 	if t.IsZero() {
 		return false
 	}
-	norm := normalizeBoundaryTime(t).UTC()
+	norm := model.NormalizeCloseTimeBoundary(t).UTC()
 	return norm.Hour()%2 == 0 && norm.Minute() == 0 && norm.Second() == 0
 }
 
 type intervalResampleBucket struct {
-	candle   model.Candle
-	count    int
-	seenOpen map[int64]bool
+	candle        model.Candle
+	count         int
+	seenOpen      map[int64]bool
+	firstOpenTime time.Time
+	lastOpenTime  time.Time
 }
 
 func resampleCompletedIntervalStrict(candles []model.Candle, targetDur, expectedSubStep time.Duration) []model.Candle {
@@ -317,7 +312,9 @@ func resampleCompletedIntervalStrictMap(candles []model.Candle, targetDur, expec
 					QuoteVolumeUSDT:   quoteVol,
 					TakerBuyQuoteUSDT: takerQuote,
 				},
-				seenOpen: make(map[int64]bool, capSeen),
+				seenOpen:      make(map[int64]bool, capSeen),
+				firstOpenTime: ref,
+				lastOpenTime:  ref,
 			}
 			if !c.OpenTime.IsZero() {
 				b.seenOpen[c.OpenTime.UTC().UnixMilli()] = true
@@ -336,13 +333,20 @@ func resampleCompletedIntervalStrictMap(candles []model.Candle, targetDur, expec
 			b.seenOpen[ms] = true
 		}
 
+		if ref.Before(b.firstOpenTime) {
+			b.candle.Open = c.Open
+			b.firstOpenTime = ref
+		}
 		if c.High > b.candle.High {
 			b.candle.High = c.High
 		}
 		if c.Low < b.candle.Low {
 			b.candle.Low = c.Low
 		}
-		b.candle.Close = c.Close
+		if ref.After(b.lastOpenTime) || (ref.Equal(b.lastOpenTime) && cClose.After(b.candle.CloseTime)) {
+			b.candle.Close = c.Close
+			b.lastOpenTime = ref
+		}
 		if cClose.After(b.candle.CloseTime) {
 			b.candle.CloseTime = cClose
 		}

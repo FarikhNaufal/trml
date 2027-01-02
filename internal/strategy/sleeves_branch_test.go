@@ -29,30 +29,6 @@ func buildTest15mSubCandles(start time.Time, numBars15m int, closeFn func(i int)
 	return out
 }
 
-func buildTest4hBreakoutBars(count int, endUTC time.Time, qv, trigQV float64) []model.Candle {
-	out := make([]model.Candle, count)
-	for i := 0; i < count; i++ {
-		px := 100.0 + float64(i)*0.20
-		curQV := qv
-		if i == count-1 {
-			px = out[i-1].High + 4.0
-			curQV = trigQV
-		}
-		openT := endUTC.Add(time.Duration(i-count) * 4 * time.Hour)
-		out[i] = model.Candle{
-			OpenTime:        openT,
-			CloseTime:       openT.Add(4*time.Hour - time.Millisecond),
-			Open:            px - 0.5,
-			High:            px + 0.6,
-			Low:             px - 0.8,
-			Close:           px,
-			VolumeBase:      curQV / px,
-			QuoteVolumeUSDT: curQV,
-		}
-	}
-	return out
-}
-
 func TestEvaluateSleeve_DispatchAndFailClosed(t *testing.T) {
 	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
 	listTime := now.AddDate(-1, 0, 0)

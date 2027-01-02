@@ -14,20 +14,12 @@ import (
 
 type klineFetchFunc func(ctx context.Context, symbol, interval string, limit int) ([]model.Candle, error)
 
-func effectiveCandleCloseUTC(c model.Candle) time.Time {
-	ct := c.CloseTime.UTC()
-	if !ct.IsZero() && ct.UnixMilli()%1000 == 999 {
-		return ct.Add(time.Millisecond)
-	}
-	return ct
-}
-
 func findMarkoutCloseAtOrAfter(closedBars []model.Candle, target time.Time) (float64, bool) {
 	for _, c := range closedBars {
 		if c.Close <= 0 || math.IsNaN(c.Close) || math.IsInf(c.Close, 0) {
 			continue
 		}
-		effClose := effectiveCandleCloseUTC(c)
+		effClose := model.NormalizeCloseTimeBoundary(c.CloseTime.UTC())
 		if !effClose.Before(target) {
 			return c.Close, true
 		}
@@ -93,7 +85,7 @@ func resolvePendingOrderMarkouts(
 			if c.CloseTime.IsZero() || c.Close <= 0 {
 				continue
 			}
-			if !effectiveCandleCloseUTC(c).After(now) {
+			if !model.NormalizeCloseTimeBoundary(c.CloseTime.UTC()).After(now) {
 				closed = append(closed, c)
 			}
 		}

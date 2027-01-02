@@ -140,6 +140,7 @@ type ClosedTradeLookupRequest struct {
 	MFE           float64
 	SignalAuditID int64
 	ExitReason    string
+	MakerFeeRate  float64
 	TakerFeeRate  float64
 }
 
@@ -239,6 +240,7 @@ type RiskStateSnapshot struct {
 	PeakEquity           decimal.Decimal
 	PeakBreakerTripped   bool
 	WalletBalance        decimal.Decimal
+	PureRealizedEquity   decimal.Decimal
 	EffectiveEquity      decimal.Decimal
 	AvailableBalance     decimal.Decimal
 	DailyOrdersEpochDay  int64
@@ -280,8 +282,6 @@ type StateStore interface {
 	RecordTradeClose(ctx context.Context, rec ClosedTradeEvent, risk RiskStateSnapshot) error
 	SaveDailyOrderCount(ctx context.Context, epochDay int64, count int) error
 	SavePeakState(ctx context.Context, peakEquity decimal.Decimal, breakerTripped bool) error
-	SaveDailyState(ctx context.Context, epochDay int64, startEq, realEq decimal.Decimal, tripped bool) error
-	SaveWeeklyState(ctx context.Context, weekStartEpochDay int64, startEq, realEq decimal.Decimal, tripped bool) error
 	RecordSlippage(ctx context.Context, rec model.ExecutionSlippageRecord) error
 	UpsertOrderLifecycle(ctx context.Context, rec model.ExecutionOrderLifecycle) error
 }

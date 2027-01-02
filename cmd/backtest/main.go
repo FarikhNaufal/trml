@@ -742,8 +742,11 @@ func loadCandlesParallel(
 }
 
 func isCompoundingConfigured(envPath string) bool {
-	if os.Getenv("EQUITY_MODE_COMPOUNDING") == "true" {
-		return true
+	if raw, ok := os.LookupEnv("EQUITY_MODE_COMPOUNDING"); ok {
+		v := strings.ToLower(strings.Trim(strings.TrimSpace(raw), `"'`))
+		if v != "" {
+			return v == "true" || v == "1"
+		}
 	}
 	if envPath == "" {
 		envPath = config.DefaultStrategyConfigPath
@@ -752,16 +755,23 @@ func isCompoundingConfigured(envPath string) bool {
 	if err != nil {
 		return false
 	}
+	found := false
+	res := false
 	for _, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "#") {
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		parts := strings.SplitN(line, "=", 2)
 		if len(parts) == 2 && strings.TrimSpace(parts[0]) == "EQUITY_MODE_COMPOUNDING" {
-			val := strings.ToLower(strings.TrimSpace(parts[1]))
-			return val == "true" || val == "1"
+			val := strings.TrimSpace(parts[1])
+			if idx := strings.Index(val, "#"); idx != -1 {
+				val = strings.TrimSpace(val[:idx])
+			}
+			val = strings.ToLower(strings.Trim(val, `"'`))
+			found = true
+			res = val == "true" || val == "1"
 		}
 	}
-	return false
+	return found && res
 }

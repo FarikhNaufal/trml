@@ -1027,3 +1027,27 @@ func TestAccountUpdate_ParsesExchangeEventTime(t *testing.T) {
 		t.Fatalf("expected ExchangeEventTime=%v, got %v", want, gotEvt.ExchangeEventTime)
 	}
 }
+
+func TestOrderTradeUpdate_CaseSensitiveAndExchangeEventTime(t *testing.T) {
+	var gotEvt model.OrderTradeUpdateEvent
+	mgr := NewStreamManager(EventHandlers{
+		OnOrderTradeUpdateDetailed: func(evt model.OrderTradeUpdateEvent) {
+			gotEvt = evt
+		},
+	})
+	// Place lowercase "x":"TRADE" AFTER uppercase "X":"FILLED" and uppercase "AP":"999.0" AFTER "ap":"101.25"
+	// to prove case-sensitive JSON parsing prevents field collisions.
+	raw := []byte(`{"e":"ORDER_TRADE_UPDATE","E":1766560001234,"T":1766560001000,"o":{"s":"SOLUSDT","S":"SELL","c":"EXIT_1","i":88,"X":"FILLED","x":"TRADE","z":"2.5","l":"2.5","ap":"101.25","AP":"999.0","L":"101.25","rp":"2.5","n":"0.05","N":"USDT","m":false}}`)
+	mgr.ProcessMessage(raw)
+
+	want := time.UnixMilli(1766560001234).UTC()
+	if !gotEvt.ExchangeEventTime.Equal(want) {
+		t.Fatalf("expected ExchangeEventTime=%v, got %v", want, gotEvt.ExchangeEventTime)
+	}
+	if gotEvt.Status != model.StatusFilled {
+		t.Fatalf("expected Status=FILLED (not collided with x=TRADE), got %s", gotEvt.Status)
+	}
+	if !gotEvt.AvgPrice.Equal(decimal.NewFromFloat(101.25)) {
+		t.Fatalf("expected AvgPrice=101.25 (not collided with AP=999.0), got %s", gotEvt.AvgPrice)
+	}
+}

@@ -141,36 +141,42 @@ CREATE TABLE IF NOT EXISTS dryrun_open_positions (
 );
 
 CREATE TABLE IF NOT EXISTS live_open_positions (
-    symbol               TEXT PRIMARY KEY,
-    client_order_id      TEXT NOT NULL DEFAULT '',
-    side                 TEXT NOT NULL,
-    strategy_id          TEXT NOT NULL DEFAULT 'UNKNOWN',
-    qty                  TEXT NOT NULL,
-    initial_qty          TEXT NOT NULL DEFAULT '',
-    entry_price          TEXT NOT NULL,
-    sl_order_id          INTEGER NOT NULL DEFAULT 0,
-    sl_client_algo_id    TEXT NOT NULL DEFAULT '',
-    sl_price             TEXT NOT NULL,
-    initial_sl_price     TEXT NOT NULL DEFAULT '',
-    tp_order_id          INTEGER NOT NULL DEFAULT 0,
-    tp_client_algo_id    TEXT NOT NULL DEFAULT '',
-    tp_price             TEXT NOT NULL,
-    tp1_price            TEXT NOT NULL DEFAULT '',
-    tp1_order_id         INTEGER NOT NULL DEFAULT 0,
-    tp1_client_order_id  TEXT NOT NULL DEFAULT '',
-    is_tp1_hit           INTEGER NOT NULL DEFAULT 0,
-    atr_at_entry         TEXT NOT NULL DEFAULT '',
-    protection_tier      INTEGER NOT NULL DEFAULT 0,
-    signal_audit_id      INTEGER NOT NULL DEFAULT 0,
-    opened_at_utc        TEXT NOT NULL,
-    max_mae              REAL NOT NULL DEFAULT 0.0,
-    max_mfe              REAL NOT NULL DEFAULT 0.0,
-    updated_at_utc       TEXT NOT NULL,
-    peak_price           TEXT NOT NULL DEFAULT ''
+    mode                         TEXT NOT NULL DEFAULT 'LIVE',
+    symbol                       TEXT NOT NULL,
+    client_order_id              TEXT NOT NULL DEFAULT '',
+    side                         TEXT NOT NULL,
+    strategy_id                  TEXT NOT NULL DEFAULT 'UNKNOWN',
+    qty                          TEXT NOT NULL,
+    initial_qty                  TEXT NOT NULL DEFAULT '',
+    entry_price                  TEXT NOT NULL,
+    sl_order_id                  INTEGER NOT NULL DEFAULT 0,
+    sl_client_algo_id            TEXT NOT NULL DEFAULT '',
+    sl_price                     TEXT NOT NULL,
+    initial_sl_price             TEXT NOT NULL DEFAULT '',
+    tp_order_id                  INTEGER NOT NULL DEFAULT 0,
+    tp_client_algo_id            TEXT NOT NULL DEFAULT '',
+    tp_price                     TEXT NOT NULL,
+    tp1_price                    TEXT NOT NULL DEFAULT '',
+    tp1_order_id                 INTEGER NOT NULL DEFAULT 0,
+    tp1_client_order_id          TEXT NOT NULL DEFAULT '',
+    is_tp1_hit                   INTEGER NOT NULL DEFAULT 0,
+    atr_at_entry                 TEXT NOT NULL DEFAULT '',
+    protection_tier              INTEGER NOT NULL DEFAULT 0,
+    signal_audit_id              INTEGER NOT NULL DEFAULT 0,
+    opened_at_utc                TEXT NOT NULL,
+    max_mae                      REAL NOT NULL DEFAULT 0.0,
+    max_mfe                      REAL NOT NULL DEFAULT 0.0,
+    updated_at_utc               TEXT NOT NULL,
+    peak_price                   TEXT NOT NULL DEFAULT '',
+    config_hash                  TEXT NOT NULL DEFAULT '',
+    pending_exit_reason          TEXT NOT NULL DEFAULT '',
+    pending_exit_strategy_id     TEXT NOT NULL DEFAULT '',
+    pending_exit_side            TEXT NOT NULL DEFAULT '',
+    pending_exit_client_order_id TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (mode, symbol)
 );
 
 CREATE INDEX IF NOT EXISTS idx_dryrun_open_positions_symbol ON dryrun_open_positions (symbol);
-CREATE INDEX IF NOT EXISTS idx_live_open_positions_symbol ON live_open_positions (symbol);
 CREATE INDEX IF NOT EXISTS idx_signal_audit_log_symbol_time ON signal_audit_log (symbol, candle_open_time_utc);
 CREATE INDEX IF NOT EXISTS idx_signal_audit_log_created_at ON signal_audit_log (created_at_utc);
 CREATE INDEX IF NOT EXISTS idx_signal_audit_log_decision_id ON signal_audit_log (decision, id DESC);
@@ -371,6 +377,11 @@ func OpenDB(dbPath string) (*DB, error) {
 		}
 	}
 
+	if err := migrateLiveOpenPositionsModePK(ctx, conn); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("failed to migrate live_open_positions mode primary key: %w", err)
+	}
+
 	// Migrasi kolom funding pada dryrun_open_positions
 	dryRunFundingCols := []struct{ col, def string }{
 		{"funding_paid", "TEXT NOT NULL DEFAULT '0'"},
@@ -415,6 +426,110 @@ func OpenDB(dbPath string) (*DB, error) {
 	}
 
 	return &DB{conn: conn}, nil
+}
+
+func migrateLiveOpenPositionsModePK(ctx context.Context, conn *sql.DB) error {
+	rows, err := conn.QueryContext(ctx, `SELECT name, pk FROM pragma_table_info('live_open_positions');`)
+	if err != nil {
+		return err
+	}
+	var hasModeCol bool
+	var modePK, symPK int
+	for rows.Next() {
+		var name string
+		var pk int
+		if scanErr := rows.Scan(&name, &pk); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		if name == "mode" {
+			hasModeCol = true
+			modePK = pk
+		} else if name == "symbol" {
+			symPK = pk
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if hasModeCol && modePK > 0 && symPK > 0 {
+		return nil
+	}
+	modeExpr := `'LIVE'`
+	if hasModeCol {
+		modeExpr = `COALESCE(NULLIF(mode, ''), 'LIVE')`
+	}
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	const createNew = `
+CREATE TABLE live_open_positions_new (
+    mode                         TEXT NOT NULL DEFAULT 'LIVE',
+    symbol                       TEXT NOT NULL,
+    client_order_id              TEXT NOT NULL DEFAULT '',
+    side                         TEXT NOT NULL,
+    strategy_id                  TEXT NOT NULL DEFAULT 'UNKNOWN',
+    qty                          TEXT NOT NULL,
+    initial_qty                  TEXT NOT NULL DEFAULT '',
+    entry_price                  TEXT NOT NULL,
+    sl_order_id                  INTEGER NOT NULL DEFAULT 0,
+    sl_client_algo_id            TEXT NOT NULL DEFAULT '',
+    sl_price                     TEXT NOT NULL,
+    initial_sl_price             TEXT NOT NULL DEFAULT '',
+    tp_order_id                  INTEGER NOT NULL DEFAULT 0,
+    tp_client_algo_id            TEXT NOT NULL DEFAULT '',
+    tp_price                     TEXT NOT NULL,
+    tp1_price                    TEXT NOT NULL DEFAULT '',
+    tp1_order_id                 INTEGER NOT NULL DEFAULT 0,
+    tp1_client_order_id          TEXT NOT NULL DEFAULT '',
+    is_tp1_hit                   INTEGER NOT NULL DEFAULT 0,
+    atr_at_entry                 TEXT NOT NULL DEFAULT '',
+    protection_tier              INTEGER NOT NULL DEFAULT 0,
+    signal_audit_id              INTEGER NOT NULL DEFAULT 0,
+    opened_at_utc                TEXT NOT NULL,
+    max_mae                      REAL NOT NULL DEFAULT 0.0,
+    max_mfe                      REAL NOT NULL DEFAULT 0.0,
+    updated_at_utc               TEXT NOT NULL,
+    peak_price                   TEXT NOT NULL DEFAULT '',
+    config_hash                  TEXT NOT NULL DEFAULT '',
+    pending_exit_reason          TEXT NOT NULL DEFAULT '',
+    pending_exit_strategy_id     TEXT NOT NULL DEFAULT '',
+    pending_exit_side            TEXT NOT NULL DEFAULT '',
+    pending_exit_client_order_id TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (mode, symbol)
+);`
+	if _, err := tx.ExecContext(ctx, createNew); err != nil {
+		return err
+	}
+	copySQL := fmt.Sprintf(`
+INSERT INTO live_open_positions_new (
+    mode, symbol, client_order_id, side, strategy_id, qty, initial_qty, entry_price,
+    sl_order_id, sl_client_algo_id, sl_price, initial_sl_price, tp_order_id, tp_client_algo_id,
+    tp_price, tp1_price, tp1_order_id, tp1_client_order_id, is_tp1_hit, atr_at_entry,
+    protection_tier, signal_audit_id, opened_at_utc, max_mae, max_mfe, updated_at_utc, peak_price,
+    config_hash, pending_exit_reason, pending_exit_strategy_id, pending_exit_side, pending_exit_client_order_id
+)
+SELECT
+    %s, symbol, COALESCE(client_order_id, ''), side, COALESCE(strategy_id, 'UNKNOWN'), qty, COALESCE(initial_qty, ''), entry_price,
+    COALESCE(sl_order_id, 0), COALESCE(sl_client_algo_id, ''), sl_price, COALESCE(initial_sl_price, ''), COALESCE(tp_order_id, 0), COALESCE(tp_client_algo_id, ''),
+    tp_price, COALESCE(tp1_price, ''), COALESCE(tp1_order_id, 0), COALESCE(tp1_client_order_id, ''), COALESCE(is_tp1_hit, 0), COALESCE(atr_at_entry, ''),
+    COALESCE(protection_tier, 0), COALESCE(signal_audit_id, 0), opened_at_utc, COALESCE(max_mae, 0.0), COALESCE(max_mfe, 0.0), updated_at_utc, COALESCE(peak_price, ''),
+    COALESCE(config_hash, ''), COALESCE(pending_exit_reason, ''), COALESCE(pending_exit_strategy_id, ''), COALESCE(pending_exit_side, ''), COALESCE(pending_exit_client_order_id, '')
+FROM live_open_positions;`, modeExpr)
+	if _, err := tx.ExecContext(ctx, copySQL); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DROP TABLE live_open_positions;`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE live_open_positions_new RENAME TO live_open_positions;`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (d *DB) Close() error {

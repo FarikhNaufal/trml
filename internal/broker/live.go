@@ -315,7 +315,7 @@ func (b *BinanceLiveBroker) buildEntryLifecycleFromRecord(rec *model.LiveOrderRe
 		Symbol:         rec.Symbol,
 		Side:           string(rec.Side),
 		StrategyID:     normalizeBrokerStrategyID(rec.StrategyID),
-		OrderType:      effectiveEntryOrderType(rec.EntryOrderType, b.Cfg.EntryOrderType),
+		OrderType:      protection.NormalizeEntryOrderType(rec.EntryOrderType, b.Cfg.EntryOrderType),
 		SignalPrice:    sigPrice,
 		LimitPrice:     rec.LimitPrice,
 		SLPrice:        rec.SLPrice,
@@ -373,7 +373,7 @@ func NewBinanceLiveBroker(cfg LiveBrokerConfig) *BinanceLiveBroker {
 		cfg.MaxAccountStaleness = 60 * time.Second
 	}
 	if cfg.LimitOrderTimeout <= 0 {
-		cfg.LimitOrderTimeout = defaultLimitOrderTimeout
+		cfg.LimitOrderTimeout = protection.DefaultLimitOrderTimeout
 	}
 	if cfg.MaxHoldingDuration <= 0 {
 		cfg.MaxHoldingDuration = 4 * time.Hour
@@ -891,15 +891,6 @@ func (b *BinanceLiveBroker) estimateAvailableBalanceWithOptsLocked(includeReserv
 	return avail
 }
 
-func isUSDCommissionAsset(asset string) bool {
-	switch strings.ToUpper(strings.TrimSpace(asset)) {
-	case "", "USDT", "USDC", "FDUSD", "BFUSD", "BUSD":
-		return true
-	default:
-		return false
-	}
-}
-
 func (b *BinanceLiveBroker) effectiveFeeRate(isMaker bool) float64 {
 	if isMaker {
 		if b.Cfg.MakerFeeRate > 0 {
@@ -1074,7 +1065,7 @@ func (b *BinanceLiveBroker) buildExposureSnapshotLocked(now time.Time) protectio
 			EntryPrice:     rec.LimitPrice,
 			SLPrice:        rec.SLPrice,
 			IsOpen:         false,
-			EntryOrderType: effectiveEntryOrderType(rec.EntryOrderType, b.Cfg.EntryOrderType),
+			EntryOrderType: protection.NormalizeEntryOrderType(rec.EntryOrderType, b.Cfg.EntryOrderType),
 		})
 	}
 	return protection.ExposureSnapshot{
@@ -1324,7 +1315,7 @@ func (b *BinanceLiveBroker) GetActivePositions() []ActivePositionDTO {
 
 		stratID := normalizeBrokerStrategyID(b.PositionStrategyIDs[sym])
 		protCfg := b.toProtectionConfigFor(stratID)
-		trailActF := computeTrailActivatePrice(side, entryPrice, b.ATRAtEntry[sym], protCfg)
+		trailActF := protection.ComputeTrailActivatePrice(side, entryPrice, b.ATRAtEntry[sym], protCfg)
 		peakF, _ := b.PeakPrices[sym].Float64()
 
 		result = append(result, ActivePositionDTO{

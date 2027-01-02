@@ -144,13 +144,17 @@ func (b *ActorBroker) HandleAccountUpdateEvent(evt model.AccountUpdateEvent) {
 			UnrealizedPnL: p.UnrealizedPnL,
 		}
 	}
+	exchTime := evt.ExchangeEventTime
+	if exchTime.IsZero() {
+		exchTime = evt.EventTime
+	}
 	b.Actor.OnAccountSnapshot(posactor.AccountSnapshot{
 		WalletBalance:     evt.WalletBalance,
 		AvailableBalance:  evt.AvailableBalance,
 		UnrealizedPnL:     evt.UnrealizedPnL,
 		Positions:         positions,
 		EventTime:         evt.EventTime,
-		ExchangeEventTime: evt.EventTime,
+		ExchangeEventTime: exchTime,
 		IsFullSnapshot:    evt.IsFullSnapshot,
 	})
 }

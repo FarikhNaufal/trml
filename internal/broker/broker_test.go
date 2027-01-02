@@ -3852,7 +3852,7 @@ func TestRepegLimitEntryIntent_RejectsBelowMinNotional(t *testing.T) {
 		MinNotional: decimal.NewFromFloat(5.0),
 	}
 	// bestBid=0.997, bestAsk=1.001 -> repeg LONG memindahkan LimitPrice turun ke 0.997 -> notional = 5.01*0.997 = 4.99497 < 5.0
-	_, ok, reason := repegLimitEntryIntent(intent, intent.LimitPrice, 0.997, 1.001, ef, 0.005)
+	_, ok, reason := protection.RepegLimitEntryIntent(intent, intent.LimitPrice, 0.997, 1.001, ef, 0.005)
 	if ok || !strings.Contains(reason, "below_min") {
 		t.Fatalf("expected repeg rejected below MinNotional, got ok=%v reason=%s", ok, reason)
 	}

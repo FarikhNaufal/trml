@@ -153,3 +153,19 @@ func TestResampleFastPathMatchesMapPath(t *testing.T) {
 		}
 	}
 }
+
+func TestResampleStrictMap_OutOfOrderFirstOpenAndLastClose(t *testing.T) {
+	t0 := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	base := makeSubCandles15m(t0, 8) // one 2h bucket (8 x 15m)
+	// Swap first and last sub-bar inside the same 2h bucket.
+	swapped := append([]model.Candle(nil), base...)
+	swapped[0], swapped[7] = swapped[7], swapped[0]
+	got := resampleCompletedIntervalStrictMap(swapped, 2*time.Hour, 15*time.Minute)
+	if len(got) != 1 {
+		t.Fatalf("expected 1 resampled bar, got %d", len(got))
+	}
+	if got[0].Open != base[0].Open || got[0].Close != base[7].Close {
+		t.Fatalf("expected earliest Open=%v and latest Close=%v, got Open=%v Close=%v",
+			base[0].Open, base[7].Close, got[0].Open, got[0].Close)
+	}
+}

@@ -2166,3 +2166,42 @@ func TestSimBroker_Stage4HardCapsPeakDDConfigHashAndUnconstrained(t *testing.T) 
 		}
 	}
 }
+
+func TestSimBroker_ForceMarketEntryNormalizesEmptyEntryOrderTypeInHardCaps(t *testing.T) {
+	now := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
+	sb := NewSimBroker(SimBrokerConfig{
+		InitialEquityUSDT: decimal.NewFromInt(1000),
+		MaxSlots:          6,
+		AccountLeverage:   5.0,
+		ForceMarketEntry:  true,
+		MakerFeeRate:      decimal.RequireFromString("0.0002"),
+		TakerFeeRate:      decimal.RequireFromString("0.0005"),
+		SlippageRate:      decimal.RequireFromString("0.0005"),
+		MakerFeeSet:       true,
+		TakerFeeSet:       true,
+		SlippageSet:       true,
+		HardCaps: protection.HardRiskCaps{
+			MaxDirectionalHeatPct:      0.03, // $30 max
+			MaxTotalHeatPct:            0.10,
+			MaxGrossNotionalMult:       5,
+			MaxSingleOrderNotionalMult: 5,
+			MaxOrdersPerDay:            20,
+		},
+	})
+	// Qty=10, Entry=100, SL=97.18 => adverse=$28.20:
+	// LIMIT friction = $1.20 -> $29.40 <= $30.00 (would falsely pass if empty EntryOrderType weren't normalized!)
+	// MARKET friction = $2.00 -> $30.20 > $30.00 (must REJECT!)
+	intent := model.OrderIntent{
+		Symbol:         "SOLUSDT",
+		Side:           model.SideLong,
+		StrategyID:     "SLV6_H8TREND_L",
+		EntryOrderType: "",
+		Qty:            decimal.NewFromInt(10),
+		LimitPrice:     decimal.NewFromInt(100),
+		SLPrice:        decimal.RequireFromString("97.18"),
+		CreatedAt:      now,
+	}
+	if ok, err := sb.SubmitLimitEntry(intent); ok || err == nil {
+		t.Fatalf("SimBroker with ForceMarketEntry must reject empty EntryOrderType exceeding MARKET heat cap, got ok=%v err=%v", ok, err)
+	}
+}

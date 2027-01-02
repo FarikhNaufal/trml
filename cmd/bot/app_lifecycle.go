@@ -523,6 +523,7 @@ func (e *BotEngine) initLiveBroker(allExitProfiles map[string]protection.Strateg
 	}
 	e.liveBroker.OnPositionSavedFn = func(pos broker.LiveOpenPosition) {
 		if err := repo.SaveLivePosition(context.Background(), storage.StoredLivePosition{
+			Mode:                     stateMode,
 			Symbol:                   pos.Symbol,
 			Side:                     string(pos.Side),
 			StrategyID:               pos.StrategyID,
@@ -580,7 +581,7 @@ func (e *BotEngine) initLiveBroker(allExitProfiles map[string]protection.Strateg
 		}
 	}
 	e.liveBroker.OnPositionDeletedFn = func(symbol string) {
-		if err := repo.DeleteLivePosition(context.Background(), symbol); err != nil {
+		if err := repo.DeleteLivePositionForMode(context.Background(), stateMode, symbol); err != nil {
 			slog.Error("failed to delete closed live position from database", "symbol", symbol, "err", err)
 		}
 	}
@@ -1029,12 +1030,12 @@ func (e *BotEngine) startBackgroundWorkers(
 					rs := e.actorBroker.GetRiskStateSnapshot()
 					if !rs.RecoveryFailed {
 						if rs.EpochDay > 0 && rs.SessionStartEquity.GreaterThan(decimal.Zero) && (rs.EpochDay != lastSavedDryDay || rs.DailyBreakerTripped != lastSavedDryBreaker) {
-							_ = repo.SaveDailyStateForMode(workerCtx, "DRY_RUN", rs.EpochDay, rs.SessionStartEquity, rs.WalletBalance, rs.DailyBreakerTripped)
+							_ = repo.SaveDailyStateForMode(workerCtx, "DRY_RUN", rs.EpochDay, rs.SessionStartEquity, rs.PureRealizedEquity, rs.DailyBreakerTripped)
 							lastSavedDryDay = rs.EpochDay
 							lastSavedDryBreaker = rs.DailyBreakerTripped
 						}
 						if rs.WeekStartEpochDay > 0 && rs.WeekStartEquity.GreaterThan(decimal.Zero) && (rs.WeekStartEpochDay != lastSavedDryWeek || rs.WeeklyBreakerTripped != lastSavedDryWeekBreaker) {
-							_ = repo.SaveWeeklyStateForMode(workerCtx, "DRY_RUN", rs.WeekStartEpochDay, rs.WeekStartEquity, rs.WalletBalance, rs.WeeklyBreakerTripped)
+							_ = repo.SaveWeeklyStateForMode(workerCtx, "DRY_RUN", rs.WeekStartEpochDay, rs.WeekStartEquity, rs.PureRealizedEquity, rs.WeeklyBreakerTripped)
 							lastSavedDryWeek = rs.WeekStartEpochDay
 							lastSavedDryWeekBreaker = rs.WeeklyBreakerTripped
 						}
@@ -1137,9 +1138,10 @@ func (e *BotEngine) startBackgroundWorkers(
 	var webServer *web.Server
 	if cfg.HTTPPort != "" {
 		var err error
+		bindHost := cfg.WebBindHost
 		webServer, err = web.NewServer(web.ServerConfig{
 			Port:                 cfg.HTTPPort,
-			BindHost:             strings.TrimSpace(os.Getenv("WEB_BIND_HOST")),
+			BindHost:             bindHost,
 			BuildVersion:         buildCommit,
 			Env:                  webEnv,
 			MaxSlots:             cfg.MaxSlots,

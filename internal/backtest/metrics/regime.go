@@ -86,10 +86,7 @@ func ClassifyTradeRegimeAtTime(btc4h []model.Candle, entryTime time.Time) string
 }
 
 func normalizeRegimeCloseTime(t time.Time) time.Time {
-	if t.UnixMilli()%1000 == 999 {
-		return t.Add(time.Millisecond)
-	}
-	return t
+	return model.NormalizeCloseTimeBoundary(t)
 }
 
 func resampleBTC4hCandles(btcCandles []data.HistoricalCandle) []model.Candle {

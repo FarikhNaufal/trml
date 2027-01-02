@@ -1413,3 +1413,99 @@ func TestStorage_IntentModeIsolationLiveClientOrderIDAndLifecycleGuard(t *testin
 		t.Fatalf("expected delayed NEW NOT to overwrite FILLED, got %s", gotStatus)
 	}
 }
+
+func TestLiveOpenPositions_ModeIsolationAndLegacySchemaMigration(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// 1. Fresh DB: same symbol coexists under LIVE and LIVE_TESTNET without collision.
+	db, err := OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	repo := NewRepository(db)
+
+	if err := repo.SaveLivePosition(ctx, StoredLivePosition{
+		Mode: "LIVE", Symbol: "SOLUSDT", Side: "LONG", StrategyID: "SLV2",
+		Qty: decimal.NewFromInt(1), EntryPrice: decimal.NewFromInt(100), SLPrice: decimal.NewFromInt(95), OpenedAt: now,
+	}); err != nil {
+		t.Fatalf("Save LIVE: %v", err)
+	}
+	if err := repo.SaveLivePosition(ctx, StoredLivePosition{
+		Mode: "LIVE_TESTNET", Symbol: "SOLUSDT", Side: "SHORT", StrategyID: "SLV3",
+		Qty: decimal.NewFromInt(2), EntryPrice: decimal.NewFromInt(110), SLPrice: decimal.NewFromInt(115), OpenedAt: now,
+	}); err != nil {
+		t.Fatalf("Save LIVE_TESTNET: %v", err)
+	}
+	liveRows, err := repo.GetAllLivePositionsForMode(ctx, "LIVE")
+	if err != nil || len(liveRows) != 1 || liveRows[0].Side != "LONG" || liveRows[0].Mode != "LIVE" {
+		t.Fatalf("unexpected LIVE rows: %+v err=%v", liveRows, err)
+	}
+	testRows, err := repo.GetAllLivePositionsForMode(ctx, "LIVE_TESTNET")
+	if err != nil || len(testRows) != 1 || testRows[0].Side != "SHORT" || testRows[0].Mode != "LIVE_TESTNET" {
+		t.Fatalf("unexpected LIVE_TESTNET rows: %+v err=%v", testRows, err)
+	}
+	if err := repo.DeleteLivePositionForMode(ctx, "LIVE_TESTNET", "SOLUSDT"); err != nil {
+		t.Fatalf("Delete LIVE_TESTNET: %v", err)
+	}
+	liveAfter, _ := repo.GetAllLivePositionsForMode(ctx, "LIVE")
+	testAfter, _ := repo.GetAllLivePositionsForMode(ctx, "LIVE_TESTNET")
+	if len(liveAfter) != 1 || len(testAfter) != 0 {
+		t.Fatalf("mode delete leaked: live=%d testnet=%d", len(liveAfter), len(testAfter))
+	}
+
+	// 2. Legacy DB (symbol TEXT PRIMARY KEY without mode column) migrates cleanly preserving rows under LIVE.
+	dbFile := t.TempDir() + "/legacy_live.db"
+	rawConn, err := sql.Open("sqlite", dbFile)
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	_, err = rawConn.Exec(`
+		CREATE TABLE live_open_positions (
+			symbol TEXT PRIMARY KEY,
+			side TEXT NOT NULL,
+			strategy_id TEXT NOT NULL DEFAULT 'UNKNOWN',
+			qty TEXT NOT NULL,
+			entry_price TEXT NOT NULL,
+			sl_order_id INTEGER NOT NULL DEFAULT 0,
+			sl_client_algo_id TEXT NOT NULL DEFAULT '',
+			sl_price TEXT NOT NULL,
+			tp_order_id INTEGER NOT NULL DEFAULT 0,
+			tp_client_algo_id TEXT NOT NULL DEFAULT '',
+			tp_price TEXT NOT NULL,
+			signal_audit_id INTEGER NOT NULL DEFAULT 0,
+			opened_at_utc TEXT NOT NULL,
+			max_mae REAL NOT NULL DEFAULT 0.0,
+			max_mfe REAL NOT NULL DEFAULT 0.0,
+			updated_at_utc TEXT NOT NULL
+		);
+		INSERT INTO live_open_positions (symbol, side, strategy_id, qty, entry_price, sl_price, tp_price, opened_at_utc, updated_at_utc)
+		VALUES ('ETHUSDT', 'LONG', 'SLV6', '0.5', '2500', '2400', '0', '2026-12-01T00:00:00Z', '2026-12-01T01:00:00Z');
+	`)
+	_ = rawConn.Close()
+	if err != nil {
+		t.Fatalf("seed legacy schema: %v", err)
+	}
+	migDB, err := OpenDB(dbFile)
+	if err != nil {
+		t.Fatalf("OpenDB migration failed: %v", err)
+	}
+	defer func() { _ = migDB.Close() }()
+	migRepo := NewRepository(migDB)
+	migrated, err := migRepo.GetAllLivePositionsForMode(ctx, "LIVE")
+	if err != nil || len(migrated) != 1 || migrated[0].Symbol != "ETHUSDT" || migrated[0].StrategyID != "SLV6" {
+		t.Fatalf("expected migrated ETHUSDT under LIVE, got %+v err=%v", migrated, err)
+	}
+	// Inserting same symbol under LIVE_TESTNET must now succeed.
+	if err := migRepo.SaveLivePosition(ctx, StoredLivePosition{
+		Mode: "LIVE_TESTNET", Symbol: "ETHUSDT", Side: "SHORT", StrategyID: "SLV3",
+		Qty: decimal.NewFromFloat(1.0), EntryPrice: decimal.NewFromInt(2600), SLPrice: decimal.NewFromInt(2700), OpenedAt: now,
+	}); err != nil {
+		t.Fatalf("Save LIVE_TESTNET after migration failed: %v", err)
+	}
+	tRows, err := migRepo.GetAllLivePositionsForMode(ctx, "LIVE_TESTNET")
+	if err != nil || len(tRows) != 1 || tRows[0].Side != "SHORT" {
+		t.Fatalf("expected migrated LIVE_TESTNET ETHUSDT, got %+v err=%v", tRows, err)
+	}
+}

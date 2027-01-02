@@ -97,6 +97,7 @@ func (s *SQLiteStateStore) SavePosition(ctx context.Context, pos PersistedPositi
 		})
 	}
 	return s.Repo.SaveLivePosition(ctx, storage.StoredLivePosition{
+		Mode:                     s.Mode,
 		Symbol:                   pos.Symbol,
 		ClientOrderID:            pos.ClientOrderID,
 		Side:                     string(pos.Side),
@@ -133,7 +134,7 @@ func (s *SQLiteStateStore) DeletePosition(ctx context.Context, symbol string) er
 	if s.DryRun {
 		return s.Repo.DeleteDryRunPosition(ctx, symbol)
 	}
-	return s.Repo.DeleteLivePosition(ctx, symbol)
+	return s.Repo.DeleteLivePositionForMode(ctx, s.Mode, symbol)
 }
 
 func (s *SQLiteStateStore) LoadPositions(ctx context.Context) ([]PersistedPosition, error) {
@@ -175,7 +176,7 @@ func (s *SQLiteStateStore) LoadPositions(ctx context.Context) ([]PersistedPositi
 		}
 		return out, nil
 	}
-	raw, err := s.Repo.GetAllLivePositions(ctx)
+	raw, err := s.Repo.GetAllLivePositionsForMode(ctx, s.Mode)
 	if err != nil {
 		return nil, err
 	}
@@ -219,6 +220,10 @@ func (s *SQLiteStateStore) RecordTradeClose(ctx context.Context, rec ClosedTrade
 		return nil
 	}
 	if s.DryRun {
+		pureEq := risk.PureRealizedEquity
+		if pureEq.IsZero() {
+			pureEq = risk.WalletBalance
+		}
 		return s.Repo.RecordDryRunTradeCloseTx(ctx, storage.DryRunTradeCloseParams{
 			ClientOrderID:      rec.ClientOrderID,
 			Symbol:             rec.Symbol,
@@ -240,7 +245,7 @@ func (s *SQLiteStateStore) RecordTradeClose(ctx context.Context, rec ClosedTrade
 			UpdateRiskStates:   !risk.RecoveryFailed,
 			EpochDay:           risk.EpochDay,
 			SessionStartEquity: risk.SessionStartEquity,
-			PureRealizedEquity: risk.WalletBalance,
+			PureRealizedEquity: pureEq,
 			DailyBreakerHit:    risk.DailyBreakerTripped,
 			WeekStartEpochDay:  risk.WeekStartEpochDay,
 			WeekStartEquity:    risk.WeekStartEquity,
@@ -281,20 +286,6 @@ func (s *SQLiteStateStore) SavePeakState(ctx context.Context, peakEquity decimal
 		return nil
 	}
 	return s.Repo.SavePeakStateForMode(ctx, s.Mode, peakEquity, breakerTripped)
-}
-
-func (s *SQLiteStateStore) SaveDailyState(ctx context.Context, epochDay int64, startEq, realEq decimal.Decimal, tripped bool) error {
-	if s == nil || s.Repo == nil || epochDay <= 0 || startEq.LessThanOrEqual(decimal.Zero) {
-		return nil
-	}
-	return s.Repo.SaveDailyStateForMode(ctx, s.Mode, epochDay, startEq, realEq, tripped)
-}
-
-func (s *SQLiteStateStore) SaveWeeklyState(ctx context.Context, weekStartEpochDay int64, startEq, realEq decimal.Decimal, tripped bool) error {
-	if s == nil || s.Repo == nil || weekStartEpochDay <= 0 || startEq.LessThanOrEqual(decimal.Zero) {
-		return nil
-	}
-	return s.Repo.SaveWeeklyStateForMode(ctx, s.Mode, weekStartEpochDay, startEq, realEq, tripped)
 }
 
 func (s *SQLiteStateStore) RecordSlippage(ctx context.Context, rec model.ExecutionSlippageRecord) error {

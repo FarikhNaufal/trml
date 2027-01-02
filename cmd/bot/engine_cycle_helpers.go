@@ -207,17 +207,13 @@ func (e *BotEngine) refreshDuoQuotes(
 		return
 	}
 	freshBooks, freshPrems, bfAt, ffAt := refreshQuotesOpt[0](ctx)
-	if len(freshBooks) > 0 {
+	if len(freshBooks) > 0 && !bfAt.IsZero() && (qw.bookFetchedAt.IsZero() || !bfAt.Before(qw.bookFetchedAt)) {
 		qw.bookMap = freshBooks
-		if !bfAt.IsZero() {
-			qw.bookFetchedAt = bfAt
-		}
+		qw.bookFetchedAt = bfAt
 	}
-	if len(freshPrems) > 0 {
+	if len(freshPrems) > 0 && !ffAt.IsZero() && (qw.fundingFetchedAt.IsZero() || !ffAt.Before(qw.fundingFetchedAt)) {
 		qw.premMap = freshPrems
-		if !ffAt.IsZero() {
-			qw.fundingFetchedAt = ffAt
-		}
+		qw.fundingFetchedAt = ffAt
 	}
 	e.applyUniverseScan(filters, volMap, qw.bookMap, qw.premMap, qw.bookFetchedAt)
 }
@@ -248,7 +244,11 @@ func (e *BotEngine) buildDuoSymbolSnapshot(
 	}
 	if hasPrem && pq.MarkPrice > 0 {
 		snap.MarkPriceUpdatedAt = qw.fundingFetchedAt
-		snap.FundingUpdatedAt = qw.fundingFetchedAt
+		if !math.IsNaN(pq.LastFundingRate) && !math.IsInf(pq.LastFundingRate, 0) {
+			snap.FundingUpdatedAt = qw.fundingFetchedAt
+		} else {
+			snap.FundingRate = math.NaN()
+		}
 	} else if snap.BestBid > 0 && snap.BestAsk > snap.BestBid {
 		snap.MarkPrice = (snap.BestBid + snap.BestAsk) / 2.0
 		snap.MarkPriceUpdatedAt = qw.bookFetchedAt
@@ -488,8 +488,8 @@ func (e *BotEngine) dispatchAndPersistDuoResults(ctx context.Context, barEndUTC 
 			evalSide = "NONE"
 		}
 		spreadPct := 0.0
-		if rec.snap.BestBid > 0 && rec.snap.BestAsk > rec.snap.BestBid {
-			spreadPct = ((rec.snap.BestAsk - rec.snap.BestBid) / rec.snap.BestBid) * 100.0
+		if sp := model.SpreadPct(rec.snap.BestBid, rec.snap.BestAsk); !math.IsNaN(sp) {
+			spreadPct = sp
 		}
 		var limF, slF, tpF float64
 		if rec.approved {

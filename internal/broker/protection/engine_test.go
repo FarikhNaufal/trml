@@ -502,3 +502,131 @@ func TestIsSLAndPositionAtBreakEven(t *testing.T) {
 		})
 	}
 }
+
+func TestEvaluatePeriodDrawdownBreach(t *testing.T) {
+	dec := decimal.NewFromFloat
+	if breached, dd := EvaluatePeriodDrawdownBreach(false, dec(200), dec(-5), -0.03); !breached || dd >= -1.0 {
+		t.Fatalf("expected negative equity to breach daily limit, got breached=%v dd=%f", breached, dd)
+	}
+	if breached, dd := EvaluatePeriodDrawdownBreach(false, dec(200), dec(-1), -0.10); !breached || dd >= -1.0 {
+		t.Fatalf("expected negative equity to breach weekly limit, got breached=%v dd=%f", breached, dd)
+	}
+	if breached, _ := EvaluatePeriodDrawdownBreach(false, dec(200), dec(-5), 0); breached {
+		t.Fatalf("non-negative maxDD must disable guard")
+	}
+	if breached, _ := EvaluatePeriodDrawdownBreach(true, dec(200), dec(210), -0.03); !breached {
+		t.Fatalf("alreadyTripped must remain breached")
+	}
+	if breached, dd := EvaluatePeriodDrawdownBreach(false, dec(200), dec(194), -0.03); !breached || dd > -0.0299 || dd < -0.0301 {
+		t.Fatalf("expected exact -3%% breach, got breached=%v dd=%f", breached, dd)
+	}
+}
+
+func TestQuantizeAndCheckMonotonicSL(t *testing.T) {
+	dec := decimal.NewFromFloat
+	tick := dec(0.01)
+
+	// LONG tightening succeeds, sub-tick rounds back to currentSL and rejects.
+	q, ok := QuantizeAndCheckMonotonicSL(model.SideLong, dec(95), dec(96.129), dec(100), dec(100), tick)
+	if !ok || !q.Equal(dec(96.12)) {
+		t.Fatalf("expected LONG quantized 96.12, got q=%s ok=%v", q, ok)
+	}
+	if _, ok := QuantizeAndCheckMonotonicSL(model.SideLong, dec(100.00), dec(100.004), dec(105), dec(105), tick); ok {
+		t.Fatalf("expected sub-tick LONG rounding back to currentSL to reject")
+	}
+	if _, ok := QuantizeAndCheckMonotonicSL(model.SideLong, dec(95), dec(100.00), dec(100.00), dec(102), tick); ok {
+		t.Fatalf("expected LONG crossing currentPrice to reject")
+	}
+	if _, ok := QuantizeAndCheckMonotonicSL(model.SideLong, dec(95), dec(100.50), dec(102), dec(100.40), tick); ok {
+		t.Fatalf("expected LONG crossing markPrice to reject")
+	}
+
+	// SHORT tightening rounds UP (away from favorable direction) and rejects crossing.
+	qS, okS := QuantizeAndCheckMonotonicSL(model.SideShort, dec(105), dec(103.121), dec(100), dec(100), tick)
+	if !okS || !qS.Equal(dec(103.13)) {
+		t.Fatalf("expected SHORT quantized 103.13, got q=%s ok=%v", qS, okS)
+	}
+	if _, ok := QuantizeAndCheckMonotonicSL(model.SideShort, dec(100.00), dec(99.996), dec(95), dec(95), tick); ok {
+		t.Fatalf("expected sub-tick SHORT rounding back to currentSL to reject")
+	}
+	if _, ok := QuantizeAndCheckMonotonicSL(model.SideShort, dec(105), dec(99.99), dec(100), dec(98), tick); ok {
+		t.Fatalf("expected SHORT crossing currentPrice to reject")
+	}
+	if _, ok := QuantizeAndCheckMonotonicSL(model.SideShort, dec(105), dec(99.50), dec(98), dec(99.60), tick); ok {
+		t.Fatalf("expected SHORT crossing markPrice to reject")
+	}
+}
+
+func TestBatch2SSOTHelpers(t *testing.T) {
+	dec := decimal.NewFromFloat
+
+	// StopLossExitReason
+	if got := StopLossExitReason(Tier3TrailingRatchet, model.SideLong, dec(100), dec(97)); got != "STOP_LOSS" {
+		t.Fatalf("loss-side Tier3 LONG = %q, want STOP_LOSS", got)
+	}
+	if got := StopLossExitReason(Tier3TrailingRatchet, model.SideLong, dec(100), dec(101)); got != "TRAILING_STOP" {
+		t.Fatalf("profit-side Tier3 LONG = %q, want TRAILING_STOP", got)
+	}
+	if got := StopLossExitReason(Tier2ProfitLock, model.SideShort, dec(100), dec(99)); got != "PROFIT_LOCK" {
+		t.Fatalf("Tier2 = %q, want PROFIT_LOCK", got)
+	}
+	if got := StopLossExitReason(Tier1BreakEven, model.SideShort, dec(100), dec(100)); got != "BREAK_EVEN" {
+		t.Fatalf("Tier1 = %q, want BREAK_EVEN", got)
+	}
+
+	// ComputeTrailActivatePrice
+	if got := ComputeTrailActivatePrice(model.SideLong, dec(100), dec(2), ProtectionConfig{TrailingEnabled: false, TrailingActivateATR: 2}); got != 0 {
+		t.Fatalf("disabled trailing must return 0, got %f", got)
+	}
+	if got := ComputeTrailActivatePrice(model.SideLong, dec(100), dec(2), ProtectionConfig{TrailingEnabled: true, ChandelierTrailing: true, TrailingActivateATR: 2}); got != 0 {
+		t.Fatalf("chandelier trailing must return 0, got %f", got)
+	}
+	if got := ComputeTrailActivatePrice(model.SideLong, dec(100), dec(2), ProtectionConfig{TrailingEnabled: true, TrailingActivateATR: 1.5}); got != 103 {
+		t.Fatalf("LONG trail activate = %f, want 103", got)
+	}
+	if got := ComputeTrailActivatePrice(model.SideShort, dec(5), dec(10), ProtectionConfig{TrailingEnabled: true, TrailingActivateATR: 1.5}); got != 0 {
+		t.Fatalf("negative SHORT trail activate must clamp to 0, got %f", got)
+	}
+
+	// IsUSDCommissionAsset
+	for _, a := range []string{"", "USDT", "usdc", "FDUSD", "BFUSD", "BUSD"} {
+		if !IsUSDCommissionAsset(a) {
+			t.Fatalf("expected %q to be USD commission asset", a)
+		}
+	}
+	if IsUSDCommissionAsset("BNB") {
+		t.Fatal("BNB must not be treated as USD commission asset")
+	}
+
+	// FundingIntervalSec
+	if got := FundingIntervalSec(4); got != 14400 {
+		t.Fatalf("4h = %d, want 14400", got)
+	}
+	if got := FundingIntervalSec(0); got != 28800 {
+		t.Fatalf("0h default = %d, want 28800", got)
+	}
+	if got := FundingIntervalSec(0.5); got != 28800 {
+		t.Fatalf("sub-1h must fallback to 28800, got %d", got)
+	}
+
+	// NormalizeEntryOrderType
+	if got := NormalizeEntryOrderType(" market ", "LIMIT"); got != "MARKET" {
+		t.Fatalf("got %q, want MARKET", got)
+	}
+	if got := NormalizeEntryOrderType("", "market"); got != "MARKET" {
+		t.Fatalf("got %q, want MARKET", got)
+	}
+	if got := NormalizeEntryOrderType("", ""); got != "LIMIT" {
+		t.Fatalf("got %q, want LIMIT", got)
+	}
+
+	// RepegLimitEntryAfterReject nudges 1 tick outward when BBO equals rejected limit.
+	intent := model.OrderIntent{
+		Symbol: "SOLUSDT", Side: model.SideLong, LimitPrice: dec(100.00), SLPrice: dec(95.00), Qty: dec(1),
+	}
+	flt := model.ExchangeFilter{TickSize: dec(0.01), MinNotional: dec(5)}
+	upd, ok, reason := RepegLimitEntryAfterReject(intent, dec(100.00), 100.00, 100.01, flt, 0.005)
+	if !ok || !upd.LimitPrice.Equal(dec(99.99)) {
+		t.Fatalf("expected LONG 1-tick outward nudge to 99.99, got limit=%s ok=%v reason=%s", upd.LimitPrice, ok, reason)
+	}
+}

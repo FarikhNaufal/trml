@@ -161,6 +161,7 @@ type Config struct {
 
 	// Dashboard & Alerting
 	DashboardPIN      string
+	WebBindHost       string
 	TrustProxyHeaders bool
 	AlertWebhookURL   string
 	HeartbeatPingURL  string
@@ -342,16 +343,53 @@ func validateProcessEnvKeys() error {
 	return nil
 }
 
-func validateEnvFileKeys(filepath string) error {
-	file, err := os.Open(filepath)
+// stripEnvQuotes removes a single pair of matching outer double or single quotes.
+func stripEnvQuotes(val string) string {
+	if len(val) >= 2 {
+		if (val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'') {
+			return val[1 : len(val)-1]
+		}
+	}
+	return val
+}
+
+// parseEnvValue trims whitespace, strips matching outer quotes (preserving '#' inside quotes
+// even when followed by an inline comment), and strips inline '#' comments on unquoted values.
+func parseEnvValue(raw string) string {
+	val := strings.TrimSpace(raw)
+	if len(val) >= 2 && (val[0] == '"' || val[0] == '\'') {
+		if closeIdx := strings.IndexByte(val[1:], val[0]); closeIdx >= 0 {
+			rem := strings.TrimSpace(val[closeIdx+2:])
+			if rem == "" || strings.HasPrefix(rem, "#") {
+				return val[1 : 1+closeIdx]
+			}
+		}
+	}
+	if idx := strings.Index(val, "#"); idx != -1 {
+		val = strings.TrimSpace(val[:idx])
+	}
+	return stripEnvQuotes(val)
+}
+
+// envResolver performs side-effect-free layered env lookups with strict precedence:
+// process env > earlier layers (e.g. .env) > later layers (e.g. config/strategy.env) > defaults.
+// For clearable string/secret keys (getRawEnv), an explicitly set empty process env overrides lower layers;
+// for numeric/bool/enum/alias keys (lookupCleanEnv), empty strings fall through as unset.
+type envResolver struct {
+	layers []map[string]string
+}
+
+func parseDotEnvFile(path string) (map[string]string, error) {
+	file, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return nil, nil
 		}
-		return fmt.Errorf("config: failed to open env file %s: %w", filepath, err)
+		return nil, fmt.Errorf("config: failed to open env file %s: %w", path, err)
 	}
 	defer func() { _ = file.Close() }()
 
+	out := make(map[string]string)
 	unknownSet := make(map[string]bool)
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
@@ -364,12 +402,17 @@ func validateEnvFileKeys(filepath string) error {
 			continue
 		}
 		key := strings.TrimSpace(parts[0])
-		if key != "" && !isKnownEnvKey(key) {
-			unknownSet[key] = true
+		if key == "" {
+			continue
 		}
+		if !isKnownEnvKey(key) {
+			unknownSet[key] = true
+			continue
+		}
+		out[key] = parseEnvValue(parts[1])
 	}
 	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("config: failed reading env file %s: %w", filepath, err)
+		return nil, fmt.Errorf("config: failed reading env file %s: %w", path, err)
 	}
 	if len(unknownSet) > 0 {
 		unknown := make([]string, 0, len(unknownSet))
@@ -377,51 +420,15 @@ func validateEnvFileKeys(filepath string) error {
 			unknown = append(unknown, k)
 		}
 		sort.Strings(unknown)
-		return fmt.Errorf("config: unknown environment key(s) in %s: %s", filepath, strings.Join(unknown, ", "))
+		return nil, fmt.Errorf("config: unknown environment key(s) in %s: %s", path, strings.Join(unknown, ", "))
 	}
-	return nil
-}
-
-func loadDotEnvWithOverwrite(filepath string, overwrite bool) {
-	file, err := os.Open(filepath)
-	if err != nil {
-		return
-	}
-	defer func() { _ = file.Close() }()
-
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		parts := strings.SplitN(line, "=", 2)
-		if len(parts) != 2 {
-			continue
-		}
-		key := strings.TrimSpace(parts[0])
-		val := strings.TrimSpace(parts[1])
-		if strings.HasPrefix(val, `"`) && strings.HasSuffix(val, `"`) && len(val) >= 2 {
-			val = val[1 : len(val)-1]
-		} else if strings.HasPrefix(val, `'`) && strings.HasSuffix(val, `'`) && len(val) >= 2 {
-			val = val[1 : len(val)-1]
-		} else {
-			if idx := strings.Index(val, "#"); idx != -1 {
-				val = strings.TrimSpace(val[:idx])
-			}
-			val = strings.Trim(val, `"'`+"`")
-		}
-
-		if overwrite || os.Getenv(key) == "" {
-			_ = os.Setenv(key, val)
-		}
-	}
+	return out, nil
 }
 
 // LoadConfig loads layered configuration with precedence:
 // process env > .env (secrets/overrides) > STRATEGY_CONFIG_PATH or config/strategy.env > code defaults.
 func LoadConfig() (*Config, error) {
-	stratPath := strings.TrimSpace(os.Getenv("STRATEGY_CONFIG_PATH"))
+	stratPath := parseEnvValue(os.Getenv("STRATEGY_CONFIG_PATH"))
 	if stratPath == "" {
 		if envVal := peekDotEnvValue(".env", "STRATEGY_CONFIG_PATH"); envVal != "" {
 			stratPath = envVal
@@ -453,57 +460,60 @@ func peekDotEnvValue(filePath, targetKey string) string {
 			continue
 		}
 		if strings.TrimSpace(k) == targetKey {
-			out = strings.Trim(strings.TrimSpace(v), `"'`)
+			out = parseEnvValue(v)
 		}
 	}
 	return out
 }
 
-// LoadLayeredConfig validates and loads secretEnvPath (higher precedence) over strategyPath (canonical defaults).
-// Process environment variables always take highest precedence over both files.
+// LoadLayeredConfig validates and loads secretEnvPath (higher precedence) over strategyPath (canonical defaults)
+// without mutating process environment variables. Process environment always takes highest precedence.
 func LoadLayeredConfig(strategyPath, secretEnvPath string) (*Config, error) {
 	if err := validateProcessEnvKeys(); err != nil {
 		return nil, err
 	}
+	var layers []map[string]string
 	if secretEnvPath != "" {
-		if err := validateEnvFileKeys(secretEnvPath); err != nil {
+		m, err := parseDotEnvFile(secretEnvPath)
+		if err != nil {
 			return nil, err
+		}
+		if len(m) > 0 {
+			layers = append(layers, m)
 		}
 	}
 	if strategyPath != "" {
-		if err := validateEnvFileKeys(strategyPath); err != nil {
+		m, err := parseDotEnvFile(strategyPath)
+		if err != nil {
 			return nil, err
 		}
+		if len(m) > 0 {
+			layers = append(layers, m)
+		}
 	}
-	if secretEnvPath != "" {
-		loadDotEnvWithOverwrite(secretEnvPath, false)
-	}
-	if strategyPath != "" {
-		loadDotEnvWithOverwrite(strategyPath, false)
-	}
-	return parseLoadedConfig()
+	return parseLoadedConfig(envResolver{layers: layers})
 }
 
 func LoadConfigFile(envPath string) (*Config, error) {
 	if err := validateProcessEnvKeys(); err != nil {
 		return nil, err
 	}
+	var layers []map[string]string
 	if envPath != "" {
-		if err := validateEnvFileKeys(envPath); err != nil {
+		m, err := parseDotEnvFile(envPath)
+		if err != nil {
 			return nil, err
 		}
-		if envPath == ".env" {
-			loadDotEnvWithOverwrite(envPath, false)
-		} else {
-			loadDotEnvWithOverwrite(envPath, true)
+		if len(m) > 0 {
+			layers = append(layers, m)
 		}
 	}
-	return parseLoadedConfig()
+	return parseLoadedConfig(envResolver{layers: layers})
 }
 
-func parseLoadedConfig() (*Config, error) {
+func parseLoadedConfig(er envResolver) (*Config, error) {
 
-	envStr := strings.ToLower(getEnv("BINANCE_ENV", "testnet"))
+	envStr := strings.ToLower(er.getEnv("BINANCE_ENV", "testnet"))
 	var env Environment
 	var restURL, wsPublic, wsMarket, wsPrivate, wsAPI string
 	switch envStr {
@@ -523,28 +533,28 @@ func parseLoadedConfig() (*Config, error) {
 		wsAPI = ""
 	}
 
-	dryRun, err := parseBoolEnvStrict("DRY_RUN_MODE", getEnv("DRY_RUN_MODE", "true"))
+	dryRun, err := er.parseBoolEnvStrict("DRY_RUN_MODE", er.getEnv("DRY_RUN_MODE", "true"))
 	if err != nil {
 		return nil, err
 	}
 
-	apiKey := strings.TrimSpace(getRawEnv("BINANCE_API_KEY", ""))
-	secretKey := strings.TrimSpace(getRawEnv("BINANCE_SECRET_KEY", ""))
+	apiKey := strings.TrimSpace(er.getRawEnv("BINANCE_API_KEY", ""))
+	secretKey := strings.TrimSpace(er.getRawEnv("BINANCE_SECRET_KEY", ""))
 	if !dryRun {
 		if apiKey == "" || secretKey == "" || strings.Contains(apiKey, "your_binance_api_key") {
 			return nil, fmt.Errorf("config CRITICAL: DRY_RUN_MODE=false (live money) requires valid BINANCE_API_KEY and BINANCE_SECRET_KEY")
 		}
 	}
 
-	makerFee, err := parseDecimalEnv("MAKER_FEE_RATE", "0.0002")
+	makerFee, err := er.parseDecimalEnv("MAKER_FEE_RATE", "0.0002")
 	if err != nil {
 		return nil, err
 	}
-	takerFee, err := parseDecimalEnv("TAKER_FEE_RATE", "0.0005")
+	takerFee, err := er.parseDecimalEnv("TAKER_FEE_RATE", "0.0005")
 	if err != nil {
 		return nil, err
 	}
-	slippage, err := parseDecimalEnv("SLIPPAGE_RATE", "0.0002")
+	slippage, err := er.parseDecimalEnv("SLIPPAGE_RATE", "0.0002")
 	if err != nil {
 		return nil, err
 	}
@@ -552,15 +562,15 @@ func parseLoadedConfig() (*Config, error) {
 		return nil, fmt.Errorf("config: fee and slippage rates cannot be negative")
 	}
 
-	initEq, err := parseDecimalEnv("INITIAL_EQUITY", "125.0")
+	initEq, err := er.parseDecimalEnv("INITIAL_EQUITY", "125.0")
 	if err != nil || initEq.LessThanOrEqual(decimal.Zero) {
 		return nil, fmt.Errorf("config: INITIAL_EQUITY must be > 0")
 	}
-	riskPct, err := parseDecimalEnv("RISK_PER_TRADE_PCT", "0.01")
+	riskPct, err := er.parseDecimalEnv("RISK_PER_TRADE_PCT", "0.01")
 	if err != nil || riskPct.LessThanOrEqual(decimal.Zero) || riskPct.GreaterThan(decimal.NewFromFloat(0.10)) {
 		return nil, fmt.Errorf("config: RISK_PER_TRADE_PCT must be between (0, 0.10]")
 	}
-	maxDD, err := parseFloatEnvStrict("MAX_DAILY_DRAWDOWN_PCT", -0.03)
+	maxDD, err := er.parseFloatEnvStrict("MAX_DAILY_DRAWDOWN_PCT", -0.03)
 	if err != nil {
 		return nil, err
 	}
@@ -571,7 +581,7 @@ func parseLoadedConfig() (*Config, error) {
 		slog.Warn("clamping excessive MAX_DAILY_DRAWDOWN_PCT in live mode to -10%", "configured", maxDD)
 		maxDD = -0.10
 	}
-	maxWeeklyDD, err := parseFloatEnvStrict("MAX_WEEKLY_DRAWDOWN_PCT", 0.0)
+	maxWeeklyDD, err := er.parseFloatEnvStrict("MAX_WEEKLY_DRAWDOWN_PCT", 0.0)
 	if err != nil {
 		return nil, err
 	}
@@ -582,7 +592,7 @@ func parseLoadedConfig() (*Config, error) {
 		slog.Warn("clamping excessive MAX_WEEKLY_DRAWDOWN_PCT in live mode to -25%", "configured", maxWeeklyDD)
 		maxWeeklyDD = -0.25
 	}
-	maxPeakDD, err := parseFloatEnvStrict("MAX_PEAK_DRAWDOWN_PCT", protection.HardCeilingMaxPeakDrawdownPct)
+	maxPeakDD, err := er.parseFloatEnvStrict("MAX_PEAK_DRAWDOWN_PCT", protection.HardCeilingMaxPeakDrawdownPct)
 	if err != nil {
 		return nil, err
 	}
@@ -590,14 +600,14 @@ func parseLoadedConfig() (*Config, error) {
 		return nil, fmt.Errorf("config: MAX_PEAK_DRAWDOWN_PCT must be within [%.2f, 0) (immutable ceiling %.2f)",
 			protection.HardCeilingMaxPeakDrawdownPct, protection.HardCeilingMaxPeakDrawdownPct)
 	}
-	maxDirHeat, err := parseFloatEnvStrict("MAX_DIRECTIONAL_HEAT_PCT", protection.HardCeilingDirectionalHeatPct)
+	maxDirHeat, err := er.parseFloatEnvStrict("MAX_DIRECTIONAL_HEAT_PCT", protection.HardCeilingDirectionalHeatPct)
 	if err != nil {
 		return nil, err
 	}
 	if maxDirHeat <= 0 || maxDirHeat > protection.HardCeilingDirectionalHeatPct {
 		return nil, fmt.Errorf("config: MAX_DIRECTIONAL_HEAT_PCT must be in (0, %.4f] (immutable ceiling)", protection.HardCeilingDirectionalHeatPct)
 	}
-	maxTotalHeat, err := parseFloatEnvStrict("MAX_TOTAL_HEAT_PCT", protection.HardCeilingTotalHeatPct)
+	maxTotalHeat, err := er.parseFloatEnvStrict("MAX_TOTAL_HEAT_PCT", protection.HardCeilingTotalHeatPct)
 	if err != nil {
 		return nil, err
 	}
@@ -607,14 +617,14 @@ func parseLoadedConfig() (*Config, error) {
 	if maxTotalHeat < maxDirHeat {
 		return nil, fmt.Errorf("config: MAX_TOTAL_HEAT_PCT (%.4f) must be >= MAX_DIRECTIONAL_HEAT_PCT (%.4f)", maxTotalHeat, maxDirHeat)
 	}
-	maxGrossMult, err := parseFloatEnvStrict("MAX_GROSS_NOTIONAL_EQUITY_MULT", protection.HardCeilingGrossNotionalEquityMult)
+	maxGrossMult, err := er.parseFloatEnvStrict("MAX_GROSS_NOTIONAL_EQUITY_MULT", protection.HardCeilingGrossNotionalEquityMult)
 	if err != nil {
 		return nil, err
 	}
 	if maxGrossMult <= 0 || maxGrossMult > protection.HardCeilingGrossNotionalEquityMult {
 		return nil, fmt.Errorf("config: MAX_GROSS_NOTIONAL_EQUITY_MULT must be in (0, %.2f] (immutable ceiling)", protection.HardCeilingGrossNotionalEquityMult)
 	}
-	maxSingleMult, err := parseFloatEnvStrict("MAX_SINGLE_ORDER_NOTIONAL_MULT", protection.HardCeilingSingleOrderNotionalMult)
+	maxSingleMult, err := er.parseFloatEnvStrict("MAX_SINGLE_ORDER_NOTIONAL_MULT", protection.HardCeilingSingleOrderNotionalMult)
 	if err != nil {
 		return nil, err
 	}
@@ -624,7 +634,7 @@ func parseLoadedConfig() (*Config, error) {
 	if maxSingleMult > maxGrossMult {
 		return nil, fmt.Errorf("config: MAX_SINGLE_ORDER_NOTIONAL_MULT (%.2f) must be <= MAX_GROSS_NOTIONAL_EQUITY_MULT (%.2f)", maxSingleMult, maxGrossMult)
 	}
-	maxOrdersPerDay, err := parseIntEnvStrict("MAX_ORDERS_PER_DAY", protection.HardCeilingMaxOrdersPerDay)
+	maxOrdersPerDay, err := er.parseIntEnvStrict("MAX_ORDERS_PER_DAY", protection.HardCeilingMaxOrdersPerDay)
 	if err != nil {
 		return nil, err
 	}
@@ -632,126 +642,126 @@ func parseLoadedConfig() (*Config, error) {
 		return nil, fmt.Errorf("config: MAX_ORDERS_PER_DAY must be in [1, %d] (immutable ceiling)", protection.HardCeilingMaxOrdersPerDay)
 	}
 
-	maxSlots, err := parseIntEnvStrictWithAlias("MAX_SLOTS", "MAX_CONCURRENT_SLOTS", 6)
+	maxSlots, err := er.parseIntEnvStrictWithAlias("MAX_SLOTS", "MAX_CONCURRENT_SLOTS", 6)
 	if err != nil || maxSlots < 1 || maxSlots > 20 {
 		return nil, fmt.Errorf("config: MAX_SLOTS must be between 1 and 20")
 	}
-	maxDirSlots, err := parseIntEnvStrict("MAX_DIRECTIONAL_SLOTS", 0)
+	maxDirSlots, err := er.parseIntEnvStrict("MAX_DIRECTIONAL_SLOTS", 0)
 	if err != nil || maxDirSlots < 0 || maxDirSlots > maxSlots {
 		return nil, fmt.Errorf("config: MAX_DIRECTIONAL_SLOTS must be between 0 and MAX_SLOTS")
 	}
-	maxEntriesPerCycle, err := parseIntEnvStrict("MAX_ENTRIES_PER_CYCLE", 0)
+	maxEntriesPerCycle, err := er.parseIntEnvStrict("MAX_ENTRIES_PER_CYCLE", 0)
 	if err != nil || maxEntriesPerCycle < 0 || maxEntriesPerCycle > 20 {
 		return nil, fmt.Errorf("config: MAX_ENTRIES_PER_CYCLE must be between 0 and 20")
 	}
-	maxSlotMargin, err := parseDecimalEnv("MAX_SLOT_MARGIN_FRACTION", "0.30")
+	maxSlotMargin, err := er.parseDecimalEnv("MAX_SLOT_MARGIN_FRACTION", "0.30")
 	if err != nil || maxSlotMargin.LessThanOrEqual(decimal.Zero) || maxSlotMargin.GreaterThan(decimal.NewFromFloat(1.0)) {
 		return nil, fmt.Errorf("config: MAX_SLOT_MARGIN_FRACTION must be in (0, 1.0]")
 	}
-	maxAvailMargin, err := parseDecimalEnvWithAlias("MAX_MARGIN_AVAILABLE_FRACTION", "MAX_MARGIN_AVAIL_FRAC", "0.90")
+	maxAvailMargin, err := er.parseDecimalEnvWithAlias("MAX_MARGIN_AVAILABLE_FRACTION", "MAX_MARGIN_AVAIL_FRAC", "0.90")
 	if err != nil || maxAvailMargin.LessThanOrEqual(decimal.Zero) || maxAvailMargin.GreaterThan(decimal.NewFromFloat(1.0)) {
 		return nil, fmt.Errorf("config: MAX_MARGIN_AVAILABLE_FRACTION must be in (0, 1.0]")
 	}
-	leverage, err := parseFloatEnvStrict("ACCOUNT_LEVERAGE", 8.0)
+	leverage, err := er.parseFloatEnvStrict("ACCOUNT_LEVERAGE", 8.0)
 	if err != nil || leverage < 1.0 || leverage > 25.0 {
 		return nil, fmt.Errorf("config: ACCOUNT_LEVERAGE must be between 1.0 and 25.0")
 	}
-	eqCompounding, err := parseBoolEnvStrict("EQUITY_MODE_COMPOUNDING", getEnv("EQUITY_MODE_COMPOUNDING", "true"))
+	eqCompounding, err := er.parseBoolEnvStrict("EQUITY_MODE_COMPOUNDING", er.getEnv("EQUITY_MODE_COMPOUNDING", "true"))
 	if err != nil {
 		return nil, err
 	}
 
-	slGapFill, err := parseBoolEnvStrict("SL_GAP_FILL_ENABLED", getEnvWithAlias("SL_GAP_FILL_ENABLED", "FLAG_SL_GAP_FILL", "true"))
+	slGapFill, err := er.parseBoolEnvStrict("SL_GAP_FILL_ENABLED", er.getEnvWithAlias("SL_GAP_FILL_ENABLED", "FLAG_SL_GAP_FILL", "true"))
 	if err != nil {
 		return nil, err
 	}
-	deductPending, err := parseBoolEnvStrict("DEDUCT_PENDING_MARGIN", getEnvWithAlias("DEDUCT_PENDING_MARGIN", "FLAG_DEDUCT_PENDING_MARGIN", "true"))
+	deductPending, err := er.parseBoolEnvStrict("DEDUCT_PENDING_MARGIN", er.getEnvWithAlias("DEDUCT_PENDING_MARGIN", "FLAG_DEDUCT_PENDING_MARGIN", "true"))
 	if err != nil {
 		return nil, err
 	}
-	resetPeakOnBoot, err := parseBoolEnvStrict("RESET_PEAK_EQUITY_ON_BOOT", getEnv("RESET_PEAK_EQUITY_ON_BOOT", "false"))
+	resetPeakOnBoot, err := er.parseBoolEnvStrict("RESET_PEAK_EQUITY_ON_BOOT", er.getEnv("RESET_PEAK_EQUITY_ON_BOOT", "false"))
 	if err != nil {
 		return nil, err
 	}
 
-	ddThresh, err := parseFloatEnvStrict("DD_THROTTLE_THRESHOLD_PCT", 0.0)
+	ddThresh, err := er.parseFloatEnvStrict("DD_THROTTLE_THRESHOLD_PCT", 0.0)
 	if err != nil || ddThresh < 0 || ddThresh >= 0.90 {
 		return nil, fmt.Errorf("config: DD_THROTTLE_THRESHOLD_PCT must be a fraction in [0, 0.90) (e.g. 0.05 for 5%%)")
 	}
-	ddMult, err := parseFloatEnvStrict("DD_THROTTLE_RISK_MULT", 1.0)
+	ddMult, err := er.parseFloatEnvStrict("DD_THROTTLE_RISK_MULT", 1.0)
 	if err != nil || ddMult <= 0 || ddMult > 1.0 {
 		return nil, fmt.Errorf("config: DD_THROTTLE_RISK_MULT must be in (0, 1.0]")
 	}
-	ddTier2Thresh, err := parseFloatEnvStrict("DD_THROTTLE_TIER2_THRESHOLD_PCT", 0.0)
+	ddTier2Thresh, err := er.parseFloatEnvStrict("DD_THROTTLE_TIER2_THRESHOLD_PCT", 0.0)
 	if err != nil || ddTier2Thresh < 0 || ddTier2Thresh >= 0.90 {
 		return nil, fmt.Errorf("config: DD_THROTTLE_TIER2_THRESHOLD_PCT must be a fraction in [0, 0.90) (e.g. 0.10 for 10%%)")
 	}
-	ddTier2Mult, err := parseFloatEnvStrict("DD_THROTTLE_TIER2_RISK_MULT", 1.0)
+	ddTier2Mult, err := er.parseFloatEnvStrict("DD_THROTTLE_TIER2_RISK_MULT", 1.0)
 	if err != nil || ddTier2Mult <= 0 || ddTier2Mult > 1.0 {
 		return nil, fmt.Errorf("config: DD_THROTTLE_TIER2_RISK_MULT must be in (0, 1.0]")
 	}
-	maxEffRisk, err := parseFloatEnvStrict("MAX_EFFECTIVE_RISK_PER_TRADE_PCT", 0.015)
+	maxEffRisk, err := er.parseFloatEnvStrict("MAX_EFFECTIVE_RISK_PER_TRADE_PCT", 0.015)
 	if err != nil || maxEffRisk < 0 || maxEffRisk > 0.10 {
 		return nil, fmt.Errorf("config: MAX_EFFECTIVE_RISK_PER_TRADE_PCT must be in [0, 0.10]")
 	}
 
-	minVol, err := parseFloatEnvStrict("MIN_VOLUME_24H_USDT", 25_000_000)
+	minVol, err := er.parseFloatEnvStrict("MIN_VOLUME_24H_USDT", 25_000_000)
 	if err != nil || minVol < 0 {
 		return nil, fmt.Errorf("config: invalid MIN_VOLUME_24H_USDT")
 	}
-	maxSpread, err := parseFloatEnvStrict("MAX_SPREAD_PCT", 0.15)
+	maxSpread, err := er.parseFloatEnvStrict("MAX_SPREAD_PCT", 0.15)
 	if err != nil || maxSpread <= 0 {
 		return nil, fmt.Errorf("config: MAX_SPREAD_PCT must be > 0")
 	}
 
-	timeframe := strings.ToLower(getEnv("TIMEFRAME", "15m"))
+	timeframe := strings.ToLower(er.getEnv("TIMEFRAME", "15m"))
 	candleDur, err := ParseTimeframeToDuration(timeframe)
 	if err != nil {
 		return nil, fmt.Errorf("config: %w", err)
 	}
-	scannerInterval, err := parseDurationEnvStrict("SCANNER_INTERVAL", 15*time.Minute)
+	scannerInterval, err := er.parseDurationEnvStrict("SCANNER_INTERVAL", 15*time.Minute)
 	if err != nil || scannerInterval < time.Minute {
 		return nil, fmt.Errorf("config: invalid SCANNER_INTERVAL")
 	}
-	maxBookStale, err := parseDurationEnvStrict("MAX_BOOK_STALENESS", 30*time.Second)
+	maxBookStale, err := er.parseDurationEnvStrict("MAX_BOOK_STALENESS", 30*time.Second)
 	if err != nil {
 		return nil, err
 	}
-	maxMarkStale, err := parseDurationEnvStrict("MAX_MARK_STALENESS", 15*time.Second)
+	maxMarkStale, err := er.parseDurationEnvStrict("MAX_MARK_STALENESS", 15*time.Second)
 	if err != nil {
 		return nil, err
 	}
-	maxDataStale, err := parseDurationEnvStrict("MAX_DATA_STALENESS", 25*time.Minute)
+	maxDataStale, err := er.parseDurationEnvStrict("MAX_DATA_STALENESS", 25*time.Minute)
 	if err != nil {
 		return nil, err
 	}
-	maxAcctStale, err := parseDurationEnvStrict("MAX_ACCOUNT_STALENESS", 60*time.Second)
+	maxAcctStale, err := er.parseDurationEnvStrict("MAX_ACCOUNT_STALENESS", 60*time.Second)
 	if err != nil {
 		return nil, err
 	}
-	limitTimeout, err := parseDurationEnvStrict("LIMIT_ORDER_TIMEOUT", 4*time.Hour)
+	limitTimeout, err := er.parseDurationEnvStrict("LIMIT_ORDER_TIMEOUT", 4*time.Hour)
 	if err != nil {
 		return nil, err
 	}
-	maxHold, err := parseDurationEnvStrict("MAX_HOLDING_DURATION", 168*time.Hour)
+	maxHold, err := er.parseDurationEnvStrict("MAX_HOLDING_DURATION", 168*time.Hour)
 	if err != nil {
 		return nil, err
 	}
-	staleLoss, err := parseDurationEnvStrict("STALE_LOSS_EXIT_DURATION", 0)
+	staleLoss, err := er.parseDurationEnvStrict("STALE_LOSS_EXIT_DURATION", 0)
 	if err != nil || staleLoss < 0 {
 		return nil, fmt.Errorf("config: STALE_LOSS_EXIT_DURATION must be >= 0")
 	}
 
-	repegAttempts, err := parseIntEnvStrict("ENTRY_REPEG_MAX_ATTEMPTS", 2)
+	repegAttempts, err := er.parseIntEnvStrict("ENTRY_REPEG_MAX_ATTEMPTS", 2)
 	if err != nil || repegAttempts < 0 || repegAttempts > 10 {
 		return nil, fmt.Errorf("config: ENTRY_REPEG_MAX_ATTEMPTS must be in [0, 10]")
 	}
-	repegDrift, err := parseFloatEnvStrict("ENTRY_REPEG_MAX_DRIFT_PCT", 0.005)
+	repegDrift, err := er.parseFloatEnvStrict("ENTRY_REPEG_MAX_DRIFT_PCT", 0.005)
 	if err != nil || repegDrift < 0 || repegDrift > 0.05 {
 		return nil, fmt.Errorf("config: ENTRY_REPEG_MAX_DRIFT_PCT must be in [0, 0.05]")
 	}
 
-	orphanPolicy := strings.ToUpper(getEnv("ORPHAN_POSITION_POLICY", "PROTECT_ONLY"))
+	orphanPolicy := strings.ToUpper(er.getEnv("ORPHAN_POSITION_POLICY", "PROTECT_ONLY"))
 	switch orphanPolicy {
 	case "PROTECT_ONLY", "CLOSE_IMMEDIATELY", "IGNORE":
 	case "ADOPT":
@@ -764,59 +774,59 @@ func parseLoadedConfig() (*Config, error) {
 		return nil, fmt.Errorf("config: invalid ORPHAN_POSITION_POLICY '%s'", orphanPolicy)
 	}
 
-	recvWin, err := parseInt64EnvStrict("RECV_WINDOW_MS", 5000)
+	recvWin, err := er.parseInt64EnvStrict("RECV_WINDOW_MS", 5000)
 	if err != nil || recvWin < 1000 || recvWin > 60000 {
 		return nil, fmt.Errorf("config: RECV_WINDOW_MS must be in [1000, 60000]")
 	}
 
-	entryOrderType := strings.ToUpper(getEnv("ENTRY_ORDER_TYPE", "LIMIT"))
+	entryOrderType := strings.ToUpper(er.getEnv("ENTRY_ORDER_TYPE", "LIMIT"))
 	if entryOrderType != "LIMIT" && entryOrderType != "MARKET" {
 		return nil, fmt.Errorf("config: invalid ENTRY_ORDER_TYPE '%s' (must be LIMIT or MARKET)", entryOrderType)
 	}
-	positionEngine := strings.ToLower(strings.TrimSpace(getEnv("POSITION_ENGINE", "actor")))
+	positionEngine := strings.ToLower(strings.TrimSpace(er.getEnv("POSITION_ENGINE", "actor")))
 	if positionEngine != "actor" && positionEngine != "legacy" {
 		return nil, fmt.Errorf("config: invalid POSITION_ENGINE '%s' (must be actor or legacy)", positionEngine)
 	}
 
-	slMult, err := parseFloatEnvStrict("SL_ATR_MULTIPLIER", 2.8)
+	slMult, err := er.parseFloatEnvStrict("SL_ATR_MULTIPLIER", 2.8)
 	if err != nil || slMult <= 0 {
 		return nil, fmt.Errorf("config: SL_ATR_MULTIPLIER must be > 0")
 	}
-	tpMult, err := parseFloatEnvStrict("TP_ATR_MULTIPLIER", 0.0)
+	tpMult, err := er.parseFloatEnvStrict("TP_ATR_MULTIPLIER", 0.0)
 	if err != nil || tpMult < 0 {
 		return nil, fmt.Errorf("config: TP_ATR_MULTIPLIER must be >= 0")
 	}
-	minSLPct, err := parseDecimalEnv("MIN_SL_DISTANCE_PCT", "0.018")
+	minSLPct, err := er.parseDecimalEnv("MIN_SL_DISTANCE_PCT", "0.018")
 	if err != nil || minSLPct.IsNegative() {
 		return nil, fmt.Errorf("config: MIN_SL_DISTANCE_PCT must be >= 0")
 	}
-	maxSLPct, err := parseFloatEnvStrict("MAX_SL_DISTANCE_PCT", 0.08)
+	maxSLPct, err := er.parseFloatEnvStrict("MAX_SL_DISTANCE_PCT", 0.08)
 	if err != nil || maxSLPct <= 0 || maxSLPct > 0.25 {
 		return nil, fmt.Errorf("config: MAX_SL_DISTANCE_PCT must be in (0, 0.25]")
 	}
-	trailEnabled, err := parseBoolEnvStrict("TRAILING_ENABLED", getEnv("TRAILING_ENABLED", "true"))
+	trailEnabled, err := er.parseBoolEnvStrict("TRAILING_ENABLED", er.getEnv("TRAILING_ENABLED", "true"))
 	if err != nil {
 		return nil, err
 	}
-	chandelier, err := parseBoolEnvStrict("CHANDELIER_TRAILING", getEnv("CHANDELIER_TRAILING", "true"))
+	chandelier, err := er.parseBoolEnvStrict("CHANDELIER_TRAILING", er.getEnv("CHANDELIER_TRAILING", "true"))
 	if err != nil {
 		return nil, err
 	}
-	trailAct, err := parseFloatEnvStrict("TRAILING_ACTIVATE_ATR", 0.0)
+	trailAct, err := er.parseFloatEnvStrict("TRAILING_ACTIVATE_ATR", 0.0)
 	if err != nil || trailAct < 0 {
 		return nil, fmt.Errorf("config: TRAILING_ACTIVATE_ATR must be >= 0")
 	}
-	trailDist, err := parseFloatEnvStrict("TRAILING_DISTANCE_ATR", 2.8)
+	trailDist, err := er.parseFloatEnvStrict("TRAILING_DISTANCE_ATR", 2.8)
 	if err != nil || trailDist <= 0 {
 		return nil, fmt.Errorf("config: TRAILING_DISTANCE_ATR must be > 0")
 	}
 
-	trustProxy, err := parseBoolEnvStrict("TRUST_PROXY_HEADERS", getEnv("TRUST_PROXY_HEADERS", "false"))
+	trustProxy, err := er.parseBoolEnvStrict("TRUST_PROXY_HEADERS", er.getEnv("TRUST_PROXY_HEADERS", "false"))
 	if err != nil {
 		return nil, err
 	}
 
-	duo, err := loadDuoConfig(trailEnabled, chandelier, trailAct)
+	duo, err := er.loadDuoConfig(trailEnabled, chandelier, trailAct)
 	if err != nil {
 		return nil, err
 	}
@@ -826,9 +836,9 @@ func parseLoadedConfig() (*Config, error) {
 		APIKey:                      apiKey,
 		SecretKey:                   secretKey,
 		DryRun:                      dryRun,
-		DatabasePath:                getRawEnv("SQLITE_DB_PATH", "./data/trml.db"),
-		LogLevel:                    strings.ToUpper(getEnv("LOG_LEVEL", "INFO")),
-		HTTPPort:                    getEnv("HTTP_PORT", "2020"),
+		DatabasePath:                er.getRawEnv("SQLITE_DB_PATH", "./data/trml.db"),
+		LogLevel:                    strings.ToUpper(er.getEnv("LOG_LEVEL", "INFO")),
+		HTTPPort:                    er.getEnv("HTTP_PORT", "2020"),
 		RestBaseURL:                 restURL,
 		WSPublicURL:                 wsPublic,
 		WSMarketURL:                 wsMarket,
@@ -888,33 +898,34 @@ func parseLoadedConfig() (*Config, error) {
 		ChandelierTrailing:          chandelier,
 		TrailingActivateATR:         trailAct,
 		TrailingDistanceATR:         trailDist,
-		DashboardPIN:                getRawEnv("DASHBOARD_PIN", ""),
+		DashboardPIN:                er.getRawEnv("DASHBOARD_PIN", ""),
+		WebBindHost:                 strings.TrimSpace(er.getEnv("WEB_BIND_HOST", "")),
 		TrustProxyHeaders:           trustProxy,
-		AlertWebhookURL:             strings.TrimSpace(getRawEnv("ALERT_WEBHOOK_URL", "")),
-		HeartbeatPingURL:            strings.TrimSpace(getRawEnv("HEARTBEAT_PING_URL", "")),
+		AlertWebhookURL:             strings.TrimSpace(er.getRawEnv("ALERT_WEBHOOK_URL", "")),
+		HeartbeatPingURL:            strings.TrimSpace(er.getRawEnv("HEARTBEAT_PING_URL", "")),
 		Duo:                         duo,
 	}, nil
 }
 
-func loadDuoConfig(defaultTrailingEnabled, defaultChandelier bool, defaultTrailActivateATR float64) (DuoStrategyConfig, error) {
-	minAge, err := parseIntEnvStrict("MIN_LISTING_AGE_DAYS", 180)
+func (er envResolver) loadDuoConfig(defaultTrailingEnabled, defaultChandelier bool, defaultTrailActivateATR float64) (DuoStrategyConfig, error) {
+	minAge, err := er.parseIntEnvStrict("MIN_LISTING_AGE_DAYS", 180)
 	if err != nil || minAge < 0 {
 		return DuoStrategyConfig{}, fmt.Errorf("config: MIN_LISTING_AGE_DAYS must be >= 0")
 	}
-	slGuardLimit, err := parseIntEnvStrict("STOPLOSS_GUARD_TRADE_LIMIT", 0)
+	slGuardLimit, err := er.parseIntEnvStrict("STOPLOSS_GUARD_TRADE_LIMIT", 0)
 	if err != nil || slGuardLimit < 0 {
 		return DuoStrategyConfig{}, fmt.Errorf("config: STOPLOSS_GUARD_TRADE_LIMIT must be >= 0")
 	}
-	slGuardLookback, err := parseDurationEnvStrict("STOPLOSS_GUARD_LOOKBACK", 24*time.Hour)
+	slGuardLookback, err := er.parseDurationEnvStrict("STOPLOSS_GUARD_LOOKBACK", 24*time.Hour)
 	if err != nil || slGuardLookback <= 0 {
 		return DuoStrategyConfig{}, fmt.Errorf("config: STOPLOSS_GUARD_LOOKBACK must be > 0")
 	}
-	slGuardStopDur, err := parseDurationEnvStrict("STOPLOSS_GUARD_STOP_DURATION", 12*time.Hour)
+	slGuardStopDur, err := er.parseDurationEnvStrict("STOPLOSS_GUARD_STOP_DURATION", 12*time.Hour)
 	if err != nil || slGuardStopDur <= 0 {
 		return DuoStrategyConfig{}, fmt.Errorf("config: STOPLOSS_GUARD_STOP_DURATION must be > 0")
 	}
 
-	slv2, err := parseSleeveEnv("SLV2", DuoSleeveConfig{
+	slv2, err := er.parseSleeveEnv("SLV2", DuoSleeveConfig{
 		Enabled:             true,
 		TopN:                60,
 		MinVolume24hUSDT:    100_000_000,
@@ -941,7 +952,7 @@ func loadDuoConfig(defaultTrailingEnabled, defaultChandelier bool, defaultTrailA
 		return DuoStrategyConfig{}, err
 	}
 
-	slv3, err := parseSleeveEnv("SLV3", DuoSleeveConfig{
+	slv3, err := er.parseSleeveEnv("SLV3", DuoSleeveConfig{
 		Enabled:             true,
 		TopN:                250,
 		MinVolume24hUSDT:    25_000_000,
@@ -968,7 +979,7 @@ func loadDuoConfig(defaultTrailingEnabled, defaultChandelier bool, defaultTrailA
 		return DuoStrategyConfig{}, err
 	}
 
-	slv6, err := parseSleeveEnv("SLV6", DuoSleeveConfig{
+	slv6, err := er.parseSleeveEnv("SLV6", DuoSleeveConfig{
 		Enabled:             false,
 		TopN:                40,
 		MinVolume24hUSDT:    25_000_000,
@@ -1001,7 +1012,7 @@ func loadDuoConfig(defaultTrailingEnabled, defaultChandelier bool, defaultTrailA
 		return DuoStrategyConfig{}, err
 	}
 
-	slv7, err := parseSleeveEnv("SLV7", DuoSleeveConfig{
+	slv7, err := er.parseSleeveEnv("SLV7", DuoSleeveConfig{
 		Enabled:             false,
 		TopN:                80,
 		MinVolume24hUSDT:    25_000_000,
@@ -1048,146 +1059,151 @@ func loadDuoConfig(defaultTrailingEnabled, defaultChandelier bool, defaultTrailA
 	}, nil
 }
 
-func parseSleeveEnv(prefix string, def DuoSleeveConfig) (DuoSleeveConfig, error) {
+func (er envResolver) parseSleeveEnv(prefix string, def DuoSleeveConfig) (DuoSleeveConfig, error) {
 	out := def
 	var err error
-	if out.Enabled, err = parseBoolEnvStrict(prefix+"_ENABLED", getEnv(prefix+"_ENABLED", strconv.FormatBool(def.Enabled))); err != nil {
+	if out.Enabled, err = er.parseBoolEnvStrict(prefix+"_ENABLED", er.getEnv(prefix+"_ENABLED", strconv.FormatBool(def.Enabled))); err != nil {
 		return out, err
 	}
-	if out.TopN, err = parseIntEnvStrict(prefix+"_TOP_N", def.TopN); err != nil || out.TopN < 1 {
+	if out.TopN, err = er.parseIntEnvStrict(prefix+"_TOP_N", def.TopN); err != nil || out.TopN < 1 {
 		return out, fmt.Errorf("config: %s_TOP_N must be >= 1", prefix)
 	}
-	if out.MinVolume24hUSDT, err = parseFloatEnvStrict(prefix+"_MIN_VOLUME_24H_USDT", def.MinVolume24hUSDT); err != nil || out.MinVolume24hUSDT < 0 {
+	if out.MinVolume24hUSDT, err = er.parseFloatEnvStrict(prefix+"_MIN_VOLUME_24H_USDT", def.MinVolume24hUSDT); err != nil || out.MinVolume24hUSDT < 0 {
 		return out, fmt.Errorf("config: invalid %s_MIN_VOLUME_24H_USDT", prefix)
 	}
-	if out.MinER20, err = parseFloatEnvStrict(prefix+"_MIN_ER20", def.MinER20); err != nil || out.MinER20 < 0 || out.MinER20 > 1.0 {
+	if out.MinER20, err = er.parseFloatEnvStrict(prefix+"_MIN_ER20", def.MinER20); err != nil || out.MinER20 < 0 || out.MinER20 > 1.0 {
 		return out, fmt.Errorf("config: %s_MIN_ER20 must be in [0, 1.0]", prefix)
 	}
-	if out.EMAFast, err = parseIntEnvStrict(prefix+"_EMA_FAST", def.EMAFast); err != nil || out.EMAFast < 2 {
+	if out.EMAFast, err = er.parseIntEnvStrict(prefix+"_EMA_FAST", def.EMAFast); err != nil || out.EMAFast < 2 {
 		return out, fmt.Errorf("config: invalid %s_EMA_FAST", prefix)
 	}
-	if out.EMASlow, err = parseIntEnvStrict(prefix+"_EMA_SLOW", def.EMASlow); err != nil || out.EMASlow <= out.EMAFast {
+	if out.EMASlow, err = er.parseIntEnvStrict(prefix+"_EMA_SLOW", def.EMASlow); err != nil || out.EMASlow <= out.EMAFast {
 		return out, fmt.Errorf("config: %s_EMA_SLOW must be > EMA_FAST", prefix)
 	}
-	if out.EMATrend, err = parseIntEnvStrict(prefix+"_EMA_TREND", def.EMATrend); err != nil || out.EMATrend <= out.EMASlow {
+	if out.EMATrend, err = er.parseIntEnvStrict(prefix+"_EMA_TREND", def.EMATrend); err != nil || out.EMATrend <= out.EMASlow {
 		return out, fmt.Errorf("config: %s_EMA_TREND must be > EMA_SLOW", prefix)
 	}
-	if out.BlockBTC4hBear, err = parseBoolEnvStrict(prefix+"_BLOCK_BTC_4H_BEAR", getEnv(prefix+"_BLOCK_BTC_4H_BEAR", strconv.FormatBool(def.BlockBTC4hBear))); err != nil {
+	if out.BlockBTC4hBear, err = er.parseBoolEnvStrict(prefix+"_BLOCK_BTC_4H_BEAR", er.getEnv(prefix+"_BLOCK_BTC_4H_BEAR", strconv.FormatBool(def.BlockBTC4hBear))); err != nil {
 		return out, err
 	}
-	if out.SLATRMultiplier, err = parseFloatEnvStrict(prefix+"_SL_ATR_MULTIPLIER", def.SLATRMultiplier); err != nil || out.SLATRMultiplier <= 0 {
+	if out.SLATRMultiplier, err = er.parseFloatEnvStrict(prefix+"_SL_ATR_MULTIPLIER", def.SLATRMultiplier); err != nil || out.SLATRMultiplier <= 0 {
 		return out, fmt.Errorf("config: %s_SL_ATR_MULTIPLIER must be > 0", prefix)
 	}
-	if out.MinSLDistancePct, err = parseDecimalEnv(prefix+"_MIN_SL_DISTANCE_PCT", def.MinSLDistancePct.String()); err != nil || out.MinSLDistancePct.IsNegative() {
+	if out.MinSLDistancePct, err = er.parseDecimalEnv(prefix+"_MIN_SL_DISTANCE_PCT", def.MinSLDistancePct.String()); err != nil || out.MinSLDistancePct.IsNegative() {
 		return out, fmt.Errorf("config: %s_MIN_SL_DISTANCE_PCT must be >= 0", prefix)
 	}
-	if out.MaxSLDistancePct, err = parseFloatEnvStrict(prefix+"_MAX_SL_DISTANCE_PCT", def.MaxSLDistancePct); err != nil || out.MaxSLDistancePct <= 0 || out.MaxSLDistancePct > 0.25 {
+	if out.MaxSLDistancePct, err = er.parseFloatEnvStrict(prefix+"_MAX_SL_DISTANCE_PCT", def.MaxSLDistancePct); err != nil || out.MaxSLDistancePct <= 0 || out.MaxSLDistancePct > 0.25 {
 		return out, fmt.Errorf("config: %s_MAX_SL_DISTANCE_PCT must be in (0, 0.25]", prefix)
 	}
-	if out.TrailingEnabled, err = parseBoolEnvStrict(prefix+"_TRAILING_ENABLED", getEnv(prefix+"_TRAILING_ENABLED", strconv.FormatBool(def.TrailingEnabled))); err != nil {
+	if out.TrailingEnabled, err = er.parseBoolEnvStrict(prefix+"_TRAILING_ENABLED", er.getEnv(prefix+"_TRAILING_ENABLED", strconv.FormatBool(def.TrailingEnabled))); err != nil {
 		return out, err
 	}
-	if out.ChandelierTrailing, err = parseBoolEnvStrict(prefix+"_CHANDELIER_TRAILING", getEnv(prefix+"_CHANDELIER_TRAILING", strconv.FormatBool(def.ChandelierTrailing))); err != nil {
+	if out.ChandelierTrailing, err = er.parseBoolEnvStrict(prefix+"_CHANDELIER_TRAILING", er.getEnv(prefix+"_CHANDELIER_TRAILING", strconv.FormatBool(def.ChandelierTrailing))); err != nil {
 		return out, err
 	}
-	if out.TrailingActivateATR, err = parseFloatEnvStrict(prefix+"_TRAILING_ACTIVATE_ATR", def.TrailingActivateATR); err != nil || out.TrailingActivateATR < 0 {
+	if out.TrailingActivateATR, err = er.parseFloatEnvStrict(prefix+"_TRAILING_ACTIVATE_ATR", def.TrailingActivateATR); err != nil || out.TrailingActivateATR < 0 {
 		return out, fmt.Errorf("config: %s_TRAILING_ACTIVATE_ATR must be >= 0", prefix)
 	}
-	if out.TrailingDistanceATR, err = parseFloatEnvStrict(prefix+"_TRAILING_DISTANCE_ATR", def.TrailingDistanceATR); err != nil || out.TrailingDistanceATR <= 0 {
+	if out.TrailingDistanceATR, err = er.parseFloatEnvStrict(prefix+"_TRAILING_DISTANCE_ATR", def.TrailingDistanceATR); err != nil || out.TrailingDistanceATR <= 0 {
 		return out, fmt.Errorf("config: %s_TRAILING_DISTANCE_ATR must be > 0", prefix)
 	}
-	if out.MaxHoldingDuration, err = parseDurationEnvStrict(prefix+"_MAX_HOLDING_DURATION", def.MaxHoldingDuration); err != nil || out.MaxHoldingDuration <= 0 {
+	if out.MaxHoldingDuration, err = er.parseDurationEnvStrict(prefix+"_MAX_HOLDING_DURATION", def.MaxHoldingDuration); err != nil || out.MaxHoldingDuration <= 0 {
 		return out, fmt.Errorf("config: %s_MAX_HOLDING_DURATION must be > 0", prefix)
 	}
-	if out.LimitTTL, err = parseDurationEnvStrict(prefix+"_LIMIT_TTL", def.LimitTTL); err != nil || out.LimitTTL < 0 {
+	if out.LimitTTL, err = er.parseDurationEnvStrict(prefix+"_LIMIT_TTL", def.LimitTTL); err != nil || out.LimitTTL < 0 {
 		return out, fmt.Errorf("config: %s_LIMIT_TTL must be >= 0", prefix)
 	}
-	if out.CooldownMinutes, err = parseIntEnvStrict(prefix+"_COOLDOWN_MINUTES", def.CooldownMinutes); err != nil || out.CooldownMinutes < 0 {
+	if out.CooldownMinutes, err = er.parseIntEnvStrict(prefix+"_COOLDOWN_MINUTES", def.CooldownMinutes); err != nil || out.CooldownMinutes < 0 {
 		return out, fmt.Errorf("config: %s_COOLDOWN_MINUTES must be >= 0", prefix)
 	}
-	out.EntryOrderType = strings.ToUpper(getEnv(prefix+"_ENTRY_ORDER_TYPE", def.EntryOrderType))
+	out.EntryOrderType = strings.ToUpper(er.getEnv(prefix+"_ENTRY_ORDER_TYPE", def.EntryOrderType))
 	if out.EntryOrderType != "MARKET" && out.EntryOrderType != "LIMIT" {
 		return out, fmt.Errorf("config: invalid %s_ENTRY_ORDER_TYPE '%s'", prefix, out.EntryOrderType)
 	}
-	if out.MaxLongFundingRate, err = parseFloatEnvStrict(prefix+"_LONG_MAX_FUNDING_RATE", def.MaxLongFundingRate); err != nil {
+	if out.MaxLongFundingRate, err = er.parseFloatEnvStrict(prefix+"_LONG_MAX_FUNDING_RATE", def.MaxLongFundingRate); err != nil {
 		return out, err
 	}
-	if out.MinShortFundingRate, err = parseFloatEnvStrict(prefix+"_SHORT_MIN_FUNDING_RATE", def.MinShortFundingRate); err != nil {
+	if out.MinShortFundingRate, err = er.parseFloatEnvStrict(prefix+"_SHORT_MIN_FUNDING_RATE", def.MinShortFundingRate); err != nil {
 		return out, err
 	}
-	if out.HighLookback, err = parseIntEnvStrict(prefix+"_HIGH_LOOKBACK", def.HighLookback); err != nil || out.HighLookback < 0 {
+	if out.HighLookback, err = er.parseIntEnvStrict(prefix+"_HIGH_LOOKBACK", def.HighLookback); err != nil || out.HighLookback < 0 {
 		return out, fmt.Errorf("config: invalid %s_HIGH_LOOKBACK", prefix)
 	}
-	if out.ExitLookback, err = parseIntEnvStrict(prefix+"_EXIT_LOOKBACK", def.ExitLookback); err != nil || out.ExitLookback < 0 {
+	if out.ExitLookback, err = er.parseIntEnvStrict(prefix+"_EXIT_LOOKBACK", def.ExitLookback); err != nil || out.ExitLookback < 0 {
 		return out, fmt.Errorf("config: invalid %s_EXIT_LOOKBACK", prefix)
 	}
-	if out.MaxMinNotionalUSDT, err = parseFloatEnvStrict(prefix+"_MAX_MIN_NOTIONAL_USDT", def.MaxMinNotionalUSDT); err != nil || out.MaxMinNotionalUSDT < 0 {
+	if out.MaxMinNotionalUSDT, err = er.parseFloatEnvStrict(prefix+"_MAX_MIN_NOTIONAL_USDT", def.MaxMinNotionalUSDT); err != nil || out.MaxMinNotionalUSDT < 0 {
 		return out, fmt.Errorf("config: invalid %s_MAX_MIN_NOTIONAL_USDT", prefix)
 	}
-	if out.ReserveCoreSlots, err = parseIntEnvStrict(prefix+"_RESERVE_CORE_SLOTS", def.ReserveCoreSlots); err != nil || out.ReserveCoreSlots < 0 {
+	if out.ReserveCoreSlots, err = er.parseIntEnvStrict(prefix+"_RESERVE_CORE_SLOTS", def.ReserveCoreSlots); err != nil || out.ReserveCoreSlots < 0 {
 		return out, fmt.Errorf("config: %s_RESERVE_CORE_SLOTS must be >= 0", prefix)
 	}
-	if out.MinRVOL20, err = parseFloatEnvStrict(prefix+"_MIN_RVOL20", def.MinRVOL20); err != nil || out.MinRVOL20 < 0 {
+	if out.MinRVOL20, err = er.parseFloatEnvStrict(prefix+"_MIN_RVOL20", def.MinRVOL20); err != nil || out.MinRVOL20 < 0 {
 		return out, fmt.Errorf("config: invalid %s_MIN_RVOL20", prefix)
 	}
 	defRiskScale := def.RiskScale
 	if defRiskScale <= 0 {
 		defRiskScale = 1.0
 	}
-	if out.RiskScale, err = parseFloatEnvStrict(prefix+"_RISK_SCALE", defRiskScale); err != nil || out.RiskScale <= 0 || out.RiskScale > 2.0 {
+	if out.RiskScale, err = er.parseFloatEnvStrict(prefix+"_RISK_SCALE", defRiskScale); err != nil || out.RiskScale <= 0 || out.RiskScale > 2.0 {
 		return out, fmt.Errorf("config: %s_RISK_SCALE must be in (0, 2.0]", prefix)
 	}
-	if out.ReentryExtremeBars, err = parseIntEnvStrict(prefix+"_REENTRY_EXTREME_BARS", def.ReentryExtremeBars); err != nil || out.ReentryExtremeBars < 0 {
+	if out.ReentryExtremeBars, err = er.parseIntEnvStrict(prefix+"_REENTRY_EXTREME_BARS", def.ReentryExtremeBars); err != nil || out.ReentryExtremeBars < 0 {
 		return out, fmt.Errorf("config: %s_REENTRY_EXTREME_BARS must be >= 0", prefix)
 	}
-	if out.MaxOwnSlots, err = parseIntEnvStrict(prefix+"_MAX_OWN_SLOTS", def.MaxOwnSlots); err != nil || out.MaxOwnSlots < 0 {
+	if out.MaxOwnSlots, err = er.parseIntEnvStrict(prefix+"_MAX_OWN_SLOTS", def.MaxOwnSlots); err != nil || out.MaxOwnSlots < 0 {
 		return out, fmt.Errorf("config: %s_MAX_OWN_SLOTS must be >= 0", prefix)
 	}
 	return out, nil
 }
 
-func getRawEnv(key, defaultVal string) string {
-	if val := os.Getenv(key); val != "" {
-		if t := strings.TrimSpace(val); t != "" {
+func (er envResolver) getRawEnv(key, defaultVal string) string {
+	if val, exists := os.LookupEnv(key); exists {
+		if t := stripEnvQuotes(strings.TrimSpace(val)); t != "" {
 			return t
+		}
+		return defaultVal
+	}
+	for _, layer := range er.layers {
+		if val, ok := layer[key]; ok {
+			if t := strings.TrimSpace(val); t != "" {
+				return t
+			}
+			return defaultVal
 		}
 	}
 	return defaultVal
 }
 
-func cleanEnvValue(val string) string {
-	val = strings.TrimSpace(val)
-	if idx := strings.Index(val, "#"); idx != -1 {
-		val = strings.TrimSpace(val[:idx])
+func (er envResolver) lookupCleanEnv(key string) (string, bool) {
+	if raw, exists := os.LookupEnv(key); exists {
+		if clean := parseEnvValue(raw); clean != "" {
+			return clean, true
+		}
 	}
-	return val
+	for _, layer := range er.layers {
+		if raw, ok := layer[key]; ok {
+			if clean := strings.TrimSpace(raw); clean != "" {
+				return clean, true
+			}
+		}
+	}
+	return "", false
 }
 
-func lookupCleanEnv(key string) (string, bool) {
-	raw, exists := os.LookupEnv(key)
-	if !exists {
-		return "", false
-	}
-	clean := cleanEnvValue(raw)
-	if clean == "" {
-		return "", false
-	}
-	return clean, true
-}
-
-func getEnv(key, defaultVal string) string {
-	if val, ok := lookupCleanEnv(key); ok {
+func (er envResolver) getEnv(key, defaultVal string) string {
+	if val, ok := er.lookupCleanEnv(key); ok {
 		return val
 	}
 	return defaultVal
 }
 
-func getEnvWithAlias(primary, alias, defaultVal string) string {
-	if val, ok := lookupCleanEnv(primary); ok {
+func (er envResolver) getEnvWithAlias(primary, alias, defaultVal string) string {
+	if val, ok := er.lookupCleanEnv(primary); ok {
 		return val
 	}
 	if alias != "" {
-		if val, ok := lookupCleanEnv(alias); ok {
+		if val, ok := er.lookupCleanEnv(alias); ok {
 			slog.Warn("config: legacy env var is deprecated; please rename to canonical key", "legacy", alias, "canonical", primary)
 			return val
 		}
@@ -1195,11 +1211,11 @@ func getEnvWithAlias(primary, alias, defaultVal string) string {
 	return defaultVal
 }
 
-func parseIntEnvStrictWithAlias(primary, alias string, def int) (int, error) {
-	raw, ok := lookupCleanEnv(primary)
+func (er envResolver) parseIntEnvStrictWithAlias(primary, alias string, def int) (int, error) {
+	raw, ok := er.lookupCleanEnv(primary)
 	keyUsed := primary
 	if !ok && alias != "" {
-		if aliasVal, okAlias := lookupCleanEnv(alias); okAlias {
+		if aliasVal, okAlias := er.lookupCleanEnv(alias); okAlias {
 			slog.Warn("config: legacy env var is deprecated; please rename to canonical key", "legacy", alias, "canonical", primary)
 			raw = aliasVal
 			ok = true
@@ -1216,8 +1232,8 @@ func parseIntEnvStrictWithAlias(primary, alias string, def int) (int, error) {
 	return v, nil
 }
 
-func parseDecimalEnvWithAlias(primary, alias, def string) (decimal.Decimal, error) {
-	raw := getEnvWithAlias(primary, alias, def)
+func (er envResolver) parseDecimalEnvWithAlias(primary, alias, def string) (decimal.Decimal, error) {
+	raw := er.getEnvWithAlias(primary, alias, def)
 	d, err := decimal.NewFromString(strings.TrimSpace(raw))
 	if err != nil {
 		return decimal.Zero, fmt.Errorf("config: invalid decimal for %s '%s'", primary, raw)
@@ -1225,7 +1241,7 @@ func parseDecimalEnvWithAlias(primary, alias, def string) (decimal.Decimal, erro
 	return d, nil
 }
 
-func parseBoolEnvStrict(key, val string) (bool, error) {
+func (er envResolver) parseBoolEnvStrict(key, val string) (bool, error) {
 	switch strings.ToLower(strings.TrimSpace(val)) {
 	case "true", "1", "yes", "y":
 		return true, nil
@@ -1236,8 +1252,8 @@ func parseBoolEnvStrict(key, val string) (bool, error) {
 	}
 }
 
-func parseFloatEnvStrict(key string, def float64) (float64, error) {
-	raw, ok := lookupCleanEnv(key)
+func (er envResolver) parseFloatEnvStrict(key string, def float64) (float64, error) {
+	raw, ok := er.lookupCleanEnv(key)
 	if !ok {
 		return def, nil
 	}
@@ -1248,8 +1264,8 @@ func parseFloatEnvStrict(key string, def float64) (float64, error) {
 	return v, nil
 }
 
-func parseIntEnvStrict(key string, def int) (int, error) {
-	raw, ok := lookupCleanEnv(key)
+func (er envResolver) parseIntEnvStrict(key string, def int) (int, error) {
+	raw, ok := er.lookupCleanEnv(key)
 	if !ok {
 		return def, nil
 	}
@@ -1260,8 +1276,8 @@ func parseIntEnvStrict(key string, def int) (int, error) {
 	return v, nil
 }
 
-func parseInt64EnvStrict(key string, def int64) (int64, error) {
-	raw, ok := lookupCleanEnv(key)
+func (er envResolver) parseInt64EnvStrict(key string, def int64) (int64, error) {
+	raw, ok := er.lookupCleanEnv(key)
 	if !ok {
 		return def, nil
 	}
@@ -1272,16 +1288,16 @@ func parseInt64EnvStrict(key string, def int64) (int64, error) {
 	return v, nil
 }
 
-func parseDecimalEnv(key, def string) (decimal.Decimal, error) {
-	v, err := decimal.NewFromString(getEnv(key, def))
+func (er envResolver) parseDecimalEnv(key, def string) (decimal.Decimal, error) {
+	v, err := decimal.NewFromString(er.getEnv(key, def))
 	if err != nil {
 		return decimal.Zero, fmt.Errorf("config: invalid decimal for %s", key)
 	}
 	return v, nil
 }
 
-func parseDurationEnvStrict(key string, def time.Duration) (time.Duration, error) {
-	raw, ok := lookupCleanEnv(key)
+func (er envResolver) parseDurationEnvStrict(key string, def time.Duration) (time.Duration, error) {
+	raw, ok := er.lookupCleanEnv(key)
 	if !ok {
 		return def, nil
 	}

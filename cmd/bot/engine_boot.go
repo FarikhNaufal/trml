@@ -153,7 +153,7 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 	slog.Info("reconciling live open positions with Binance exchange...")
 	// Load persisted positions from SQLite BEFORE RefreshAccount so temporary REST-adopted snapshots
 	// never overwrite stored StrategyID, initial SL, or PendingExit metadata.
-	storedLivePositions, storedPositionsLoadErr := repo.GetAllLivePositions(ctx)
+	storedLivePositions, storedPositionsLoadErr := repo.GetAllLivePositionsForMode(ctx, liveMode)
 	if storedPositionsLoadErr != nil {
 		slog.Error("failed to load stored live positions from database; holding new entries fail-closed and disabling orphan auto-close", "err", storedPositionsLoadErr)
 		e.latchRiskStateRecoveryFailure("live_boot_load_positions", storedPositionsLoadErr)
@@ -443,7 +443,7 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 				}
 				e.liveBroker.ClearSymbolState(sym)
 				delete(storedMap, sym)
-				if delErr := repo.DeleteLivePosition(ctx, sym); delErr != nil {
+				if delErr := repo.DeleteLivePositionForMode(ctx, liveMode, sym); delErr != nil {
 					slog.Error("reconcile: failed to delete mismatched stale live position from database", "symbol", sym, "err", delErr)
 				}
 				continue
@@ -558,7 +558,7 @@ func (e *BotEngine) reconcileLivePositionsAtBoot(ctx context.Context, repo stora
 				slog.Info("reconcile: recovered offline-closed LIVE trade from userTrades", "symbol", sym, "exitPrice", rec.ExitPrice, "netPnL", rec.NetPnL, "exitReason", rec.ExitReason)
 			}
 			e.recordSymbolExitForStrategy(sym, sp.StrategyID, closedAt, exitReason)
-			if delErr := repo.DeleteLivePosition(ctx, sym); delErr != nil {
+			if delErr := repo.DeleteLivePositionForMode(ctx, liveMode, sym); delErr != nil {
 				slog.Error("reconcile: failed to delete offline-closed live position from database", "symbol", sym, "err", delErr)
 			}
 		}

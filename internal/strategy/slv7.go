@@ -234,7 +234,7 @@ func EvaluateSLV7Idio8hShortCandidate(
 		cand.Reason = "INVALID_FUNDING_RATE"
 		return cand
 	}
-	if slv.MinShortFundingRate > -0.9 && snap.FundingRate < slv.MinShortFundingRate {
+	if slv.MinShortFundingRate < 0 && slv.MinShortFundingRate > -0.9 && snap.FundingRate < slv.MinShortFundingRate {
 		cand.Reason = "SLV7_SHORT_FUNDING_TOO_NEG"
 		return cand
 	}

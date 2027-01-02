@@ -8,6 +8,8 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1279,10 +1281,10 @@ func TestWeb_SignalAllowlist_OutcomeFilters_Tier3Trailing_AndDynamicRateLimit(t 
 		t.Fatalf("NewServer: %v", err)
 	}
 
-	// Verify static UI contains updated cache version v31 without /index.html precache, plus S5A & SLV5/SLV6/SLV7 UI wiring
+	// Verify static UI contains updated cache version v32 without /index.html precache, plus S5A & SLV5/SLV6/SLV7 UI wiring
 	swRec := httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(swRec, httptest.NewRequest("GET", "/sw.js", nil))
-	if swRec.Code != http.StatusOK || !strings.Contains(swRec.Body.String(), "trml-webtui-v31") || strings.Contains(swRec.Body.String(), "'/index.html'") {
+	if swRec.Code != http.StatusOK || !strings.Contains(swRec.Body.String(), "trml-webtui-v32") || strings.Contains(swRec.Body.String(), "'/index.html'") {
 		t.Fatalf("unexpected sw.js response: code=%d body=%s", swRec.Code, swRec.Body.String())
 	}
 	indexRec := httptest.NewRecorder()
@@ -1292,9 +1294,9 @@ func TestWeb_SignalAllowlist_OutcomeFilters_Tier3Trailing_AndDynamicRateLimit(t 
 		!strings.Contains(indexRec.Body.String(), `data-scan-pod="SLV7"`) ||
 		!strings.Contains(indexRec.Body.String(), `value="SLV6_H8TREND_L"`) ||
 		!strings.Contains(indexRec.Body.String(), `value="SLV7_IDIO8H_S"`) ||
-		!strings.Contains(indexRec.Body.String(), `/app.js?v=31`) ||
-		!strings.Contains(indexRec.Body.String(), `/style.css?v=31`) {
-		t.Fatalf("expected SLV6/SLV7 filter, strategy option, and v31 cache busting in index.html, code=%d", indexRec.Code)
+		!strings.Contains(indexRec.Body.String(), `/app.js?v=32`) ||
+		!strings.Contains(indexRec.Body.String(), `/style.css?v=32`) {
+		t.Fatalf("expected SLV6/SLV7 filter, strategy option, and v32 cache busting in index.html, code=%d", indexRec.Code)
 	}
 	appRec := httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(appRec, httptest.NewRequest("GET", "/app.js", nil))
@@ -1385,10 +1387,6 @@ func TestWebReader_ModeSignalIsolation_OutcomeAndFilterEdgeCases(t *testing.T) {
 		t.Fatalf("expected lowercase status=all to return all 8 trades, got tot=%d", allTot)
 	}
 }
-
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestSecurity_DockerBridgeProxyHeadersAndValidPINNotLockedOut(t *testing.T) {
 	db, cleanup := setupTestDB(t)
@@ -1618,5 +1616,153 @@ func TestWebReader_SLV6H8ExitFiltersAndActivePodExecMetaJSON(t *testing.T) {
 	}
 	if sum.Telemetry.ActivePods[1].EntryOrderType != "MARKET" || sum.Telemetry.ActivePods[1].LimitTTL != "" || sum.Telemetry.ActivePods[1].RiskPct != 0.5 {
 		t.Fatalf("unexpected SLV6 pod metadata: %+v", sum.Telemetry.ActivePods[1])
+	}
+}
+
+func TestWebReader_Batch3ReadOnlyURIAndActorExitReasonFilters(t *testing.T) {
+	ctx := context.Background()
+	dbFile := t.TempDir() + "/ro_test.db"
+	db, err := storage.OpenDB(dbFile)
+	if err != nil {
+		t.Fatalf("OpenDB: %v", err)
+	}
+	repo := storage.NewRepository(db)
+	now := time.Now().UTC()
+	seed := []struct {
+		id     string
+		reason string
+		pnl    string
+	}{
+		{"E_FB_LOSS", "SL_IMMEDIATE_TRIGGER_FALLBACK", "-2.50"},
+		{"E_3X_LOSS", "SL_PLACEMENT_FAILED_3X", "-3.00"},
+		{"E_ORPH_WIN", "ORPHAN_CLOSE_POLICY", "4.00"},
+		{"E_CLOSED_WIN", "CLOSED", "1.25"},
+	}
+	for i, s := range seed {
+		pnl, _ := decimal.NewFromString(s.pnl)
+		if err := repo.LogTradeRecord(ctx, storage.TradeLedgerRecord{
+			Mode: "LIVE", ClientOrderID: s.id, Symbol: "SOLUSDT", Side: "LONG", StrategyID: "SLV2_CTA4H_L_100M",
+			Qty: decimal.NewFromInt(1), EntryPrice: decimal.NewFromInt(100), ExitPrice: decimal.NewFromInt(101),
+			SLPrice: decimal.NewFromInt(95), NetPnL: pnl, ExitReason: s.reason,
+			OpenedAt: now.Add(-time.Duration(i+2) * time.Hour), ClosedAt: now.Add(-time.Duration(i+1) * time.Hour),
+		}); err != nil {
+			t.Fatalf("LogTradeRecord(%s): %v", s.id, err)
+		}
+	}
+	_ = db.Close()
+
+	reader, err := OpenReadOnlyReader(dbFile, 8.0, "LIVE")
+	if err != nil {
+		t.Fatalf("OpenReadOnlyReader: %v", err)
+	}
+	defer func() { _ = reader.Close() }()
+
+	// Writes MUST fail on read-only file: URI connection.
+	if _, err := reader.db.ExecContext(ctx, `DELETE FROM trade_ledger`); err == nil {
+		t.Fatalf("expected OpenReadOnlyReader to reject write query with file:...?mode=ro")
+	}
+
+	wins, winTotal, err := reader.GetTradesPaginated(ctx, 1, 20, "TAKE_PROFIT")
+	if err != nil || winTotal != 2 || len(wins) != 2 {
+		t.Fatalf("expected 2 winning actor-reason trades, got total=%d len=%d err=%v", winTotal, len(wins), err)
+	}
+	losses, lossTotal, err := reader.GetTradesPaginated(ctx, 1, 20, "STOP_LOSS")
+	if err != nil || lossTotal != 2 || len(losses) != 2 {
+		t.Fatalf("expected 2 losing actor-reason trades, got total=%d len=%d err=%v", lossTotal, len(losses), err)
+	}
+}
+
+func TestBatch4_ReadOnlyURISpecialCharsAndNullSignalFunding(t *testing.T) {
+	ctx := context.Background()
+	specialDir := t.TempDir() + "/trml#prod%20dir"
+	dbFile := specialDir + "/test.db"
+	db, err := storage.OpenDB(dbFile)
+	if err != nil {
+		t.Fatalf("OpenDB(%s): %v", dbFile, err)
+	}
+	_ = db.Close()
+	rawConn, err := sql.Open("sqlite", dbFile)
+	if err != nil {
+		t.Fatalf("open raw db: %v", err)
+	}
+	_, err = rawConn.ExecContext(ctx, `
+		DROP TABLE signal_audit_log;
+		CREATE TABLE signal_audit_log (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			mode TEXT NOT NULL DEFAULT '',
+			candle_open_time_utc TEXT NOT NULL,
+			symbol TEXT NOT NULL,
+			side TEXT NOT NULL,
+			strategy_id TEXT NOT NULL DEFAULT 'UNKNOWN',
+			close_price REAL NOT NULL,
+			ema200 REAL NOT NULL,
+			session_vwap REAL NOT NULL,
+			atr14 REAL NOT NULL,
+			bar_delta_zscore REAL NOT NULL,
+			oi_delta_pct REAL NOT NULL,
+			funding_rate REAL,
+			spread_pct REAL,
+			rvol REAL NOT NULL,
+			impulse_atr_mult REAL NOT NULL,
+			limit_price REAL NOT NULL DEFAULT 0.0,
+			sl_price REAL NOT NULL DEFAULT 0.0,
+			tp_price REAL NOT NULL DEFAULT 0.0,
+			decision TEXT NOT NULL,
+			reject_reason_code TEXT NOT NULL,
+			reject_sub_reason TEXT NOT NULL,
+			created_at_utc TEXT NOT NULL
+		);
+		INSERT INTO signal_audit_log (
+			mode, candle_open_time_utc, symbol, side, strategy_id, close_price, ema200, session_vwap,
+			atr14, bar_delta_zscore, oi_delta_pct, funding_rate, spread_pct, rvol, impulse_atr_mult,
+			limit_price, sl_price, tp_price, decision, reject_reason_code, reject_sub_reason, created_at_utc
+		) VALUES (
+			'LIVE', '2026-12-01T00:00:00Z', 'SOLUSDT', 'LONG', 'SLV2_CTA4H_L_100M', 100, 99, 100,
+			1, 0, 0, NULL, NULL, 0, 0,
+			0, 0, 0, 'REJECT', 'STALE_FUNDING_FEED', '', '2026-12-01T00:00:01Z'
+		);
+	`)
+	_ = rawConn.Close()
+	if err != nil {
+		t.Fatalf("seed NULL funding_rate row: %v", err)
+	}
+
+	// 1. Plain path with '#' and '%' opens read-only and rejects writes.
+	r1, err := OpenReadOnlyReader(dbFile, 8.0, "LIVE")
+	if err != nil {
+		t.Fatalf("OpenReadOnlyReader(special path): %v", err)
+	}
+	defer func() { _ = r1.Close() }()
+	if _, err := r1.db.ExecContext(ctx, `DELETE FROM signal_audit_log`); err == nil {
+		t.Fatalf("expected special-char DB path to stay read-only")
+	}
+	sigs, total, err := r1.GetSignalsPaginated(ctx, 1, 10, "", "", "")
+	if err != nil || total != 1 || len(sigs) != 1 || sigs[0].FundingRate != 0 {
+		t.Fatalf("expected NULL funding_rate to scan as 0, got total=%d len=%d sigs=%+v err=%v", total, len(sigs), sigs, err)
+	}
+
+	// 2. Existing file: URI with ?mode=rw is forcibly downgraded to mode=ro.
+	rwURI := (&url.URL{Scheme: "file", Path: filepath.ToSlash(dbFile), RawQuery: "mode=rw"}).String()
+	r2, err := OpenReadOnlyReader(rwURI, 8.0, "LIVE")
+	if err != nil {
+		t.Fatalf("OpenReadOnlyReader(%s): %v", rwURI, err)
+	}
+	defer func() { _ = r2.Close() }()
+	if _, tot2, qErr := r2.GetSignalsPaginated(ctx, 1, 10, "", "", ""); qErr != nil || tot2 != 1 {
+		t.Fatalf("expected SELECT on downgraded rw URI to return 1 row, got tot=%d err=%v", tot2, qErr)
+	}
+	if _, wErr := r2.db.ExecContext(ctx, `DELETE FROM signal_audit_log`); wErr == nil {
+		t.Fatalf("expected file:...?mode=rw downgraded to read-only")
+	}
+
+	// 3. writeJSON on NaN returns HTTP 500 with valid JSON error instead of truncated HTTP 200.
+	rec := httptest.NewRecorder()
+	writeJSON(rec, http.StatusOK, map[string]float64{"funding_rate": math.NaN()})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected HTTP 500 for NaN JSON payload, got %d body=%q", rec.Code, rec.Body.String())
+	}
+	var errResp map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil || errResp["error"] == "" {
+		t.Fatalf("expected valid JSON error body, got %q err=%v", rec.Body.String(), err)
 	}
 }

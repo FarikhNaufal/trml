@@ -111,6 +111,22 @@ func ValidateAndFilterCandles(raw []Candle, serverTime time.Time, expectedStep .
 	return valid, nil
 }
 
+// NormalizeCloseTimeBoundary shifts Binance kline CloseTime (...999ms) by +1ms to the exact UTC boundary.
+func NormalizeCloseTimeBoundary(t time.Time) time.Time {
+	if !t.IsZero() && t.UnixMilli()%1000 == 999 {
+		return t.Add(time.Millisecond)
+	}
+	return t
+}
+
+// SpreadPct returns the percentage bid-ask spread ((ask-bid)/bid)*100, or NaN if quotes are invalid.
+func SpreadPct(bid, ask float64) float64 {
+	if isInvalidFloat(bid) || isInvalidFloat(ask) || bid <= 0 || ask <= bid {
+		return math.NaN()
+	}
+	return ((ask - bid) / bid) * 100.0
+}
+
 // Ring buffer slice helpers terpusat (Anti-Duplikasi Helper)
 func AppendCandleWithCap(slice []Candle, elem Candle, capLimit int) []Candle {
 	slice = append(slice, elem)

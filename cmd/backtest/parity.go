@@ -157,12 +157,13 @@ func runSignalAuditParityWithOpts(liveDBPath, setupsCSVPath, modeFilter string, 
 	query := `SELECT id, mode, candle_open_time_utc, symbol, side, strategy_id, funding_rate, close_price, decision, reject_reason_code FROM signal_audit_log`
 	var qArgs []any
 	if modeFilter != "" {
+		normMode := normalizeParityMode(modeFilter)
 		if includeEmptyMode {
 			query += ` WHERE (mode = ? OR mode = '')`
 		} else {
 			query += ` WHERE mode = ?`
 		}
-		qArgs = append(qArgs, modeFilter)
+		qArgs = append(qArgs, normMode)
 	}
 	rows, err := db.Query(query, qArgs...)
 	if err != nil {
@@ -290,6 +291,20 @@ func runSignalAuditParityWithOpts(liveDBPath, setupsCSVPath, modeFilter string, 
 	return rep, nil
 }
 
+func normalizeParityMode(mode string) string {
+	norm := strings.ToUpper(strings.TrimSpace(mode))
+	if norm == "LIVE_MAINNET" {
+		return "LIVE"
+	}
+	return norm
+}
+
+func sqliteHasColumn(db *sql.DB, tableName, colName string) bool {
+	var cnt int
+	err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, tableName, colName).Scan(&cnt)
+	return err == nil && cnt > 0
+}
+
 func sqliteTableExists(db *sql.DB, tableName string) bool {
 	var name string
 	err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, tableName).Scan(&name)
@@ -310,7 +325,7 @@ func queryFilledSignalAuditIDs(db *sql.DB, modeFilter string, includeEmptyMode b
 		} else {
 			qLedger += ` AND mode = ?`
 		}
-		args = append(args, modeFilter)
+		args = append(args, normalizeParityMode(modeFilter))
 	}
 	if rows, err := db.Query(qLedger, args...); err == nil {
 		for rows.Next() {
@@ -335,7 +350,13 @@ func queryFilledSignalAuditIDs(db *sql.DB, modeFilter string, includeEmptyMode b
 	}
 
 	if (modeFilter == "" || !strings.EqualFold(modeFilter, "DRY_RUN")) && sqliteTableExists(db, "live_open_positions") {
-		if rows, err := db.Query(`SELECT signal_audit_id FROM live_open_positions WHERE signal_audit_id > 0`); err == nil {
+		query := `SELECT signal_audit_id FROM live_open_positions WHERE signal_audit_id > 0`
+		var qArgs []any
+		if modeFilter != "" && sqliteHasColumn(db, "live_open_positions", "mode") {
+			query = `SELECT signal_audit_id FROM live_open_positions WHERE signal_audit_id > 0 AND COALESCE(NULLIF(mode, ''), 'LIVE') = ?`
+			qArgs = append(qArgs, normalizeParityMode(modeFilter))
+		}
+		if rows, err := db.Query(query, qArgs...); err == nil {
 			for rows.Next() {
 				var aid int64
 				if scanErr := rows.Scan(&aid); scanErr == nil && aid > 0 {

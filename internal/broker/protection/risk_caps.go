@@ -138,6 +138,17 @@ func nonNegDecimal(d decimal.Decimal) decimal.Decimal {
 	return d
 }
 
+// NormalizeEntryOrderType returns uppercased intentType if non-empty, else defaultType, else "LIMIT".
+func NormalizeEntryOrderType(intentType, defaultType string) string {
+	if t := strings.TrimSpace(intentType); t != "" {
+		return strings.ToUpper(t)
+	}
+	if d := strings.TrimSpace(defaultType); d != "" {
+		return strings.ToUpper(d)
+	}
+	return "LIMIT"
+}
+
 // EstimatePositionRiskUSDT computes planned capital risk to stop-loss (in USDT) including friction.
 // Open positions include exit friction only and credit trailed stops above/below entry without
 // double-counting unrealized loss. Pending/incoming orders include full round-trip friction matching sizing.go.

@@ -40,12 +40,6 @@ func (s *stubFailingIntentStore) SaveDailyOrderCount(context.Context, int64, int
 func (s *stubFailingIntentStore) SavePeakState(context.Context, decimal.Decimal, bool) error {
 	return nil
 }
-func (s *stubFailingIntentStore) SaveDailyState(context.Context, int64, decimal.Decimal, decimal.Decimal, bool) error {
-	return nil
-}
-func (s *stubFailingIntentStore) SaveWeeklyState(context.Context, int64, decimal.Decimal, decimal.Decimal, bool) error {
-	return nil
-}
 func (s *stubFailingIntentStore) RecordSlippage(context.Context, model.ExecutionSlippageRecord) error {
 	return nil
 }
@@ -187,7 +181,7 @@ func TestStage4_HardCapsAndUnconditionalPeakBreaker(t *testing.T) {
 	}
 
 	// Unconditional 3-breaker check: trip daily breaker first, then drop equity to -26% from peak.
-	actor.RestoreDailyWeeklyState(now.Unix()/86400, decimal.NewFromInt(200), true, utcWeekStartEpochDay(now), decimal.NewFromInt(200), false)
+	actor.RestoreDailyWeeklyState(now.Unix()/86400, decimal.NewFromInt(200), true, protection.UTCWeekStartEpochDay(now), decimal.NewFromInt(200), false)
 	actor.OnAccountSnapshot(AccountSnapshot{
 		WalletBalance:    decimal.NewFromInt(148), // -26% from $200 peak
 		AvailableBalance: decimal.NewFromInt(148),

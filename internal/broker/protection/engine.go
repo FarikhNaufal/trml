@@ -417,6 +417,29 @@ func UTCWeekStartEpochDay(t time.Time) int64 {
 	return epochDay - offsetFromMonday
 }
 
+// EvaluatePeriodDrawdownBreach checks whether effective equity has breached the negative drawdown limit
+// (e.g. -0.03 = -3% daily, -0.10 = -10% weekly). A non-negative maxDD disables the guard cleanly.
+// Works cleanly even when effectiveEquity drops below zero (producing ddFrac < -1.0 <= maxDD).
+func EvaluatePeriodDrawdownBreach(
+	alreadyTripped bool,
+	startEquity, effectiveEquity decimal.Decimal,
+	maxDD float64,
+) (breached bool, ddFrac float64) {
+	if maxDD >= 0 {
+		return false, 0.0
+	}
+	if startEquity.GreaterThan(decimal.Zero) {
+		ddFrac, _ = effectiveEquity.Sub(startEquity).Div(startEquity).Float64()
+	}
+	if alreadyTripped {
+		return true, ddFrac
+	}
+	if startEquity.LessThanOrEqual(decimal.Zero) {
+		return false, 0.0
+	}
+	return ddFrac <= maxDD, ddFrac
+}
+
 // EvaluateWeeklyDrawdownBreach checks whether effective equity has breached the negative weekly drawdown limit
 // (e.g. -0.06 = -6%). A non-negative maxWeeklyDD disables the weekly loss guard cleanly.
 func EvaluateWeeklyDrawdownBreach(
@@ -424,19 +447,7 @@ func EvaluateWeeklyDrawdownBreach(
 	weekStartEquity, effectiveEquity decimal.Decimal,
 	maxWeeklyDD float64,
 ) (breached bool, ddFrac float64) {
-	if maxWeeklyDD >= 0 {
-		return false, 0.0
-	}
-	if weekStartEquity.GreaterThan(decimal.Zero) {
-		ddFrac, _ = effectiveEquity.Sub(weekStartEquity).Div(weekStartEquity).Float64()
-	}
-	if alreadyTripped {
-		return true, ddFrac
-	}
-	if weekStartEquity.LessThanOrEqual(decimal.Zero) {
-		return false, 0.0
-	}
-	return ddFrac <= maxWeeklyDD, ddFrac
+	return EvaluatePeriodDrawdownBreach(alreadyTripped, weekStartEquity, effectiveEquity, maxWeeklyDD)
 }
 
 // IsStopLossInsideLiquidation checks whether the protective SL price triggers strictly before the exchange liquidation price.
@@ -478,4 +489,106 @@ func IsPositionAtBreakEven(side model.Side, tier ProtectionTier, entryPrice, slP
 		return true
 	}
 	return IsSLAtOrBeyondBreakEven(side, entryPrice, slPrice)
+}
+
+// QuantizeAndCheckMonotonicSL quantizes candSL to tickSize (away from favorable direction:
+// DOWN for LONG, UP for SHORT), verifies strict monotonic tightening over currentSL, and
+// ensures the quantized stop does not cross currentPrice or markPrice (avoiding -2021 immediate triggers).
+func QuantizeAndCheckMonotonicSL(side model.Side, currentSL, candSL, currentPrice, markPrice, tickSize decimal.Decimal) (decimal.Decimal, bool) {
+	if candSL.LessThanOrEqual(decimal.Zero) {
+		return decimal.Zero, false
+	}
+	qSL := candSL
+	if tickSize.GreaterThan(decimal.Zero) {
+		q, err := model.QuantizePrice(candSL, tickSize, side == model.SideShort)
+		if err != nil || !q.GreaterThan(decimal.Zero) {
+			return decimal.Zero, false
+		}
+		qSL = q
+	}
+	if side == model.SideLong {
+		if !qSL.GreaterThan(currentSL) {
+			return decimal.Zero, false
+		}
+		if currentPrice.GreaterThan(decimal.Zero) && !qSL.LessThan(currentPrice) {
+			return decimal.Zero, false
+		}
+		if markPrice.GreaterThan(decimal.Zero) && !qSL.LessThan(markPrice) {
+			return decimal.Zero, false
+		}
+	} else {
+		if !currentSL.IsZero() && !qSL.LessThan(currentSL) {
+			return decimal.Zero, false
+		}
+		if currentPrice.GreaterThan(decimal.Zero) && !qSL.GreaterThan(currentPrice) {
+			return decimal.Zero, false
+		}
+		if markPrice.GreaterThan(decimal.Zero) && !qSL.GreaterThan(markPrice) {
+			return decimal.Zero, false
+		}
+	}
+	return qSL, true
+}
+
+// StopLossExitReason returns the canonical exit reason for a triggered stop-loss order.
+// Loss-side Tier3TrailingRatchet is reported as STOP_LOSS (matching IsPositionAtBreakEven).
+func StopLossExitReason(tier ProtectionTier, side model.Side, entryPrice, slPrice decimal.Decimal) string {
+	switch tier {
+	case Tier3TrailingRatchet:
+		if IsSLAtOrBeyondBreakEven(side, entryPrice, slPrice) {
+			return "TRAILING_STOP"
+		}
+		return "STOP_LOSS"
+	case Tier2ProfitLock:
+		return "PROFIT_LOCK"
+	case Tier1BreakEven:
+		return "BREAK_EVEN"
+	default:
+		return "STOP_LOSS"
+	}
+}
+
+// ComputeTrailActivatePrice computes the activation trigger price for non-Chandelier ATR trailing.
+// Returns 0 when trailing is disabled, Chandelier mode is active, or inputs are invalid/non-positive.
+func ComputeTrailActivatePrice(side model.Side, entryPrice, atrAtEntry decimal.Decimal, protCfg ProtectionConfig) float64 {
+	if !protCfg.TrailingEnabled || protCfg.ChandelierTrailing || protCfg.TrailingActivateATR <= 0 ||
+		math.IsNaN(protCfg.TrailingActivateATR) || math.IsInf(protCfg.TrailingActivateATR, 0) ||
+		entryPrice.LessThanOrEqual(decimal.Zero) || atrAtEntry.LessThanOrEqual(decimal.Zero) {
+		return 0
+	}
+	dist := atrAtEntry.Mul(decimal.NewFromFloat(protCfg.TrailingActivateATR))
+	var target decimal.Decimal
+	if side == model.SideLong {
+		target = entryPrice.Add(dist)
+	} else {
+		target = entryPrice.Sub(dist)
+	}
+	if target.LessThanOrEqual(decimal.Zero) {
+		return 0
+	}
+	v, _ := target.Float64()
+	return v
+}
+
+// IsUSDCommissionAsset reports whether a Binance commission asset is USD-pegged 1:1.
+func IsUSDCommissionAsset(asset string) bool {
+	switch strings.ToUpper(strings.TrimSpace(asset)) {
+	case "", "USDT", "USDC", "FDUSD", "BFUSD", "BUSD":
+		return true
+	default:
+		return false
+	}
+}
+
+// FundingIntervalSec converts a symbol's funding interval in hours to seconds, defaulting to 8h (28800s).
+func FundingIntervalSec(hours float64) int64 {
+	const defaultSec int64 = 8 * 3600
+	if hours <= 0 || math.IsNaN(hours) || math.IsInf(hours, 0) || hours > 24.0 {
+		return defaultSec
+	}
+	sec := int64(math.Round(hours * 3600.0))
+	if sec < 3600 {
+		return defaultSec
+	}
+	return sec
 }

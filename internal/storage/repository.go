@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +43,7 @@ type StoredDryRunPosition struct {
 }
 
 type StoredLivePosition struct {
+	Mode                     string
 	Symbol                   string
 	ClientOrderID            string
 	Side                     string
@@ -174,7 +176,9 @@ type Repository interface {
 	GetAllDryRunPositions(ctx context.Context) ([]StoredDryRunPosition, error)
 	SaveLivePosition(ctx context.Context, pos StoredLivePosition) error
 	DeleteLivePosition(ctx context.Context, symbol string) error
+	DeleteLivePositionForMode(ctx context.Context, mode, symbol string) error
 	GetAllLivePositions(ctx context.Context) ([]StoredLivePosition, error)
+	GetAllLivePositionsForMode(ctx context.Context, mode string) ([]StoredLivePosition, error)
 	SaveLiveEntryIntent(ctx context.Context, intent StoredLiveEntryIntent) error
 	DeleteLiveEntryIntent(ctx context.Context, clientOrderID string) error
 	GetAllLiveEntryIntents(ctx context.Context) ([]StoredLiveEntryIntent, error)
@@ -856,7 +860,7 @@ func (r *SQLiteRepository) RecordDryRunTradeCloseTx(ctx context.Context, p DryRu
 
 	if _, err := tx.ExecContext(
 		ctx,
-		`DELETE FROM dryrun_open_positions WHERE client_order_id = ? OR symbol = ?`,
+		`DELETE FROM dryrun_open_positions WHERE client_order_id = ? OR (symbol = ? AND client_order_id = '')`,
 		p.ClientOrderID, p.Symbol,
 	); err != nil {
 		return fmt.Errorf("storage: atomic close delete open position failed: %w", err)
@@ -965,19 +969,19 @@ func (r *SQLiteRepository) LogSignalAuditForMode(
 		symbol,
 		side,
 		stratID,
-		closePrice,
-		ema200,
-		sessionVwap,
-		atr14,
-		barDeltaZScore,
-		oiDeltaPct,
-		fundingRate,
-		spreadPct,
-		rvol,
-		impulseATRMult,
-		limitPrice,
-		slPrice,
-		tpPrice,
+		finiteOrZero(closePrice),
+		finiteOrZero(ema200),
+		finiteOrZero(sessionVwap),
+		finiteOrZero(atr14),
+		finiteOrZero(barDeltaZScore),
+		finiteOrZero(oiDeltaPct),
+		finiteOrZero(fundingRate),
+		finiteOrZero(spreadPct),
+		finiteOrZero(rvol),
+		finiteOrZero(impulseATRMult),
+		finiteOrZero(limitPrice),
+		finiteOrZero(slPrice),
+		finiteOrZero(tpPrice),
 		decision,
 		rejectReason,
 		rejectSubReason,
@@ -991,6 +995,13 @@ func (r *SQLiteRepository) LogSignalAuditForMode(
 		return 0, nil
 	}
 	return id, nil
+}
+
+func finiteOrZero(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
 }
 
 // PruneOldSignalAuditLogs menghapus log sinyal REJECT yang lebih tua dari olderThanDays (default 7 hari).
@@ -1450,18 +1461,31 @@ func (r *SQLiteRepository) GetRecentStopLossTimesForMode(ctx context.Context, mo
 	return out, nil
 }
 
+func normalizeLivePositionMode(mode string) string {
+	m := strings.ToUpper(strings.TrimSpace(mode))
+	switch m {
+	case "", "LIVE", "LIVE_MAINNET":
+		return "LIVE"
+	case "LIVE_TESTNET":
+		return "LIVE_TESTNET"
+	default:
+		return m
+	}
+}
+
 // SaveLivePosition menyimpan atau memperbarui posisi live ke SQLite agar tahan restart (TD-01)
 func (r *SQLiteRepository) SaveLivePosition(ctx context.Context, pos StoredLivePosition) error {
+	mode := normalizeLivePositionMode(pos.Mode)
 	stratID := resolveRepoStrategyID(pos.StrategyID)
 	query := `
 	INSERT INTO live_open_positions (
-		symbol, client_order_id, side, strategy_id, qty, initial_qty, entry_price, sl_order_id, sl_client_algo_id,
+		mode, symbol, client_order_id, side, strategy_id, qty, initial_qty, entry_price, sl_order_id, sl_client_algo_id,
 		sl_price, initial_sl_price, tp_order_id, tp_client_algo_id, tp_price, tp1_price,
 		tp1_order_id, tp1_client_order_id, is_tp1_hit,
 		atr_at_entry, protection_tier, signal_audit_id, opened_at_utc, max_mae, max_mfe, updated_at_utc, peak_price,
 		pending_exit_reason, pending_exit_strategy_id, pending_exit_side, pending_exit_client_order_id
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	ON CONFLICT(symbol) DO UPDATE SET
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(mode, symbol) DO UPDATE SET
 		client_order_id = CASE WHEN excluded.client_order_id != '' THEN excluded.client_order_id ELSE live_open_positions.client_order_id END,
 		side = excluded.side,
 		strategy_id = excluded.strategy_id,
@@ -1522,6 +1546,7 @@ func (r *SQLiteRepository) SaveLivePosition(ctx context.Context, pos StoredLiveP
 	_, err := r.db.conn.ExecContext(
 		ctx,
 		query,
+		mode,
 		pos.Symbol,
 		strings.TrimSpace(pos.ClientOrderID),
 		pos.Side,
@@ -1559,12 +1584,18 @@ func (r *SQLiteRepository) SaveLivePosition(ctx context.Context, pos StoredLiveP
 	return nil
 }
 
-// DeleteLivePosition menghapus posisi live dari database setelah posisi ditutup
+// DeleteLivePosition menghapus posisi live mode LIVE dari database setelah posisi ditutup
 func (r *SQLiteRepository) DeleteLivePosition(ctx context.Context, symbol string) error {
-	query := `DELETE FROM live_open_positions WHERE symbol = ?;`
-	_, err := r.db.conn.ExecContext(ctx, query, symbol)
+	return r.DeleteLivePositionForMode(ctx, "LIVE", symbol)
+}
+
+// DeleteLivePositionForMode menghapus posisi live strictly scoped to mode.
+func (r *SQLiteRepository) DeleteLivePositionForMode(ctx context.Context, mode, symbol string) error {
+	normMode := normalizeLivePositionMode(mode)
+	query := `DELETE FROM live_open_positions WHERE mode = ? AND symbol = ?;`
+	_, err := r.db.conn.ExecContext(ctx, query, normMode, symbol)
 	if err != nil {
-		return fmt.Errorf("storage: failed to delete live position %s: %w", symbol, err)
+		return fmt.Errorf("storage: failed to delete live position %s (%s): %w", symbol, normMode, err)
 	}
 	return nil
 }
@@ -1696,20 +1727,27 @@ func (r *SQLiteRepository) queryEntryIntents(ctx context.Context, query string, 
 	return results, nil
 }
 
-// GetAllLivePositions mengambil seluruh posisi live terbuka yang tersimpan saat startup bot
+// GetAllLivePositions mengambil seluruh posisi live terbuka mode LIVE yang tersimpan saat startup bot
 func (r *SQLiteRepository) GetAllLivePositions(ctx context.Context) ([]StoredLivePosition, error) {
+	return r.GetAllLivePositionsForMode(ctx, "LIVE")
+}
+
+// GetAllLivePositionsForMode mengambil seluruh posisi live terbuka strictly scoped to mode.
+func (r *SQLiteRepository) GetAllLivePositionsForMode(ctx context.Context, mode string) ([]StoredLivePosition, error) {
+	normMode := normalizeLivePositionMode(mode)
 	query := `
-	SELECT symbol, COALESCE(client_order_id, ''), side, COALESCE(strategy_id, 'UNKNOWN'), qty, initial_qty, entry_price, sl_order_id, sl_client_algo_id,
+	SELECT COALESCE(NULLIF(mode, ''), 'LIVE'), symbol, COALESCE(client_order_id, ''), side, COALESCE(strategy_id, 'UNKNOWN'), qty, initial_qty, entry_price, sl_order_id, sl_client_algo_id,
 	       sl_price, initial_sl_price, tp_order_id, tp_client_algo_id, tp_price, tp1_price,
 	       COALESCE(tp1_order_id, 0), COALESCE(tp1_client_order_id, ''), is_tp1_hit,
 	       atr_at_entry, protection_tier, signal_audit_id, opened_at_utc, max_mae, max_mfe, updated_at_utc, peak_price,
 	       COALESCE(pending_exit_reason, ''), COALESCE(pending_exit_strategy_id, ''),
 	       COALESCE(pending_exit_side, ''), COALESCE(pending_exit_client_order_id, '')
-	FROM live_open_positions;
+	FROM live_open_positions
+	WHERE COALESCE(NULLIF(mode, ''), 'LIVE') = ?;
 	`
-	rows, err := r.db.conn.QueryContext(ctx, query)
+	rows, err := r.db.conn.QueryContext(ctx, query, normMode)
 	if err != nil {
-		return nil, fmt.Errorf("storage: failed to query live positions: %w", err)
+		return nil, fmt.Errorf("storage: failed to query live positions (%s): %w", normMode, err)
 	}
 	defer func() { _ = rows.Close() }()
 
@@ -1720,6 +1758,7 @@ func (r *SQLiteRepository) GetAllLivePositions(ctx context.Context) ([]StoredLiv
 		var openTimeStr, updTimeStr, peakStr string
 		var tpHitInt int
 		err := rows.Scan(
+			&p.Mode,
 			&p.Symbol,
 			&p.ClientOrderID,
 			&p.Side,

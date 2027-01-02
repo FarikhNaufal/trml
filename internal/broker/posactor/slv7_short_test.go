@@ -46,6 +46,10 @@ func TestSLV7Short_ActorMonotonicTrailAndClose(t *testing.T) {
 	if actor.UpdateStrategyTrailingSL("DOGEUSDT", "SLV7_IDIO8H_S", decimal.NewFromFloat(11.0), decimal.NewFromFloat(8.5)) {
 		t.Fatalf("expected looser short SL to be rejected")
 	}
+	// Advance mark price to 8.50 so downward short trailing SL 9.50 does not cross LastMarkPrice.
+	actor.OnRealtimeTick("DOGEUSDT", 0, 0, 8.50, 0, 0, false, now.Add(time.Second))
+	actor.WaitIdle()
+
 	// Tighten downward cleanly
 	if !actor.UpdateStrategyTrailingSL("DOGEUSDT", "SLV7_IDIO8H_S", decimal.NewFromFloat(9.50), decimal.NewFromFloat(8.50)) {
 		t.Fatalf("expected valid downward short trailing SL update")
@@ -87,13 +91,21 @@ func TestSLV7Short_ActorMonotonicTrailAndClose(t *testing.T) {
 		t.Fatalf("SubmitEntry 2 failed: ok=%v err=%v", ok2, err2)
 	}
 	actor2.WaitIdle()
+	// Advance mark price to 9.40 so candidate SL 9.50 is valid before in-flight spike to 9.60.
+	actor2.OnRealtimeTick("LINKUSDT", 0, 0, 9.40, 0, 0, false, now.Add(time.Second))
+	actor2.WaitIdle()
 	faulty2.mu.Lock()
 	faulty2.onPlaceStop = func(ctx context.Context, req StopOrderRequest) (bool, StopOrderResult, error) {
+		actor2.callSync(func(st *actorState) {
+			if p := st.sym("LINKUSDT").Position; p != nil {
+				p.LastMarkPrice = decimal.NewFromFloat(9.60)
+			}
+		})
 		return true, StopOrderResult{ImmediateTrigger: true}, context.DeadlineExceeded
 	}
 	faulty2.mu.Unlock()
-	// Mark has risen above targetSL (9.50) -> immediate trigger must close!
-	actor2.UpdateStrategyTrailingSL("LINKUSDT", "SLV7_IDIO8H_S", decimal.NewFromFloat(9.50), decimal.NewFromFloat(9.60))
+	// Candidate SL 9.50 is valid at currentPrice 9.40, then mark spikes to 9.60 in-flight -> immediate trigger must close!
+	actor2.UpdateStrategyTrailingSL("LINKUSDT", "SLV7_IDIO8H_S", decimal.NewFromFloat(9.50), decimal.NewFromFloat(9.40))
 	if len(actor2.GetActivePositions()) != 0 {
 		t.Fatalf("expected immediate trigger -2021 fallback to close SHORT position")
 	}

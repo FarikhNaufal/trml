@@ -115,6 +115,9 @@ func (e *BotEngine) getScannerCoins() []web.ScannerCoinDTO {
 		mark := q.MarkPrice
 		spreadPct := q.SpreadPct
 		funding := q.FundingRate
+		if math.IsNaN(funding) || math.IsInf(funding, 0) {
+			funding = 0
+		}
 		updated := q.UpdatedAt
 		if st := stateSnap[sym]; st != nil {
 			st.Mu.Lock()
@@ -123,10 +126,10 @@ func (e *BotEngine) getScannerCoins() []web.ScannerCoinDTO {
 			} else if st.BestBid > 0 && st.BestAsk > st.BestBid {
 				mark = (st.BestBid + st.BestAsk) / 2.0
 			}
-			if st.BestBid > 0 && st.BestAsk > st.BestBid {
-				spreadPct = ((st.BestAsk - st.BestBid) / st.BestBid) * 100.0
+			if sp := model.SpreadPct(st.BestBid, st.BestAsk); !math.IsNaN(sp) {
+				spreadPct = sp
 			}
-			if st.FundingUpdatedAt.After(updated) {
+			if st.FundingUpdatedAt.After(updated) && !math.IsNaN(st.FundingRate) && !math.IsInf(st.FundingRate, 0) {
 				funding = st.FundingRate
 			}
 			if st.MarkPriceUpdatedAt.After(updated) {
@@ -319,12 +322,23 @@ func formatCompactDuration(d time.Duration) string {
 	if d <= 0 {
 		return ""
 	}
-	s := d.String()
-	s = strings.TrimSuffix(s, "0s")
-	if strings.HasSuffix(s, "h0m") {
-		s = strings.TrimSuffix(s, "0m")
+	h := int(d / time.Hour)
+	m := int((d % time.Hour) / time.Minute)
+	sec := int((d % time.Minute) / time.Second)
+	var b strings.Builder
+	if h > 0 {
+		fmt.Fprintf(&b, "%dh", h)
 	}
-	return s
+	if m > 0 {
+		fmt.Fprintf(&b, "%dm", m)
+	}
+	if sec > 0 {
+		fmt.Fprintf(&b, "%ds", sec)
+	}
+	if b.Len() == 0 {
+		return d.String()
+	}
+	return b.String()
 }
 
 func (e *BotEngine) getScanDiagnostics() *web.ScanDiagnosticsDTO {

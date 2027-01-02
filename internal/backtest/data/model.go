@@ -39,6 +39,25 @@ func (c *HistoricalCandle) ToModelCandle() model.Candle {
 	}
 }
 
+// CountUniquePreCutoffBars counts unique bar close timestamps strictly before cutoff,
+// normalizing Binance ...999ms close boundaries (+1ms) so the bar closing exactly at cutoff (e.g. 00:00 UTC)
+// belongs to the active evaluation window rather than warmup.
+func CountUniquePreCutoffBars(candleMap map[string][]HistoricalCandle, cutoff time.Time) int {
+	if cutoff.IsZero() {
+		return 0
+	}
+	preCutoff := make(map[int64]struct{})
+	for _, bars := range candleMap {
+		for _, c := range bars {
+			norm := model.NormalizeCloseTimeBoundary(c.CloseTime)
+			if norm.Before(cutoff) {
+				preCutoff[norm.UnixMilli()] = struct{}{}
+			}
+		}
+	}
+	return len(preCutoff)
+}
+
 // DataValidationResult menyimpan hasil audit kualitas data historis.
 type DataValidationResult struct {
 	Symbol        string    `json:"symbol"`

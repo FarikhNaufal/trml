@@ -203,44 +203,32 @@ function isDecisionApproved(raw) {
 function fmtExitReasonTag(raw, netPnl = 0) {
   const key = String(raw || '--').trim().toUpperCase();
   const pnl = Number(netPnl || 0);
-  if (
-    key === 'TRAILING_STOP' ||
-    key === 'TIME_STOP_MAX_HOLDING' ||
-    key === 'TIME_STOP_STALE_LOSS' ||
-    key === 'H8_DONCH10_EXIT' ||
-    key === 'H8_EMA50_EXIT' ||
-    key === 'IDIO8H_RATIO_DONCH10_EXIT' ||
-    key === 'IDIO8H_RATIO_EMA50_EXIT' ||
-    key === 'IDIO8H_USD_EMA50_EXIT' ||
-    key === 'OFFLINE_CLOSED' ||
-    key === 'STALE_LOSS_EXIT' ||
-    key === 'MANUAL_CLOSE' ||
-    key === 'EXCHANGE_CLOSED' ||
-    key === 'EMERGENCY_CLOSE_SL_PLACEMENT_FAIL' ||
-    key === 'EMERGENCY_CLOSE_SL_REPAIR_FAIL' ||
-    key === 'EMERGENCY_CLOSE_SL_BREACHED' ||
-    key === 'ORPHAN_EMERGENCY_CLOSE'
-  ) {
-    const labelMap = {
-      TRAILING_STOP: 'TRAIL',
-      TIME_STOP_MAX_HOLDING: 'TIME_STOP',
-      TIME_STOP_STALE_LOSS: 'STALE_EXIT',
-      H8_DONCH10_EXIT: 'DONCH10',
-      H8_EMA50_EXIT: 'EMA50_8H',
-      IDIO8H_RATIO_DONCH10_EXIT: 'R_DONCH10',
-      IDIO8H_RATIO_EMA50_EXIT: 'R_EMA50',
-      IDIO8H_USD_EMA50_EXIT: 'U_EMA50',
-      STALE_LOSS_EXIT: 'STALE_EXIT',
-      OFFLINE_CLOSED: 'OFFLINE',
-      MANUAL_CLOSE: 'MANUAL',
-      EXCHANGE_CLOSED: 'EXCHANGE',
-      EMERGENCY_CLOSE_SL_PLACEMENT_FAIL: 'EMERG_SL',
-      EMERGENCY_CLOSE_SL_REPAIR_FAIL: 'EMERG_RPR',
-      EMERGENCY_CLOSE_SL_BREACHED: 'EMERG_SL',
-      ORPHAN_EMERGENCY_CLOSE: 'ORPHAN'
-    };
+  const pnlLabelMap = {
+    TRAILING_STOP: 'TRAIL',
+    TIME_STOP_MAX_HOLDING: 'TIME_STOP',
+    TIME_STOP_STALE_LOSS: 'STALE_EXIT',
+    H8_DONCH10_EXIT: 'DONCH10',
+    H8_EMA50_EXIT: 'EMA50_8H',
+    IDIO8H_RATIO_DONCH10_EXIT: 'R_DONCH10',
+    IDIO8H_RATIO_EMA50_EXIT: 'R_EMA50',
+    IDIO8H_USD_EMA50_EXIT: 'U_EMA50',
+    STALE_LOSS_EXIT: 'STALE_EXIT',
+    OFFLINE_CLOSED: 'OFFLINE',
+    MANUAL_CLOSE: 'MANUAL',
+    EXCHANGE_CLOSED: 'EXCHANGE',
+    EMERGENCY_CLOSE_SL_PLACEMENT_FAIL: 'EMERG_SL',
+    EMERGENCY_CLOSE_SL_REPAIR_FAIL: 'EMERG_RPR',
+    EMERGENCY_CLOSE_SL_BREACHED: 'EMERG_SL',
+    SL_IMMEDIATE_TRIGGER_FALLBACK: 'EMERG_SL',
+    SL_PLACEMENT_FAILED_3X: 'SL_FAIL3X',
+    ORPHAN_CLOSE_POLICY: 'ORPHAN',
+    ORPHAN_EMERGENCY_CLOSE: 'ORPHAN',
+    CLOSED: 'CLOSED',
+    LIQUIDATION: 'LIQ'
+  };
+  if (Object.prototype.hasOwnProperty.call(pnlLabelMap, key)) {
     const cls = pnl > 0 ? 'tag-win' : pnl < 0 ? 'tag-loss' : 'tag-muted';
-    return { label: labelMap[key] || key.slice(0, 14), cls };
+    return { label: pnlLabelMap[key], cls };
   }
   const map = {
     TAKE_PROFIT: { label: 'TP', cls: 'tag-win' },
@@ -958,7 +946,7 @@ function renderActivePositions(positions, scanInterval) {
       clearTimeout(state.posFlashTimer);
       state.posFlashTimer = null;
     }
-    tbody.innerHTML = '<tr><td colspan="12" class="tui-empty-cell">No open positions. Capital standing by.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="11" class="tui-empty-cell">No open positions. Capital standing by.</td></tr>';
     return;
   }
 
@@ -1377,7 +1365,7 @@ function renderLedgerTable(data) {
 
   if (!tbody) return;
   if (trades.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="13" class="tui-empty-cell">No executed trades matching current filters.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="12" class="tui-empty-cell">No executed trades matching current filters.</td></tr>';
     return;
   }
 

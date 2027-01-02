@@ -384,8 +384,7 @@ func (c *Client) PlaceLimitClose(ctx context.Context, symbol string, side model.
 	respBytes, err := c.DoRequest(ctx, http.MethodPost, "/fapi/v1/order", params, true)
 	if err != nil {
 		// Jika GTX ditolak karena harga sudah melintasi spread (-5022 Post Only), fallback ke GTC reduceOnly
-		errStr := err.Error() + " " + string(respBytes)
-		if strings.Contains(errStr, "-5022") || strings.Contains(errStr, "Post Only") {
+		if IsGTXPostOnlyError(err) || strings.Contains(string(respBytes), "-5022") || strings.Contains(string(respBytes), "Post Only") {
 			params.Set("timeInForce", "GTC")
 			if clientOrderID != "" {
 				usedClientOrderID = model.FormatClientID("ALGO_TP1", symbol, time.Now().UTC())
@@ -878,7 +877,7 @@ type rawIncomeRecord struct {
 
 func isUSDFundingAsset(asset string) bool {
 	switch strings.ToUpper(strings.TrimSpace(asset)) {
-	case "", "USDT", "USDC", "BUSD", "FDUSD", "USD":
+	case "", "USDT", "USDC", "BUSD", "FDUSD", "BFUSD", "USD":
 		return true
 	default:
 		return false

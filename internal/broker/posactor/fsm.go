@@ -201,6 +201,7 @@ type OrderRecord struct {
 	CancelRequested      bool
 	UncertainReason      string
 	SlippageLogged       bool
+	ConfirmedInSnapshot  bool
 	UnknownNotFoundCount int
 }
 
@@ -233,6 +234,7 @@ type PositionRecord struct {
 	ExitRealizedProfit    decimal.Decimal
 	ExitFees              decimal.Decimal
 	EntryWasMaker         bool
+	EntryFeeFromWS        bool
 	LastExitReason        string
 	AppliedExitQtyByOrder map[string]decimal.Decimal
 	UnrealizedPnL         decimal.Decimal
@@ -245,6 +247,8 @@ type StopPlanRecord struct {
 	Generation         uint64
 	AlgoID             int64
 	ClientAlgoID       string
+	PrevAlgoID         int64
+	PrevClientAlgoID   string
 	ReusedClientAlgoID string
 	StopPrice          decimal.Decimal
 	ProtectedQty       decimal.Decimal
@@ -252,11 +256,13 @@ type StopPlanRecord struct {
 	PendingReason      string
 	InFlight           bool
 	Confirmed          bool
+	TriggeredAt        time.Time
 	LastAttemptAt      time.Time
 	LastVerifiedAt     time.Time
 	LastError          string
 	RetryCount         int
 	TargetTier         int
+	PendingTargetTier  int
 	LastTrailAt        time.Time
 }
 
@@ -280,16 +286,18 @@ type PendingExitRecord struct {
 // SymbolState is the single unified state record per symbol inside the Position Owner Actor.
 // It replaces all parallel scattered maps found in the legacy live broker.
 type SymbolState struct {
-	Symbol            string
-	Generation        uint64
-	State             PositionState
-	EntryOrder        *OrderRecord
-	Position          *PositionRecord
-	StopPlan          *StopPlanRecord
-	PendingExit       *PendingExitRecord
-	ClosedOrderIDs    map[string]time.Time
-	ClosedExchangeIDs map[int64]time.Time
-	IgnoredOrphan     bool
+	Symbol                string
+	Generation            uint64
+	State                 PositionState
+	EntryOrder            *OrderRecord
+	Position              *PositionRecord
+	StopPlan              *StopPlanRecord
+	PendingExit           *PendingExitRecord
+	ClosedOrderIDs        map[string]time.Time
+	ClosedExchangeIDs     map[int64]time.Time
+	IgnoredOrphan         bool
+	StateVersion          uint64
+	LastOrderExchangeTime time.Time
 }
 
 func newSymbolState(symbol string) *SymbolState {
@@ -381,16 +389,6 @@ func normalizeStrategyID(id string) string {
 		return "UNKNOWN"
 	}
 	return trimmed
-}
-
-func effectiveOrderType(intentType, defaultType string) string {
-	if t := strings.TrimSpace(intentType); t != "" {
-		return strings.ToUpper(t)
-	}
-	if d := strings.TrimSpace(defaultType); d != "" {
-		return strings.ToUpper(d)
-	}
-	return "LIMIT"
 }
 
 func orderLifecycleToFSM(status model.OrderLifecycleStatus) OrderState {

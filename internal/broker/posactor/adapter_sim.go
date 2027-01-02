@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/shopspring/decimal"
+	"trml/internal/broker/protection"
 	"trml/internal/model"
 )
 
@@ -171,6 +172,10 @@ func (s *SimExchangeAdapter) SeedInitialPositionFull(
 ) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if prev, exists := s.positions[pos.Symbol]; exists && prev != nil {
+		// Reverse prior wallet adjustment so re-seeding the same symbol is idempotent.
+		s.wallet = s.wallet.Add(prev.entryFee).Sub(prev.fundingPaid)
+	}
 	if pos.Qty.LessThanOrEqual(decimal.Zero) {
 		delete(s.positions, pos.Symbol)
 		return
@@ -181,6 +186,8 @@ func (s *SimExchangeAdapter) SeedInitialPositionFull(
 	if lastFundingEpoch == 0 && !openTime.IsZero() {
 		lastFundingEpoch = openTime.UTC().Unix() / s.fundingEpochIntervalSecLocked(pos.Symbol)
 	}
+	// Align simulated wallet with open position entry fee & funding cashflow (matching applyFillLocked/ApplyFundingTick).
+	s.wallet = s.wallet.Sub(entryFee).Add(fundingPaid)
 	s.positions[pos.Symbol] = &simPosition{
 		symbol:           pos.Symbol,
 		side:             pos.Side,
@@ -270,7 +277,7 @@ func (s *SimExchangeAdapter) PlaceEntryOrder(_ context.Context, intent model.Ord
 	if now.IsZero() {
 		now = s.nowFn()
 	}
-	effType := effectiveOrderType(intent.EntryOrderType, "LIMIT")
+	effType := protection.NormalizeEntryOrderType(intent.EntryOrderType, "LIMIT")
 	s.nextOrderID++
 	oid := s.nextOrderID
 
@@ -735,17 +742,10 @@ func (s *SimExchangeAdapter) ApplyFundingTick(symbol string, markPrice, fundingR
 }
 
 func (s *SimExchangeAdapter) fundingEpochIntervalSecLocked(symbol string) int64 {
-	hours := 8.0
-	if s.cfg.GetFundingHoursFn != nil {
-		if h := s.cfg.GetFundingHoursFn(symbol); h > 0 && h <= 24 {
-			hours = h
-		}
+	if s.cfg.GetFundingHoursFn == nil {
+		return protection.FundingIntervalSec(0)
 	}
-	sec := int64(math.Round(hours * 3600))
-	if sec <= 0 {
-		return 8 * 3600
-	}
-	return sec
+	return protection.FundingIntervalSec(s.cfg.GetFundingHoursFn(symbol))
 }
 
 func (s *SimExchangeAdapter) applyFillLocked(symbol string, side model.Side, qty, price, fee decimal.Decimal, _ bool, now time.Time) {

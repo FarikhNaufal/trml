@@ -489,6 +489,7 @@ func TestRecoverSessionDrawdownStates_AndBoot_FailClosedOnDBErrors(t *testing.T)
 		defer func() { _ = db.Close() }()
 		baseRepo := storage.NewRepository(db)
 		if err := baseRepo.SaveLivePosition(context.Background(), storage.StoredLivePosition{
+			Mode:           "LIVE_TESTNET",
 			Symbol:         "SOLUSDT",
 			Side:           "SHORT",
 			StrategyID:     strategy.StrategyIDSLV3Trend2hShort,
@@ -737,6 +738,7 @@ func TestReconcileLivePositionsAtBoot_PreservesMetadataBeforeRefreshAndValidates
 		repo := storage.NewRepository(db)
 
 		if err := repo.SaveLivePosition(context.Background(), storage.StoredLivePosition{
+			Mode:                     "LIVE_TESTNET",
 			Symbol:                   "SOLUSDT",
 			Side:                     "LONG",
 			StrategyID:               strategy.StrategyIDSLV6H8TrendLong,
@@ -802,6 +804,7 @@ func TestReconcileLivePositionsAtBoot_PreservesMetadataBeforeRefreshAndValidates
 		defer eng.liveBroker.Close()
 		eng.liveBroker.OnPositionSavedFn = func(pos broker.LiveOpenPosition) {
 			_ = repo.SaveLivePosition(context.Background(), storage.StoredLivePosition{
+				Mode:                     "LIVE_TESTNET",
 				Symbol:                   pos.Symbol,
 				Side:                     string(pos.Side),
 				StrategyID:               pos.StrategyID,
@@ -833,7 +836,7 @@ func TestReconcileLivePositionsAtBoot_PreservesMetadataBeforeRefreshAndValidates
 			t.Fatalf("expected restored SLV6 & SL=94 Acked, got strat=%s prot=%+v", strat, prot)
 		}
 
-		stored, err := repo.GetAllLivePositions(context.Background())
+		stored, err := repo.GetAllLivePositionsForMode(context.Background(), "LIVE_TESTNET")
 		if err != nil || len(stored) != 1 {
 			t.Fatalf("GetAllLivePositions failed: len=%d err=%v", len(stored), err)
 		}
@@ -851,6 +854,7 @@ func TestReconcileLivePositionsAtBoot_PreservesMetadataBeforeRefreshAndValidates
 		repo := storage.NewRepository(db)
 
 		if err := repo.SaveLivePosition(context.Background(), storage.StoredLivePosition{
+			Mode:                     "LIVE_TESTNET",
 			Symbol:                   "SOLUSDT",
 			Side:                     "LONG",
 			StrategyID:               strategy.StrategyIDSLV6H8TrendLong,
@@ -947,6 +951,7 @@ func TestReconcileLivePositionsAtBoot_GetPositionRiskFailureHaltsEntriesFailClos
 		t.Fatalf("SavePeakStateForMode: %v", err)
 	}
 	if err := repo.SaveLivePosition(context.Background(), storage.StoredLivePosition{
+		Mode:                     "LIVE_TESTNET",
 		Symbol:                   "SOLUSDT",
 		Side:                     "LONG",
 		StrategyID:               strategy.StrategyIDSLV6H8TrendLong,
@@ -1030,6 +1035,7 @@ func TestReconcileLivePositionsAtBoot_IdentityMismatchInvalidatesStaleMetadataAn
 			ctx := context.Background()
 			now := time.Now().UTC()
 			if err := repo.SaveLivePosition(ctx, storage.StoredLivePosition{
+				Mode:                     "LIVE_TESTNET",
 				Symbol:                   "SOLUSDT",
 				Side:                     "LONG",
 				StrategyID:               strategy.StrategyIDSLV6H8TrendLong,

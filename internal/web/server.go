@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -117,7 +118,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	listenAddr := cfg.Port
 	if host := strings.TrimSpace(cfg.BindHost); host != "" && strings.HasPrefix(cfg.Port, ":") {
-		listenAddr = host + cfg.Port
+		listenAddr = net.JoinHostPort(host, strings.TrimPrefix(cfg.Port, ":"))
 	}
 
 	limiter := NewIPRateLimiter(10, 3)
@@ -496,8 +497,17 @@ func (s *Server) handleVerifyPIN(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeJSON(w http.ResponseWriter, statusCode int, data any) {
+	payload, err := json.Marshal(data)
+	if err != nil {
+		slog.Error("web: failed to encode JSON response", "err", err)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"internal json encode error"}` + "\n"))
+		return
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 	w.WriteHeader(statusCode)
-	_ = json.NewEncoder(w).Encode(data)
+	_, _ = w.Write(append(payload, '\n'))
 }

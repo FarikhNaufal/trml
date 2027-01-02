@@ -97,9 +97,9 @@ func (s *SimBroker) ProcessCandleBatchWithTicks(
 	defer s.Mu.Unlock()
 
 	openTime := valid[0].OpenTime
-	batchCloseTime := normalizeCloseTime(valid[0].CloseTime)
+	batchCloseTime := model.NormalizeCloseTimeBoundary(valid[0].CloseTime)
 	for _, c := range valid[1:] {
-		if ct := normalizeCloseTime(c.CloseTime); ct.After(batchCloseTime) {
+		if ct := model.NormalizeCloseTimeBoundary(c.CloseTime); ct.After(batchCloseTime) {
 			batchCloseTime = ct
 		}
 	}
@@ -608,17 +608,7 @@ func (s *SimBroker) updateAndCheckTickPositionLocked(
 		} else {
 			exitBase = exitBase.Mul(decimal.NewFromFloat(1.0).Add(slipRate))
 		}
-		exitReason := "STOP_LOSS"
-		switch pos.ProtectionTier {
-		case 3:
-			if protection.IsSLAtOrBeyondBreakEven(pos.Side, pos.EntryPrice, pos.CurrentSLPrice) {
-				exitReason = "TRAILING_STOP"
-			}
-		case 2:
-			exitReason = "PROFIT_LOCK"
-		case 1:
-			exitReason = "BREAK_EVEN"
-		}
+		exitReason := protection.StopLossExitReason(protection.ProtectionTier(pos.ProtectionTier), pos.Side, pos.EntryPrice, pos.CurrentSLPrice)
 		s.recordClosedTradeLocked(pos, pos.Qty, exitBase, exitReason, time.UnixMilli(tsMs).UTC(), int(barIndex-pos.OpenBarIndex))
 		delete(s.OpenPositions, st.sym)
 		return

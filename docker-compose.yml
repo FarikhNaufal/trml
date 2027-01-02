@@ -8,6 +8,8 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:${HTTP_PORT:-2020}:${HTTP_PORT:-2020}"
+    environment:
+      - WEB_BIND_HOST=0.0.0.0
     env_file:
       - .env
     volumes:
