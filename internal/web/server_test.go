@@ -1766,3 +1766,73 @@ func TestBatch4_ReadOnlyURISpecialCharsAndNullSignalFunding(t *testing.T) {
 		t.Fatalf("expected valid JSON error body, got %q err=%v", rec.Body.String(), err)
 	}
 }
+
+func TestOpenReadOnlyReader_RelativePaths(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	t.Chdir(tmpDir)
+
+	now := time.Now().UTC()
+	seedDB := func(relPath string) {
+		t.Helper()
+		db, err := storage.OpenDB(relPath)
+		if err != nil {
+			t.Fatalf("OpenDB(%s): %v", relPath, err)
+		}
+		repo := storage.NewRepository(db)
+		if err := repo.LogTradeRecord(ctx, storage.TradeLedgerRecord{
+			ClientOrderID: "rel-1",
+			Mode:          "DRY_RUN",
+			Symbol:        "SOLUSDT",
+			Side:          "LONG",
+			StrategyID:    "SLV2_CTA4H_L_100M",
+			Qty:           decimal.NewFromInt(1),
+			EntryPrice:    decimal.NewFromInt(100),
+			ExitPrice:     decimal.NewFromInt(105),
+			SLPrice:       decimal.NewFromInt(95),
+			NetPnL:        decimal.NewFromInt(5),
+			ExitReason:    "TAKE_PROFIT",
+			OpenedAt:      now.Add(-2 * time.Hour),
+			ClosedAt:      now.Add(-1 * time.Hour),
+		}); err != nil {
+			_ = db.Close()
+			t.Fatalf("LogTradeRecord(%s): %v", relPath, err)
+		}
+		_ = db.Close()
+	}
+
+	seedDB("./data/trml.db")
+	seedDB("./trml#rel%20dir/test.db")
+
+	cases := []struct {
+		name string
+		path string
+	}{
+		{name: "dot_slash_relative", path: "./data/trml.db"},
+		{name: "plain_relative", path: "data/trml.db"},
+		{name: "relative_special_chars", path: "./trml#rel%20dir/test.db"},
+		{name: "relative_file_uri_rw", path: "file:./data/trml.db?mode=rw"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reader, err := OpenReadOnlyReader(tc.path, 8.0, "DRY_RUN")
+			if err != nil {
+				t.Fatalf("OpenReadOnlyReader(%q): %v", tc.path, err)
+			}
+			defer func() { _ = reader.Close() }()
+
+			stats, err := reader.GetOverallStats(ctx)
+			if err != nil || stats.TotalTrades != 1 {
+				t.Fatalf("GetOverallStats(%q): stats=%+v err=%v", tc.path, stats, err)
+			}
+			curve, err := reader.GetEquityCurve(ctx, 205.0, 50)
+			if err != nil || len(curve) != 2 {
+				t.Fatalf("GetEquityCurve(%q): len=%d err=%v", tc.path, len(curve), err)
+			}
+			if _, err := reader.db.ExecContext(ctx, `DELETE FROM trade_ledger`); err == nil {
+				t.Fatalf("expected OpenReadOnlyReader(%q) to reject write query", tc.path)
+			}
+		})
+	}
+}

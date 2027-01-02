@@ -147,11 +147,19 @@ func OpenReadOnlyReader(dbPath string, leverage float64, mode ...string) (*WebRe
 		u.RawQuery = q.Encode()
 		dsn = u.String()
 	default:
-		slashPath := filepath.ToSlash(dbPath)
+		absPath, err := filepath.Abs(dbPath)
+		if err != nil {
+			return nil, fmt.Errorf("web reader: failed to resolve absolute sqlite path: %w", err)
+		}
+		slashPath := filepath.ToSlash(absPath)
 		if len(slashPath) >= 2 && slashPath[1] == ':' {
 			slashPath = "/" + slashPath
 		}
-		u := &url.URL{Scheme: "file", Path: slashPath}
+		u := &url.URL{
+			Scheme:   "file",
+			Path:     slashPath,
+			OmitHost: !strings.HasPrefix(slashPath, "/"),
+		}
 		q := url.Values{}
 		q.Set("mode", "ro")
 		q.Add("_pragma", "busy_timeout(2000)")
@@ -163,6 +171,10 @@ func OpenReadOnlyReader(dbPath string, leverage float64, mode ...string) (*WebRe
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("web reader: failed to open read-only sqlite db: %w", err)
+	}
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("web reader: failed to connect read-only sqlite db: %w", err)
 	}
 
 	db.SetMaxOpenConns(4)
